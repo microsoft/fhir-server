@@ -12,7 +12,7 @@
     "Composition"
   ],
   "type": "special",
-  "expression": "(Composition.text.`div` | Composition.repeat(section).text.`div`).select(toString().replaceMatches('<[^>]*>', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&').replaceMatches('\\\\s+', ' ').trim())",
+  "expression": "(Composition.text.`div` | Composition.repeat(section).text.`div`).select(toString().replaceMatches('<[^>]*>', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&').replaceMatches('\\\\s+', ' ').trim()).where($this != '')",
   "extension": [
     {
       "url": "http://microsoft.com/fhir/StructureDefinition/vector-search-config",

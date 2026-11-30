@@ -426,6 +426,63 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.DoesNotContain("synthetic-", exception.Message);
         }
 
+        [Theory]
+        [InlineData("<div xmlns=\"http://www.w3.org/1999/xhtml\"><img src=\"synthetic.png\"/></div>", null)]
+        [InlineData("<div xmlns=\"http://www.w3.org/1999/xhtml\">   </div>", null)]
+        [InlineData(null, null)]
+        [InlineData("<div xmlns=\"http://www.w3.org/1999/xhtml\"><p>Synthetic <b>narrative</b></p></div>", "Synthetic narrative")]
+        [InlineData("<div xmlns=\"http://www.w3.org/1999/xhtml\">&amp;lt;</div>", "&lt;")]
+        public async System.Threading.Tasks.Task GivenCompositionNarrativeExpression_WhenExtractingNarrative_ThenOnlyNonEmptyNormalizedTextIsIndexed(string div, string expected)
+        {
+            string expression = ReadCompositionNarrativeSampleExpression();
+            var url = new Uri("http://example.org/fhir/SearchParameter/composition-narrative-semantic");
+            var definitions = Substitute.For<ISupportedSearchParameterDefinitionManager>();
+            definitions.GetSearchParameters("Composition").Returns(
+            [
+                new SearchParameterInfo(
+                    "narrative-semantic",
+                    "narrative-semantic",
+                    ValueSets.SearchParamType.String,
+                    url,
+                    expression: expression),
+            ]);
+            var indexer = new TypedElementSearchIndexer(
+                definitions,
+                await GetTypeConverterAsync(),
+                Substitute.For<IReferenceToElementResolver>(),
+                ModelInfoProvider.Instance,
+                new FirelyFhirPathProvider(),
+                Substitute.For<ILogger<TypedElementSearchIndexer>>());
+            var composition = new Composition { Id = "composition-1" };
+            if (div != null)
+            {
+                composition.Text = new Narrative { Status = Narrative.NarrativeStatus.Generated, Div = div };
+            }
+
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(composition.ToResourceElement());
+
+            string[] values = entries.Select(e => Assert.IsType<StringSearchValue>(e.Value).String).ToArray();
+            Assert.Equal(expected == null ? Array.Empty<string>() : new[] { expected }, values);
+        }
+
+        private static string ReadCompositionNarrativeSampleExpression()
+        {
+            string directory = AppContext.BaseDirectory;
+            while (directory != null)
+            {
+                string path = System.IO.Path.Combine(directory, "samples", "search-parameters", "composition-narrative-semantic.json");
+                if (System.IO.File.Exists(path))
+                {
+                    using var document = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(path));
+                    return document.RootElement.GetProperty("expression").GetString();
+                }
+
+                directory = System.IO.Path.GetDirectoryName(directory);
+            }
+
+            throw new System.IO.FileNotFoundException("composition-narrative-semantic.json was not found.");
+        }
+
         [Fact]
         public void GivenFhirPathCompilationFailure_WhenExtract_ThenFailureIsLoggedAsWarningWithException()
         {

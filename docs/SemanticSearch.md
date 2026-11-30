@@ -113,6 +113,13 @@ networks.
 
 The allowed addresses are captured when the template runs. If the web app's outbound addresses change, for
 example after moving to a different App Service pricing tier, redeploy the template or update the firewall.
+App Service outbound IP addresses are shared with other apps in the same scale unit; they are not exclusive
+to your web app, so an IP rule admits other tenants' apps as well. Stale outbound-IP rules can block
+embedding requests and writes that generate embeddings.
+
+Composition narrative can contain protected health information (PHI), and it is sent to the Foundry account
+for embedding. The deployment type (for example `GlobalStandard` versus a regional type) affects where that
+data may be processed, so choose one that meets your data-residency requirements.
 
 ### Existing account
 
@@ -120,6 +127,8 @@ example after moving to a different App Service pricing tier, redeploy the templ
 modify the account, because an ARM deployment of the account would replace its configuration. Before
 deploying, make sure that:
 
+- Prefer a dedicated account for the FHIR server. The role assignment is scoped to the whole account, so
+  every deployment on a shared account becomes available to the web app's identity.
 - `foundryAccountName` names the account; the `<serviceName>-foundry` default rarely matches an existing one.
 - The account has a custom subdomain, which Microsoft Entra ID authentication requires.
 - The embedding deployment named by `embeddingDeploymentName` exists. Its model must meet the
@@ -206,7 +215,7 @@ indexes the narrative of a Composition and every nested section:
 (Composition.text.`div` | Composition.repeat(section).text.`div`)
     .select(toString().replaceMatches('<[^>]*>', ' ')
         .replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
-        .replaceMatches('\\s+', ' ').trim())
+        .replaceMatches('\\s+', ' ').trim()).where($this != '')
 ```
 
 - `div` must be escaped with backticks because it is the FHIRPath integer-division keyword. FHIR's own
@@ -217,6 +226,8 @@ indexes the narrative of a Composition and every nested section:
   regular expression removes the markup, and the `replace` calls decode the entities that XML serialization
   produces. Decoding `&amp;` last keeps escaped text such as `&amp;lt;` literal. Other entities are left
   unchanged.
+- The final `where($this != '')` skips narrative blocks that are empty after normalization, such as image-only
+  or whitespace-only XHTML. String search values cannot be blank, so without it such a block would fail extraction.
 - `perValueRow` embeds the document narrative and each section narrative separately, so a passage never spans
   sections and `maxInputTokens` (8,000) applies to each narrative block rather than to the whole document.
 
