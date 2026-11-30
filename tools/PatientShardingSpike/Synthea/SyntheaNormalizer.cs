@@ -9,7 +9,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Json;
@@ -38,6 +40,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Synthea
         private readonly HashSet<string> _droppedMedicationIds = new(StringComparer.Ordinal);
         private long _unresolved;
         private long _rewritten;
+        private long _transcoded;
 
         public SyntheaNormalizer(IFileStore input, IFileStore output, TextWriter log)
         {
@@ -90,6 +93,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Synthea
             }
 
             _log.WriteLine($"Rewrote {_rewritten:N0} references; {_unresolved:N0} conditional references could not be resolved and were left unchanged.");
+            _log.WriteLine($"Re-encoded {_transcoded:N0} lines from Latin-1 to UTF-8.");
         }
 
         private async Task IndexIdentifiersAsync(string type, List<StoredFile> files, CancellationToken cancellationToken)
@@ -149,10 +153,21 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Synthea
                 var reader = new NdjsonLineReader(stream);
                 for (ReadOnlyMemory<byte> line = await reader.ReadLineAsync(cancellationToken); !line.IsEmpty; line = await reader.ReadLineAsync(cancellationToken))
                 {
-                    using JsonDocument document = JsonDocument.Parse(line);
+                    using JsonDocument document = JsonDocument.Parse(EnsureUtf8(line, out _));
                     action(document.RootElement);
                 }
             }
+        }
+
+        /// <summary>
+        /// Returns <paramref name="line"/> unchanged if it is valid UTF-8; otherwise re-encodes it from Latin-1, which is what
+        /// Synthea writes when the JVM's default charset is not UTF-8. <c>$import</c> counts bytes on decoded text, so invalid
+        /// UTF-8 shifts its range boundaries and silently drops the line that straddles the next boundary.
+        /// </summary>
+        public static ReadOnlyMemory<byte> EnsureUtf8(ReadOnlyMemory<byte> line, out bool transcoded)
+        {
+            transcoded = !Utf8.IsValid(line.Span);
+            return transcoded ? Encoding.UTF8.GetBytes(Encoding.Latin1.GetString(line.Span)) : line;
         }
 
         private async Task<long> RewriteTypeAsync(string type, List<StoredFile> files, CancellationToken cancellationToken)
@@ -167,8 +182,14 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Synthea
             {
                 await using Stream stream = await _input.OpenReadAsync(file.Name, cancellationToken);
                 var reader = new NdjsonLineReader(stream);
-                for (ReadOnlyMemory<byte> line = await reader.ReadLineAsync(cancellationToken); !line.IsEmpty; line = await reader.ReadLineAsync(cancellationToken))
+                for (ReadOnlyMemory<byte> raw = await reader.ReadLineAsync(cancellationToken); !raw.IsEmpty; raw = await reader.ReadLineAsync(cancellationToken))
                 {
+                    ReadOnlyMemory<byte> line = EnsureUtf8(raw, out bool transcoded);
+                    if (transcoded)
+                    {
+                        Interlocked.Increment(ref _transcoded);
+                    }
+
                     if (isMedication && JsonStringRewriter.TryGetTypeAndId(line.Span, out _, out string id) && _droppedMedicationIds.Contains(id))
                     {
                         continue;

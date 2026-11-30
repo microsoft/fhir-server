@@ -114,9 +114,10 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
 
         private async Task<long> LoadFileAsync(SqlConnection connection, string name, bool isLocator, CancellationToken cancellationToken)
         {
+            // ResourceType joins dbo.ResourceType.Name (Latin1_General_100_CS_AS), whatever the tempdb collation is.
             string stage = isLocator
-                ? "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (ResourceType varchar(64) NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, Bucket smallint NOT NULL)"
-                : "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (PatientId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceType varchar(64) NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, HomeBucket smallint NOT NULL)";
+                ? "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, Bucket smallint NOT NULL)"
+                : "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (PatientId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, HomeBucket smallint NOT NULL)";
             await ExecuteAsync(connection, stage, cancellationToken);
 
             using var table = new DataTable();

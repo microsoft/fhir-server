@@ -107,6 +107,24 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
         /// <summary>Runs the partitioner and returns the manifest that was written.</summary>
         public async Task<PartitionManifest> RunAsync(CancellationToken cancellationToken)
         {
+            string manifestName = FileStore.Combine("_manifests", $"partition-{_options.Tag}.json");
+            await foreach (StoredFile existing in _output.ListAsync(manifestName, cancellationToken))
+            {
+                if (existing.Name == manifestName)
+                {
+                    _log.WriteLine($"{manifestName} exists; copies {_options.FirstCopy}-{_options.LastCopy} are already partitioned.");
+                    await using Stream existingStream = await _output.OpenReadAsync(manifestName, cancellationToken);
+                    PartitionManifest previous = await JsonSerializer.DeserializeAsync<PartitionManifest>(existingStream, PartitionManifest.SerializerOptions, cancellationToken)
+                        ?? throw new InvalidOperationException($"{manifestName} is empty.");
+                    if (previous.ShardCount != _options.ShardCount || previous.ReplicateReferenceTypes != _options.ReplicateReferenceTypes)
+                    {
+                        throw new InvalidOperationException($"{manifestName} was written with different settings ({previous.ShardCount} shards, replicate={previous.ReplicateReferenceTypes}); use a new output location.");
+                    }
+
+                    return previous;
+                }
+            }
+
             var files = new List<StoredFile>();
             await foreach (StoredFile file in _input.ListAsync(string.Empty, cancellationToken))
             {
@@ -148,7 +166,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
 
             stopwatch.Stop();
             PartitionManifest manifest = BuildManifest(stopwatch.Elapsed, files.Count, inputBytes);
-            await using (Stream stream = await _output.OpenWriteAsync(FileStore.Combine("_manifests", $"partition-{_options.Tag}.json"), cancellationToken))
+            await using (Stream stream = await _output.OpenWriteAsync(manifestName, cancellationToken))
             {
                 await JsonSerializer.SerializeAsync(stream, manifest, PartitionManifest.SerializerOptions, cancellationToken);
             }
@@ -182,6 +200,13 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
 
                 lines++;
                 bytes += line.Length + 1;
+
+                // $import counts bytes on decoded text, so invalid UTF-8 silently drops the line at the next range boundary.
+                if (!System.Text.Unicode.Utf8.IsValid(line.Span))
+                {
+                    throw new InvalidDataException($"{file.Name}: line {lines} is not valid UTF-8. Re-encode the input (normalize-synthea does this for Synthea output).");
+                }
+
                 if (!JsonStringRewriter.TryGetTypeAndId(line.Span, out string resourceType, out string originalId))
                 {
                     throw new FormatException($"{file.Name}: line {lines} has no resourceType/id.");

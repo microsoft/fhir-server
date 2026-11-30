@@ -33,7 +33,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
               partition --input <loc> --output <loc> --shards N [--copies a-b] [--replicate-reference-types true|false]
                         [--max-file-mb 1024] [--parallelism N]
                   Scale the seed into copies a..b with unique ids, place every resource (ADR 2611) and write per-shard NDJSON,
-                  shared reference types and routing rows.
+                  shared reference types and routing rows. A copy range whose _manifests entry exists is skipped (resume).
 
               import --server <url> --data <loc> --target shard-NN|baseline [--mode InitialLoad|IncrementalLoad]
                      [--audience <aad resource>] [--no-wait] [--request-only <file>]

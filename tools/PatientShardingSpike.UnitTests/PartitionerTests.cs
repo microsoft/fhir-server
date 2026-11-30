@@ -111,6 +111,31 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
+        public async Task GivenACompletedCopyRange_WhenPartitionedAgain_ThenTheExistingManifestIsReturnedAndNothingIsRewritten()
+        {
+            PartitionManifest first = await PartitionAsync(copies: (0, 0), replicate: true);
+            string patientFile = Directory.GetFiles(Path.Combine(_root, "out", "shared"), "*.ndjson").First();
+            DateTime written = File.GetLastWriteTimeUtc(patientFile);
+
+            PartitionManifest second = await PartitionAsync(copies: (0, 0), replicate: true);
+
+            Assert.Equal(first.TotalResources, second.TotalResources);
+            Assert.Equal(written, File.GetLastWriteTimeUtc(patientFile));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => PartitionAsync(copies: (0, 0), replicate: false));
+        }
+
+        [Fact]
+        public async Task GivenALineThatIsNotValidUtf8_WhenPartitioned_ThenPartitioningFailsInsteadOfWritingIt()
+        {
+            byte[] latin1 = System.Text.Encoding.Latin1.GetBytes("""{"resourceType":"Observation","id":"bad","subject":{"display":"Jiménez"}}""" + "\n");
+            File.WriteAllBytes(Path.Combine(_root, "in", "Observation.ndjson"), latin1);
+
+            InvalidDataException exception = await Assert.ThrowsAsync<InvalidDataException>(() => PartitionAsync(copies: (0, 0), replicate: true));
+
+            Assert.Contains("Observation.ndjson: line 1", exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
         public async Task GivenPartitionedOutput_WhenImportInputsAreListed_ThenShardsGetTheirFolderPlusSharedAndTheBaselineGetsEverything()
         {
             await PartitionAsync(copies: (0, 0), replicate: true);
