@@ -23,6 +23,9 @@ disable them. Exact workflow supporting this process is a subject for future dis
 
 The granular indexes must support all current searches with no exceptions.
 
+The strategy discussed here is different from known "selectable search parameters" feature. Granular indexes can be applied 
+on top of or without "selectable search parameters". 
+
 ## Example
 
 Two of the four shared nonclustered indexes on `dbo.DateTimeSearchParam` are shown below.
