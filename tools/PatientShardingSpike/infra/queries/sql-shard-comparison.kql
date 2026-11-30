@@ -1,0 +1,79 @@
+// Patient-centric sharding spike: per-database SQL resource use, sharded vs. baseline.
+// Run in the spike Log Analytics workspace (log-<prefix>-<suffix>). Each block below is a separate,
+// self-contained query: select one block and run it. Set runStart/runEnd to the test window.
+// Sources: database diagnostic settings (metrics -> AzureMetrics; wait statistics -> AzureDiagnostics).
+// Databases: fhir-shard-NN (shards), fhir-catalog, fhir-baseline.
+
+
+// ── 1. Per-database time series: CPU, data IO, log write, workers, sessions ──────
+let runStart = ago(2h);
+let runEnd = now();
+AzureMetrics
+| where TimeGenerated between (runStart .. runEnd)
+| where ResourceProvider == "MICROSOFT.SQL" and ResourceId has "/DATABASES/"
+| where MetricName in ("cpu_percent", "physical_data_read_percent", "log_write_percent", "workers_percent", "sessions_percent")
+| extend Role = case(Resource has "BASELINE", "baseline", Resource has "CATALOG", "catalog", "shard")
+| summarize Avg = avg(Average), Max = max(Maximum) by bin(TimeGenerated, 1m), Role, Database = tolower(Resource), MetricName
+| order by TimeGenerated asc
+
+
+// ── 2. Run summary: baseline vs. each shard vs. the shard fleet ──────────────────
+let runStart = ago(2h);
+let runEnd = now();
+let perDb = AzureMetrics
+    | where TimeGenerated between (runStart .. runEnd)
+    | where ResourceProvider == "MICROSOFT.SQL" and ResourceId has "/DATABASES/"
+    | where MetricName in ("cpu_percent", "physical_data_read_percent", "log_write_percent", "workers_percent")
+    | extend Role = case(Resource has "BASELINE", "baseline", Resource has "CATALOG", "catalog", "shard")
+    | summarize AvgPct = round(avg(Average), 1), P95Pct = round(percentile(Average, 95), 1), MaxPct = round(max(Maximum), 1)
+        by Role, Database = tolower(Resource), MetricName;
+union
+    perDb,
+    (perDb
+    | where Role == "shard"
+    | summarize AvgPct = round(avg(AvgPct), 1), P95Pct = round(max(P95Pct), 1), MaxPct = round(max(MaxPct), 1) by MetricName
+    | extend Role = "shard-fleet", Database = "(all shards: avg of avg, max of p95/max)")
+| order by MetricName asc, Role asc, Database asc
+
+
+// ── 3. Shard skew: max vs. average shard CPU per minute ──────────────────────────
+let runStart = ago(2h);
+let runEnd = now();
+AzureMetrics
+| where TimeGenerated between (runStart .. runEnd)
+| where ResourceProvider == "MICROSOFT.SQL" and ResourceId has "/DATABASES/"
+| where MetricName == "cpu_percent" and Resource has "SHARD"
+| summarize Cpu = avg(Average) by bin(TimeGenerated, 1m), Resource
+| summarize MaxShardCpu = max(Cpu), AvgShardCpu = avg(Cpu), Shards = dcount(Resource) by TimeGenerated
+| extend SkewRatio = round(MaxShardCpu / iff(AvgShardCpu == 0, 1.0, AvgShardCpu), 2)
+| order by TimeGenerated asc
+| render timechart
+
+
+// ── 4. Log write rate by role ────────────────────────────────────────────────────
+// log_write_percent is relative to each database's log-rate cap. Hyperscale caps the log rate per
+// database regardless of vCores, so N shards have about N times the aggregate log throughput of the
+// single baseline database. A baseline pinned near 100% while shards have headroom indicates the
+// write ceiling that sharding is meant to remove.
+let runStart = ago(2h);
+let runEnd = now();
+AzureMetrics
+| where TimeGenerated between (runStart .. runEnd)
+| where ResourceProvider == "MICROSOFT.SQL" and ResourceId has "/DATABASES/"
+| where MetricName == "log_write_percent"
+| extend Role = case(Resource has "BASELINE", "baseline", Resource has "CATALOG", "catalog", "shard")
+| summarize AvgLogWritePct = avg(Average), MaxLogWritePct = max(Maximum) by bin(TimeGenerated, 1m), Role
+| order by TimeGenerated asc
+
+
+// ── 5. Top 10 waits per role during the run ──────────────────────────────────────
+let runStart = ago(2h);
+let runEnd = now();
+AzureDiagnostics
+| where TimeGenerated between (runStart .. runEnd)
+| where Category == "DatabaseWaitStatistics"
+| extend Role = case(Resource has "BASELINE", "baseline", Resource has "CATALOG", "catalog", "shard")
+| summarize WaitMs = sum(delta_wait_time_ms_d), Waits = sum(delta_waiting_tasks_count_d) by Role, WaitType = wait_type_s
+| order by Role asc, WaitMs desc
+| extend Rank = row_number(1, prev(Role) != Role)
+| where Rank <= 10
