@@ -38,7 +38,7 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// Gets or sets the preferred FHIR SDK at feature seams that support provider selection.
         /// Firely remains the default until the final migration cutover.
         /// </summary>
-        public FhirSdkProvider FhirSdkProvider { get; set; } = FhirSdkProvider.Firely;
+        public FhirSdkProviderConfiguration FhirSdkProvider { get; set; } = new();
 
         /// <summary>
         /// Gets or sets the maximum value for _count in search.
@@ -194,15 +194,6 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// index has been rebuilt.
         /// </summary>
         public bool EnableSmartCompartmentDeviceRestriction { get; set; } = true;
-
-        /// <summary>
-        /// Gets or sets a value indicating whether the $member-match operation is rejected for SMART
-        /// requests whenever fine-grained access control applies to the request. When true (the default),
-        /// requests with an active SMART scope context are forbidden from calling $member-match, after
-        /// the usual RBAC read authorization check. When false, the pre-existing behavior is restored and
-        /// $member-match is allowed for SMART requests, matching non-SMART behavior.
-        /// </summary>
-        public bool EnableSmartMemberMatchRestriction { get; set; } = true;
 
         /// <summary>
         /// Gets or sets a value indicating whether the $bulk-delete operation is rejected for SMART
