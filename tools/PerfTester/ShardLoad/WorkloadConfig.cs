@@ -48,8 +48,17 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public int Seed { get; set; } = 20261130;
 
-        /// <summary>Gets or sets an optional response header carrying server-side transaction retries; summed per call type.</summary>
-        public string TransactionRetryHeader { get; set; }
+        /// <summary>
+        /// Gets or sets the response header carrying server-side transaction retries, summed per call type. A response without
+        /// it counts as "not reported", not as zero. Set to null to ignore it.
+        /// </summary>
+        public string TransactionRetryHeader { get; set; } = "x-ms-sharding-transaction-retries";
+
+        /// <summary>
+        /// Gets or sets the response header carrying the number of shards a transaction bundle enlisted. Each successful bundle's
+        /// value is recorded against the span the generator intended. A response without it counts as "not reported".
+        /// </summary>
+        public string TransactionShardsHeader { get; set; } = "x-ms-sharding-transaction-shards";
 
         /// <summary>Gets or sets the Prefer header sent on writes.</summary>
         public string WritePrefer { get; set; } = "return=minimal";

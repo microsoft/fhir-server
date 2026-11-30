@@ -67,7 +67,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 var t = step.Total;
                 log.WriteLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"[{target.Label}] c={concurrency} rps={t.ThroughputPerSecond} ok/s={t.SuccessPerSecond} p50={t.LatencyMs.P50} p95={t.LatencyMs.P95} p99={t.LatencyMs.P99} max={t.LatencyMs.Max} errors={ReportWriter.FormatErrors(t.ErrorsByStatus)} aborted={t.Aborted} retried={t.RetriedCalls}"));
+                    $"[{target.Label}] c={concurrency} rps={t.ThroughputPerSecond} ok/s={t.SuccessPerSecond} p50={t.LatencyMs.P50} p95={t.LatencyMs.P95} p99={t.LatencyMs.P99} max={t.LatencyMs.Max} errors={ReportWriter.FormatErrors(t.ErrorsByStatus)} aborted={t.Aborted} retried={t.RetriedCalls} serverRetries={ReportWriter.FormatServerRetries(t)} shardSpan={ReportWriter.FormatShardSpans(t)}"));
 
                 if (config.CooldownSeconds > 0)
                 {

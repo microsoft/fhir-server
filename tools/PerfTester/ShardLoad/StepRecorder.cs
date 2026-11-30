@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Concurrent;
+using System.Globalization;
 
 #pragma warning disable CA1812 // Instantiated by System.Text.Json.
 
@@ -36,11 +37,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             private readonly object _lock = new();
             private readonly List<double> _successLatencies = new();
             private readonly Dictionary<string, long> _errors = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, long> _shardSpans = new(StringComparer.Ordinal);
             private long _completed;
             private long _retriedCalls;
             private long _retryAttempts;
             private long _aborted;
             private long _serverRetries;
+            private long _serverRetriesReportedCalls;
+            private long _shardSpanReportedCalls;
+            private long _shardSpanMismatches;
 
             public CallTypeAccumulator(string category)
             {
@@ -55,7 +60,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 {
                     _completed++;
                     _retryAttempts += outcome.RetryAttempts;
-                    _serverRetries += outcome.ServerRetries;
+                    if (outcome.ServerRetries is long serverRetries)
+                    {
+                        _serverRetries += serverRetries;
+                        _serverRetriesReportedCalls++;
+                    }
+
                     if (outcome.RetryAttempts > 0)
                     {
                         _retriedCalls++;
@@ -64,6 +74,19 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     if (outcome.Succeeded)
                     {
                         _successLatencies.Add(outcome.LatencyMs);
+
+                        // Only successful bundles are compared: a rolled-back bundle may report a partial enlistment.
+                        if (outcome.IsTransaction && outcome.ReportedShards is int reported)
+                        {
+                            _shardSpanReportedCalls++;
+                            if (outcome.IntendedShards != reported)
+                            {
+                                _shardSpanMismatches++;
+                            }
+
+                            var key = string.Create(CultureInfo.InvariantCulture, $"{outcome.IntendedShards?.ToString(CultureInfo.InvariantCulture) ?? "?"}->{reported}");
+                            _shardSpans[key] = _shardSpans.GetValueOrDefault(key) + 1;
+                        }
                     }
                     else
                     {
@@ -88,10 +111,18 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         merged._retryAttempts += a._retryAttempts;
                         merged._aborted += a._aborted;
                         merged._serverRetries += a._serverRetries;
+                        merged._serverRetriesReportedCalls += a._serverRetriesReportedCalls;
+                        merged._shardSpanReportedCalls += a._shardSpanReportedCalls;
+                        merged._shardSpanMismatches += a._shardSpanMismatches;
                         merged._successLatencies.AddRange(a._successLatencies);
                         foreach (var e in a._errors)
                         {
                             merged._errors[e.Key] = merged._errors.GetValueOrDefault(e.Key) + e.Value;
+                        }
+
+                        foreach (var s in a._shardSpans)
+                        {
+                            merged._shardSpans[s.Key] = merged._shardSpans.GetValueOrDefault(s.Key) + s.Value;
                         }
                     }
                 }
@@ -119,6 +150,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         RetryAttempts = _retryAttempts,
                         Aborted = _aborted,
                         ServerRetries = _serverRetries,
+                        ServerRetriesReportedCalls = _serverRetriesReportedCalls,
+                        ShardSpanReportedCalls = _shardSpanReportedCalls,
+                        ShardSpanMismatches = _shardSpanMismatches,
+                        ShardSpans = new SortedDictionary<string, long>(_shardSpans, StringComparer.Ordinal),
                     };
                 }
             }

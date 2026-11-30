@@ -36,13 +36,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             ArgumentNullException.ThrowIfNull(request);
             long start = Stopwatch.GetTimestamp();
             int retryAttempts = 0;
-            long serverRetries = 0;
+            long? serverRetries = null;
+            int? reportedShards = null;
             int? status;
             string errorKind;
             while (true)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(_config.RequestTimeoutSeconds));
+                reportedShards = null;
                 try
                 {
                     using var message = BuildMessage(request);
@@ -50,7 +52,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     await response.Content.CopyToAsync(Stream.Null, timeout.Token); // Latency includes reading the whole body.
                     status = (int)response.StatusCode;
                     errorKind = null;
-                    serverRetries += ReadServerRetries(response);
+                    if (ReadHeaderSum(response.Headers, _config.TransactionRetryHeader) is long retries)
+                    {
+                        serverRetries = (serverRetries ?? 0) + retries;
+                    }
+
+                    if (request.IsTransaction && ReadHeaderSum(response.Headers, _config.TransactionShardsHeader) is long shards)
+                    {
+                        reportedShards = (int)Math.Min(shards, int.MaxValue);
+                    }
                 }
                 catch (OperationCanceledException) when (!stopToken.IsCancellationRequested)
                 {
@@ -73,7 +83,30 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 break;
             }
 
-            return new CallOutcome(request.CallType, request.Category, request.IsTransaction, Stopwatch.GetElapsedTime(start).TotalMilliseconds, status, errorKind, retryAttempts, serverRetries);
+            return new CallOutcome(request.CallType, request.Category, request.IsTransaction, Stopwatch.GetElapsedTime(start).TotalMilliseconds, status, errorKind, retryAttempts, serverRetries, request.IntendedShards, reportedShards);
+        }
+
+        /// <summary>
+        /// Sums the integer values of a response header. Returns null ("not reported") when the header name is empty, the header is
+        /// absent, or none of its values parse.
+        /// </summary>
+        internal static long? ReadHeaderSum(HttpResponseHeaders headers, string name)
+        {
+            if (string.IsNullOrEmpty(name) || headers == null || !headers.TryGetValues(name, out var values))
+            {
+                return null;
+            }
+
+            long? sum = null;
+            foreach (var value in values.SelectMany(v => v.Split(',')))
+            {
+                if (long.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+                {
+                    sum = (sum ?? 0) + n;
+                }
+            }
+
+            return sum;
         }
 
         private HttpRequestMessage BuildMessage(GeneratedRequest request)
@@ -89,16 +122,6 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             return message;
-        }
-
-        private long ReadServerRetries(HttpResponseMessage response)
-        {
-            if (string.IsNullOrEmpty(_config.TransactionRetryHeader) || !response.Headers.TryGetValues(_config.TransactionRetryHeader, out var values))
-            {
-                return 0;
-            }
-
-            return values.Sum(v => long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0);
         }
     }
 }

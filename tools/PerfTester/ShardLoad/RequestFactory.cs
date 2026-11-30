@@ -96,6 +96,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         RelativeUrl = string.Empty,
                         Body = bundle.Json,
                         IsTransaction = true,
+                        IntendedShards = bundle.Shards.Count,
                     };
                 }
 

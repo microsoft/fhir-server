@@ -61,5 +61,50 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Equal(3, result.Total.ErrorsByStatus.Values.Sum());
             Assert.Equal(32, result.Concurrency);
         }
+
+        [Fact]
+        public void GivenBundlesWithAndWithoutShardingHeaders_WhenRecorded_ThenOnlyReportedValuesAreCountedAndSpansAreCompared()
+        {
+            var recorder = new StepRecorder();
+            recorder.Record(new CallOutcome("Tx.CrossShard", "Bundle", true, 10, 200, null, 0, 1, IntendedShards: 2, ReportedShards: 2));
+            recorder.Record(new CallOutcome("Tx.CrossShard", "Bundle", true, 10, 200, null, 0, 0, IntendedShards: 3, ReportedShards: 3));
+            recorder.Record(new CallOutcome("Tx.CrossShard", "Bundle", true, 10, 200, null, 0, 2, IntendedShards: 3, ReportedShards: 2));
+            recorder.Record(new CallOutcome("Tx.CrossShard", "Bundle", true, 10, 500, null, 0, 4, IntendedShards: 2, ReportedShards: 1));
+            recorder.Record(new CallOutcome("Tx.SameShard", "Bundle", true, 10, 200, null, 0, null, IntendedShards: 1, ReportedShards: null));
+
+            var result = recorder.ToResult(concurrency: 1, measuredSeconds: 1);
+
+            var cross = Assert.Single(result.CallTypes, c => c.Name == "Tx.CrossShard");
+            Assert.Equal(7, cross.ServerRetries);
+            Assert.Equal(4, cross.ServerRetriesReportedCalls);
+            Assert.Equal(3, cross.ShardSpanReportedCalls);
+            Assert.Equal(1, cross.ShardSpanMismatches);
+            Assert.Equal(new[] { "2->2", "3->2", "3->3" }, cross.ShardSpans.Keys);
+            Assert.Equal("2->2:1;3->2:1;3->3:1 (mismatched 1/3)", ReportWriter.FormatShardSpans(cross));
+
+            var same = Assert.Single(result.CallTypes, c => c.Name == "Tx.SameShard");
+            Assert.Equal(0, same.ServerRetriesReportedCalls);
+            Assert.Equal(ReportWriter.NotReported, ReportWriter.FormatServerRetries(same));
+            Assert.Equal(ReportWriter.NotReported, ReportWriter.FormatShardSpans(same));
+
+            Assert.Equal(3, result.Total.ShardSpanReportedCalls);
+            Assert.Equal(1, result.Total.ShardSpanMismatches);
+        }
+
+        [Theory]
+        [InlineData(null, null)]
+        [InlineData("3", 3L)]
+        [InlineData("1, 2", 3L)]
+        [InlineData("abc", null)]
+        public void GivenAResponseHeader_WhenRead_ThenIntegerValuesAreSummedAndAbsenceIsNotReported(string value, long? expected)
+        {
+            using var response = new HttpResponseMessage();
+            if (value != null)
+            {
+                response.Headers.TryAddWithoutValidation("x-ms-sharding-transaction-shards", value);
+            }
+
+            Assert.Equal(expected, CallExecutor.ReadHeaderSum(response.Headers, "x-ms-sharding-transaction-shards"));
+        }
     }
 }

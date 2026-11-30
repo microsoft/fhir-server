@@ -70,6 +70,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.True(request.IsTransaction);
             Assert.Equal(HttpMethod.Post, request.Method);
             Assert.Equal(string.Empty, request.RelativeUrl);
+            if (fraction == 0)
+            {
+                Assert.Equal(1, request.IntendedShards);
+            }
+            else
+            {
+                Assert.InRange(request.IntendedShards.Value, 2, 3);
+            }
         }
 
         [Fact]

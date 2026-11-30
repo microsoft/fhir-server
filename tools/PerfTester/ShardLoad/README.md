@@ -124,7 +124,10 @@ Per step and call type, the outputs record:
 - transaction metrics:
   - **aborted:** the transaction's final status was not 2xx, so the server rolled back the whole bundle;
   - **retried calls / retry attempts:** client retries on `retryStatusCodes`, which default to 429 and 503;
-  - **server retries:** summed from `transactionRetryHeader`, if the server reports its own internal retries.
+  - **server retries:** summed from `transactionRetryHeader` (default `x-ms-sharding-transaction-retries`), the sharded core's internal elastic-transaction retries;
+  - **shard span:** for each successful bundle, the shards enlisted per `transactionShardsHeader` (default `x-ms-sharding-transaction-shards`) against the span the generator intended under the placement contract. Results are counted as `intended->enlisted` (e.g. `2->2:120;3->3:80`), with a mismatch count.
+
+  A target that doesn't send a header, such as the baseline, shows `n/r` (not reported) rather than 0.
 
 Latency includes client retries; a retried call is counted once.
 

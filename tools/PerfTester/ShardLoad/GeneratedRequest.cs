@@ -24,5 +24,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public string Body { get; init; }
 
         public bool IsTransaction { get; init; }
+
+        /// <summary>Gets the number of distinct shards a transaction bundle's entries span under the placement contract.</summary>
+        public int? IntendedShards { get; init; }
     }
 }

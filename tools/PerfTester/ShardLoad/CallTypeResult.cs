@@ -36,7 +36,19 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets transaction bundles that finally failed (the server rolled the whole bundle back).</summary>
         public long Aborted { get; set; }
 
-        /// <summary>Gets or sets the sum of the configured server retry header, if any.</summary>
+        /// <summary>Gets or sets the sum of the server retry header over the calls that reported it.</summary>
         public long ServerRetries { get; set; }
+
+        /// <summary>Gets or sets how many calls carried the server retry header; 0 means the server did not report retries.</summary>
+        public long ServerRetriesReportedCalls { get; set; }
+
+        /// <summary>Gets or sets how many successful bundles carried the enlisted-shards header.</summary>
+        public long ShardSpanReportedCalls { get; set; }
+
+        /// <summary>Gets or sets how many of those bundles enlisted a different number of shards than the generator intended.</summary>
+        public long ShardSpanMismatches { get; set; }
+
+        /// <summary>Gets or sets reported bundles counted by "intended-&gt;enlisted" shard span, e.g. "2-&gt;2".</summary>
+        public SortedDictionary<string, long> ShardSpans { get; set; } = new(StringComparer.Ordinal);
     }
 }

@@ -10,7 +10,8 @@ using System.Collections.Concurrent;
 namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 {
     /// <summary>
-    /// The outcome of one logical call, including any client retries.
+    /// The outcome of one logical call, including any client retries. <see cref="ServerRetries"/> and
+    /// <see cref="ReportedShards"/> are null when the server did not send the corresponding header.
     /// </summary>
     internal readonly record struct CallOutcome(
         string CallType,
@@ -20,7 +21,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         int? StatusCode,
         string ErrorKind,
         int RetryAttempts,
-        long ServerRetries)
+        long? ServerRetries,
+        int? IntendedShards = null,
+        int? ReportedShards = null)
     {
         public bool Succeeded => StatusCode is >= 200 and < 300;
 
