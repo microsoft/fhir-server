@@ -41,5 +41,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         public bool IsAsyncOperation { get; }
 
         public string TableAlias { get; }
+
+        // Returns a shallow copy with a different table alias, sharing StringBuilder and Parameters.
+        internal SearchParameterQueryGeneratorContext WithTableAlias(string alias) =>
+            new(StringBuilder, Parameters, Model, SchemaInformation, IsAsyncOperation, alias);
     }
 }
