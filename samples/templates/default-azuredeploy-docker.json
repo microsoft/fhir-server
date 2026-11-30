@@ -328,7 +328,7 @@
             "type": "array",
             "defaultValue": [],
             "metadata": {
-                "description": "Additional IPv4 addresses or CIDR ranges allowed through a new Foundry account's firewall, for example an administrator's address. Empty by default, so only the web app can reach the account."
+                "description": "Additional IPv4 addresses or CIDR ranges allowed through a new Foundry account's firewall, for example an administrator's address. Empty by default. The web app's outbound IP addresses are included automatically and may be shared with other apps in the same App Service scale unit."
             }
         },
         "embeddingDeploymentName": {

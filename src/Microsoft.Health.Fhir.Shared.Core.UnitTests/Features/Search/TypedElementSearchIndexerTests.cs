@@ -442,7 +442,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 new SearchParameterInfo(
                     "narrative-semantic",
                     "narrative-semantic",
-                    ValueSets.SearchParamType.String,
+                    ValueSets.SearchParamType.Special,
                     url,
                     expression: expression),
             ]);
