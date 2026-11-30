@@ -104,5 +104,57 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             IReadOnlyList<string> rows = await cmd.ExecuteReaderAsync(_sqlRetryService, reader => reader.IsDBNull(0) ? null : reader.GetString(0), _logger, cancellationToken);
             return rows.Count == 0 ? null : rows[0];
         }
+
+        /// <inheritdoc />
+        public async Task EnqueueReplicaRepairAsync(short resourceTypeId, string resourceId, short shardId, string error, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNullOrEmpty(resourceId, nameof(resourceId));
+
+            using var cmd = new SqlCommand("dbo.EnqueueReplicaRepair") { CommandType = CommandType.StoredProcedure };
+            cmd.Parameters.AddWithValue("@ResourceTypeId", resourceTypeId);
+            cmd.Parameters.AddWithValue("@ResourceId", resourceId);
+            cmd.Parameters.AddWithValue("@ShardId", shardId);
+            cmd.Parameters.AddWithValue("@Error", error == null ? DBNull.Value : (error.Length > 1000 ? error[..1000] : error));
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyList<ReplicaRepairEntry>> DequeueReplicaRepairsAsync(int count, int leaseSeconds, CancellationToken cancellationToken)
+        {
+            using var cmd = new SqlCommand("dbo.DequeueReplicaRepairs") { CommandType = CommandType.StoredProcedure };
+            cmd.Parameters.AddWithValue("@Count", count);
+            cmd.Parameters.AddWithValue("@LeaseSeconds", leaseSeconds);
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ReplicaRepairEntry(reader.GetInt16(0), reader.GetString(1), reader.GetInt16(2), reader.GetInt32(3), DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc)),
+                _logger,
+                cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public async Task DeleteReplicaRepairAsync(short resourceTypeId, string resourceId, short shardId, CancellationToken cancellationToken)
+        {
+            using var cmd = new SqlCommand("dbo.DeleteReplicaRepair") { CommandType = CommandType.StoredProcedure };
+            cmd.Parameters.AddWithValue("@ResourceTypeId", resourceTypeId);
+            cmd.Parameters.AddWithValue("@ResourceId", resourceId);
+            cmd.Parameters.AddWithValue("@ShardId", shardId);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public async Task<ReplicaRepairStats> GetReplicaRepairStatsAsync(CancellationToken cancellationToken)
+        {
+            using var cmd = new SqlCommand("dbo.GetReplicaRepairStats") { CommandType = CommandType.StoredProcedure };
+            IReadOnlyList<ReplicaRepairStats> rows = await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ReplicaRepairStats(
+                    reader.GetInt32(0),
+                    reader.IsDBNull(1) ? null : DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc),
+                    reader.GetInt32(2)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+            return rows.Count == 0 ? ReplicaRepairStats.Empty : rows[0];
+        }
     }
 }

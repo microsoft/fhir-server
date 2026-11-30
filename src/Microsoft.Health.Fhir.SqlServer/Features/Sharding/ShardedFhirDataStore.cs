@@ -1,0 +1,737 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using EnsureThat;
+using Microsoft.Extensions.Logging;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Persistence.Orchestration;
+using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
+
+namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
+{
+    /// <summary>
+    /// An <see cref="IFhirDataStore"/> that routes each resource to its home shard (ADR 2611 sections 1 to 4).
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>The home bucket is computed for Patient and hashed types, and read from the locator row for located types. A new
+    /// located resource is placed on its first write, and a concurrent first write of the same resource adopts the winning locator.</item>
+    /// <item>Compartment pointers to secondary patients in other buckets are written before the resource and removed after it.</item>
+    /// <item>Replicated types and SearchParameter resources are copied to every other shard after the home write commits. A failed
+    /// copy never fails the client write: it is queued in the catalog for <see cref="ReplicaRepairWorker"/>.</item>
+    /// <item>SearchParameter resources live in the catalog database, which owns search parameter status.</item>
+    /// </list>
+    /// </remarks>
+    internal sealed class ShardedFhirDataStore : IFhirDataStore
+    {
+        private readonly IShardStoreProvider _stores;
+        private readonly IShardMap _shardMap;
+        private readonly ResourcePlacementPolicy _placement;
+        private readonly IShardCatalogStore _catalogStore;
+        private readonly ISqlServerFhirModel _model;
+        private readonly ShardReadiness _readiness;
+        private readonly IBundleOrchestrator _bundleOrchestrator;
+        private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
+        private readonly ISqlRetryService _catalogRetryService;
+        private readonly ShardingMetrics _metrics;
+        private readonly ILogger<ShardedFhirDataStore> _logger;
+        private readonly ConcurrentDictionary<ShardResourceKey, short> _homeBuckets = new();
+
+        public ShardedFhirDataStore(
+            IShardStoreProvider stores,
+            IShardMap shardMap,
+            ResourcePlacementPolicy placement,
+            IShardCatalogStore catalogStore,
+            ISqlServerFhirModel model,
+            ShardReadiness readiness,
+            IBundleOrchestrator bundleOrchestrator,
+            RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
+            ISqlRetryService catalogRetryService,
+            ShardingMetrics metrics,
+            ILogger<ShardedFhirDataStore> logger)
+        {
+            _stores = EnsureArg.IsNotNull(stores, nameof(stores));
+            _shardMap = EnsureArg.IsNotNull(shardMap, nameof(shardMap));
+            _placement = EnsureArg.IsNotNull(placement, nameof(placement));
+            _catalogStore = EnsureArg.IsNotNull(catalogStore, nameof(catalogStore));
+            _model = EnsureArg.IsNotNull(model, nameof(model));
+            _readiness = EnsureArg.IsNotNull(readiness, nameof(readiness));
+            _bundleOrchestrator = EnsureArg.IsNotNull(bundleOrchestrator, nameof(bundleOrchestrator));
+            _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
+            _catalogRetryService = EnsureArg.IsNotNull(catalogRetryService, nameof(catalogRetryService));
+            _metrics = EnsureArg.IsNotNull(metrics, nameof(metrics));
+            _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+        }
+
+        /// <summary>
+        /// Determines whether a resource type is stored in the catalog database and copied to every shard.
+        /// </summary>
+        /// <param name="resourceType">The resource type.</param>
+        /// <returns><c>true</c> for SearchParameter.</returns>
+        internal static bool IsCatalogHomed(string resourceType) => string.Equals(resourceType, KnownResourceTypes.SearchParameter, StringComparison.Ordinal);
+
+        public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
+        {
+            await _catalogRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
+        }
+
+        public async Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, CancellationToken cancellationToken)
+        {
+            return await MergeAsync(resources, MergeOptions.Default, cancellationToken);
+        }
+
+        public async Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(resources, nameof(resources));
+            EnsureArg.IsNotNull(mergeOptions, nameof(mergeOptions));
+
+            if (resources.Count == 0)
+            {
+                return new MergeOutcome(MergeOutcomeFinalState.Completed, new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>());
+            }
+
+            await _readiness.EnsureReadyAsync(cancellationToken);
+            ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
+
+            List<WriteRoute> routes = await RouteWritesAsync(resources, map, cancellationToken);
+            await PreparePointersAsync(routes, map, cancellationToken);
+
+            List<IGrouping<short, WriteRoute>> groups = routes.GroupBy(r => r.ShardId).ToList();
+            if (groups.Count > 1 && (mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction))
+            {
+                // Atomic writes across shards need a cross-shard transaction (ADR 2611 section 5).
+                throw new BadRequestException("A transaction can't yet write resources that are stored in different shards.");
+            }
+
+            var outcomes = new List<MergeOutcome>(groups.Count);
+            Exception failure = null;
+            if (groups.Count == 1)
+            {
+                outcomes.Add(await GetStore(groups[0].Key).MergeAsync(resources, mergeOptions, cancellationToken));
+            }
+            else
+            {
+                Task<MergeOutcome>[] tasks = groups
+                    .Select(g => GetStore(g.Key).MergeAsync(g.Select(r => r.Operation).ToList(), mergeOptions, cancellationToken))
+                    .ToArray();
+
+                try
+                {
+                    await Task.WhenAll(tasks);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+
+                // Shards that committed still need their pointers cleaned up and their replicas written.
+                outcomes.AddRange(tasks.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result));
+                failure = tasks.FirstOrDefault(t => t.IsFaulted)?.Exception?.InnerException ?? failure;
+            }
+
+            MergeOutcome outcome = Combine(outcomes);
+
+            await CleanUpPointersAsync(routes, outcome, map, cancellationToken);
+            await ReplicateAsync(routes, outcome, map, cancellationToken);
+
+            if (failure != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+
+            return outcome;
+        }
+
+        public async Task<UpsertOutcome> UpsertAsync(ResourceWrapperOperation resource, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(resource, nameof(resource));
+
+            bool isBundleParallelOperation = resource.BundleResourceContext?.IsParallelBundle == true;
+            bool isBundleTransaction = resource.BundleResourceContext?.IsTransactionalBundle == true;
+
+            SqlServerFhirDataStore.SetAndClearPendingSearchParameterStatus(_requestContextAccessor, resource, _logger);
+
+            if (isBundleParallelOperation)
+            {
+                IBundleOrchestratorOperation bundleOperation = _bundleOrchestrator.GetOperation(resource.BundleResourceContext.BundleOperationId);
+                return await bundleOperation.AppendResourceAsync(resource, this, cancellationToken).ConfigureAwait(false);
+            }
+
+            var mergeOptions = new MergeOptions(enlistTransaction: isBundleTransaction, isBundleTransaction: isBundleTransaction);
+            MergeOutcome mergeOutcome = await MergeAsync(new[] { resource }, mergeOptions, cancellationToken);
+            DataStoreOperationOutcome outcome = mergeOutcome.Results.First().Value;
+
+            if (outcome.IsOperationSuccessful)
+            {
+                return outcome.UpsertOutcome;
+            }
+
+            throw outcome.Exception;
+        }
+
+        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(keys, nameof(keys));
+            if (keys.Count == 0)
+            {
+                return Array.Empty<ResourceWrapper>();
+            }
+
+            await _readiness.EnsureReadyAsync(cancellationToken);
+            ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
+
+            IReadOnlyDictionary<ShardResourceKey, short> shards = await ResolveHomeShardsAsync(keys.Select(ToShardKey), map, cancellationToken);
+
+            List<IGrouping<short, ResourceKey>> groups = keys
+                .Where(k => shards.ContainsKey(ToShardKey(k)))
+                .GroupBy(k => shards[ToShardKey(k)])
+                .ToList();
+
+            if (groups.Count == 1)
+            {
+                return await GetStore(groups[0].Key).GetAsync(groups[0].ToList(), cancellationToken);
+            }
+
+            IReadOnlyList<ResourceWrapper>[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).GetAsync(g.ToList(), cancellationToken)));
+            return results.SelectMany(r => r).ToList();
+        }
+
+        public async Task<ResourceWrapper> GetAsync(ResourceKey key, CancellationToken cancellationToken)
+        {
+            IReadOnlyList<ResourceWrapper> results = await GetAsync(new[] { key }, cancellationToken);
+            return results.Count == 0 ? null : results[0];
+        }
+
+        public async Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(key, nameof(key));
+
+            await _readiness.EnsureReadyAsync(cancellationToken);
+            ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
+
+            ShardResourceKey shardKey = ToShardKey(key);
+            IReadOnlyDictionary<ShardResourceKey, short> shards = await ResolveHomeShardsAsync(new[] { shardKey }, map, cancellationToken);
+            if (!shards.TryGetValue(shardKey, out short homeShardId))
+            {
+                // A located resource without a locator was never written.
+                return;
+            }
+
+            IShardStore home = GetStore(homeShardId);
+            short bucket = _homeBuckets[shardKey];
+
+            if (IsCopiedToShards(key.ResourceType))
+            {
+                await home.HardDeleteAsync(key, keepCurrentVersion, allowPartialSuccess, cancellationToken);
+                await ForEachReplicaShardAsync(
+                    map,
+                    homeShardId,
+                    new[] { shardKey },
+                    store => store.HardDeleteAsync(key, keepCurrentVersion, allowPartialSuccess, cancellationToken),
+                    cancellationToken);
+                return;
+            }
+
+            bool cleanUp = !keepCurrentVersion;
+            IReadOnlyList<PatientReferenceEntry> references = cleanUp && _placement.HasCompartmentPointers(key.ResourceType)
+                ? await home.GetPatientReferencesAsync(new[] { shardKey }, cancellationToken)
+                : Array.Empty<PatientReferenceEntry>();
+
+            await home.HardDeleteAsync(key, keepCurrentVersion, allowPartialSuccess, cancellationToken);
+
+            if (!cleanUp)
+            {
+                return;
+            }
+
+            await DeletePointersAsync(
+                references.Select(r => r.PatientId).Distinct(StringComparer.Ordinal).Select(p => new CompartmentPointerEntry(p, key.ResourceType, key.Id, bucket)),
+                map,
+                cancellationToken);
+
+            if (_placement.IsLocated(key.ResourceType))
+            {
+                short locatorShardId = map.GetShardId(_placement.GetLocatorBucket(key.ResourceType, key.Id));
+                await GetStore(locatorShardId).DeleteResourceLocatorsAsync(new[] { shardKey }, cancellationToken);
+            }
+
+            _homeBuckets.TryRemove(shardKey, out _);
+        }
+
+        public async Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(resources, nameof(resources));
+            if (resources.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            await _readiness.EnsureReadyAsync(cancellationToken);
+            ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
+
+            var warnings = new List<string>();
+
+            // Each copy of a replicated resource has its own surrogate id, so the copies are updated one database at a time.
+            List<ResourceWrapper> copied = resources.Where(r => IsCopiedToShards(r.ResourceTypeName)).ToList();
+            if (copied.Count > 0)
+            {
+                var databases = new List<short>(map.ShardIds);
+                if (copied.Any(r => IsCatalogHomed(r.ResourceTypeName)))
+                {
+                    databases.Add(ShardStoreProvider.CatalogShardId);
+                }
+
+                foreach (short shardId in databases)
+                {
+                    List<ResourceWrapper> local = copied
+                        .Where(r => shardId != ShardStoreProvider.CatalogShardId || IsCatalogHomed(r.ResourceTypeName))
+                        .ToList();
+                    warnings.AddRange(await UpdateCopiesAsync(GetStore(shardId), local, cancellationToken));
+                }
+            }
+
+            List<ResourceWrapper> homed = resources.Where(r => !IsCopiedToShards(r.ResourceTypeName)).ToList();
+            if (homed.Count > 0)
+            {
+                IReadOnlyDictionary<ShardResourceKey, short> shards = await ResolveHomeShardsAsync(homed.Select(ToShardKey), map, cancellationToken);
+                foreach (IGrouping<short, ResourceWrapper> group in homed.Where(r => shards.ContainsKey(ToShardKey(r))).GroupBy(r => shards[ToShardKey(r)]))
+                {
+                    warnings.AddRange(await GetStore(group.Key).BulkUpdateSearchParameterIndicesAsync(group.ToList(), cancellationToken));
+                }
+            }
+
+            return warnings;
+        }
+
+        public async Task<ResourceWrapper> UpdateSearchParameterIndicesAsync(ResourceWrapper resourceWrapper, CancellationToken cancellationToken)
+        {
+            await BulkUpdateSearchParameterIndicesAsync(new[] { resourceWrapper }, cancellationToken);
+            return resourceWrapper;
+        }
+
+        public Task<int?> GetProvisionedDataStoreCapacityAsync(CancellationToken cancellationToken)
+        {
+            return Task.FromResult<int?>(null);
+        }
+
+        private static ShardResourceKey ToShardKey(ResourceKey key) => new(key.ResourceType, key.Id);
+
+        private static ShardResourceKey ToShardKey(ResourceWrapper wrapper) => new(wrapper.ResourceTypeName, wrapper.ResourceId);
+
+        private static MergeOutcome Combine(List<MergeOutcome> outcomes)
+        {
+            if (outcomes.Count == 1)
+            {
+                return outcomes[0];
+            }
+
+            var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            foreach (KeyValuePair<DataStoreOperationIdentifier, DataStoreOperationOutcome> result in outcomes.SelectMany(o => o.Results))
+            {
+                results[result.Key] = result.Value;
+            }
+
+            MergeOutcomeFinalState state = outcomes.Any(o => o.State == MergeOutcomeFinalState.CompletedWithFailures)
+                ? MergeOutcomeFinalState.CompletedWithFailures
+                : outcomes.Count > 0 && outcomes.All(o => o.State == MergeOutcomeFinalState.Unchanged) ? MergeOutcomeFinalState.Unchanged : MergeOutcomeFinalState.Completed;
+
+            return new MergeOutcome(state, results);
+        }
+
+        private static bool TryGetSuccess(MergeOutcome outcome, ResourceWrapperOperation operation, out DataStoreOperationOutcome result)
+            => outcome.Results.TryGetValue(operation.GetIdentifier(), out result) && result.IsOperationSuccessful;
+
+        private static ResourceWrapper WithSurrogateId(ResourceWrapper source, long resourceSurrogateId)
+        {
+            var wrapper = new ResourceWrapper(
+                source.ResourceId,
+                source.Version,
+                source.ResourceTypeName,
+                source.RawResource,
+                source.Request,
+                source.LastModified,
+                source.IsDeleted,
+                source.SearchIndices,
+                source.CompartmentIndices,
+                source.LastModifiedClaims,
+                source.SearchParameterHash,
+                resourceSurrogateId);
+
+            if (source.VectorSearchIndicesUpdated)
+            {
+                wrapper.UpdateVectorSearchIndices(source.VectorSearchIndices);
+            }
+
+            return wrapper;
+        }
+
+        private bool IsCopiedToShards(string resourceType) => IsCatalogHomed(resourceType) || _placement.IsReplicated(resourceType);
+
+        private short GetPatientBucket(string patientId) => ShardPlacementHash.GetPatientBucket(patientId, _placement.BucketCount);
+
+        private IShardStore GetStore(short shardId)
+        {
+            IShardStore store = shardId == ShardStoreProvider.CatalogShardId ? _stores.Catalog : _stores.GetShard(shardId);
+            store.BucketIdProvider = GetBucketId;
+            return store;
+        }
+
+        private short? GetBucketId(ResourceWrapper wrapper)
+        {
+            ShardResourceKey key = ToShardKey(wrapper);
+            if (_homeBuckets.TryGetValue(key, out short bucket))
+            {
+                return bucket;
+            }
+
+            return _placement.TryGetComputedBucket(key.ResourceType, key.ResourceId, out bucket) ? bucket : null;
+        }
+
+        /// <summary>
+        /// Resolves the home bucket of resources that are already placed. Located resources without a locator are omitted.
+        /// </summary>
+        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> ResolveHomeShardsAsync(IEnumerable<ShardResourceKey> keys, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            var shards = new Dictionary<ShardResourceKey, short>();
+            var located = new List<ShardResourceKey>();
+
+            foreach (ShardResourceKey key in keys.Distinct())
+            {
+                if (TryGetKnownBucket(key, out short bucket))
+                {
+                    shards[key] = IsCatalogHomed(key.ResourceType) ? ShardStoreProvider.CatalogShardId : map.GetShardId(bucket);
+                }
+                else
+                {
+                    located.Add(key);
+                }
+            }
+
+            foreach ((ShardResourceKey key, short bucket) in await ReadLocatorsAsync(located, map, cancellationToken))
+            {
+                shards[key] = map.GetShardId(bucket);
+            }
+
+            return shards;
+        }
+
+        private bool TryGetKnownBucket(ShardResourceKey key, out short bucket)
+        {
+            if (_homeBuckets.TryGetValue(key, out bucket))
+            {
+                return true;
+            }
+
+            if (IsCatalogHomed(key.ResourceType))
+            {
+                bucket = _placement.GetLocatorBucket(key.ResourceType, key.ResourceId);
+            }
+            else if (!_placement.TryGetComputedBucket(key.ResourceType, key.ResourceId, out bucket))
+            {
+                return false;
+            }
+
+            _homeBuckets[key] = bucket;
+            return true;
+        }
+
+        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> ReadLocatorsAsync(List<ShardResourceKey> keys, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            var buckets = new Dictionary<ShardResourceKey, short>();
+            if (keys.Count == 0)
+            {
+                return buckets;
+            }
+
+            List<IGrouping<short, ShardResourceKey>> groups = keys.GroupBy(k => map.GetShardId(_placement.GetLocatorBucket(k.ResourceType, k.ResourceId))).ToList();
+            IReadOnlyList<ResourceLocatorEntry>[] found = await Task.WhenAll(groups.Select(g => GetStore(g.Key).GetResourceLocatorsAsync(g.ToList(), cancellationToken)));
+
+            foreach (ResourceLocatorEntry locator in found.SelectMany(f => f))
+            {
+                var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                buckets[key] = locator.Bucket;
+                _homeBuckets[key] = locator.Bucket;
+            }
+
+            return buckets;
+        }
+
+        private async Task<List<WriteRoute>> RouteWritesAsync(IReadOnlyList<ResourceWrapperOperation> resources, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            var routes = resources.Select(op => new WriteRoute(op, ToShardKey(op.Wrapper))).ToList();
+
+            List<WriteRoute> unresolved = routes.Where(r => !TryGetKnownBucket(r.Key, out _)).ToList();
+            IReadOnlyDictionary<ShardResourceKey, short> found = await ReadLocatorsAsync(unresolved.Select(r => r.Key).Distinct().ToList(), map, cancellationToken);
+
+            var placed = new Dictionary<ShardResourceKey, short>();
+            foreach (WriteRoute route in unresolved.Where(r => !found.ContainsKey(r.Key)))
+            {
+                ResourceWrapper wrapper = route.Operation.Wrapper;
+                short bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
+                if (wrapper.IsDeleted)
+                {
+                    // Deleting a resource that was never written creates no locator.
+                    route.Unplaced = true;
+                    route.Bucket = bucket;
+                }
+                else
+                {
+                    placed.TryAdd(route.Key, bucket);
+                }
+            }
+
+            IReadOnlyDictionary<ShardResourceKey, short> effective = await PutLocatorsAsync(placed, map, cancellationToken);
+
+            foreach (WriteRoute route in routes)
+            {
+                if (route.Unplaced)
+                {
+                    route.ShardId = map.GetShardId(route.Bucket);
+                    continue;
+                }
+
+                if (placed.TryGetValue(route.Key, out short placedBucket))
+                {
+                    route.Bucket = effective.TryGetValue(route.Key, out short winner) ? winner : placedBucket;
+                    route.FirstWrite = route.Bucket == placedBucket;
+                    _homeBuckets[route.Key] = route.Bucket;
+                }
+                else
+                {
+                    route.Bucket = _homeBuckets[route.Key];
+                }
+
+                route.ShardId = IsCatalogHomed(route.Key.ResourceType) ? ShardStoreProvider.CatalogShardId : map.GetShardId(route.Bucket);
+            }
+
+            return routes;
+        }
+
+        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> PutLocatorsAsync(Dictionary<ShardResourceKey, short> placed, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            var effective = new Dictionary<ShardResourceKey, short>();
+            if (placed.Count == 0)
+            {
+                return effective;
+            }
+
+            List<IGrouping<short, ResourceLocatorEntry>> groups = placed
+                .Select(p => new ResourceLocatorEntry(p.Key.ResourceType, p.Key.ResourceId, p.Value))
+                .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
+                .ToList();
+
+            IReadOnlyList<ResourceLocatorEntry>[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
+            foreach (ResourceLocatorEntry locator in results.SelectMany(r => r))
+            {
+                effective[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+            }
+
+            return effective;
+        }
+
+        /// <summary>
+        /// Reads the patients the current versions reference and writes the pointers the new versions need.
+        /// </summary>
+        private async Task PreparePointersAsync(List<WriteRoute> routes, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            List<WriteRoute> pointerRoutes = routes.Where(r => !r.Unplaced && _placement.HasCompartmentPointers(r.Key.ResourceType)).ToList();
+            if (pointerRoutes.Count == 0)
+            {
+                return;
+            }
+
+            foreach (WriteRoute route in pointerRoutes)
+            {
+                ResourceWrapper wrapper = route.Operation.Wrapper;
+                route.NewPatients = wrapper.IsDeleted || wrapper.SearchIndices == null
+                    ? Array.Empty<string>()
+                    : _placement.GetCompartmentPatients(route.Key.ResourceType, wrapper.SearchIndices);
+            }
+
+            List<IGrouping<short, WriteRoute>> existing = pointerRoutes.Where(r => !r.FirstWrite).GroupBy(r => r.ShardId).ToList();
+            if (existing.Count > 0)
+            {
+                IReadOnlyList<PatientReferenceEntry>[] references = await Task.WhenAll(
+                    existing.Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).Distinct().ToList(), cancellationToken)));
+
+                ILookup<ShardResourceKey, string> byKey = references.SelectMany(r => r).ToLookup(r => r.Key, r => r.PatientId);
+                foreach (WriteRoute route in existing.SelectMany(g => g))
+                {
+                    route.OldPatients = byKey[route.Key].ToHashSet(StringComparer.Ordinal);
+                }
+            }
+
+            List<IGrouping<short, CompartmentPointerEntry>> puts = pointerRoutes
+                .SelectMany(r => r.NewPatients
+                    .Distinct(StringComparer.Ordinal)
+                    .Where(p => GetPatientBucket(p) != r.Bucket)
+                    .Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket)))
+                .GroupBy(p => map.GetShardId(GetPatientBucket(p.PatientId)))
+                .ToList();
+
+            await Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
+        }
+
+        /// <summary>
+        /// Deletes the pointers of patients the previous versions referenced and the new versions don't.
+        /// </summary>
+        private async Task CleanUpPointersAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            IEnumerable<CompartmentPointerEntry> stale = routes
+                .Where(r => r.OldPatients != null && TryGetSuccess(outcome, r.Operation, out _))
+                .SelectMany(r => r.OldPatients
+                    .Except(r.NewPatients, StringComparer.Ordinal)
+                    .Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket)));
+
+            try
+            {
+                await DeletePointersAsync(stale, map, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A stale pointer only costs a wasted lookup: compartment search re-checks the resource on its home shard.
+                _logger.LogWarning(ex, "Failed to delete stale compartment pointers.");
+            }
+        }
+
+        private async Task DeletePointersAsync(IEnumerable<CompartmentPointerEntry> pointers, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            List<IGrouping<short, CompartmentPointerEntry>> groups = pointers
+                .Where(p => GetPatientBucket(p.PatientId) != p.HomeBucket)
+                .GroupBy(p => map.GetShardId(GetPatientBucket(p.PatientId)))
+                .ToList();
+
+            await Task.WhenAll(groups.Select(g => GetStore(g.Key).DeleteCompartmentPointersAsync(g.ToList(), cancellationToken)));
+        }
+
+        /// <summary>
+        /// Copies committed replicated resources to the other shards. Never throws: failed copies are queued for repair.
+        /// </summary>
+        private async Task ReplicateAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            var committed = new List<(short HomeShardId, ResourceWrapper Wrapper)>();
+            foreach (WriteRoute route in routes.Where(r => IsCopiedToShards(r.Key.ResourceType)))
+            {
+                if (TryGetSuccess(outcome, route.Operation, out DataStoreOperationOutcome result))
+                {
+                    committed.Add((route.ShardId, result.UpsertOutcome?.Wrapper ?? route.Operation.Wrapper));
+                }
+            }
+
+            if (committed.Count == 0)
+            {
+                return;
+            }
+
+            var stopwatch = Stopwatch.StartNew();
+            await Task.WhenAll(map.ShardIds.Select(async shardId =>
+            {
+                List<ResourceWrapper> copies = committed.Where(c => c.HomeShardId != shardId).Select(c => c.Wrapper).ToList();
+                if (copies.Count == 0)
+                {
+                    return;
+                }
+
+                await CopyToShardAsync(shardId, copies.Select(ToShardKey).ToList(), store => store.MergeReplicaAsync(copies, cancellationToken));
+            }));
+
+            _metrics.RecordReplicaLatency(stopwatch.Elapsed.TotalMilliseconds);
+        }
+
+        private async Task ForEachReplicaShardAsync(ShardMapSnapshot map, short homeShardId, IReadOnlyList<ShardResourceKey> keys, Func<IShardStore, Task> action, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.WhenAll(map.ShardIds.Where(s => s != homeShardId).Select(shardId => CopyToShardAsync(shardId, keys, action)));
+        }
+
+        private async Task CopyToShardAsync(short shardId, IReadOnlyList<ShardResourceKey> keys, Func<IShardStore, Task> action)
+        {
+            try
+            {
+                await action(GetStore(shardId));
+                _metrics.ReplicaWritten(shardId, keys.Count);
+            }
+            catch (Exception ex)
+            {
+                _metrics.ReplicaFailed(shardId, keys.Count);
+                _logger.LogWarning(ex, "Failed to write {Count} replica copies to shard {ShardId}; queueing them for repair.", keys.Count, shardId);
+
+                foreach (ShardResourceKey key in keys)
+                {
+                    try
+                    {
+                        // The client write has committed, so the repair is queued even if the request was canceled.
+                        await _catalogStore.EnqueueReplicaRepairAsync(_model.GetResourceTypeId(key.ResourceType), key.ResourceId, shardId, ex.Message, CancellationToken.None);
+                    }
+                    catch (Exception enqueueEx)
+                    {
+                        _logger.LogError(enqueueEx, "Failed to queue a replica repair of {ResourceType}/{ResourceId} on shard {ShardId}.", key.ResourceType, key.ResourceId, shardId);
+                    }
+                }
+            }
+        }
+
+        private static async Task<IReadOnlyList<string>> UpdateCopiesAsync(IShardStore store, List<ResourceWrapper> resources, CancellationToken cancellationToken)
+        {
+            if (resources.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            IReadOnlyList<ResourceWrapper> copies = await store.GetAsync(resources.Select(r => new ResourceKey(r.ResourceTypeName, r.ResourceId)).ToList(), cancellationToken);
+            Dictionary<ShardResourceKey, ResourceWrapper> byKey = copies.ToDictionary(ToShardKey);
+
+            // A copy at another version is stale and is rewritten by the replica repair.
+            List<ResourceWrapper> updates = resources
+                .Where(r => byKey.TryGetValue(ToShardKey(r), out ResourceWrapper copy) && string.Equals(copy.Version, r.Version, StringComparison.Ordinal))
+                .Select(r => WithSurrogateId(r, byKey[ToShardKey(r)].ResourceSurrogateId))
+                .ToList();
+
+            return updates.Count == 0 ? Array.Empty<string>() : await store.BulkUpdateSearchParameterIndicesAsync(updates, cancellationToken);
+        }
+
+        private sealed class WriteRoute
+        {
+            public WriteRoute(ResourceWrapperOperation operation, ShardResourceKey key)
+            {
+                Operation = operation;
+                Key = key;
+            }
+
+            public ResourceWrapperOperation Operation { get; }
+
+            public ShardResourceKey Key { get; }
+
+            public short Bucket { get; set; }
+
+            public short ShardId { get; set; }
+
+            /// <summary>
+            /// Gets or sets a value indicating whether this write placed the resource, so it has no previous version.
+            /// </summary>
+            public bool FirstWrite { get; set; }
+
+            /// <summary>
+            /// Gets or sets a value indicating whether this is a delete of a resource that was never placed.
+            /// </summary>
+            public bool Unplaced { get; set; }
+
+            public IReadOnlyList<string> NewPatients { get; set; } = Array.Empty<string>();
+
+            public HashSet<string> OldPatients { get; set; }
+        }
+    }
+}

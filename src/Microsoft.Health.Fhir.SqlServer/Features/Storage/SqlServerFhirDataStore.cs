@@ -139,6 +139,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         internal SqlStoreClient StoreClient => _sqlStoreClient;
 
+        /// <summary>
+        /// Gets or sets the function that returns the placement bucket of a resource being written. Sharded deployments
+        /// (ADR 2611) set it; otherwise it is <c>null</c> and no bucket is written.
+        /// </summary>
+        internal Func<ResourceWrapper, short?> BucketIdProvider { get; set; }
+
         internal static TimeSpan MergeResourcesTransactionHeartbeatPeriod => TimeSpan.FromSeconds(10);
 
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
@@ -472,7 +478,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         || (resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingDelete
                             && resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingHardDelete))
                     {
-                        mergeWrappersWithVersions.Add((new MergeResourceWrapper(resource, resourceExt.KeepHistory && metaHistory, hasVersionToCompare), resourceExt.KeepVersion, int.Parse(resource.Version), existingVersion));
+                        var mergeWrapper = new MergeResourceWrapper(resource, resourceExt.KeepHistory && metaHistory, hasVersionToCompare)
+                        {
+                            BucketId = BucketIdProvider?.Invoke(resource),
+                        };
+                        mergeWrappersWithVersions.Add((mergeWrapper, resourceExt.KeepVersion, int.Parse(resource.Version), existingVersion));
                     }
 
                     index++;
@@ -1038,12 +1048,65 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private void SetAndClearPendingSearchParameterStatus(ResourceWrapperOperation resource)
         {
-            if (_requestContextAccessor?.RequestContext?.Properties?.TryGetValue(SearchParameterRequestContextPropertyNames.PendingStatus, out object value) == true)
+            SetAndClearPendingSearchParameterStatus(_requestContextAccessor, resource, _logger);
+        }
+
+        /// <summary>
+        /// Moves the pending search parameter status of the request, if any, to <paramref name="resource"/>, so it is merged with the resource.
+        /// </summary>
+        internal static void SetAndClearPendingSearchParameterStatus(RequestContextAccessor<IFhirRequestContext> requestContextAccessor, ResourceWrapperOperation resource, ILogger logger)
+        {
+            if (requestContextAccessor?.RequestContext?.Properties?.TryGetValue(SearchParameterRequestContextPropertyNames.PendingStatus, out object value) == true)
             {
                 resource.PendingSearchParameterStatus = (ResourceSearchParameterStatus)value;
-                _requestContextAccessor.RequestContext.Properties.Remove(SearchParameterRequestContextPropertyNames.PendingStatus);
-                _logger.LogInformation($"SetAndClearPendingSearchParameterStatus: uri={resource.PendingSearchParameterStatus.Uri} status={resource.PendingSearchParameterStatus.Status} previousUri={resource.PendingSearchParameterStatus.PreviousUri}");
+                requestContextAccessor.RequestContext.Properties.Remove(SearchParameterRequestContextPropertyNames.PendingStatus);
+                logger.LogInformation($"SetAndClearPendingSearchParameterStatus: uri={resource.PendingSearchParameterStatus.Uri} status={resource.PendingSearchParameterStatus.Status} previousUri={resource.PendingSearchParameterStatus.PreviousUri}");
             }
+        }
+
+        /// <summary>
+        /// Writes copies of resources whose home is another database (ADR 2611 replicated types). Versions and last updated
+        /// times are kept, deletes are written as tombstones, and the input wrappers are not changed.
+        /// </summary>
+        /// <param name="resources">The resources, as committed in their home database.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A task.</returns>
+        internal async Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(resources, nameof(resources));
+            if (resources.Count == 0)
+            {
+                return;
+            }
+
+            var operations = resources
+                .Select(r => new ResourceWrapperOperation(CloneForReplica(r), allowCreate: true, keepHistory: true, weakETag: null, requireETagOnUpdate: false, keepVersion: true, bundleResourceContext: null))
+                .ToList();
+
+            await MergeInternalAsync(operations, keepLastUpdated: true, keepAllDeleted: true, enlistInTransaction: false, useReplicasForReads: false, eventualConsistency: false, isBundleTransaction: false, cancellationToken);
+        }
+
+        private static ResourceWrapper CloneForReplica(ResourceWrapper source)
+        {
+            var clone = new ResourceWrapper(
+                source.ResourceId,
+                source.Version,
+                source.ResourceTypeName,
+                source.RawResource,
+                source.Request,
+                source.LastModified,
+                source.IsDeleted,
+                source.SearchIndices,
+                source.CompartmentIndices,
+                source.LastModifiedClaims,
+                source.SearchParameterHash);
+
+            if (source.VectorSearchIndicesUpdated)
+            {
+                clone.UpdateVectorSearchIndices(source.VectorSearchIndices);
+            }
+
+            return clone;
         }
 
         public async Task<UpsertOutcome> UpsertAsync(ResourceWrapperOperation resource, CancellationToken cancellationToken)

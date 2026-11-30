@@ -1,0 +1,124 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+
+namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
+{
+    /// <summary>
+    /// Data access to one database (a shard or the catalog) for the sharded data store.
+    /// </summary>
+    internal interface IShardStore
+    {
+        /// <summary>
+        /// Gets the shard id, or <see cref="ShardStoreProvider.CatalogShardId"/> for the catalog.
+        /// </summary>
+        short ShardId { get; }
+
+        /// <summary>
+        /// Sets the function that returns the bucket of each resource written by <see cref="MergeAsync"/>.
+        /// </summary>
+        Func<ResourceWrapper, short?> BucketIdProvider { set; }
+
+        /// <summary>
+        /// Merges resources, as <see cref="IFhirDataStore.MergeAsync(IReadOnlyList{ResourceWrapperOperation}, MergeOptions, CancellationToken)"/> does.
+        /// </summary>
+        Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Writes copies of resources committed in another database, keeping their versions.
+        /// </summary>
+        Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads resources.
+        /// </summary>
+        Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Hard deletes a resource.
+        /// </summary>
+        Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Updates the search indices of resources.
+        /// </summary>
+        Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Inserts locators that don't exist yet. Returns the effective locators of the input keys.
+        /// </summary>
+        Task<IReadOnlyList<ResourceLocatorEntry>> PutResourceLocatorsAsync(IReadOnlyList<ResourceLocatorEntry> locators, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the locators of resources. Keys without a locator are omitted.
+        /// </summary>
+        Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Deletes the locators of resources.
+        /// </summary>
+        Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Inserts compartment pointers that don't exist yet.
+        /// </summary>
+        Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Deletes compartment pointers.
+        /// </summary>
+        Task DeleteCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the compartment pointers of a patient.
+        /// </summary>
+        /// <param name="patientId">The patient id.</param>
+        /// <param name="resourceType">The resource type to return, or <c>null</c> for all types.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The pointers.</returns>
+        Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the local Patient references of the current versions of resources.
+        /// </summary>
+        Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+    }
+
+    /// <summary>
+    /// A resource identity without a version.
+    /// </summary>
+    /// <param name="ResourceType">The resource type.</param>
+    /// <param name="ResourceId">The resource id.</param>
+    internal readonly record struct ShardResourceKey(string ResourceType, string ResourceId);
+
+    /// <summary>
+    /// A <c>dbo.ResourceLocator</c> row: the home bucket of a resource whose placement depends on its content.
+    /// </summary>
+    /// <param name="ResourceType">The resource type.</param>
+    /// <param name="ResourceId">The resource id.</param>
+    /// <param name="Bucket">The home bucket.</param>
+    internal readonly record struct ResourceLocatorEntry(string ResourceType, string ResourceId, short Bucket);
+
+    /// <summary>
+    /// A <c>dbo.CompartmentPointer</c> row: a resource in a secondary patient's compartment whose home bucket differs from the patient's.
+    /// </summary>
+    /// <param name="PatientId">The secondary patient.</param>
+    /// <param name="ResourceType">The resource type.</param>
+    /// <param name="ResourceId">The resource id.</param>
+    /// <param name="HomeBucket">The resource's home bucket.</param>
+    internal readonly record struct CompartmentPointerEntry(string PatientId, string ResourceType, string ResourceId, short HomeBucket);
+
+    /// <summary>
+    /// A Patient reference held by the current version of a resource.
+    /// </summary>
+    /// <param name="Key">The referencing resource.</param>
+    /// <param name="PatientId">The referenced Patient id.</param>
+    internal readonly record struct PatientReferenceEntry(ShardResourceKey Key, string PatientId);
+}

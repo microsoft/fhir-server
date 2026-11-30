@@ -6,10 +6,12 @@
 using EnsureThat;
 using Medino;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
@@ -69,6 +71,17 @@ namespace Microsoft.Extensions.DependencyInjection
                 .AsService<INotificationHandler<SearchParametersUpdatedNotification>>();
 
             services.Add<ShardStartupService>().Singleton().AsSelf().AsService<IHostedService>();
+
+            services.Add<PrimaryPatientResolver>().Singleton().AsSelf();
+            services.Add<ResourcePlacementPolicy>().Singleton().AsSelf();
+            services.Add<ShardingMetrics>().Singleton().AsSelf();
+            services.Add<ShardStoreProvider>().Scoped().AsSelf().AsService<IShardStoreProvider>();
+
+            // Writes go through the sharded store. SqlServerFhirDataStore stays registered as itself: it is the catalog's store.
+            services.RemoveAll<IFhirDataStore>();
+            services.Add<ShardedFhirDataStore>().Scoped().AsSelf().AsService<IFhirDataStore>();
+
+            services.Add<ReplicaRepairWorker>().Singleton().AsSelf().AsService<IHostedService>();
 
             return fhirServerBuilder;
         }

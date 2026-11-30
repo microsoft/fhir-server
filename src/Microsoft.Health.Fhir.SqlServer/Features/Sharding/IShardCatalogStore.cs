@@ -3,6 +3,8 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,5 +38,42 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The JSON document.</returns>
         Task<string> GetDictionariesAsync(CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Records a replica copy that failed, so the repair worker re-applies it. Re-enqueueing an entry makes it due now.
+        /// </summary>
+        /// <param name="resourceTypeId">The resource type id.</param>
+        /// <param name="resourceId">The resource id.</param>
+        /// <param name="shardId">The shard whose copy failed.</param>
+        /// <param name="error">The error, or <c>null</c>.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A task.</returns>
+        Task EnqueueReplicaRepairAsync(short resourceTypeId, string resourceId, short shardId, string error, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Leases due replica repairs, so other workers skip them until the lease expires.
+        /// </summary>
+        /// <param name="count">The maximum number of entries.</param>
+        /// <param name="leaseSeconds">The base lease, doubled on each attempt.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The leased entries.</returns>
+        Task<IReadOnlyList<ReplicaRepairEntry>> DequeueReplicaRepairsAsync(int count, int leaseSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Deletes a repaired entry.
+        /// </summary>
+        /// <param name="resourceTypeId">The resource type id.</param>
+        /// <param name="resourceId">The resource id.</param>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A task.</returns>
+        Task DeleteReplicaRepairAsync(short resourceTypeId, string resourceId, short shardId, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the size and age of the replica repair backlog.
+        /// </summary>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The statistics.</returns>
+        Task<ReplicaRepairStats> GetReplicaRepairStatsAsync(CancellationToken cancellationToken);
     }
 }
