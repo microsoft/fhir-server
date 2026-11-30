@@ -50,6 +50,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     public sealed class SqlServerFhirModel : ISqlServerFhirModel
 #pragma warning restore CA1001
     {
+        /// <summary>
+        /// The dictionary name of systems, as used by dbo.GetDictionaries.
+        /// </summary>
+        internal const string SystemDictionaryName = "System";
+
+        /// <summary>
+        /// The dictionary name of quantity codes, as used by dbo.GetDictionaries.
+        /// </summary>
+        internal const string QuantityCodeDictionaryName = "QuantityCode";
+
         private readonly SchemaInformation _schemaInformation;
         private readonly ISearchParameterDefinitionManager _searchParameterDefinitionManager;
         private readonly ISearchParameterStatusDataStore _filebasedSearchParameterStatusDataStore;
@@ -103,6 +113,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// Gets the resource id policy that the database schema must support.
         /// </summary>
         public ResourceIdPolicy ResourceIdPolicy { get; }
+
+        /// <summary>
+        /// Gets or sets a callback invoked with (dictionary name, value, id) when a system or quantity code id is read from the
+        /// database, before it is cached. Sharded deployments use it to copy the id to every shard; an exception leaves it uncached.
+        /// </summary>
+        internal Action<string, string, int> StringIdResolvedFromDatabase { get; set; }
 
         public (short lowestId, short highestId) ResourceTypeIdRange
         {
@@ -186,7 +202,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             ThrowIfNotInitialized();
 
             var systemSproc = VLatest.GetSystemId;
-            return GetStringId(_systemToId, system, systemSproc);
+            return GetStringId(_systemToId, system, systemSproc, SystemDictionaryName);
         }
 
         public int GetQuantityCodeId(string code)
@@ -194,7 +210,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             ThrowIfNotInitialized();
 
             var quantityCodeSproc = VLatest.GetQuantityCodeId;
-            return GetStringId(_quantityCodeToId, code, quantityCodeSproc);
+            return GetStringId(_quantityCodeToId, code, quantityCodeSproc, QuantityCodeDictionaryName);
         }
 
         public bool TryGetQuantityCodeId(string code, out int quantityCodeId)
@@ -477,7 +493,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        private int GetStringId(FhirMemoryCache<int> cache, string stringValue, StoredProcedure sproc)
+        private int GetStringId(FhirMemoryCache<int> cache, string stringValue, StoredProcedure sproc, string dictionaryName)
         {
             if (cache.TryGet(stringValue, out int id))
             {
@@ -497,6 +513,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // In ideal world I should make this method async, but that spirals out of control and forces changes in all RowGenerators (about 35 files)
             // and overall logic of preparing data for insert.
             id = cmd.ExecuteScalarAsync<int>(_sqlRetryService, _logger, CancellationToken.None).GetAwaiter().GetResult();
+
+            // Sharded deployments copy the new id to every shard before caching it, so a failed copy is retried on the next lookup.
+            StringIdResolvedFromDatabase?.Invoke(dictionaryName, stringValue, id);
+
             cache.TryAdd(stringValue, id);
             return id;
         }

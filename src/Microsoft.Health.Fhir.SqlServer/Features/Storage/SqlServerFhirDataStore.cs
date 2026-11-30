@@ -979,6 +979,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 cmd.Parameters.AddWithValue("@TransactionId", transactionId);
 
                 new ResourceListTableValuedParameterDefinition("@Resources").AddParameter(cmd.Parameters, new ResourceListRowGenerator(_model, _compressedRawResourceConverter).GenerateRows(mergeWrappers));
+                if (_schemaInformation.Current >= SchemaVersionConstants.Sharding && mergeWrappers.Any(w => w.BucketId.HasValue))
+                {
+                    new ResourceBucketListTableValuedParameterDefinition("@ResourceBuckets").AddParameter(
+                        cmd.Parameters,
+                        mergeWrappers
+                            .Where(w => w.BucketId.HasValue)
+                            .Select(w => new ResourceBucketListRow(_model.GetResourceTypeId(w.ResourceWrapper.ResourceTypeName), w.ResourceWrapper.ResourceSurrogateId, w.BucketId.Value))
+                            .ToList());
+                }
+
                 new ResourceWriteClaimListTableValuedParameterDefinition("@ResourceWriteClaims").AddParameter(cmd.Parameters, new ResourceWriteClaimListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));
                 ReferenceSearchParamListRowGenerator.LogTruncatedReferences(mergeWrappers, _model.ResourceIdPolicy.MaxLength, _logger);
                 new ReferenceSearchParamListTableValuedParameterDefinition("@ReferenceSearchParams").AddParameter(cmd.Parameters, new ReferenceSearchParamListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));

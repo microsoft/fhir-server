@@ -124,6 +124,7 @@ namespace Microsoft.Health.Fhir.Web
                 {
                     Configuration?.GetSection(SqlServerDataStoreConfiguration.SectionName).Bind(config);
                 });
+                fhirServerBuilder.AddSqlServerSharding(Configuration);
                 services.Configure<SqlRetryServiceOptions>(Configuration.GetSection(SqlRetryServiceOptions.SqlServer));
             }
         }

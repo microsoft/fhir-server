@@ -1,0 +1,76 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using EnsureThat;
+using Medino;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using Microsoft.Health.Extensions.DependencyInjection;
+using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Messages.Search;
+using Microsoft.Health.Fhir.Core.Messages.Storage;
+using Microsoft.Health.Fhir.Core.Registration;
+using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
+using Microsoft.Health.SqlServer.Configs;
+
+namespace Microsoft.Extensions.DependencyInjection
+{
+    /// <summary>
+    /// Registers patient-centric sharding (ADR 2611).
+    /// </summary>
+    public static class FhirServerBuilderSqlServerShardingRegistrationExtensions
+    {
+        /// <summary>
+        /// Registers sharding when <c>SqlServer:Sharding:Enabled</c> is set. Otherwise it changes nothing. Call it after <c>AddSqlServer</c>.
+        /// </summary>
+        /// <param name="fhirServerBuilder">The FHIR server builder.</param>
+        /// <param name="configuration">The configuration.</param>
+        /// <returns>The builder.</returns>
+        public static IFhirServerBuilder AddSqlServerSharding(this IFhirServerBuilder fhirServerBuilder, IConfiguration configuration)
+        {
+            EnsureArg.IsNotNull(fhirServerBuilder, nameof(fhirServerBuilder));
+            EnsureArg.IsNotNull(configuration, nameof(configuration));
+
+            var sharding = new ShardingConfiguration();
+            configuration.GetSection(ShardingConfiguration.SectionName).Bind(sharding);
+            if (!sharding.Enabled)
+            {
+                return fhirServerBuilder;
+            }
+
+            sharding.Validate();
+
+            IServiceCollection services = fhirServerBuilder.Services;
+            services.AddSingleton<IOptions<ShardingConfiguration>>(Options.Options.Create(sharding));
+
+            if (!string.IsNullOrWhiteSpace(sharding.CatalogConnectionString))
+            {
+                services.PostConfigure<SqlServerDataStoreConfiguration>(c => c.ConnectionString = sharding.CatalogConnectionString);
+            }
+
+            services.Add<ShardCatalogStore>().Singleton().AsSelf().AsService<IShardCatalogStore>();
+            services.Add<CatalogShardMap>().Singleton().AsSelf().AsService<IShardMap>();
+            services.Add<ShardContextProvider>().Singleton().AsSelf().AsService<IShardContextProvider>();
+            services.Add<ShardSchemaOrchestrator>().Singleton().AsSelf();
+
+            services.RemoveServiceTypeExact<ShardReadiness, INotificationHandler<StorageInitializedNotification>>()
+                .Add<ShardReadiness>()
+                .Singleton()
+                .AsSelf()
+                .AsService<INotificationHandler<StorageInitializedNotification>>();
+
+            services.RemoveServiceTypeExact<ShardDictionarySynchronizer, INotificationHandler<SearchParametersUpdatedNotification>>()
+                .Add<ShardDictionarySynchronizer>()
+                .Singleton()
+                .AsSelf()
+                .AsService<INotificationHandler<SearchParametersUpdatedNotification>>();
+
+            services.Add<ShardStartupService>().Singleton().AsSelf().AsService<IHostedService>();
+
+            return fhirServerBuilder;
+        }
+    }
+}
