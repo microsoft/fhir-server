@@ -194,6 +194,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
                 return value;
             }
 
+            // Segments are split on "/" only, but Uri treats "\" as a separator too and could resolve what was not validated.
+            if (path.Contains('\\', StringComparison.Ordinal))
+            {
+                return null;
+            }
+
             try
             {
                 if (Uri.TryCreate(path, UriKind.Absolute, out Uri absolute))
