@@ -124,7 +124,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 var includesContinuationToken = IncludesContinuationToken.FromString(context.IncludesContinuationToken);
-                if (context.IsIncludesOperation && !IsIncludesCount(context) && includesContinuationToken?.IncludeResourceTypeId != null && includesContinuationToken?.IncludeResourceSurrogateId != null)
+                if (context.IsIncludesOperation
+                    && !IsIncludesCount(context)
+                    && includesContinuationToken is { IncludeResourceTypeId: not null, IncludeResourceSurrogateId: not null })
                 {
                     var tableAlias = includeExpression.Reversed ? ReferenceSourceAlias : ReferenceTargetAlias;
                     delimited.BeginDelimitedElement()

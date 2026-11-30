@@ -29,7 +29,7 @@ public partial class SqlQueryGeneratorTests
             ResourceVersionTypes = ResourceVersionType.Latest,
         };
 
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
 
         Assert.Contains("IsHistory = 0", _strBuilder.ToString());
         Assert.Contains("IsDeleted = 0", _strBuilder.ToString());
@@ -46,7 +46,7 @@ public partial class SqlQueryGeneratorTests
             ResourceVersionTypes = ResourceVersionType.SoftDeleted,
         };
 
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
 
         Assert.Contains("IsDeleted = 1", _strBuilder.ToString());
     }
@@ -62,7 +62,7 @@ public partial class SqlQueryGeneratorTests
             ResourceVersionTypes = ResourceVersionType.History,
         };
 
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
 
         Assert.Contains("History = 1", _strBuilder.ToString());
     }
@@ -78,7 +78,7 @@ public partial class SqlQueryGeneratorTests
             ResourceVersionTypes = ResourceVersionType.Latest | ResourceVersionType.History | ResourceVersionType.SoftDeleted,
         };
 
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
 
         Assert.DoesNotContain("IsHistory =", _strBuilder.ToString());
         Assert.DoesNotContain("IsDeleted =", _strBuilder.ToString());
@@ -95,7 +95,7 @@ public partial class SqlQueryGeneratorTests
             ResourceVersionTypes = ResourceVersionType.History | ResourceVersionType.SoftDeleted,
         };
 
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
 
         Assert.Contains("IsHistory = 1", _strBuilder.ToString());
         Assert.Contains("IsDeleted = 1", _strBuilder.ToString());
