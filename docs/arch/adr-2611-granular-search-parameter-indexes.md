@@ -95,9 +95,10 @@ candidate plans and index combinations (see data below).
 | Compilation (/?_type=Patient,Practitioner&_id=xyz&_tag=example), msec | 35 | 407 | 97 | 97 |
 | Creation of granular index on TokenSearchParam (not existing data), minutes per 1TB |  | 0 | 0 | 10 |
 
-## Current approach
+## Fallback
 
-Use the "Create indexes on write (asynchronously)" approach for this experiment. 
+For cases when customer reaches the limit of 999 index slots, we should be able to revert to shared index, and stop 
+using granular indexes.
 
 ## Consequences
 
