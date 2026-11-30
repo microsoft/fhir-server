@@ -15,6 +15,15 @@
   <ItemGroup>
     <PackageReference Include="Azure.Storage.Blobs" />
     <PackageReference Include="Microsoft.Health.SqlServer" />
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Microsoft.Health.Internal.Fhir.PerfTester.UnitTests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="ShardLoad\workload.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
