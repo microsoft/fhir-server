@@ -107,6 +107,8 @@ namespace Microsoft.Health.Fhir.Tests.Common
 
         public const string ServiceRuntimeState = nameof(ServiceRuntimeState);
 
+        public const string Sharding = nameof(Sharding);
+
         public const string SmartOnFhir = nameof(SmartOnFhir);
 
         public const string Sort = nameof(Sort);
