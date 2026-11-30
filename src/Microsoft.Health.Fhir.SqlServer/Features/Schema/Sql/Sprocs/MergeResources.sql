@@ -27,6 +27,7 @@ CREATE PROCEDURE dbo.MergeResources
    ,@TokenQuantityCompositeSearchParams dbo.TokenQuantityCompositeSearchParamList READONLY
    ,@TokenStringCompositeSearchParams dbo.TokenStringCompositeSearchParamList READONLY
    ,@TokenNumberNumberCompositeSearchParams dbo.TokenNumberNumberCompositeSearchParamList READONLY
+   ,@ResourceBuckets dbo.ResourceBucketList READONLY -- sharded deployments only (ADR 2611); empty otherwise
 AS
 set nocount on
 DECLARE @st datetime = getUTCdate()
@@ -163,9 +164,10 @@ BEGIN TRY
     END
 
     INSERT INTO dbo.Resource 
-           ( ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash,  TransactionId )
-      SELECT ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, @TransactionId
-        FROM @Resources
+           ( ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash,  TransactionId, BucketId )
+      SELECT A.ResourceTypeId, A.ResourceId, A.Version, A.IsHistory, A.ResourceSurrogateId, A.IsDeleted, A.RequestMethod, A.RawResource, A.IsRawResourceMetaSet, A.SearchParamHash, @TransactionId, B.BucketId
+        FROM @Resources A
+             LEFT OUTER JOIN @ResourceBuckets B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceSurrogateId = A.ResourceSurrogateId
     SET @AffectedRows += @@rowcount
 
     INSERT INTO dbo.ResourceWriteClaim 
