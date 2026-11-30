@@ -1,0 +1,482 @@
+# ADR 2611: Shard Coordinator for Petabyte-Scale SQL Server Storage
+Labels: [SQL](https://github.com/microsoft/fhir-server/labels/Area-SQL)
+
+## Context
+
+A single FHIR service must be able to hold petabytes of data. Azure SQL Hyperscale, our largest SQL target, is capped at
+128 TB per database with a single writer. Azure HorizonDB (PostgreSQL-compatible, preview) has the same 128 TB / single-writer
+ceiling, so changing engines does not remove the limit. Any engine needs horizontal partitioning to reach petabyte scale.
+
+Constraints that shape this design:
+
+- **Search indexes are about 50% of a SQL database.** Moving raw JSON and history to Blob storage helps, but at 1 PB of
+  logical data the search index alone is about 500 TB. The index must be sharded, so at least 5–8 Hyperscale databases are
+  needed (8–16 with headroom).
+- **Customers routinely search across patients**, for example by location, practitioner, or diagnosis code. No partition
+  key makes these queries single-shard, so the design must make cross-shard search efficient instead of avoiding it.
+- **Standard FHIR queries must keep working on the same endpoint.** An earlier sharding approach put a shim in front
+  of the FHIR server with limited query support. It was rejected because it required clients to know which queries
+  were allowed and to group their data by patient. Sharding must be invisible to clients, apart from documented latency and
+  transaction-scope limits.
+- **Existing seams.** Core already talks to storage through `ISearchService`, `IFhirDataStore`, `IFhirOperationDataStore`,
+  `IQueueClient`, and `ISearchParameterStatusDataStore`. The Cosmos DB provider already runs every search across
+  partitions (partition key `{ResourceType}_{Id}`, `ResourceKeyExtensions.cs:14`; parallel queries in
+  `FhirCosmosSearchService.cs:421-550`). That is precedent for a scatter-gather coordinator.
+
+### Prior art
+
+| System | Approach | Trade-off |
+|---|---|---|
+| Google Cloud Healthcare API, AWS HealthLake | Generic hash sharding | Search indexes are eventually consistent: a newly written resource can be read by ID immediately but may not appear in search results yet |
+| Smile CDR | About 15,000 logical partitions grouped by patient, moved between databases as needed | Placement depends on resolving each resource's patient |
+| Earlier shim approach | Shim in front of the FHIR server with limited query support | Rejected (see above) |
+
+## Decision
+
+We will add a **shard coordinator** layer between Core and N SQL Server (Hyperscale) databases. Each shard reuses the existing SQL provider
+and schema unchanged where possible. The coordinator is implemented as decorators over the existing Core interfaces.
+
+```mermaid
+graph TD
+    Core["Core handlers (Search, CRUD, Bundle, Jobs)"]
+    subgraph Coordinator["Shard coordinator (new)"]
+        SR["ShardedSearchService : ISearchService"]
+        DS["ShardedFhirDataStore : IFhirDataStore"]
+        MAP["IShardMap (bucket -> shard)"]
+        LOC["IResourceLocator"]
+    end
+    CAT[("Catalog DB: shard map, JobQueue, SearchParam registry + dictionaries, schema orchestration")]
+    S1[("Shard 1 (Hyperscale)")]
+    S2[("Shard 2 (Hyperscale)")]
+    SN[("Shard N (Hyperscale)")]
+    BLOB[("Blob/ADLS: raw JSON + history (separate ADR)")]
+    Core --> SR
+    Core --> DS
+    SR --> MAP
+    DS --> MAP
+    DS --> LOC
+    MAP --> CAT
+    SR --> S1 & S2 & SN
+    DS --> S1 & S2 & SN
+    S1 & S2 & SN -.-> BLOB
+```
+
+### 1. Data placement
+
+| Resource class | Placement | Rationale |
+|---|---|---|
+| **Patient** | Bucket = `hash(Patient.id) mod B` | Anchor of the patient compartment |
+| **Patient-compartment resources** (Observation, Encounter, Condition, …) | **On first write**, the bucket of the resource's *primary* patient. Fixed for the resource's lifetime | Keeps `$everything`, compartment search, SMART patient scope, `_revinclude` from Patient, and patient-chained search on one shard |
+| **Types with a configured placement rule** (default: `Linkage` placed by its `source` item) | Bucket of the patient referenced by the rule's path, on first write | Linkage has no Patient compartment parameter in R4, so without a rule every Linkage lookup would query every shard. In some large datasets Linkage is a large share of all storage |
+| **Reference types** (configurable; default: Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Device, Substance, plus conformance resources) | **Replicated to every shard**; authoritative copy on a designated home shard | Chains and includes such as `Encounter?location.name=X` or `Observation?performer.name=Y` run as local joins on each shard |
+| **Everything else** (no patient reference on first write, not a reference type) | Bucket = `hash(ResourceType, id)` | Even distribution |
+
+- **Buckets.** Use B virtual buckets (for example 16,384) mapped to N shards in the catalog. This lets us rebalance by moving
+  buckets without rehashing.
+- **Placement uses only the resource's own references.** The primary patient comes from `ResourceWrapper.CompartmentIndices`
+  (built by `CompartmentIndexer.Extract`, `CompartmentIndexer.cs:28`). Placement never follows a chain of references or
+  looks up other resources, so load order does not matter. A resource whose patient link is indirect, or appears only in a
+  later version, is hashed and reached through a pointer (below). It is never misplaced.
+- **Primary patient.** The first patient reached through the `CompartmentDefinition` parameters, in a fixed priority order
+  (`subject` / `patient` / `beneficiary` …). The bucket is recorded in `ResourceLocator` (section 3).
+
+#### Home shard fixed on first write
+
+Once a resource's bucket is chosen it **never changes**, even if a later version references different patients. All
+versions stay on one shard, so read-by-ID, vread, instance `_history`, `If-Match`/ETag checks, and conditional writes on that
+resource are always single-shard. This replaces an earlier draft's "relocation saga" (copy the version chain, write, delete),
+which needed cross-shard coordination on the write path and had partial-failure and concurrent-update races.
+
+#### Compartment pointers
+
+A resource can belong to several patient compartments. In R4, 22 types have more than one Patient compartment parameter
+(for example `Observation.subject`/`performer`, `Communication.subject`/`sender`/`recipient`, `CareTeam.participant`).
+`Group.member` and `Appointment.actor` can reference many patients. For every patient in a resource's compartment that is
+not stored on the resource's own shard, the coordinator writes a pointer row on **that patient's** shard:
+
+```
+CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
+```
+
+- **Queries scoped to one patient** run on the patient's shard as before, and read that patient's pointers in the same
+  pass. If pointers exist, the coordinator sends a targeted follow-up (`_id` filter plus the original predicates) only to
+  the shards they name, and merges the results. Most patients have no pointers, so the cost is one extra index seek.
+- **The home shard's search indexes are the source of truth.** Pointers are routing hints only, and the follow-up
+  re-applies the patient predicate on the home shard.
+- **Invariant: pointers ⊇ actual secondary memberships.** A spare pointer costs one hop that returns nothing; a missing
+  pointer would silently drop results. The ordering guarantees this without a distributed transaction:
+  - When a version **adds** a patient, write the pointer first, then the resource.
+  - When a version **removes** a patient, write the resource first, then delete the pointer.
+  - A crash between the two steps leaves at most a spare pointer, which a watchdog removes.
+- **Large membership lists** (`Group`, `List`) produce one pointer per member on another shard. That is the same number of
+  rows as today's membership search index. Updates write only the pointers for members that changed.
+
+#### Changing patients and re-homing
+
+- **A resource updated to a different patient** stays on its home shard. The coordinator adds a pointer for the new patient
+  and deletes the old patient's pointer, following the ordering above. The write path never moves data.
+- **Patient merges** (`Patient/$merge`, `Patient.link`) are expected to be the main source of re-assignment. They can
+  repoint many resources at once, so until they are re-homed, queries for the surviving patient touch two shards.
+- **Re-home job.** A background job reuses the bucket-move machinery (section 7) to move resources whose primary patient
+  no longer matches their bucket. It updates `ResourceLocator` and removes the pointer once the move completes. This runs
+  outside the write path and limits how far data drifts.
+
+### 2. Shared state: catalog vs. shard
+
+| State | Location | Notes |
+|---|---|---|
+| Shard map (bucket → shard, map version) | Catalog | Cached on each instance; the map version is embedded in continuation tokens |
+| `ResourceLocator` (resource → bucket) | Per shard, on shard `hash(type, id)` | Written once on create. Changed only by the re-home job or a bucket move |
+| `CompartmentPointer` (patient → resources stored on other shards) | Per shard, on the patient's shard | Routing hints that may contain spare rows. A watchdog removes stale rows |
+| `JobQueue` (export, import, reindex, bulk delete, bulk update) | Catalog | One queue; work items gain a `ShardId` |
+| `SearchParam` registry and status, `Parameters` | Catalog (authoritative) | Keeps the single-writer optimistic concurrency of ADR 2603 |
+| Dictionaries: `ResourceType`, `SearchParam`, `System`, `QuantityCode`, `CompartmentType`, `ClaimType` | Catalog assigns IDs and pushes identical IDs to every shard | **These are local identity columns today.** Query generation uses cached IDs, so they must match across shards |
+| `Resource`, search-param tables, `Transactions`, `ResourceChangeData`, `EventLog`, `WatchdogLeases` | Per shard | Watchdogs run once per shard, using the existing per-database lease |
+| Schema version | Per shard, orchestrated from catalog | An upgrade completes only when every shard reaches version V; instance compatibility is the minimum across shards |
+
+### 3. Write routing (`ShardedFhirDataStore : IFhirDataStore`)
+
+`IFhirDataStore` (`UpsertAsync`, `MergeAsync`, `HardDeleteAsync`, `GetAsync`) is the routing seam. The wrapper already
+carries search and compartment indices when it reaches the data store (`ResourceWrapperFactory.cs:72-111`).
+
+- **Single resource.** Compute the bucket, resolve the shard, and delegate to that shard's `SqlServerFhirDataStore`.
+  Version checks and ETags stay shard-local (`MergeResources.sql` version comparison).
+- **Reference types.** Write to the home shard first, so it is the authority for versions and ETags. Then fan out to the other
+  shards with an idempotent, version-guarded merge through a catalog queue. Replicas are eventually consistent, per ADR 2505.
+- **Resource locator.** A resource's shard depends on its patient, not its ID, so read-by-ID needs a lookup:
+  - Patient, reference types, and hashed resources need no lookup because their placement can be computed from the key.
+  - Patient-compartment resources get a row in a `ResourceLocator(ResourceTypeId, ResourceId) -> Bucket` table. The row is
+    stored on shard `hash(type, id)`, so the locator is itself spread across shards.
+  - A read takes at most 2 hops. The locator row is written before the resource. Orphaned locator rows are harmless and
+    are cleaned up by a watchdog.
+  - *Optional optimization:* for server-assigned IDs (`ResourceIdProvider`, currently `Guid.NewGuid()`), place the bucket
+    in a GUID prefix so lookups skip the locator. Client-assigned IDs still use the locator.
+
+### 4. Search routing (`ShardedSearchService : ISearchService`)
+
+The decorator receives the parsed `SearchOptions`, including the expression tree, and classifies the query:
+
+| Class | Detection | Execution |
+|---|---|---|
+| **Single-patient** | `CompartmentSearchExpression(Patient, X)`, a SMART patient scope with one patient, or a `patient`/`subject = Patient/X` predicate on compartment types | Run on the patient's shard, reading the patient's `CompartmentPointer` rows in the same pass. A targeted follow-up goes only to the shards the pointers name (section 1) |
+| **Reference-type only** | All target types are replicated | Run on the home shard, which is consistent |
+| **Cross-patient** | Everything else | **Broadcast** to all shards in parallel and merge |
+
+**Merging (k-way).**
+
+- **Default sort** (`_lastUpdated`, i.e. `ResourceSurrogateId`). Surrogate IDs are time-ordered (`ResourceSurrogateIdHelper`)
+  but only unique within one database. Order by the composite key `(ResourceSurrogateId, ShardOrdinal)`, which is a total
+  order. Each shard returns its top `_count` rows, the coordinator merges them, and returns `_count`.
+- **Continuation token.** A single global cursor `{mapVersion, sortValue?, surrogateId, shardOrdinal}`. Because every shard
+  sorts on the same key, each shard resumes with `(sid > c.sid) OR (sid = c.sid AND shard > c.shard)`. The token **does not
+  grow with N**, unlike a vector of per-shard positions.
+- **Custom `_sort`.** Same approach using `(sortValue, sid, shard)`. This requires a new `SortValue` on `SearchResultEntry`
+  (today `SearchResultEntry` exposes only `Resource` and `SearchEntryMode`). Each shard keeps the existing SQL two-phase
+  sort for missing values.
+- **Over-fetch.** A broadcast page reads up to `N × _count` rows to return `_count`. Mitigation: adaptive per-shard limits,
+  starting near `_count / N × k` and refilling only shards whose results run out.
+- **`_total=accurate` / `_summary=count`.** Sum the per-shard counts in parallel.
+
+**Includes and chains on a shard.** Patient co-location plus replicated reference types make most joins local to each shard:
+
+| Construct | Example | Shard-local? |
+|---|---|---|
+| Forward chain to patient | `Observation?subject:Patient.name=X` | ✅ co-located |
+| Forward chain to reference type | `Encounter?location.name=X` | ✅ replicated |
+| Reverse chain `_has` | `Patient?_has:Observation:patient:code=X` | ✅ co-located |
+| `_include` of subject / performer | `Observation?_include=Observation:performer` | ✅ |
+| `_revinclude` onto reference type | `Practitioner?_revinclude=Encounter:participant` | Broadcast; the primary search runs on the home shard and the revinclude runs everywhere |
+| Chain or include to *another patient's* resource | `Observation.focus` → other Patient | ❌ Fallback: resolve the chain globally first, Cosmos-style (`FhirCosmosSearchService.cs:251-310`), then filter; resolve includes with the locator |
+| Chain or `_has` through a non-patient, non-reference type | `Patient?_has:Linkage:item:...`, multi-level chains | ❌ One round across all shards per hop. Placement rules (section 1) remove the most common case |
+
+A local join is exact only when both ends are on the same shard. A reference to a secondary patient, or to a patient
+whose resources have not yet been re-homed, crosses shards. For those, the coordinator runs a second pass driven by
+`CompartmentPointer` rows, so the extra cost is proportional to the number of pointers, not to N.
+
+**Tail latency.** A broadcast query returns only when its slowest shard does. If one database's
+query time has distribution F, the broadcast time has distribution F^N. With N = 10, the median broadcast time equals the
+single-database p93, and the broadcast p90 equals the single-database p99. A query averaging 1 s with a 10 s p90 on one
+database averages about 10 s across 10 shards. Earlier measurements matched this model. Mitigations:
+- **Prune shards.** Classification, placement rules, and pointers send as many queries as possible to one shard or a few.
+- **Hedged requests.** If a shard has not answered by its own p95, send the same query to a readable secondary and use
+  whichever answers first.
+- **Per-shard timeouts** that return a clear partial-failure `OperationOutcome` instead of waiting for the slowest shard.
+- The spike's pass/fail criterion is broadcast p50/p99 against the F^N prediction, using production-shaped queries.
+
+**Include paging** (`IncludesContinuationToken`) wraps the inner token as `{shardOrdinal, innerToken}` and walks the shards
+in order.
+
+**Read by ID / vread / history.** Route through the locator. Instance history (`_history` on one resource) runs on one shard.
+Type-level and system-level `_history` are broadcast and merged on `(sid, shard)`.
+
+### 5. Bundles and transactions
+
+**Why rollback across shards is hard.** Updates replace rows in place: `MergeResources` marks
+the previous version `IsHistory=1` and deletes its search-index rows (`MergeResources.sql:113-137`). Once shard A commits its
+part of a bundle, A's previous current version and its index rows are gone, so a failure on shard B cannot be undone on A.
+Deferring visibility until every shard commits would add a "pending" state to every row and every query. Today every
+search filters on `IsHistory=0` and gets its default order free from the surrogate-ID clustered index. Adding pending rows
+would complicate both. This ADR keeps pending writes out of `Resource` and the search tables entirely: they are staged in
+separate tables and applied with the existing `MergeResources` only after the transaction is decided (below).
+
+**Patient grouping keeps most transactions on one shard.** Under plain hash sharding, the entries of a transaction land on
+independent shards, so a k-entry bundle stays on one shard with probability (1/N)^(k-1). For a 5-entry bundle on 10 shards that
+is 0.01%. With that design, "no cross-shard transactions" means effectively no transactions. Under this ADR's placement,
+the common bundle (one patient and their clinical resources, or an update to existing resources of one patient) is
+single-shard by construction. The fixed home shard also means that an update which changes a resource's patient does not
+move the resource, so it does not make the bundle span shards.
+
+`BundleOrchestratorOperation` already collects all transaction entries into one `IFhirDataStore.MergeAsync` call
+(`BundleOrchestratorOperation.cs:335-410`). By then, `BundleHandler` has resolved `urn:uuid` references
+(`BundleHandler.cs:680-712`) and each wrapper carries its
+compartment indices. The coordinator assigns each entry a shard before anything is written:
+- an existing resource goes to its home shard, from the locator;
+- a new resource goes to the shard chosen by the placement rules.
+
+| Bundle shape | Handling | Guarantee |
+|---|---|---|
+| **All entries on one shard** | Delegate to that shard's `SqlServerFhirDataStore` as today (`MergeResourcesBeginTransaction` … `Commit`) | Fully atomic and isolated, unchanged |
+| **One shard plus compartment pointers** on other shards (an entry references a second patient) | Write the pointers first, outside the transaction, then run the single-shard transaction | Fully atomic. If the bundle fails, the pointers are spare and a watchdog removes them (section 1) |
+| **One shard plus reference-type *creates*** (Synthea-style bundle that creates a Practitioner or Organization) | Write the creates into the local replica inside the shard transaction, together with an outbox row. After commit, the outbox replicates them to the home shard and the other shards | Atomic on the patient shard. Creates have no prior version to conflict with. A client-assigned ID that already exists on the home shard is detected during replication and handled as a conflict |
+| **One shard plus reference-type conditional creates that match** (`ifNoneExist` finds the Practitioner) | No write is issued for that entry | Unchanged |
+| **Entries on several shards** (several patients, or reference-type updates) | **Azure SQL elastic database transaction** (below). Fallback if the spike fails: staged two-phase commit | Atomic and isolated, like a single database. Only the commit phase is not simultaneous across shards |
+
+#### Cross-shard transactions: Azure SQL elastic database transactions
+
+Cross-shard transactions are required. The preferred mechanism is Azure SQL **elastic database transactions**: two-phase
+commit that the Azure SQL service coordinates itself. One participating database acts as coordinator, and the service
+recovers in-doubt transactions. No MSDTC is involved.
+
+**Environment.** The public documentation still describes elastic transactions with .NET Framework 4.6.1+. The code paths
+that implement them are not Framework- or Windows-specific:
+- `Microsoft.Data.SqlClient` (the server uses 7.1.1, `Directory.Packages.props:99`) requests the `GlobalTransactions` TDS
+  feature on every login. When the server acknowledges it, the client promotes through
+  `Transaction.EnlistPromotableSinglePhase(notification, promoterType)` with Azure SQL's non-MSDTC promoter ID, using
+  reflection that is compiled for both .NET and .NET Framework (`SqlConnectionInternal.EnlistNonNull`,
+  `SqlUtil.SysTxForGlobalTransactions`, `SqlDelegatedTransaction.Promote`).
+- In `System.Transactions` on .NET 7 and later, the non-MSDTC promotion states (`TransactionStatePromotedNonMSDTC*`) compile on
+  every platform. Only the MSDTC path (`DtcProxyShim`) is Windows-only, and only that path checks
+  `TransactionManager.ImplicitDistributedTransactions`.
+
+So the current runtime (.NET on Azure Linux, `build/docker/Dockerfile:90`) should support elastic transactions with no
+change of OS, container image, or driver. This is inferred from the code, not documented, and is the first thing the spike
+must prove. The spike must also prove that elastic transactions work on Hyperscale, which the documentation does not exclude.
+
+**Infrastructure requirements.**
+- All shards are single databases in Azure SQL Database. Elastic transactions cannot span Azure SQL Database and Managed
+  Instance.
+- Put all of an account's shards on one logical server where possible. Shards on different logical servers need a
+  communication link for every pair of servers (`New-AzSqlServerCommunicationLink`), which grows as n² links.
+- Keep a transaction below about 100 participating databases. The documentation gives this as guidance, not an enforced
+  limit, and it is not a real constraint at the sizes this ADR targets.
+
+**How the coordinator uses them.**
+1. Open a `TransactionScope` (`TransactionScopeAsyncFlowOption.Enabled`, with an explicit timeout) around the merge on
+   every participant shard. The second shard's connection promotes the transaction.
+2. Each shard runs the existing `MergeResources` within the scope. Version checks, `If-Match`, and search-index writes are
+   unchanged.
+3. Surrogate-ID reservation (`MergeResourcesBeginTransaction`), heartbeats, and `MergeResourcesCommitTransaction` run with
+   `TransactionScopeOption.Suppress`. They are bookkeeping in each shard's `Transactions` table. If they enlisted, the
+   watermark would be tied to the distributed outcome. The shard's `Transactions` row is committed only after the scope
+   completes. If the scope aborts, the row stays incomplete and `TransactionWatchdog` finds no resources to roll forward.
+4. Retries are not allowed inside the scope. `SqlRetryService` must retry the whole transaction, never a single command on an
+   enlisted connection.
+
+**Guarantees and cost.** Writers on every shard hold normal SQL locks until the distributed commit, so isolation is the same
+as on a single database. Readers under RCSI are not blocked. During the commit phase, which lasts milliseconds, a reader
+can briefly see one shard committed and another not yet committed. Cost: one extra prepare round trip coordinated by the
+service, and locks held on every participant for the duration of the transaction. Single-shard transactions never promote
+and are unchanged.
+
+#### Fallback: staged two-phase commit
+
+Use this only if the spike shows that elastic transactions cannot be used (Linux, Hyperscale, or lock-duration cost). The
+coordinator then runs its own commit protocol. It follows Percolator: the decision is recorded on one participant, the
+**primary shard**, so the catalog is not on the commit path and no participant ever needs to roll back a visible write.
+
+```mermaid
+sequenceDiagram
+    participant C as Coordinator
+    participant P as Primary shard
+    participant S as Secondary shards
+    C->>P: Prepare (lock, validate, stage)
+    C->>S: Prepare (lock, validate, stage)
+    Note over C: Any prepare failed: abort, discard staged rows, return error
+    C->>P: Commit point: insert decision row + apply staged writes (one local transaction)
+    C->>S: Apply staged writes (parallel, idempotent)
+    C-->>C: Return 200 after every shard has applied
+```
+
+1. **Plan.** Assign every entry to its shard (section 3), generate a `TxId`, and choose the primary shard (the one with the
+   most entries).
+2. **Prepare, in parallel, one local SQL transaction per shard.**
+   - Insert a `TransactionLock(ResourceTypeId, ResourceId, TxId, PrimaryShard, ExpiresAt)` row for every entry. A row
+     already locked by another transaction fails the prepare.
+   - Check `If-Match` and expected versions against the current version, and compute the new versions.
+   - Write the fully built wrappers (compressed raw resource plus search and compartment indices) to a `StagedWrite` table,
+     and write any compartment pointers.
+   - Nothing becomes visible: `Resource`, the search tables, and `Transactions` are untouched.
+3. **Abort** if any prepare fails: insert an `Aborted` decision row on the primary, delete the staged rows and locks
+   everywhere, and return the failing entry's outcome. Nothing was ever visible, so there is nothing to undo.
+4. **Commit point.** On the primary, in one local transaction: insert the `Committed` decision row, run the existing
+   `MergeResources` over the primary's staged rows, and delete its staged rows and locks. Once this commits, the
+   transaction is committed.
+5. **Apply secondaries, in parallel.** Each shard runs `MergeResources` over its staged rows and deletes them and its
+   locks in one local transaction. Applying is idempotent: a shard whose staged rows are gone has already applied.
+6. **Respond** only after every shard has applied, so the client that sent the bundle always reads its own writes.
+
+**Recovery.** A per-shard watchdog looks for expired locks and reads the decision row on the lock's primary shard:
+`Committed` → apply the staged rows (roll forward); `Aborted` → discard them. If there is no decision row, the watchdog
+inserts `Aborted`. The decision row's primary key is `TxId`, so a late coordinator commit and a watchdog abort cannot both
+succeed: whichever inserts first wins. Rolling forward is not new; `TransactionWatchdog` already rolls forward incomplete
+single-database transactions (`TransactionWatchdog.cs:68-92`).
+
+**Surrogate IDs** are reserved when each shard applies (`MergeResourcesBeginTransaction`), not when it prepares. A
+reservation held across the prepare phase would keep that shard's `Transactions` row incomplete, and the existing
+`TransactionWatchdog` would time it out and advance the visibility watermark past rows not yet written.
+
+**Interaction with other requests.**
+- **Writers.** `MergeResources` refuses to write a resource that has a live `TransactionLock` row, so a concurrent
+  single-resource write retries and then fails with `409`. This is one index seek per written resource against a
+  table that is almost always empty, and locks are held only from prepare to apply.
+- **Read by ID / vread.** A read that finds a lock whose decision is `Committed` applies the staged rows first (helping
+  the roll forward), so reads by ID never see the transaction partly applied.
+- **Search.** Searches do not check locks. A search by another client can see the primary applied and a secondary not yet
+  applied, for the duration of the apply phase (one parallel round of local transactions; longer only if the coordinator
+  crashes, until the watchdog rolls forward). A single database never shows this. It is the main guarantee this design
+  gives up, and the spike must measure how long the window is.
+
+**Cost.** A cross-shard transaction takes three sequential steps (parallel prepare, primary commit, parallel apply)
+instead of one, and writes its payload twice (staged, then merged). Single-shard transactions, which are the common case
+under patient grouping, do not use this protocol and pay only the lock check.
+
+**Optional optimization: co-locate creates.** Because the home shard is fixed on first write and pointers record patient
+membership, the coordinator may place every *new* resource in a bundle on the primary shard, with pointers on the other
+patients' shards. A bundle that only creates resources is then single-shard. A Patient created this way is not on its
+hash-computed shard, so reading Patient by ID needs a locator fallback, and the re-home job later moves these resources to
+their natural shards. Adopt this only if the spike shows that create-only multi-patient bundles are common.
+
+**Alternatives considered for cross-shard atomicity.**
+- **Change the runtime environment to get MSDTC** (Windows containers with `TransactionManager.ImplicitDistributedTransactions`).
+  Not needed: Azure SQL elastic transactions do not use MSDTC, and Azure SQL Database cannot join an MSDTC transaction in any case.
+- **Azure SQL Managed Instance with server trust groups.** Supports elastic transactions from .NET and server-side
+  `BEGIN DISTRIBUTED TRANSACTION` over linked servers. Rejected as the shard tier: an instance has far less storage than
+  Hyperscale, so many more shards are needed, and it requires VNet-injected instances with peering between them.
+- **Deferred visibility in the `Resource` table.** Write the new versions as pending on every shard, then make them
+  current once all shards confirm.   This closes the search window above, but it is a large schema and query
+    change: a pending state on every row and every `IsHistory=0` query.
+  - **Versioned search parameters**. Searches use a consistent snapshot of index versions until every shard
+  reports success. This also closes the search window, at the cost of a new versioning concept across all search tables.
+  It is the upgrade path if the measured window is not acceptable.
+- **Compensating saga.** Undo committed shards on failure. This fails for updates, because the previous version has already
+  been overwritten.
+- **Rejecting cross-shard transactions.** Simplest. Rejected because customers need
+  transactions that span patients.
+
+**Conditional create/update/delete** search before writing (`ConditionalResourceHandler.cs:55`). These checks are already best
+effort (`ConditionalUpsertResourceHandler.cs:49-65`). When the criteria are patient-scoped they route to one shard. Otherwise
+they broadcast, and the race window widens across shards. This is documented, not newly guaranteed.
+
+### 6. Background operations
+
+| Operation | Sharded behavior |
+|---|---|
+| `$export` | The orchestrator splits work by `(shard × resourceType × surrogate-ID range)` using `GetResourceSurrogateIdRanges` per shard, the same pattern as Cosmos `FeedRange` export. Output files can carry duplicate reference-type resources from replicas, so reference types are exported from the home shard only |
+| `$import` | Processing jobs compute buckets and group resources by shard before calling the bulk merge |
+| `$reindex`, bulk delete, `$bulk-update` | Each job works on one `(shard, type, range)`; reference types are processed on the home shard and replicated |
+| `$changes` feed | Each shard has its own `ResourceChangeData` stream. The consumer token becomes a vector of per-shard positions, or consumers read each shard's feed separately |
+| Watchdogs | Unchanged, run once per shard with the existing `WatchdogLeases` |
+
+### 7. Rebalancing
+
+To move bucket b from shard A to shard B: mark it migrating in the catalog, copy rows (this needs a `BucketId` column on
+`Resource`; search rows follow by surrogate ID), dual-write during catch-up, switch the map, increment the map version, and
+delete from A. Continuation tokens with an old map version are rejected with a "re-run search" response, the same behavior as
+an expired token.
+
+**Existing accounts.** A current single-database account becomes shard 0, owning all B buckets:
+1. Add the `BucketId` column and backfill it with the same placement rules. Resources already linked to several patients get
+   pointers at this stage.
+2. Add shards and move buckets out using the procedure above.
+
+Moving buckets while the account accepts writes is the hard part. The first version may make each bucket
+read-only while it moves, which pauses writes for the patients in that bucket only, not for the whole account.
+
+## Alternatives considered
+
+- **Plain hash sharding on `(type, id)`**, as Google and AWS do. This is the simplest placement. Patient grouping looks
+  unreliable because data loads out of order, some patient links cannot be resolved at write time, and customers may not
+  group their data by patient. This ADR keeps patient grouping because:
+  - placement uses only references inside the resource itself, so load order does not matter;
+  - links that cannot be resolved at write time fall back to hashing plus pointers, so they are never misplaced;
+  - grouping is internal, so customers do not have to group their own data;
+  - without grouping, `$everything`, compartment search, SMART patient-scoped apps, and nearly every transaction bundle
+    would span shards (section 5).
+
+  Plain hash remains the fallback if the spike shows the bookkeeping for pointers and the locator costs more than it saves.
+- **Eventually consistent search indexes** (Google, AWS). This would decouple writes from index updates across shards, but
+  it gives up read-your-writes for search, which the server provides today. It is not proposed.
+- **A sharding layer in front of the FHIR server** (the earlier shim approach). Rejected: it cannot support standard FHIR
+  queries on the same endpoint.
+- **HorizonDB as a single store.** It has the same 128 TB single-writer ceiling, so it does not remove the need to shard.
+  It remains a candidate shard engine.
+
+## Performance trade-offs vs. a single SQL database
+
+| Workload | Effect |
+|---|---|
+| Single-patient reads and searches, `$everything`, SMART patient apps | Same or better, because each shard is smaller |
+| Selective cross-patient search (code, location, provider) | About N times the per-query fixed cost, plus tail-latency amplification: broadcast time is distributed as F^N, so at N = 10 the median equals the single-database p93. Total index work stays about the same because each shard holds 1/N of the data |
+| Broad scans, `_total=accurate`, analytics-style search | Parallelism across N shards can make these faster than today |
+| Writes | Single shard, roughly the same as today; reference-type writes cost N; writes that add a second patient add one pointer write |
+| Single-patient transaction bundles | Same as today (atomic on one shard) |
+| Cross-shard transaction bundles | Atomic through elastic transactions: one extra prepare round trip coordinated by the service, with locks held on every participant until commit |
+| Read by client-assigned ID for compartment resources | Up to 2 hops (locator) |
+
+## Status
+Proposed
+
+## Consequences
+
+### Positive
+- Removes the 128 TB per-database ceiling while reusing the existing SQL provider, schema, and query generator on each shard.
+- Patient-centric workloads scale linearly, and most chains and includes stay local to a shard.
+- Engine-agnostic: the coordinator lives above `ISearchService`/`IFhirDataStore`, so a shard could later use a different engine
+  such as HorizonDB or PostgreSQL.
+
+### Negative / risks
+- Every cross-patient search fans out, which multiplies DTU/vCore cost by about N for selective queries and amplifies tail latency.
+- Reference-type replication is eventually consistent, and joins against a stale replica can return stale results.
+- Cross-shard transactions depend on elastic transactions working from .NET on Linux and on Hyperscale. Both are inferred from
+  the code and not documented. If either fails, the fallback is a custom commit protocol, which is much more complex and
+  lets searches briefly see a transaction partly applied.
+- Cross-shard transactions hold locks on every participant across extra round trips, so contention on hot resources gets worse.
+- Compartment pointers and the re-home job add bookkeeping: pointer ordering, a sweeper, and drift after patient merges.
+- Operational surface grows: N databases to provision, upgrade, back up, and keep geo-replicated; shard-aware monitoring is needed.
+- Dictionary ID synchronization and schema orchestration across shards are new failure modes.
+
+### Open questions
+1. Which resource types are replicated reference types, and is eventual consistency for them acceptable to customers?
+2. Do elastic database transactions promote and commit from `Microsoft.Data.SqlClient` on .NET on Linux, against Hyperscale, with
+   `MergeResources` running inside the scope? Will the Azure SQL team support this configuration, given that the documentation
+   still describes only .NET Framework?
+3. Should server-assigned IDs encode the bucket (a behavior change visible to clients)?
+4. How often are resources re-assigned to a different patient (merges, `Patient.link`, corrections)? This sets the re-home
+   job's load and how far data drifts.
+5. What fraction of production searches are single-patient vs. cross-patient (from search telemetry)? This sets the real cost of broadcast.
+6. What fraction of transaction bundles span patients or update reference types? This sets the expected load of distributed
+   commits and their lock contention.
+7. What fraction of resources belong to more than one patient, and how much Linkage data do large customers have? This sets
+   the pointer volume and which placement rules to ship.
+
+### Next steps
+1. **Spike:** run 2–4 local shards with `ShardedSearchService` and `ShardedFhirDataStore`, a static shard map, broadcast search
+   with `(sid, shard)` merge, replicated reference types, and compartment pointers. Measure fan-out overhead and p50/p99
+   against the F^N tail-latency model, using the E2E search suites and a large-scale test dataset.
+2. **Elastic transaction spike** (do first; it decides between elastic transactions and the fallback protocol): run the
+   Linux container image against two Hyperscale databases on one logical server, then on two servers joined by a
+   communication link. Run a `TransactionScope` around `MergeResources` on both. Inject faults: kill the client before and
+   after `Complete()`, and fail over one database. Measure latency and lock duration against single-shard transactions, and
+   confirm with the Azure SQL team that this configuration is supported.
+3. Analyze telemetry for the single-patient vs. cross-patient search mix and for transaction bundles that span patients.
+4. Write companion ADRs: raw resource and history offload to Blob; catalog dictionary synchronization.
