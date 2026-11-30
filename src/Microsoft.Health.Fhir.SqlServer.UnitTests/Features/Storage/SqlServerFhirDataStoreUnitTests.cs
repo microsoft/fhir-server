@@ -621,6 +621,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                     CancellationToken cancellationToken = call.Arg<CancellationToken>();
                     switch (command.CommandText)
                     {
+                        case "SELECT Char FROM dbo.Parameters WHERE Id = @Id":
+                            break;
                         case "dbo.MergeResourcesBeginTransaction":
                             command.Parameters["@TransactionId"].Value = 41L;
                             command.Parameters["@SequenceRangeFirstValue"].Value = 0;

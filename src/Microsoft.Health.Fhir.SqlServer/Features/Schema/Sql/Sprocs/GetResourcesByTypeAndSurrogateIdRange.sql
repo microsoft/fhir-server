@@ -32,7 +32,7 @@ BEGIN TRY
       INSERT INTO @SurrogateIds
         SELECT ResourceSurrogateId
           FROM (SELECT ResourceId, ResourceSurrogateId, RowId = row_number() OVER (PARTITION BY ResourceId ORDER BY ResourceSurrogateId DESC)
-                  FROM dbo.Resource WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId_Version) -- w/o hint access to Resource table is inefficient when many versions are present. Hint is ignored if Resource is a view.
+                  FROM dbo.Resource
                   WHERE ResourceTypeId = @ResourceTypeId
                     AND ResourceId IN (SELECT TOP (@DummyTop) ResourceId FROM @ResourceIds)
                     AND ResourceSurrogateId BETWEEN @StartId AND @GlobalEndId
@@ -42,16 +42,16 @@ BEGIN TRY
           OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
   END
 
-  SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory 
+  SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, TransactionId, OffsetInFile, IsHistory
     FROM dbo.Resource
     WHERE ResourceTypeId = @ResourceTypeId 
       AND ResourceSurrogateId BETWEEN @StartId AND @EndId 
       AND (IsHistory = 0 OR @IncludeHistory = 1)
       AND (IsDeleted = 0 OR @IncludeDeleted = 1)
   UNION ALL
-  SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory 
+  SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, TransactionId, OffsetInFile, IsHistory
     FROM @SurrogateIds
-         INNER LOOP JOIN dbo.Resource WITH (FORCESEEK (PKC_Resource (ResourceTypeId, ResourceSurrogateId))) ON ResourceTypeId = @ResourceTypeId AND ResourceSurrogateId = MaxSurrogateId -- LOOP keeps @SurrogateIds outer, FORCESEEK on both PK columns makes each lookup a single-row seek. Plan cached for small range can otherwise read all history rows of the type.
+         INNER LOOP JOIN dbo.Resource ON ResourceTypeId = @ResourceTypeId AND ResourceSurrogateId = MaxSurrogateId
     WHERE IsHistory = 1
       AND (IsDeleted = 0 OR @IncludeDeleted = 1)
     OPTION (MAXDOP 1)

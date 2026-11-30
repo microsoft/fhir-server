@@ -1,4 +1,5 @@
-﻿CREATE VIEW dbo.CurrentResource
+﻿-- dbo.Resource must be created before this view.
+CREATE VIEW dbo.CurrentResource
 AS
 SELECT * 
   FROM dbo.Resource 
