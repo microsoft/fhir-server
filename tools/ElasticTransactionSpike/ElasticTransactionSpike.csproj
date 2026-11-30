@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Spike for ADR 2611 next step 2: prove or disprove Azure SQL elastic database transactions
+    (TransactionScope promoted without MSDTC) from Microsoft.Data.SqlClient on Linux and Hyperscale.
+    Not part of Microsoft.Health.Fhir.sln and not shipped. See README.md.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Microsoft.Health.Internal.Fhir.ElasticTransactionSpike</AssemblyName>
+    <RootNamespace>Microsoft.Health.Internal.Fhir.ElasticTransactionSpike</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Script state (publish bundle, results) lives under .spike/ and must not be globbed into the build. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);.spike/**;infra/**</DefaultItemExcludes>
+    <!-- Console spike: literal strings, broad catches (every failure is classified), and no ConfigureAwait are intentional. -->
+    <NoWarn>$(NoWarn);CA1303;CA1031;CA2007;CA5394;CA1848;CA2100;CA1305;CA1307;CA1309;CA1310;CA1515;CA1822;CA1849;CA1859;CA1860;CA1861;CA2000;CA1002;CA1024;CA1062;CA1716;CA1819;CA2227;CA1308;CA1065;CA1508;CA1001;SA1402;SA1649;SA1201;SA1117</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Azure.Identity" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+  </ItemGroup>
+
+</Project>
