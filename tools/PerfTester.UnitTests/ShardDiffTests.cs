@@ -133,6 +133,87 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
         }
 
+        [Theory]
+        [InlineData(410, 410, "Pass")]
+        [InlineData(410, 200, "Mismatch")]
+        [InlineData(404, 410, "Mismatch")]
+        public void GivenAnExpectedStatus_WhenCompared_ThenBothServersMustReturnIt(int baselineStatus, int shardedStatus, string expected)
+        {
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Patient/d1", Kind = DiffKind.Read, ExpectStatus = 410 };
+
+            var outcome = DiffComparer.Compare(query, Set(string.Empty, status: baselineStatus), Set(string.Empty, status: shardedStatus));
+
+            Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
+        }
+
+        [Theory]
+        [InlineData("o1,o2", "o1,o2", "Pass", 0)]
+        [InlineData("o2", "o2", "Mismatch", 2)]
+        public void GivenAnExpectedMatch_WhenCompared_ThenBothServersMustReturnIt(string baseline, string sharded, string expected, int missing)
+        {
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?subject=Patient/p&_id=o1", ExpectMatch = "Observation/o1" };
+
+            var outcome = DiffComparer.Compare(query, Set(baseline), Set(sharded));
+
+            Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
+            Assert.Equal(missing, outcome.Details.Count(d => d.StartsWith("expected match Observation/o1 missing", StringComparison.Ordinal)));
+        }
+
+        [Fact]
+        public void GivenAnExpectedMatchTheHarnessRewrote_WhenCompared_ThenItIsInconclusive()
+        {
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?subject=Patient/p&_id=o1", ExpectMatch = "Observation/o1" };
+            var baseline = Set(string.Empty);
+            baseline.ExcludedKeys.Add("Observation/o1");
+            baseline.Excluded = 1;
+
+            var outcome = DiffComparer.Compare(query, baseline, Set("o1"));
+
+            Assert.Equal(DiffStatus.Mismatch, outcome.Status);
+            Assert.DoesNotContain(outcome.Details, d => d.Contains("missing from baseline", StringComparison.Ordinal));
+
+            var sharded = Set(string.Empty);
+            sharded.ExcludedKeys.Add("Observation/o1");
+            sharded.Excluded = 1;
+            Assert.Equal(DiffStatus.Inconclusive, DiffComparer.Compare(query, baseline, sharded).Status);
+        }
+
+        [Fact]
+        public void GivenAPostPostloadReport_WhenDeserialized_ThenThePostloadBlockIsRead()
+        {
+            const string json = """
+                {"secondaryPatients":[],"postload":{"deletedPatientIds":["d1","d2"],"updatedResources":[{"type":"Observation","id":"o1","subject":"p9"}]}}
+                """;
+
+            var samples = System.Text.Json.JsonSerializer.Deserialize<CrossPatientSamples>(json, SampleStore.JsonOptions);
+
+            Assert.Equal(new[] { "d1", "d2" }, samples.Postload.DeletedPatientIds);
+            var updated = Assert.Single(samples.Postload.UpdatedResources);
+            Assert.Equal(("Observation", "o1", "p9"), (updated.Type, updated.Id, updated.SubjectPatientId));
+        }
+
+        [Fact]
+        public void GivenPostloadBlocks_WhenMergedAndApplied_ThenTheyAreUnitedAndDeletedPatientsLeaveTheSamples()
+        {
+            var samples = TestSamples.Create(5);
+            samples.CrossPatient = new CrossPatientSamples { Postload = new SamplePostload { DeletedPatientIds = { "patient-1" } } };
+            samples.CrossPatient.Merge(new CrossPatientSamples
+            {
+                Postload = new SamplePostload
+                {
+                    DeletedPatientIds = { "patient-1", "patient-3" },
+                    UpdatedResources = { new SampleUpdatedResource { Type = "Observation", Id = "o1", Subject = "Patient/patient-2" } },
+                },
+            });
+
+            int removed = samples.RemoveDeletedPatients();
+
+            Assert.Equal(new[] { "patient-1", "patient-3" }, samples.CrossPatient.Postload.DeletedPatientIds);
+            Assert.Equal("patient-2", Assert.Single(samples.CrossPatient.Postload.UpdatedResources).SubjectPatientId);
+            Assert.Equal(2, removed);
+            Assert.Equal(new[] { "patient-0", "patient-2", "patient-4" }, samples.Patients.Select(p => p.Id));
+        }
+
         [Fact]
         public void GivenWriteScenarioFacts_WhenCompared_ThenAnyDifferenceIsAMismatch()
         {
@@ -160,6 +241,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.All(corpus.Where(q => q.Query.Contains("_has:", StringComparison.Ordinal) || q.Query.Contains(".subject=", StringComparison.Ordinal) || q.Query.Contains(":Patient.identifier", StringComparison.Ordinal)), q => Assert.True(q.Chain, q.Query));
             Assert.Contains(corpus, q => q.Category == DiffCorpusBuilder.ExternalReference && q.Query == "Observation?performer=Patient/s2&_count=100");
             Assert.Equal("-date", corpus.First(q => q.Name == "ObservationByCodeDateDesc").Sort);
+            Assert.Equal(410, corpus.Single(q => q.Name == "DeletedRead").ExpectStatus);
+            var moved = corpus.Single(q => q.Name == "UpdatedBySubject");
+            Assert.Equal(("Observation?subject=Patient/s1&_id=o7", "Observation/o7"), (moved.Query, moved.ExpectMatch));
         }
 
         [Fact]
@@ -211,6 +295,11 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
                 Unanchored = { new SampleResourceRef { Type = "Specimen", Id = "sp1" } },
                 Indirect = { new SampleIndirect { Type = "Observation", Id = "o5", Via = "Specimen/sp2", PatientId = "patient-1" } },
                 ReferenceTypes = { new SampleResourceRef { Type = "Practitioner", Id = "pr1", Name = "Smith" } },
+                Postload = new SamplePostload
+                {
+                    DeletedPatientIds = { "d1" },
+                    UpdatedResources = { new SampleUpdatedResource { Type = "Observation", Id = "o7", Subject = "Patient/s1" } },
+                },
             };
             return samples;
         }

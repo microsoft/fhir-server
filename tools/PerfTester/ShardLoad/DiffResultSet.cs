@@ -27,6 +27,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets how many harness-written resources (shard-load or shard-diff tag) were left out.</summary>
         public int Excluded { get; set; }
 
+        /// <summary>Gets the "Type/id" keys of the harness-written resources that were left out.</summary>
+        [JsonIgnore]
+        public HashSet<string> ExcludedKeys { get; } = new(StringComparer.Ordinal);
+
         [JsonIgnore]
         public List<DiffEntry> Matches { get; } = new();
 

@@ -28,6 +28,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 return outcome;
             }
 
+            if (query.ExpectStatus is int expectedStatus)
+            {
+                bool met = baseline.Status == expectedStatus && sharded.Status == expectedStatus;
+                outcome.Status = met ? DiffStatus.Pass : DiffStatus.Mismatch;
+                outcome.Details.Add($"expected status {expectedStatus}: baseline {baseline.Status}, sharded {sharded.Status}");
+                return outcome;
+            }
+
             if (query.Chain && baseline.IsSuccess && sharded.Status == 400)
             {
                 outcome.Status = DiffStatus.ChainCap;
@@ -69,6 +77,21 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 else
                 {
                     differences.Add($"total: baseline {Show(baseline.Total)}, sharded {Show(sharded.Total)}");
+                }
+            }
+
+            if (query.ExpectMatch != null)
+            {
+                foreach (var (side, set) in new[] { ("baseline", baseline), ("sharded", sharded) })
+                {
+                    if (set.ExcludedKeys.Contains(query.ExpectMatch))
+                    {
+                        notes.Add($"expected match {query.ExpectMatch} on {side} was rewritten by the harness, so it is not checked");
+                    }
+                    else if (!set.Matches.Any(e => e.Key == query.ExpectMatch))
+                    {
+                        differences.Add($"expected match {query.ExpectMatch} missing from {side}");
+                    }
                 }
             }
 

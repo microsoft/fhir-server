@@ -31,9 +31,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets replicated reference-type resources (Practitioner, Organization, Location, ...).</summary>
         public List<SampleResourceRef> ReferenceTypes { get; set; } = new();
 
+        /// <summary>Gets or sets changes applied after the load; present only in the data generator's post-postload reports.</summary>
+        public SamplePostload Postload { get; set; }
+
         public bool IsEmpty =>
             SecondaryPatients.Count == 0 && Households.Count == 0 && Groups.Count == 0 && Appointments.Count == 0
-            && Links.Count == 0 && Unanchored.Count == 0 && Indirect.Count == 0 && ReferenceTypes.Count == 0;
+            && Links.Count == 0 && Unanchored.Count == 0 && Indirect.Count == 0 && ReferenceTypes.Count == 0
+            && (Postload == null || (Postload.DeletedPatientIds.Count == 0 && Postload.UpdatedResources.Count == 0));
 
         /// <summary>
         /// Appends the other set's entries, skipping ones already present (by id, or by patient id for secondary patients,
@@ -77,6 +81,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             AddNew(Unanchored, other.Unanchored, r => r.Type + "/" + r.Id);
             AddNew(Indirect, other.Indirect, r => r.Type + "/" + r.Id);
             AddNew(ReferenceTypes, other.ReferenceTypes, r => r.Type + "/" + r.Id);
+
+            if (other.Postload != null)
+            {
+                Postload ??= new SamplePostload();
+                AddNew(Postload.DeletedPatientIds, other.Postload.DeletedPatientIds, id => id);
+                AddNew(Postload.UpdatedResources, other.Postload.UpdatedResources, r => r.Type + "/" + r.Id);
+            }
         }
 
         private static void AddNew<T>(List<T> target, List<T> source, Func<T, string> key)

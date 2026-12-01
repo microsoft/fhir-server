@@ -40,7 +40,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                             [--max-pages 100] [--per-template 5] [--writes true|false] [--parallel 8] [--seed 1]
                             [--shard-count 10] [--auth none|bearer|azure] [--token T] [--scope S]
                   Correctness check: runs a query corpus (compartments, secondary and external patient references,
-                  unanchored resources, chains, _has, _include/_revinclude, Group members, sort/paging, totals, history)
+                  unanchored resources, chains, _has, _include/_revinclude, Group members, sort/paging, totals, history,
+                  and, from a post-postload report, deleted patients and moved subjects)
                   against both servers, holding the same data, and compares full results with the baseline as the
                   oracle; then runs conditional and transaction write scenarios on each. Writes diff-report.md/.json.
                   Exit code 3 on any mismatch or error.

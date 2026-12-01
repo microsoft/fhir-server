@@ -26,6 +26,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public const string SortPaging = "SortPaging";
         public const string Totals = "Totals";
         public const string History = "History";
+        public const string Postload = "Postload";
 
         private readonly SampleSet _samples;
         private readonly int _perTemplate;
@@ -45,7 +46,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public static IReadOnlyList<string> Categories { get; } = new[]
         {
             PrimaryCompartment, SecondaryCompartment, ExternalReference, Unanchored, Chained, ReverseChain, Include, Revinclude,
-            GroupMember, ReferenceType, SortPaging, Totals, History,
+            GroupMember, ReferenceType, SortPaging, Totals, History, Postload,
         };
 
         public List<DiffQuery> Build()
@@ -224,16 +225,50 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 Add(History, "Coverage", $"Coverage/{h.CoverageIds[0]}/_history", DiffKind.History);
             }
 
+            AddPostload(cross.Postload);
             return _queries;
         }
 
         private static string Esc(string value) => Uri.EscapeDataString(value);
 
-        private void Add(string category, string name, string query, DiffKind kind = DiffKind.Search, bool chain = false)
+        /// <summary>
+        /// Deleted Patients must read as 410 and leave no stale pointer behind; a resource whose subject moved must be found
+        /// under its new subject, by search and in the new subject's compartment.
+        /// </summary>
+        private void AddPostload(SamplePostload postload)
+        {
+            if (postload == null)
+            {
+                return;
+            }
+
+            foreach (var id in Pick(postload.DeletedPatientIds.Where(id => id != null).ToList()))
+            {
+                Add(Postload, "DeletedRead", $"Patient/{id}", DiffKind.Read, expectStatus: 410);
+                Add(Postload, "DeletedSearchById", $"Patient?_id={id}");
+                Add(Postload, "DeletedObservationsBySubject", $"Observation?subject=Patient/{id}&_count=100");
+                Add(Postload, "DeletedCoverageByBeneficiary", $"Coverage?beneficiary=Patient/{id}");
+                Add(Postload, "DeletedGroupMember", $"Group?member=Patient/{id}");
+            }
+
+            foreach (var r in Pick(postload.UpdatedResources.Where(r => r.Type != null && r.Id != null && r.SubjectPatientId != null).ToList()))
+            {
+                var key = $"{r.Type}/{r.Id}";
+                var subject = r.SubjectPatientId;
+                Add(Postload, "UpdatedRead", key, DiffKind.Read);
+                Add(Postload, "UpdatedBySubject", $"{r.Type}?subject=Patient/{subject}&_id={r.Id}", expectMatch: key);
+                Add(Postload, "UpdatedInCompartment", $"Patient/{subject}/{r.Type}?_id={r.Id}", expectMatch: key);
+                Add(Postload, "UpdatedAllForSubject", $"{r.Type}?subject=Patient/{subject}&_count=100");
+                Add(Postload, "UpdatedIncludeSubject", $"{r.Type}?_id={r.Id}&_include={r.Type}:subject");
+                Add(Postload, "UpdatedHistory", $"{key}/_history", DiffKind.History);
+            }
+        }
+
+        private void Add(string category, string name, string query, DiffKind kind = DiffKind.Search, bool chain = false, int? expectStatus = null, string expectMatch = null)
         {
             if (_seen.Add(query))
             {
-                _queries.Add(new DiffQuery { Category = category, Name = name, Query = query, Kind = kind, Chain = chain });
+                _queries.Add(new DiffQuery { Category = category, Name = name, Query = query, Kind = kind, Chain = chain, ExpectStatus = expectStatus, ExpectMatch = expectMatch });
             }
         }
 

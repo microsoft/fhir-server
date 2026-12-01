@@ -22,6 +22,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets whether a 400 from the sharded server counts as the chain intermediate-id cap (chain and _has queries).</summary>
         public bool Chain { get; set; }
 
+        /// <summary>Gets or sets the status both servers must return, such as 410 for a deleted resource; null to compare results.</summary>
+        public int? ExpectStatus { get; set; }
+
+        /// <summary>Gets or sets a "Type/id" both servers must return as a match, in addition to agreeing with each other.</summary>
+        public string ExpectMatch { get; set; }
+
         /// <summary>Gets the _sort parameter value, or null when the query is unsorted.</summary>
         public string Sort
         {

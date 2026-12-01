@@ -51,7 +51,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 samples.CrossPatient.Merge(await LoadJsonAsync<CrossPatientSamples>(extra, cancellationToken));
             }
 
-            return samples;
+            samples.RemoveDeletedPatients();
+            return Validate(samples, location);
         }
 
         public static async Task<T> LoadJsonAsync<T>(string location, CancellationToken cancellationToken)

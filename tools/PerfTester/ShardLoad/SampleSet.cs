@@ -23,5 +23,21 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         /// <summary>Gets or sets multi-patient and unanchored resources; null when not sampled.</summary>
         public CrossPatientSamples CrossPatient { get; set; }
+
+        /// <summary>
+        /// Drops patients the postload block lists as deleted, so that sweeps and the diff's primary-patient queries skip them.
+        /// </summary>
+        /// <returns>The number of patients removed.</returns>
+        public int RemoveDeletedPatients()
+        {
+            var deleted = CrossPatient?.Postload?.DeletedPatientIds;
+            if (deleted == null || deleted.Count == 0)
+            {
+                return 0;
+            }
+
+            var set = new HashSet<string>(deleted.Where(id => id != null), StringComparer.Ordinal);
+            return Patients.RemoveAll(p => p.Id != null && set.Contains(p.Id));
+        }
     }
 }

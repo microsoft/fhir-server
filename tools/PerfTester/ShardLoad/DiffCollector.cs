@@ -91,6 +91,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             if (IsHarnessResource(resource))
             {
                 set.Excluded++;
+                set.ExcludedKeys.Add(key);
                 return;
             }
 

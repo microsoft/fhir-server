@@ -160,6 +160,15 @@ and `placement-report.json` adds the resources without a clear patient:
   "referenceTypes": [{ "type": "Practitioner", "id": "pr1", "name": "Smith" }] }
 ```
 
+The data generator's post-postload reports (`_report-postload/`, from `report --after-postload`) have the same shapes, without deleted Patients, plus a `postload` block in both files:
+
+```json
+{ "postload": { "deletedPatientIds": ["p7"],
+                "updatedResources": [{ "type": "Observation", "id": "o1", "subject": "p2" }] } }
+```
+
+Use these for runs after postload: deleted patients are dropped from the sampled patients, so sweeps don't hit them, and `shard-diff` adds the Postload category.
+
 ## Correctness diff
 
 `shard-diff` runs the same query corpus against the baseline and the sharded server, both loaded with the same dataset, and compares the results. It writes `diff-report.md` and `diff-report.json`.
@@ -180,6 +189,7 @@ The corpus is generated from the samples (deterministically for a `--seed`, `--p
 | SortPaging | `_sort=birthdate`, `_sort=family`, `_sort=-date` across pages, and an unsorted equivalent |
 | Totals | `_summary=count` and `_total=accurate` |
 | History | Instance history for Patient, Observation, and Coverage |
+| Postload | With a `postload` block: deleted Patients must read as 410 on both servers, and their `_id`, `subject`, `beneficiary`, and `Group?member` searches must agree (no stale pointers); a resource whose subject moved must be found by `?subject=` and in the new subject's compartment on both, and its read, history, and `_include` must agree |
 | Writes | Conditional create, update (moving the subject across shards), and delete; transactions with `urn:uuid` and conditional references; transaction atomicity. Each records facts (statuses, counts, versions, resolved references) that are read back and compared. |
 
 Comparison rules:
@@ -189,7 +199,7 @@ Comparison rules:
 
 | Status | Meaning |
 |--------|---------|
-| Pass | Same results |
+| Pass | Same results, and any expected status or match (Postload) seen on both servers |
 | Mismatch | Different results; the report shows a small diff. Fails the run. |
 | ChainCap | A chained query the baseline answered and sharded rejected with 400, the coordinator's intermediate-id cap. Reported separately; does not fail the run. |
 | Inconclusive | Only differences that cannot be judged: results truncated at `--max-pages`, or totals over harness-written data |
