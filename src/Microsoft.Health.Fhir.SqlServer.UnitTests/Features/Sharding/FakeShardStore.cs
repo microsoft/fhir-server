@@ -420,6 +420,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             return Task.FromResult(found);
         }
 
+        public Task<IReadOnlyList<(long SurrogateId, ShardResourceKey Target)>> GetReferencesAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"getReferences:{ShardId}:{resourceType}");
+            }
+
+            IReadOnlyList<(long, ShardResourceKey)> found = ReferenceTargets
+                .Where(r => r.ResourceType == resourceType && surrogateIds.Contains(r.SurrogateId) && searchParameterUrls.Contains(r.SearchParameterUrl))
+                .Select(r => (r.SurrogateId, r.Target))
+                .Distinct()
+                .ToList();
+            return Task.FromResult(found);
+        }
+
         public Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)
         {
             lock (_log)

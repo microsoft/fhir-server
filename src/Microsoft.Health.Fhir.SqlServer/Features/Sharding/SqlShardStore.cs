@@ -337,6 +337,31 @@ WHERE ResourceTypeId = @ResourceTypeId
                 isReadOnly: true);
         }
 
+        public async Task<IReadOnlyList<(long SurrogateId, ShardResourceKey Target)>> GetReferencesAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            if (surrogateIds.Count == 0 || searchParameterUrls.Count == 0)
+            {
+                return Array.Empty<(long, ShardResourceKey)>();
+            }
+
+            using var cmd = new SqlCommand(
+                @"SELECT DISTINCT ResourceSurrogateId, ReferenceResourceTypeId, ReferenceResourceId
+FROM dbo.ReferenceSearchParam
+WHERE ResourceTypeId = @ResourceTypeId
+  AND ResourceSurrogateId IN (SELECT value FROM OPENJSON(@SurrogateIds) WITH (value bigint '$'))
+  AND SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
+  AND ReferenceResourceTypeId IS NOT NULL");
+            cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
+            cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
+            cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => (reader.GetInt64(0), new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(1)), reader.GetString(2))),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
         public async Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)
         {
             if (referencedResourceIds.Count == 0 || limit <= 0)
