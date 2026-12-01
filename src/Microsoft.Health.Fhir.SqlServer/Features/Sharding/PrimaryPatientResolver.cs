@@ -115,12 +115,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             => GetPatientReferences(GetOrderedParameters(resourceType), searchIndices);
 
         /// <summary>
-        /// Gets the distinct local Patient references of the given parameters, in parameter order then document order.
+        /// Gets the ids of every Patient the resource references through a Patient compartment parameter, local or external,
+        /// local references first. A search such as <c>subject=Patient/X</c> matches external references with id X too, so
+        /// compartment pointers cover them.
+        /// </summary>
+        /// <param name="resourceType">The resource type.</param>
+        /// <param name="searchIndices">The resource's search indices, in extraction order.</param>
+        /// <returns>The Patient ids.</returns>
+        public IReadOnlyList<string> GetReferencedPatientIds(string resourceType, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        {
+            IReadOnlyList<string> orderedParameters = GetOrderedParameters(resourceType);
+            IReadOnlyList<string> local = GetPatientReferences(orderedParameters, searchIndices);
+            IReadOnlyList<string> any = GetPatientReferences(orderedParameters, searchIndices, includeExternal: true);
+            if (any.Count == local.Count)
+            {
+                return local;
+            }
+
+            var result = new List<string>(local);
+            var seen = new HashSet<string>(local, StringComparer.Ordinal);
+            foreach (string id in any)
+            {
+                if (seen.Add(id))
+                {
+                    result.Add(id);
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Gets the distinct Patient references of the given parameters, in parameter order then document order.
         /// </summary>
         /// <param name="orderedParameters">The search parameter codes, in priority order.</param>
         /// <param name="searchIndices">The resource's search indices, in extraction order.</param>
+        /// <param name="includeExternal">Whether references with a base URL of another server count; only local references place a resource.</param>
         /// <returns>The Patient ids.</returns>
-        public static IReadOnlyList<string> GetPatientReferences(IReadOnlyList<string> orderedParameters, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        public static IReadOnlyList<string> GetPatientReferences(IReadOnlyList<string> orderedParameters, IReadOnlyCollection<SearchIndexEntry> searchIndices, bool includeExternal = false)
         {
             if (orderedParameters == null || orderedParameters.Count == 0 || searchIndices == null || searchIndices.Count == 0)
             {
@@ -134,7 +166,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 foreach (SearchIndexEntry entry in searchIndices)
                 {
                     if (entry.Value is ReferenceSearchValue reference
-                        && reference.BaseUri == null
+                        && (includeExternal || reference.BaseUri == null)
                         && string.Equals(reference.ResourceType, KnownResourceTypes.Patient, StringComparison.Ordinal)
                         && string.Equals(entry.SearchParameter?.Code, parameter, StringComparison.Ordinal)
                         && seen.Add(reference.ResourceId))

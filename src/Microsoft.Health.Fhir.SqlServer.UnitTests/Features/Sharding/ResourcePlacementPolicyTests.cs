@@ -88,6 +88,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public void GivenAnExternalPatientReference_WhenGettingPointerPatients_ThenItGetsAPointerButDoesNotPlaceTheResource()
+        {
+            ResourcePlacementPolicy policy = CreatePolicy();
+            SearchIndexEntry[] indices =
+            {
+                Reference("subject", "Patient", "p-ext", new Uri("https://other.example.org/fhir/")),
+                Reference("performer", "Patient", "p-local"),
+                Reference("performer", "Patient", "p-local", new Uri("https://other.example.org/fhir/")),
+            };
+
+            Assert.Equal(new[] { "p-local", "p-ext" }, policy.GetCompartmentPatients("Observation", indices));
+            Assert.Equal("p-local", policy.Place("Observation", "obs-1", indices).PrimaryPatientId);
+        }
+
+        [Fact]
         public void GivenIdsDifferingOnlyInCase_WhenResolving_ThenBothAreKept()
         {
             SearchIndexEntry[] indices =

@@ -156,14 +156,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         }
 
         /// <summary>
-        /// Gets every Patient a resource belongs to through the Patient compartment, primary first.
+        /// Gets the ids of every Patient that needs a compartment pointer to the resource: the Patients it references through a
+        /// Patient compartment parameter, local ones first (primary first), then external ones.
         /// </summary>
         /// <param name="resourceType">The resource type.</param>
         /// <param name="searchIndices">The resource's search indices.</param>
         /// <returns>The Patient ids.</returns>
         public IReadOnlyList<string> GetCompartmentPatients(string resourceType, IReadOnlyCollection<SearchIndexEntry> searchIndices)
             => HasCompartmentPointers(resourceType)
-                ? _primaryPatientResolver.GetCompartmentPatients(resourceType, searchIndices)
+                ? _primaryPatientResolver.GetReferencedPatientIds(resourceType, searchIndices)
                 : Array.Empty<string>();
     }
 }
