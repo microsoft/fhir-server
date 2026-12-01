@@ -35,7 +35,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
               normalize-synthea --input <loc> --output <loc> [--parallelism N]
                   Resolve Synthea conditional references, de-duplicate Medication, drop Provenance, one file per type.
 
-              enrich --input <loc> --output <loc> [--profile stress|messy|<file.json>] [--shards 10] [--copies N]
+              enrich --input <loc> --output <loc> [--profile stress|messy|moderate|moderate-messy|<file.json>] [--shards 10] [--copies N]
                      [--server-base-url <url>]
                   Add cross-patient structure (households, links, cohorts, multi-patient resources) and, for messy, resources
                   without a clear patient, chained links, absolute/contained/missing references; writes _postload (updates,

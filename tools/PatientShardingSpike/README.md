@@ -27,7 +27,7 @@ Default (ungrouped):
 
 ```text
 New-SeedData.ps1          Synthea -> normalize-synthea -> seed/ (one NDJSON file per type)
-New-UngroupedDataset.ps1  enrich (stress|messy) -> report -> shuffle --copies a-b --patients-last (resumable batches)
+New-UngroupedDataset.ps1  enrich (stress|messy|moderate|moderate-messy) -> report -> shuffle --copies a-b --patients-last (resumable batches)
                           [-> partition --routing-only, the expected routing rows for verify]
 Import-Ungrouped.ps1      $import mixed-, then late-patients-, into the sharded server and the baseline in parallel
                           -> verify -> postload (updates, deletes, transaction bundles over REST) on both servers
@@ -146,6 +146,19 @@ field).
   - Transaction bundles with `urn:uuid` and conditional (`Patient?identifier=`) references.
   - InitialLoad `$import` cannot carry these changes.
 
+**`moderate`** (and **`moderate-messy`**, which adds the messy cases) is a mix for performance runs. It has the same kinds
+of cross-patient resource, at lower rates, and draws secondary patients and Group members only from a pool
+(`secondaryPoolFraction`, 25%) plus household members. On the 1,151-patient seed at 10 shards:
+
+- 37.1% of patients have an inbound pointer;
+- pointers per patient are p50 0, p99 33 and max 100 (5,519 shard-level pointers, 580 from Groups);
+- 0.3% of compartment resources reference 2 or more patients.
+
+The 15% multi-patient share and pointers in the tens cannot both hold. The seed has about 1,330 compartment resources per
+patient, and about 90% of multi-patient resources cross shards at 10 shards. So 15% multi-patient means about 180
+pointers per patient on average, or about 500 per patient when they land on 35% of patients. `moderate` keeps the pointer
+targets. Use `stress` for the multi-patient share.
+
 `report` writes these outputs:
 
 - `_report/placement-report.json`:
@@ -188,7 +201,7 @@ How to read it:
   their chain.
 - The 230 unanchored resources with no path at all are Specimens created without a subject on purpose.
 - Pointers per patient are high because the stress rates (for example, `observationPerformerRate` 0.15) are set to
-  stress the pointer path. Lower them for a realistic mix.
+  stress the pointer path. Use `moderate` for a realistic mix.
 - The 15%, 30% and 100% figures are all well above the targets.
 
 ## Output layout

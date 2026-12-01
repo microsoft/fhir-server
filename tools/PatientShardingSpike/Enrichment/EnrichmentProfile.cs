@@ -83,10 +83,16 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
         /// </summary>
         public double MaxGroupFraction { get; set; } = 0.25;
 
+        /// <summary>
+        /// Gets or sets the fraction of patients that can be drawn as the other patient of a multi-patient resource or as a
+        /// Group member (household members are always eligible). Lower values bound the share of patients with inbound pointers.
+        /// </summary>
+        public double SecondaryPoolFraction { get; set; } = 1.0;
+
         /// <summary>Gets or sets the "messy" (ungrouped customer data) cases; null disables them.</summary>
         public MessyProfile Messy { get; set; }
 
-        /// <summary>Returns a built-in profile (<c>stress</c> or <c>messy</c>) or loads a JSON file.</summary>
+        /// <summary>Returns a built-in profile (<c>stress</c>, <c>messy</c>, <c>moderate</c>, <c>moderate-messy</c>) or loads a JSON file.</summary>
         public static EnrichmentProfile Load(string nameOrPath)
         {
             switch (nameOrPath ?? "stress")
@@ -95,16 +101,51 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                     return new EnrichmentProfile();
                 case "messy":
                     return new EnrichmentProfile { Name = "messy", Messy = new MessyProfile() };
+                case "moderate":
+                    return Moderate("moderate");
+                case "moderate-messy":
+                    EnrichmentProfile profile = Moderate("moderate-messy");
+                    profile.Messy = new MessyProfile();
+                    return profile;
                 default:
                     if (!File.Exists(nameOrPath))
                     {
-                        throw new ArgumentException($"Profile '{nameOrPath}' is not 'stress', 'messy' or an existing JSON file.");
+                        throw new ArgumentException($"Profile '{nameOrPath}' is not 'stress', 'messy', 'moderate', 'moderate-messy' or an existing JSON file.");
                     }
 
                     return JsonSerializer.Deserialize<EnrichmentProfile>(File.ReadAllText(nameOrPath), SerializerOptions)
                         ?? throw new ArgumentException($"Profile '{nameOrPath}' is empty.");
             }
         }
+
+        /// <summary>
+        /// A mix for performance runs: a minority of patients have inbound pointers and the per-patient fan-out stays in the
+        /// tens, unlike <c>stress</c>, where every patient has inbound pointers and the fan-out runs into the thousands.
+        /// </summary>
+        private static EnrichmentProfile Moderate(string name) => new()
+        {
+            Name = name,
+            Households = new HouseholdProfile { PatientRate = 0.2, DependentClaimPayeeRate = 0.02 },
+            PatientLinkRate = 0.05,
+            RelatedPersonsPerPatient = 0.1,
+            Groups =
+            [
+                new() { Name = "small", Count = 30, MinSize = 2, MaxSize = 50 },
+                new() { Name = "medium", Count = 2, MinSize = 1000, MaxSize = 1000 },
+                new() { Name = "large", Count = 1, MinSize = 10000, MaxSize = 10000, SpanCopies = true },
+            ],
+            MaxGroupFraction = 0.1,
+            AppointmentsPerPatient = 0.3,
+            AppointmentMaxPatients = 3,
+            CareTeamsPerPatient = 0.1,
+            CommunicationsPerPatient = 0.3,
+            CommunicationRequestsPerPatient = 0.1,
+            ConsentsPerPatient = 0.1,
+            QuestionnaireResponsesPerPatient = 0.2,
+            ObservationPerformerRate = 0.002,
+            DocumentReferenceAuthorRate = 0.02,
+            SecondaryPoolFraction = 0.25,
+        };
     }
 
     /// <summary>Family coverage: a subscriber and dependents, each with a Coverage.</summary>

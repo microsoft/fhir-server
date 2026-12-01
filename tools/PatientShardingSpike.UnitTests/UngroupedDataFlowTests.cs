@@ -145,6 +145,22 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
             Assert.NotEmpty(samples["groups"]!.AsArray());
         }
 
+        [Fact]
+        public async Task GivenAModerateProfile_WhenEnriched_ThenSecondaryPatientsComeOnlyFromThePoolOrHouseholds()
+        {
+            CrossPatientEnricher enricher = await EnrichAsync("moderate", "out");
+            await new PlacementReport(Store("out"), Store("out"), new PlacementReportOptions { ShardCount = Shards }, TextWriter.Null).RunAsync(default);
+
+            var eligible = new HashSet<string>(enricher.SecondaryPool, StringComparer.Ordinal);
+            eligible.UnionWith(enricher.Households.SelectMany(h => h.MemberIds));
+            JsonNode samples = JsonNode.Parse(File.ReadAllText(Path.Combine(_root, "out", "_report", PlacementReport.SamplesFile)))!;
+            List<string> secondary = samples["secondaryPatients"]!.AsArray().Select(p => (string)p!["id"]!).ToList();
+
+            Assert.Equal(15, enricher.SecondaryPool.Count);
+            Assert.NotEmpty(secondary);
+            Assert.All(secondary, id => Assert.Contains(id, eligible));
+        }
+
         [Theory]
         [InlineData(50, 3)]
         [InlineData(99, 5)]

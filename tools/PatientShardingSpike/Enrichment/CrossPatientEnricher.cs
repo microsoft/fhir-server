@@ -75,6 +75,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
         private readonly Random _rng;
         private readonly string _serverBaseUrl;
         private readonly List<string> _patients = [];
+        private List<string> _secondaryPool;
         private readonly Dictionary<string, (string System, string Value)> _identifiers = new(StringComparer.Ordinal);
         private readonly List<string> _encounters = [];
         private readonly List<string> _practitioners = [];
@@ -104,6 +105,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
 
         /// <summary>Gets the households that were planned (available after <see cref="RunAsync"/>).</summary>
         public IReadOnlyList<Household> Households => _households;
+
+        /// <summary>Gets the patients that can be drawn as another patient's partner or as a Group member.</summary>
+        public IReadOnlyList<string> SecondaryPool => _secondaryPool;
 
         /// <summary>Gets the per-case counts (available after <see cref="RunAsync"/>).</summary>
         public IReadOnlyDictionary<string, long> Counts => _counts;
@@ -170,6 +174,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                 _log.WriteLine("No --server-base-url: the 'absolute URL of this server' case is skipped.");
             }
 
+            PlanSecondaryPool();
             PlanHouseholds();
             PlanLinks();
 
@@ -405,7 +410,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
             }
         }
 
-        /// <summary>Another patient for a multi-patient resource: often a household member, otherwise anyone (usually on another shard).</summary>
+        /// <summary>Another patient for a multi-patient resource: often a household member, otherwise anyone in the secondary pool (usually on another shard).</summary>
         private string Partner(string patientId)
         {
             if (_householdOf.TryGetValue(patientId, out Household household) && Chance(0.5))
@@ -414,13 +419,36 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                 return Pick(others);
             }
 
+            if (_secondaryPool.Count == 1 && _secondaryPool[0] == patientId)
+            {
+                return Pick(_patients.Where(p => p != patientId).ToList());
+            }
+
             string other;
             do
             {
-                other = Pick(_patients);
+                other = Pick(_secondaryPool);
             }
             while (other == patientId);
             return other;
+        }
+
+        /// <summary>
+        /// Chooses the patients that can be another patient's partner or a Group member. With a fraction below 1 a separate
+        /// random stream is used, so the stress profiles' output does not change.
+        /// </summary>
+        private void PlanSecondaryPool()
+        {
+            double fraction = _profile.SecondaryPoolFraction;
+            if (fraction >= 1)
+            {
+                _secondaryPool = _patients;
+                return;
+            }
+
+            var rng = new Random(_profile.Seed + 1);
+            _secondaryPool = _patients.OrderBy(_ => rng.Next()).Take(Math.Max(1, (int)Math.Round(fraction * _patients.Count))).ToList();
+            Count("stress.secondaryPool", _secondaryPool.Count);
         }
 
         private async Task WriteAsync(string file, JsonNode resource, CancellationToken cancellationToken)
@@ -517,11 +545,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
         {
             foreach (GroupTier tier in _profile.Groups ?? [])
             {
-                long population = (long)_patients.Count * (tier.SpanCopies ? _options.Copies : 1);
+                long population = (long)_secondaryPool.Count * (tier.SpanCopies ? _options.Copies : 1);
                 int cap = Math.Max(2, (int)Math.Min(int.MaxValue, population * _profile.MaxGroupFraction));
                 for (int g = 0; g < tier.Count; g++)
                 {
-                    int size = Math.Min(cap, _rng.Next(tier.MinSize, tier.MaxSize + 1));
+                    int size = (int)Math.Min(population, Math.Min(cap, _rng.Next(tier.MinSize, tier.MaxSize + 1)));
                     var picked = new HashSet<long>();
                     var members = new JsonArray();
                     while (picked.Count < size)
@@ -529,7 +557,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                         long index = _rng.NextInt64(population);
                         if (picked.Add(index))
                         {
-                            string id = IdScaler.ScaledId((int)(index / _patients.Count), _patients[(int)(index % _patients.Count)]);
+                            string id = IdScaler.ScaledId((int)(index / _secondaryPool.Count), _secondaryPool[(int)(index % _secondaryPool.Count)]);
                             members.Add(new JsonObject { ["entity"] = Ref("Patient", id) });
                         }
                     }
