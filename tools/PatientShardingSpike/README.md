@@ -102,7 +102,7 @@ vectors. They must match the canonical implementation in `Microsoft.Health.Fhir.
 | Primary patient | Uses the R4 Patient CompartmentDefinition params, in the order `subject`, `patient`, `beneficiary`, then the remaining params in definition order. Within a param, the first local `Patient/{id}` reference in document order wins. A reference to the server's own base URL counts as local. Foreign absolute URLs and contained references never place a resource. A compartment resource without a local Patient reference is hashed. |
 | Linkage | Placed by its `source` item when that item is a Patient reference; otherwise hashed. |
 | Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is loaded on every shard. Replication takes precedence over compartment membership. |
-| Device | Placed with its patient (not replicated). Open issue: the server's R4 `compartment.json` lists Device with no params and has no Device placement rule, so the server currently hashes Device by `Device/{id}` without a locator. |
+| Device | Placed with its `patient` reference by a placement rule. It gets a locator but no pointers, because R4 `compartment.json` gives Device no Patient compartment params. Server images built before the `Device` → `patient` placement rule hash Device by `Device/{id}` and write no locator. |
 | ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no local patient reference, and for Linkage. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
 | CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)` differs from the resource's home bucket. The row is written to the shard that owns `hash(PatientId)`. A Patient's `link.other` targets (local or foreign) get a pointer to that Patient, which keeps its own placement. Linkage creates no pointers. |
 
@@ -318,7 +318,7 @@ sharded server (catalog plus 2 shards) and into an unsharded baseline, then chec
 | `mixed-` files, 1,556,218 resources | 31m32s, about 823 resources/s, 0 errors | 31m07s, about 834 resources/s, 0 errors |
 | `late-patients-` files, 1,151 Patients | 30 s, 0 errors | 30 s, 0 errors |
 | Rows per type compared with the source | All 35 types match, replicated types are identical on both shards | All 35 types match |
-| `verify` | Every resource is on the shard its `BucketId` maps to. All expected locators and pointers are present, except where this server image predates the Patient.link pointer change, plus the Device placement mismatch above. | OK |
+| `verify` | Every resource is on the shard its `BucketId` maps to. All expected locators and pointers are present, except where this server image predates the Patient.link pointer change, plus Device, which that image hashed because it predates the Device placement rule. | OK |
 | `postload` | Updates and deletes succeed; transactions with conditional references need search (M4) | All succeed |
 
 ### Measured SQL size (baseline database, schema 122)
