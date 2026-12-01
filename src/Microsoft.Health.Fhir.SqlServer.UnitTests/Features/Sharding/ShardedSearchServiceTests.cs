@@ -95,6 +95,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             model.ResourceTypeIdRange.Returns(((short)1, (short)TypeNames.Length));
             model.GetResourceTypeName(Arg.Any<short>()).Returns(call => TypeNames[call.ArgAt<short>(0) - 1]);
             model.GetResourceTypeId(Arg.Any<string>()).Returns(call => TypeId(call.ArgAt<string>(0)));
+            model.TryGetResourceTypeId(Arg.Any<string>(), out Arg.Any<short>()).Returns(call =>
+            {
+                int index = Array.IndexOf(TypeNames, call.ArgAt<string>(0));
+                call[1] = (short)(index + 1);
+                return index >= 0;
+            });
 
             var readiness = new ShardReadiness();
             readiness.SetReady();
@@ -236,6 +242,17 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId))), CancellationToken.None);
 
             Assert.Equal(new short[] { 2 }, SearchedShards());
+        }
+
+        [Fact]
+        public async Task GivenAPatientCompartmentSearchForAnUnknownType_WhenSearched_ThenNoShardIsSearchedAndTheResultIsEmpty()
+        {
+            string patientId = PatientOnShard(2);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types("foo"), Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId))), CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Empty(SearchedShards());
         }
 
         [Fact]

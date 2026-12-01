@@ -732,6 +732,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             if (patients.Count > 0)
             {
                 string pointerType = types?.Count == 1 ? types.First() : null;
+                if (pointerType != null && !_model.TryGetResourceTypeId(pointerType, out _))
+                {
+                    // No resource has a type the database doesn't know, so no shard can match.
+                    return new HashSet<short>();
+                }
+
                 var pointerShards = new ConcurrentBag<short>();
                 await Parallel.ForEachAsync(
                     patients.Distinct(StringComparer.Ordinal),
