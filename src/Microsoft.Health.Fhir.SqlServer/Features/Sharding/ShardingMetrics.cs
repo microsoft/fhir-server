@@ -39,6 +39,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _locatorsReleased;
         private readonly Counter<long> _locatorsReplaced;
         private readonly Counter<long> _locatorReleaseFailures;
+        private readonly Counter<long> _orphanRowsScanned;
+        private readonly Counter<long> _orphanRowsDeleted;
+        private readonly Histogram<double> _orphanPassDuration;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -77,6 +80,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _locatorsReleased = meter.CreateCounter<long>("Sharding.Locators.Released", description: "Locators removed because the write that placed the resource failed.");
             _locatorsReplaced = meter.CreateCounter<long>("Sharding.Locators.Replaced", description: "Locators of resources that don't exist, replaced by the placement of a new write.");
             _locatorReleaseFailures = meter.CreateCounter<long>("Sharding.Locators.ReleaseFailures", description: "Locators of failed writes that could not be removed.");
+            _orphanRowsScanned = meter.CreateCounter<long>("Sharding.OrphanCleanup.RowsScanned", description: "Locator and compartment pointer rows read by the orphan cleanup.");
+            _orphanRowsDeleted = meter.CreateCounter<long>("Sharding.OrphanCleanup.RowsDeleted", description: "Orphaned locator and compartment pointer rows deleted by the orphan cleanup.");
+            _orphanPassDuration = meter.CreateHistogram<double>("Sharding.OrphanCleanup.PassDuration", unit: "s", description: "Time for the orphan cleanup to visit every row of a routing table once.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -195,6 +201,29 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         /// <param name="count">The number of locators.</param>
         public void LocatorReleaseFailed(int count) => _locatorReleaseFailures.Add(count);
+
+        /// <summary>
+        /// Records rows of a routing table read and deleted by one orphan cleanup cycle.
+        /// </summary>
+        /// <param name="table">The table.</param>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="scanned">The number of rows read.</param>
+        /// <param name="deleted">The number of orphaned rows deleted.</param>
+        public void OrphanCleanupCycle(string table, short shardId, int scanned, int deleted)
+        {
+            var tags = new[] { new KeyValuePair<string, object>("table", table), new KeyValuePair<string, object>("shard", shardId) };
+            _orphanRowsScanned.Add(scanned, tags);
+            _orphanRowsDeleted.Add(deleted, tags);
+        }
+
+        /// <summary>
+        /// Records the time the orphan cleanup took to visit every row of a routing table once.
+        /// </summary>
+        /// <param name="table">The table.</param>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="seconds">The elapsed time.</param>
+        public void OrphanCleanupPassCompleted(string table, short shardId, double seconds)
+            => _orphanPassDuration.Record(seconds, new KeyValuePair<string, object>("table", table), new KeyValuePair<string, object>("shard", shardId));
 
         /// <summary>
         /// Records the included resources a search page read from other shards than their matches.

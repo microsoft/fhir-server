@@ -132,6 +132,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public int OrphanCleanupGracePeriodSeconds { get; set; } = 3600;
 
         /// <summary>
+        /// Gets or sets how many rows of each routing table one orphan cleanup cycle reads at most on a shard. A cycle resumes
+        /// where the previous one stopped and wraps at the end of the table, so every row is visited within
+        /// table size / this limit cycles.
+        /// </summary>
+        public int OrphanCleanupScanLimit { get; set; } = 100_000;
+
+        /// <summary>
         /// Gets the effective replicated resource types.
         /// </summary>
         /// <returns>The replicated resource types.</returns>
@@ -189,6 +196,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 throw new InvalidOperationException(
                     $"{SectionName}:{nameof(OrphanCleanupGracePeriodSeconds)} must exceed {nameof(CrossShardTransactionTimeoutSeconds)} plus {RoutingRowRefreshSeconds} seconds.");
+            }
+
+            if (OrphanCleanupScanLimit <= 0)
+            {
+                throw new InvalidOperationException($"{SectionName}:{nameof(OrphanCleanupScanLimit)} must be positive.");
             }
 
             var ids = new HashSet<short>();

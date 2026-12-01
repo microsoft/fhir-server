@@ -55,6 +55,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<PatientReferenceEntry> PatientReferences { get; } = new();
 
+        public Dictionary<string, string> ParameterTexts { get; } = new();
+
         public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
 
         public List<(ShardResourceKey Source, ShardResourceKey Target)> ReferencingResources { get; } = new();
@@ -347,15 +349,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             return Task.FromResult(found);
         }
 
-        public Task<IReadOnlyList<ResourceLocatorEntry>> GetAgedResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        public Task<IReadOnlyList<ScannedRow<ResourceLocatorEntry>>> ScanResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
         {
-            _log.Add($"getAgedLocators:{ShardId}");
-            IReadOnlyList<ResourceLocatorEntry> found = Locators
-                .Where(l => !YoungLocators.Contains(l.Key))
+            _log.Add($"scanLocators:{ShardId}");
+            IReadOnlyList<ScannedRow<ResourceLocatorEntry>> found = Locators
                 .Select(l => new ResourceLocatorEntry(l.Key.ResourceType, l.Key.ResourceId, l.Value))
                 .Where(l => after == null || CompareLocators(l, after.Value) > 0)
                 .Order(Comparer<ResourceLocatorEntry>.Create(CompareLocators))
                 .Take(count)
+                .Select(l => new ScannedRow<ResourceLocatorEntry>(l, !YoungLocators.Contains(new ShardResourceKey(l.ResourceType, l.ResourceId))))
                 .ToList();
             return Task.FromResult(found);
         }
@@ -371,16 +373,25 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<CompartmentPointerEntry>> GetAgedCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        public Task<IReadOnlyList<ScannedRow<CompartmentPointerEntry>>> ScanCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
         {
-            _log.Add($"getAgedPointers:{ShardId}");
-            IReadOnlyList<CompartmentPointerEntry> found = Pointers
-                .Where(p => !YoungPointers.Contains(PointerKey(p)))
+            _log.Add($"scanPointers:{ShardId}");
+            IReadOnlyList<ScannedRow<CompartmentPointerEntry>> found = Pointers
                 .Where(p => after == null || ComparePointers(p, after.Value) > 0)
                 .Order(Comparer<CompartmentPointerEntry>.Create(ComparePointers))
                 .Take(count)
+                .Select(p => new ScannedRow<CompartmentPointerEntry>(p, !YoungPointers.Contains(PointerKey(p))))
                 .ToList();
             return Task.FromResult(found);
+        }
+
+        public Task<string> GetParameterTextAsync(string id, CancellationToken cancellationToken)
+            => Task.FromResult(ParameterTexts.GetValueOrDefault(id));
+
+        public Task SetParameterTextAsync(string id, string text, CancellationToken cancellationToken)
+        {
+            ParameterTexts[id] = text;
+            return Task.CompletedTask;
         }
 
         public Task DeleteAgedCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, int minAgeSeconds, CancellationToken cancellationToken)

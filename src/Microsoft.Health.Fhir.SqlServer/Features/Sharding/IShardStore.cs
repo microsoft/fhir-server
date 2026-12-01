@@ -105,14 +105,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Reads, in key order, the locators that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// Reads the next locators in key order, flagging those that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
         /// </summary>
         /// <param name="after">The last locator of the previous page, or <c>null</c> to start from the first.</param>
-        /// <param name="count">The maximum number of locators to return.</param>
-        /// <param name="minAgeSeconds">The minimum age of the locators to return.</param>
+        /// <param name="count">The maximum number of locators to read.</param>
+        /// <param name="minAgeSeconds">The minimum age of an aged locator.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
-        /// <returns>The locators.</returns>
-        Task<IReadOnlyList<ResourceLocatorEntry>> GetAgedResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
+        /// <returns>The locators. Fewer than <paramref name="count"/> means the end of the table was reached.</returns>
+        Task<IReadOnlyList<ScannedRow<ResourceLocatorEntry>>> ScanResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
 
         /// <summary>
         /// Deletes the locators of resources that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
@@ -120,19 +120,36 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task DeleteAgedResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, int minAgeSeconds, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Reads, in key order, the compartment pointers that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// Reads the next compartment pointers in key order, flagging those that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
         /// </summary>
         /// <param name="after">The last pointer of the previous page, or <c>null</c> to start from the first.</param>
-        /// <param name="count">The maximum number of pointers to return.</param>
-        /// <param name="minAgeSeconds">The minimum age of the pointers to return.</param>
+        /// <param name="count">The maximum number of pointers to read.</param>
+        /// <param name="minAgeSeconds">The minimum age of an aged pointer.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
-        /// <returns>The pointers.</returns>
-        Task<IReadOnlyList<CompartmentPointerEntry>> GetAgedCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
+        /// <returns>The pointers. Fewer than <paramref name="count"/> means the end of the table was reached.</returns>
+        Task<IReadOnlyList<ScannedRow<CompartmentPointerEntry>>> ScanCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
 
         /// <summary>
         /// Deletes compartment pointers that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
         /// </summary>
         Task DeleteAgedCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, int minAgeSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads a text parameter of this database from <c>dbo.Parameters</c>.
+        /// </summary>
+        /// <param name="id">The parameter id.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The text, or <c>null</c> when the parameter or its text is missing.</returns>
+        Task<string> GetParameterTextAsync(string id, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Creates or updates a text parameter of this database in <c>dbo.Parameters</c>.
+        /// </summary>
+        /// <param name="id">The parameter id.</param>
+        /// <param name="text">The text.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A task.</returns>
+        Task SetParameterTextAsync(string id, string text, CancellationToken cancellationToken);
 
         /// <summary>
         /// Returns the keys that have at least one version, current or history, deleted or not, in this database.
@@ -230,6 +247,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <param name="Key">The referencing resource.</param>
     /// <param name="PatientId">The referenced Patient id.</param>
     internal readonly record struct PatientReferenceEntry(ShardResourceKey Key, string PatientId);
+
+    /// <summary>
+    /// A routing row read by the orphan sweep.
+    /// </summary>
+    /// <typeparam name="T">The row type.</typeparam>
+    /// <param name="Entry">The row.</param>
+    /// <param name="Aged">Whether no put has refreshed the row within the grace period.</param>
+    internal readonly record struct ScannedRow<T>(T Entry, bool Aged);
 
     /// <summary>
     /// The result of importing resources into one database.

@@ -41,8 +41,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         protected override async Task RunWorkAsync(CancellationToken cancellationToken)
         {
             _logger.LogInformation($"{Name}: starting...");
-            (int locators, int pointers) = await _sweeper.SweepAsync(cancellationToken);
-            _logger.LogInformation($"{Name}: completed. deleted locators={locators} pointers={pointers}");
+            OrphanSweepResult result = await _sweeper.SweepAsync(cancellationToken);
+            _logger.LogInformation(
+                $"{Name}: completed. locators scanned={result.LocatorsScanned} deleted={result.LocatorsDeleted}, pointers scanned={result.PointersScanned} deleted={result.PointersDeleted}");
         }
     }
 }

@@ -94,6 +94,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         services.ServiceProvider.GetRequiredService<IShardMap>(),
                         configuration.OrphanCleanupGracePeriodSeconds,
                         OrphanCleanupBatchSize,
+                        configuration.OrphanCleanupScanLimit,
+                        services.ServiceProvider.GetRequiredService<ShardingMetrics>(),
                         _orphanLogger);
                     tasks.Add(new OrphanCleanupWatchdog(sweeper, shard.RetryService, _orphanLogger).ExecuteAsync(cancellationToken));
                 }
