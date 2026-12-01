@@ -105,7 +105,14 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     {
                         if (!(entry is RawBundleEntryComponent rawBundleEntry))
                         {
-                            throw new ArgumentException("BundleSerializer can only be used when all Entry elements are of type RawBundleEntryComponent.", nameof(bundle));
+                            // Entries created by the server, such as an OperationOutcome, are serialized by the SDK. Raw entries keep their stored bytes.
+                            string entryJson = await _fhirJsonSerializer.SerializeToStringAsync(entry);
+                            using (JsonDocument entryDocument = JsonDocument.Parse(entryJson))
+                            {
+                                entryDocument.WriteTo(writer);
+                            }
+
+                            continue;
                         }
 
                         // Ordinary results carry only a plain mode, written directly as before so non-semantic responses keep their bytes and cost.
