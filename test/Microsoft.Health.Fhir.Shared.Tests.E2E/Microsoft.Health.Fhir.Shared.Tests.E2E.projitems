@@ -95,6 +95,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)Rest\JsonPatchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\FhirPathPatchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\ReadTests.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Rest\ShardingScenarioTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Reindex\ReindexTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\RemoteTestFhirServer.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\MsSearchParameterTests.cs" />
