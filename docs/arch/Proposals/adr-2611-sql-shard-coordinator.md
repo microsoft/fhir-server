@@ -210,6 +210,15 @@ The decorator receives the parsed `SearchOptions`, including the expression tree
   resumes after its last consumed `(sortValue, sid)`) instead of a single global cursor. It is correct, but the token grows
   with N. Moving it to a single cursor is a follow-up before more than a few shards. Tie order among equal sort values
   (for example, missing values) differs from a single database. FHIR leaves it unspecified.
+- **String sort order follows the column collation.** String sort values (`StringSearchParam.Text`,
+  `Latin1_General_100_CI_AI_SC`) cannot be merged with .NET or ICU comparison. The collation's word sort ignores `'` and
+  `-` at the primary level, so `Dach` sorts before `D'Amore`, and SQL Server exposes no collation sort key. When two or
+  more shards contribute string sort values to a page, the coordinator sends the page's distinct values to one shard and
+  ranks them with `DENSE_RANK() OVER (ORDER BY value COLLATE Latin1_General_100_CI_AI_SC)`, then merges by
+  `(rank, sid, shard)`. Values the collation treats as equal get the same rank, so the merge matches each shard's own
+  order and the per-shard continuation positions stay valid. This costs one read-only round trip (about 5 ms) only on
+  string-sorted pages that merge more than one shard. If the ranking query fails, the search fails; it does not fall back
+  to an approximate order.
 - **Over-fetch.** A broadcast page reads up to `N × _count` rows to return `_count`. Mitigation: adaptive per-shard limits,
   starting near `_count / N × k` and refilling only shards whose results run out.
 - **`_total=accurate` / `_summary=count`.** Sum the per-shard counts in parallel.
@@ -580,6 +589,16 @@ The spike must show that each of these is handled. Reasoning alone is not enough
 - transaction bundles
 
 The full R4 end-to-end search, CRUD, and bundle suites must also pass against the sharded server. A difference is either a bug or an explicitly documented `NotSupported` behavior.
+
+**Spike result.** On the dev environment (2 Hyperscale shards vs. one database, about 1.56 million resources after the
+cross-patient load and a second load of mixed transaction and update bundles), all 599 corpus queries across 15
+categories returned the same results as the single database. Tie order among equal sort values and server-assigned ids
+were compared as sets. Bugs found during the dev runs, all fixed: `_sort` reading the sort column twice,
+string sort ignoring the collation, include continuation pages not completing across shards, decimal precision lost in
+include completion, the inner-first chain cap rejecting queries with a small outer side, and pointers left behind by
+failed update bundles. Against 3 local shards, the R4 end-to-end suites had 8 failures beyond the single-database run,
+all expected: 6 `:iterate` include tests, a too-many-parameters `POST` search that returns `200`, and an export
+permission test that gets `400` because export is disabled (section 6).
 
 ## Performance trade-offs vs. a single SQL database
 
