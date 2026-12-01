@@ -931,6 +931,32 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenASortedSearchWithIncludesOverTheLimit_WhenAnIncludesPageIsRead_ThenItReportsTheSearchSortSoItsNextLinkKeepsIt()
+        {
+            string[] targets = Enumerable.Range(0, 3).Select(i => PatientOnShard((short)i)).ToArray();
+            Serve(0, Rows(KnownResourceTypes.Observation, 1));
+            Serve(1, Rows(KnownResourceTypes.Observation, 2));
+            AddSubjects(0, (1, targets[0]), (1, targets[1]));
+            AddSubjects(1, (2, targets[2]));
+            Expression search = Expression.And(
+                Types(KnownResourceTypes.Observation),
+                Expression.Include(new[] { KnownResourceTypes.Observation }, SubjectParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: false, iterate: false));
+            (SearchParameterInfo, SortOrder)[] sort = { (LastUpdatedParameter, SortOrder.Descending) };
+            SearchOptions firstPage = IncludesSearch(search, 1);
+            firstPage.Sort = sort;
+            SearchResult first = await _service.SearchAsync(firstPage, CancellationToken.None);
+            Assert.NotNull(first.IncludesContinuationToken);
+
+            SearchOptions includes = IncludesSearch(search, 1);
+            includes.Sort = sort;
+            includes.IncludesContinuationToken = first.IncludesContinuationToken;
+            SearchResult result = await _service.SearchAsync(includes, CancellationToken.None);
+
+            Assert.NotNull(result.IncludesContinuationToken);
+            Assert.Equal(sort, result.SortOrder);
+        }
+
+        [Fact]
         public async Task GivenIncludesOverSeveralPagesOfMatches_WhenTheIncludesAreCounted_ThenTheCountCoversTheWholeSearchFromAnyIncludesToken()
         {
             string[] targets = Enumerable.Range(0, 3).Select(i => PatientOnShard((short)i)).ToArray();

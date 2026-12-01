@@ -1680,7 +1680,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             var entries = new List<SearchResultEntry>();
             var next = new List<ShardedContinuationToken.ShardToken>();
-            IReadOnlyList<(SearchParameterInfo searchParameterInfo, SortOrder sortOrder)> sortOrder = null;
             var issues = new List<OperationOutcomeIssue>();
             int remaining = searchOptions.IncludeCount;
             for (int i = 0; i < shardQueries.Count; i++)
@@ -1695,7 +1694,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 query.Options.IncludeCount = remaining;
                 SearchResult result = await _stores.GetShard(query.Shard.ShardId).SearchAsync(query.Options, cancellationToken);
                 entries.AddRange(result.Results);
-                sortOrder ??= result.SortOrder;
                 if (result.SearchIssues != null)
                 {
                     issues.AddRange(result.SearchIssues);
@@ -1738,7 +1736,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return new SearchResult(
                 entries,
                 null,
-                sortOrder,
+                searchOptions.Sort,
                 searchOptions.UnsupportedSearchParams,
                 issues,
                 includesContinuationToken);
@@ -1759,7 +1757,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 // The token was issued without fine-grained access control; resources read by the coordinator would bypass it now.
                 _metrics.IncludesWithheld();
                 AddWarning(Core.Resources.TruncatedIncludeMessage);
-                return new SearchResult(Array.Empty<SearchResultEntry>(), null, null, searchOptions.UnsupportedSearchParams);
+                return new SearchResult(Array.Empty<SearchResultEntry>(), null, searchOptions.Sort, searchOptions.UnsupportedSearchParams);
             }
 
             IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches = await GetPageMatchesAsync(searchOptions, plan, token.Matches, cancellationToken);
@@ -1772,7 +1770,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 ? null
                 : new ShardedIncludesContinuationToken(map.MapVersion, null, token.Matches, next, full: true).ToJson();
 
-            return new SearchResult(entries, null, null, searchOptions.UnsupportedSearchParams, null, includesContinuationToken);
+            return new SearchResult(entries, null, searchOptions.Sort, searchOptions.UnsupportedSearchParams, null, includesContinuationToken);
         }
 
         /// <summary>
