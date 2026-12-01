@@ -139,9 +139,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                     }
                 }
 
-                string agreement = string.Equals(transaction.TransactionShards, written.Count.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
-                    ? "header = shards with predicted rows"
-                    : $"header {transaction.TransactionShards ?? "(absent)"} vs predicted {written.Count}";
+                string header = transaction.TransactionShards ?? "(absent)";
+                int homes = resources.Select(r => PlacementHash.ShardForBucket(r.Placement.HomeBucket, shardCount)).Distinct().Count();
+                string agreement = $"header {header}; predicted {homes} shard(s) with resources, {written.Count} with any row (resource, locator or pointer)";
                 headerAgreement[agreement] = headerAgreement.GetValueOrDefault(agreement) + 1;
             }
 
@@ -153,7 +153,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
 
             foreach ((string agreement, int count) in headerAgreement)
             {
-                _log.WriteLine($"  x-ms-sharding-transaction-shards: {agreement}: {count}");
+                _log.WriteLine($"  x-ms-sharding-transaction-shards: {agreement}: {count} transaction(s)");
             }
 
             var createdKeys = created.Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
@@ -481,15 +481,15 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             problems += await DiffAsync(
                 connection,
                 "ResourceLocator",
-                "SELECT ResourceType, ResourceId, CAST(Bucket AS varchar(8)) FROM #ExpectedLocator",
-                "SELECT rt.Name, l.ResourceId, CAST(l.Bucket AS varchar(8)) FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId",
+                "SELECT ResourceType, ResourceId, CAST(Bucket AS varchar(8)) AS Bucket FROM #ExpectedLocator",
+                "SELECT rt.Name AS ResourceType, l.ResourceId, CAST(l.Bucket AS varchar(8)) AS Bucket FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId",
                 lines,
                 cancellationToken);
             problems += await DiffAsync(
                 connection,
                 "CompartmentPointer",
-                "SELECT PatientId, ResourceType, ResourceId, CAST(HomeBucket AS varchar(8)) FROM #ExpectedPointer",
-                "SELECT p.PatientId, rt.Name, p.ResourceId, CAST(p.HomeBucket AS varchar(8)) FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId",
+                "SELECT PatientId, ResourceType, ResourceId, CAST(HomeBucket AS varchar(8)) AS HomeBucket FROM #ExpectedPointer",
+                "SELECT p.PatientId, rt.Name AS ResourceType, p.ResourceId, CAST(p.HomeBucket AS varchar(8)) AS HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId",
                 lines,
                 cancellationToken);
 
@@ -522,7 +522,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             {
                 await using var connection = new SqlConnection(RoutingBackfill.ShardConnectionString(shardTemplate, shard));
                 await connection.OpenAsync(cancellationToken);
-                await foreach (object[] row in QueryAsync(connection, "SELECT rt.Name, l.ResourceId, l.Bucket FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId", cancellationToken))
+                await foreach (object[] row in QueryAsync(connection, "SELECT rt.Name AS ResourceType, l.ResourceId, l.Bucket FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId", cancellationToken))
                 {
                     references.Add(("ResourceLocator", shard, (string)row[0], (string)row[1], (short)row[2], null));
                 }
