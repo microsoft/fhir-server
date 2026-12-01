@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
@@ -96,6 +97,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Reads the Patient references (local or external) of the current versions of resources.
         /// </summary>
         Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the typed reference values that resources of one type hold in reference search parameters.
+        /// </summary>
+        /// <param name="resourceType">The type of the referencing resources.</param>
+        /// <param name="surrogateIds">The surrogate ids of the current versions of the referencing resources in this database.</param>
+        /// <param name="searchParameterUrls">The reference search parameters.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The distinct referenced resources, whether or not they exist.</returns>
+        Task<IReadOnlyList<ShardResourceKey>> GetReferenceTargetsAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Searches this database, as the single-database <see cref="ISearchService.SearchAsync(SearchOptions, CancellationToken)"/> does.
+        /// </summary>
+        Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Gets the resource types that have resources in this database.
+        /// </summary>
+        Task<IReadOnlyList<string>> GetUsedResourceTypesAsync(CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the resources of a type in a surrogate id range of this database.
+        /// </summary>
+        Task<SearchResult> SearchBySurrogateIdRangeAsync(string resourceType, long startId, long endId, CancellationToken cancellationToken);
     }
 
     /// <summary>

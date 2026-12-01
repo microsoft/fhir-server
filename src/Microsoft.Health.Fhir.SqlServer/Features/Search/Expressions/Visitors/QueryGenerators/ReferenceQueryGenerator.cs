@@ -39,6 +39,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
+        public override SearchParameterQueryGeneratorContext VisitIn<T>(InExpression<T> expression, SearchParameterQueryGeneratorContext context)
+        {
+            if (expression.FieldName != FieldName.ReferenceResourceId)
+            {
+                throw new ArgumentOutOfRangeException(expression.FieldName.ToString());
+            }
+
+            return VisitJsonStringIn(context, VLatest.ReferenceSearchParam.ReferenceResourceId, expression.Values);
+        }
+
         public override SearchParameterQueryGeneratorContext VisitMissingField(MissingFieldExpression expression, SearchParameterQueryGeneratorContext context)
         {
             switch (expression.FieldName)

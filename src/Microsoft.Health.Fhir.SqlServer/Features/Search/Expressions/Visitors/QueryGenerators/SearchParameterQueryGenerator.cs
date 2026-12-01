@@ -363,6 +363,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return context;
         }
 
+        /// <summary>
+        /// Appends <c>column IN (values)</c> with the values in a single JSON parameter, so a long list stays within the parameter limit.
+        /// </summary>
+        /// <typeparam name="T">The value type. Each value is compared as its string form.</typeparam>
+        /// <param name="context">The query generator context.</param>
+        /// <param name="column">The column.</param>
+        /// <param name="values">The values.</param>
+        /// <returns>The context.</returns>
+        protected static SearchParameterQueryGeneratorContext VisitJsonStringIn<T>(SearchParameterQueryGeneratorContext context, StringColumn column, IReadOnlyList<T> values)
+        {
+            var strings = new List<string>(values.Count);
+            foreach (T value in values)
+            {
+                strings.Add(value.ToString());
+            }
+
+            context.StringBuilder.Append(column, context.TableAlias)
+                .Append(" IN (SELECT value FROM OPENJSON(")
+                .Append(context.Parameters.AddParameter(System.Text.Json.JsonSerializer.Serialize(strings), includeInHash: false))
+                .Append(") WITH (value varchar(")
+                .Append(column.Metadata.MaxLength)
+                .Append(") '$')) ");
+
+            return context;
+        }
+
         protected static SearchParameterQueryGeneratorContext VisitMissingFieldImpl(MissingFieldExpression expression, SearchParameterQueryGeneratorContext context, FieldName expectedFieldName, Column column)
         {
             if (expression.FieldName != expectedFieldName)

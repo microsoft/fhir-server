@@ -551,7 +551,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
         }
 
-        private static bool ContainsVectorSearch(Expression expression)
+        internal static bool ContainsVectorSearch(Expression expression)
         {
             return expression?.AcceptVisitor(VectorSearchPresenceVisitor.Instance, context: null) ?? false;
         }

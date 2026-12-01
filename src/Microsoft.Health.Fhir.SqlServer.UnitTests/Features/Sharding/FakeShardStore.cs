@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
@@ -43,6 +44,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<PatientReferenceEntry> PatientReferences { get; } = new();
 
+        public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
+
         public Dictionary<ShardResourceKey, ResourceWrapper> Resources { get; } = new();
 
         public List<(ResourceWrapper Wrapper, short? Bucket)> Merged { get; } = new();
@@ -65,6 +68,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// Gets or sets an action run after a successful import, for example to change <see cref="PatientReferences"/>.
         /// </summary>
         public Action OnImported { get; set; }
+
+        /// <summary>
+        /// Gets or sets the search handler. Without one, searches return no results.
+        /// </summary>
+        public Func<SearchOptions, SearchResult> OnSearch { get; set; }
+
+        public List<SearchOptions> Searches { get; } = new();
+
+        public List<string> UsedResourceTypes { get; } = new();
 
         public Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
         {
@@ -212,6 +224,54 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             _log.Add($"getPatientReferences:{ShardId}");
             IReadOnlyList<PatientReferenceEntry> found = PatientReferences.Where(r => keys.Contains(r.Key)).ToList();
             return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<ShardResourceKey>> GetReferenceTargetsAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"getReferenceTargets:{ShardId}:{resourceType}");
+            }
+
+            IReadOnlyList<ShardResourceKey> found = ReferenceTargets
+                .Where(r => r.ResourceType == resourceType && surrogateIds.Contains(r.SurrogateId) && searchParameterUrls.Contains(r.SearchParameterUrl))
+                .Select(r => r.Target)
+                .Distinct()
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"search:{ShardId}");
+                Searches.Add(searchOptions);
+            }
+
+            if (OnSearch == null)
+            {
+                return Task.FromResult(new SearchResult(Array.Empty<SearchResultEntry>(), null, null, Array.Empty<Tuple<string, string>>()));
+            }
+
+            return Task.FromResult(OnSearch(searchOptions));
+        }
+
+        public Task<IReadOnlyList<string>> GetUsedResourceTypesAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<string>>(UsedResourceTypes);
+
+        public Task<SearchResult> SearchBySurrogateIdRangeAsync(string resourceType, long startId, long endId, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"searchRange:{ShardId}");
+            }
+
+            IReadOnlyList<SearchResultEntry> entries = Resources.Values
+                .Where(r => r.ResourceTypeName == resourceType && r.ResourceSurrogateId >= startId && r.ResourceSurrogateId <= endId)
+                .Select(r => new SearchResultEntry(r))
+                .ToList();
+            return Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>()));
         }
 
         private static ShardResourceKey Key(ResourceWrapper wrapper) => new(wrapper.ResourceTypeName, wrapper.ResourceId);
