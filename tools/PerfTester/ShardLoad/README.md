@@ -278,6 +278,8 @@ It writes to `<run>/server-metrics/`:
 
 A metric that a database does not support is logged to `warnings.txt` and skipped. `run-on-vm.sh` also records load-VM `vmstat` every 15 s in `logs/`.
 
+Azure Monitor and App Insights data disappear with the resources, so capture it before teardown. Set `METRICS_RESOURCES=server-resources.json` for `run-on-vm.sh`, and it runs `capture-metrics.py` as soon as the sweep ends, even when the sweep failed. It also copies the vmstat and run logs into the run directory, so one directory holds the whole run.
+
 ## Notes
 
 - **Closed-loop workers:** each step runs `concurrency` workers, each issuing its next call as soon as the previous one completes. Calls made during warm-up are discarded.
