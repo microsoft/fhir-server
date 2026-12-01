@@ -125,10 +125,13 @@ CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
     `(PatientId, Type, Id, HomeBucket)` on the shard of `hash(PatientId)`.
   - The pointer is skipped only when `hash(PatientId)` equals the resource's home bucket. The comparison is on buckets, not
     shards, so moving buckets between shards (section 7) never invalidates a skipped pointer.
+  - Rule-placed types (Linkage, Device) also get pointers for every Patient their rule parameter references other than
+    the one that placed them, such as a second local `source` or a foreign `Device.patient`. This keeps
+    `Linkage?source=Patient/X` and `Device?patient=Patient/X` routable and correct when a reference is foreign. These
+    pointers do not make the resource a member of a compartment.
 - **`Patient.link`.** R4 puts Patient in the Patient compartment through `link`. Patient A with `link.other = Patient/B`
   therefore writes the pointer `(B, Patient, A, bucket(A))` on B's shard, like any other secondary. A itself is still placed
-  by `hash(A)`. Linkage is not in the R4 Patient compartment and gets no pointers; it is placed by `source` through the
-  locator.
+  by `hash(A)`.
 
 #### Changing patients and re-homing
 
