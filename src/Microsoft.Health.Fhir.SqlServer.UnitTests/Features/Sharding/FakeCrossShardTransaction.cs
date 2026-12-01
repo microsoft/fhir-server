@@ -18,6 +18,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
     internal sealed class FakeCrossShardTransaction : ICrossShardTransaction
     {
         private readonly List<Func<CancellationToken, Task>> _committedActions = new();
+        private readonly List<Func<CancellationToken, Task>> _rolledBackActions = new();
 
         public HashSet<short> Writes { get; } = new();
 
@@ -30,6 +31,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         public bool Disposed { get; private set; }
 
         public bool CommittedActionsRan { get; private set; }
+
+        public bool RolledBackActionsRan { get; private set; }
+
+        public bool OutcomeUnknown { get; set; }
 
         public Exception CommitException { get; set; }
 
@@ -52,6 +57,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public void OnCommitted(Func<CancellationToken, Task> action) => _committedActions.Add(action);
 
+        public void OnRolledBack(Func<CancellationToken, Task> action) => _rolledBackActions.Add(action);
+
         public Task CommitAsync(CancellationToken cancellationToken)
         {
             if (CommitException != null)
@@ -60,7 +67,24 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             }
 
             Committed = true;
+            _rolledBackActions.Clear();
             return Task.CompletedTask;
+        }
+
+        public async Task RunRolledBackActionsAsync(CancellationToken cancellationToken)
+        {
+            if (Committed || !RolledBack || OutcomeUnknown)
+            {
+                return;
+            }
+
+            RolledBackActionsRan = true;
+            foreach (Func<CancellationToken, Task> action in _rolledBackActions)
+            {
+                await action(cancellationToken);
+            }
+
+            _rolledBackActions.Clear();
         }
 
         public async Task RunCommittedActionsAsync(CancellationToken cancellationToken)

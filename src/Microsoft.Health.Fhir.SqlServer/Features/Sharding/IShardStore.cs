@@ -80,6 +80,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Moves locators that still point to their expected bucket to a new bucket, and inserts the missing ones. A locator that
+        /// another writer has already changed is left alone. Returns the effective locators of the input keys.
+        /// </summary>
+        Task<IReadOnlyList<ResourceLocatorEntry>> ReplaceResourceLocatorsAsync(IReadOnlyList<ResourceLocatorReplacement> replacements, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Inserts compartment pointers that don't exist yet.
         /// </summary>
         Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken);
@@ -154,6 +160,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <param name="ResourceId">The resource id.</param>
     /// <param name="Bucket">The home bucket.</param>
     internal readonly record struct ResourceLocatorEntry(string ResourceType, string ResourceId, short Bucket);
+
+    /// <summary>
+    /// A compare-and-swap change of a resource locator.
+    /// </summary>
+    /// <param name="ResourceType">The resource type.</param>
+    /// <param name="ResourceId">The resource id.</param>
+    /// <param name="ExpectedBucket">The bucket the locator must still hold to be changed.</param>
+    /// <param name="NewBucket">The new home bucket.</param>
+    internal readonly record struct ResourceLocatorReplacement(string ResourceType, string ResourceId, short ExpectedBucket, short NewBucket);
 
     /// <summary>
     /// A <c>dbo.CompartmentPointer</c> row: a resource in a secondary patient's compartment whose home bucket differs from the patient's.

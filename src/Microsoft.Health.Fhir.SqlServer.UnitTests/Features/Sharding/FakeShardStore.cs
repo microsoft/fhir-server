@@ -66,6 +66,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// </summary>
         public HashSet<string> NoOpIds { get; } = new();
 
+        /// <summary>
+        /// Gets the ids of resources whose non-transactional merges fail, as a version conflict does.
+        /// </summary>
+        public HashSet<string> FailIds { get; } = new();
+
         public Exception ReplicaException { get; set; }
 
         public Exception ImportException { get; set; }
@@ -123,6 +128,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             }
 
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            bool failed = false;
             foreach (ResourceWrapperOperation operation in resources)
             {
                 if (NoOpIds.Contains(operation.Wrapper.ResourceId))
@@ -131,12 +137,29 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                     continue;
                 }
 
+                if (FailIds.Contains(operation.Wrapper.ResourceId))
+                {
+                    results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new PreconditionFailedException("version mismatch"));
+                    failed = true;
+                    continue;
+                }
+
                 Merged.Add((operation.Wrapper, BucketIdProvider?.Invoke(operation.Wrapper)));
                 Resources[Key(operation.Wrapper)] = operation.Wrapper;
                 results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, SaveOutcomeType.Created));
             }
 
-            return Task.FromResult(new MergeOutcome(MergeOutcomeFinalState.Completed, results));
+            if (failed && mergeOptions.IsBundleTransaction)
+            {
+                // A transaction bundle's merge rolls back as a whole when any entry fails.
+                foreach (ResourceWrapperOperation operation in resources)
+                {
+                    Resources.Remove(Key(operation.Wrapper));
+                    Merged.RemoveAll(m => m.Wrapper == operation.Wrapper);
+                }
+            }
+
+            return Task.FromResult(new MergeOutcome(failed ? MergeOutcomeFinalState.CompletedWithFailures : MergeOutcomeFinalState.Completed, results));
         }
 
         public async Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken)
@@ -253,6 +276,24 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             }
 
             return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<ResourceLocatorEntry>> ReplaceResourceLocatorsAsync(IReadOnlyList<ResourceLocatorReplacement> replacements, CancellationToken cancellationToken)
+        {
+            _log.Add($"replaceLocators:{ShardId}");
+            var effective = new List<ResourceLocatorEntry>();
+            foreach (ResourceLocatorReplacement replacement in replacements)
+            {
+                var key = new ShardResourceKey(replacement.ResourceType, replacement.ResourceId);
+                if (!Locators.TryGetValue(key, out short current) || current == replacement.ExpectedBucket)
+                {
+                    Locators[key] = replacement.NewBucket;
+                }
+
+                effective.Add(new ResourceLocatorEntry(key.ResourceType, key.ResourceId, Locators[key]));
+            }
+
+            return Task.FromResult<IReadOnlyList<ResourceLocatorEntry>>(effective);
         }
 
         public Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)

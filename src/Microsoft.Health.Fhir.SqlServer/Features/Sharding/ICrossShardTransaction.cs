@@ -21,6 +21,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         int ShardCount { get; }
 
         /// <summary>
+        /// Gets a value indicating whether the commit's outcome is unknown (in doubt): it may or may not have been applied.
+        /// </summary>
+        bool OutcomeUnknown { get; }
+
+        /// <summary>
         /// Gets the open connection to a database, enlisted in the transaction. Commands must not run concurrently on it.
         /// </summary>
         /// <param name="shardId">The shard id, or <see cref="ShardStoreProvider.CatalogShardId"/>.</param>
@@ -35,6 +40,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         void OnCommitted(Func<CancellationToken, Task> action);
 
         /// <summary>
+        /// Registers work that runs after the transaction is known to have rolled back, such as releasing resource locators
+        /// that were written outside it. It never runs if the transaction commits or its outcome is unknown.
+        /// </summary>
+        /// <param name="action">The work.</param>
+        void OnRolledBack(Func<CancellationToken, Task> action);
+
+        /// <summary>
         /// Commits the transaction. Committing a transaction that enlisted no database does nothing.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token.</param>
@@ -47,6 +59,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>A task.</returns>
         Task RunCommittedActionsAsync(CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Runs the work registered with <see cref="OnRolledBack"/> once the transaction has rolled back. Does nothing if it
+        /// committed or its outcome is unknown. Never throws.
+        /// </summary>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A task.</returns>
+        Task RunRolledBackActionsAsync(CancellationToken cancellationToken);
 
         /// <summary>
         /// Rolls the transaction back.

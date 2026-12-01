@@ -117,6 +117,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
         }
 
+        public async Task<IReadOnlyList<ResourceLocatorEntry>> ReplaceResourceLocatorsAsync(IReadOnlyList<ResourceLocatorReplacement> replacements, CancellationToken cancellationToken)
+        {
+            if (replacements.Count == 0)
+            {
+                return Array.Empty<ResourceLocatorEntry>();
+            }
+
+            // The batch is idempotent, so the retry service can rerun it. ResourceId takes the table's case-sensitive collation.
+            using var cmd = new SqlCommand(
+                @"SET XACT_ABORT ON
+DECLARE @R TABLE (ResourceTypeId smallint NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ExpectedBucket smallint NOT NULL, NewBucket smallint NOT NULL, PRIMARY KEY (ResourceTypeId, ResourceId))
+INSERT INTO @R SELECT ResourceTypeId, ResourceId, ExpectedBucket, NewBucket
+FROM OPENJSON(@Replacements) WITH (ResourceTypeId smallint '$.t', ResourceId varchar(128) '$.i', ExpectedBucket smallint '$.e', NewBucket smallint '$.n')
+BEGIN TRANSACTION
+UPDATE L SET Bucket = R.NewBucket
+FROM dbo.ResourceLocator L
+JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId AND R.ExpectedBucket = L.Bucket
+INSERT INTO dbo.ResourceLocator (ResourceTypeId, ResourceId, Bucket)
+SELECT ResourceTypeId, ResourceId, NewBucket
+FROM @R R
+WHERE NOT EXISTS (SELECT * FROM dbo.ResourceLocator L WITH (UPDLOCK, HOLDLOCK) WHERE L.ResourceTypeId = R.ResourceTypeId AND L.ResourceId = R.ResourceId)
+COMMIT TRANSACTION
+SELECT L.ResourceTypeId, L.ResourceId, L.Bucket
+FROM dbo.ResourceLocator L
+JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId");
+            cmd.Parameters.AddWithValue(
+                "@Replacements",
+                JsonSerializer.Serialize(replacements
+                    .DistinctBy(r => (r.ResourceType, r.ResourceId))
+                    .Select(r => new { t = _model.GetResourceTypeId(r.ResourceType), i = r.ResourceId, e = r.ExpectedBucket, n = r.NewBucket })));
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+        }
+
         public async Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
         {
             if (pointers.Count == 0)

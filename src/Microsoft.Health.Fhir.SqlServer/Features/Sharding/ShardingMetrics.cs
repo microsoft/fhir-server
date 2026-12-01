@@ -35,6 +35,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _transactionRollbacks;
         private readonly Counter<long> _transactionRetries;
         private readonly Histogram<int> _transactionShards;
+        private readonly Counter<long> _locatorsReleased;
+        private readonly Counter<long> _locatorsReplaced;
+        private readonly Counter<long> _locatorReleaseFailures;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -69,6 +72,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _transactionRollbacks = meter.CreateCounter<long>("Sharding.Transaction.Rollbacks", description: "Cross-shard transactions rolled back.");
             _transactionRetries = meter.CreateCounter<long>("Sharding.Transaction.Retries", description: "Whole cross-shard transactions retried after a transient failure or conflict.");
             _transactionShards = meter.CreateHistogram<int>("Sharding.Transaction.Shards", description: "Shards enlisted by a transaction bundle.");
+            _locatorsReleased = meter.CreateCounter<long>("Sharding.Locators.Released", description: "Locators removed because the write that placed the resource failed.");
+            _locatorsReplaced = meter.CreateCounter<long>("Sharding.Locators.Replaced", description: "Locators of resources that don't exist, replaced by the placement of a new write.");
+            _locatorReleaseFailures = meter.CreateCounter<long>("Sharding.Locators.ReleaseFailures", description: "Locators of failed writes that could not be removed.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -164,6 +170,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Records a whole cross-shard transaction retry.
         /// </summary>
         public void TransactionRetried() => _transactionRetries.Add(1);
+
+        /// <summary>
+        /// Records locators removed because the writes that placed their resources failed.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorsReleased(int count) => _locatorsReleased.Add(count);
+
+        /// <summary>
+        /// Records locators of resources that don't exist, replaced by the placement of a new write.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorsReplaced(int count) => _locatorsReplaced.Add(count);
+
+        /// <summary>
+        /// Records locators of failed writes that could not be removed.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorReleaseFailed(int count) => _locatorReleaseFailures.Add(count);
 
         /// <summary>
         /// Records the included resources a search page read from other shards than their matches.
