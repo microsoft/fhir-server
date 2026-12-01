@@ -159,6 +159,28 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
         {
+            return await MergeCoreAsync(resources, mergeOptions, transactionConnection: null, cancellationToken);
+        }
+
+        /// <summary>
+        /// Merges <paramref name="resources"/> inside an externally owned transaction, such as a cross-shard distributed transaction.
+        /// The merge command runs on the connection returned by <paramref name="transactionConnection"/>, which the caller owns and has
+        /// already enlisted. Nothing is retried, because a failed command dooms the outer transaction; a conflict surfaces as
+        /// <see cref="ResourceConflictException"/> so the caller can retry the whole transaction.
+        /// </summary>
+        /// <param name="resources">The resources to merge.</param>
+        /// <param name="mergeOptions">The merge options.</param>
+        /// <param name="transactionConnection">Returns the open, enlisted connection to run the merge command on.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The merge outcome.</returns>
+        internal async Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(transactionConnection, nameof(transactionConnection));
+            return await MergeCoreAsync(resources, mergeOptions, transactionConnection, cancellationToken);
+        }
+
+        private async Task<MergeOutcome> MergeCoreAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, CancellationToken cancellationToken)
+        {
             const int maxRetries = 30;
             const int defaultRetryDelayInMilliseconds = 1000;
 
@@ -167,8 +189,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Capture whether this attempt is enlisted in an ambient C# transaction (e.g. a sequential transaction bundle).
-                bool wasEnlistedInAmbientTransaction = mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null;
+                // Capture whether this attempt is enlisted in an ambient C# transaction (e.g. a sequential transaction bundle) or an external one.
+                bool wasEnlistedInAmbientTransaction = transactionConnection != null || (mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null);
 
                 try
                 {
@@ -176,11 +198,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         resources,
                         keepLastUpdated: false,
                         keepAllDeleted: false,
-                        mergeOptions.EnlistInTransaction,
+                        mergeOptions.EnlistInTransaction || transactionConnection != null,
                         retries == 0,
                         eventualConsistency: false,
                         isBundleTransaction: mergeOptions.IsBundleTransaction,
-                        cancellationToken); // TODO: Pass correct retries value once we start supporting retries
+                        cancellationToken,
+                        transactionConnection: transactionConnection); // TODO: Pass correct retries value once we start supporting retries
                     return results;
                 }
                 catch (Exception e)
@@ -215,7 +238,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                                 continue;
                             }
                         }
-                        else if (sqlEx.Number == FhirSqlErrorCodes.SurrogateIdCollision && retries++ < maxRetries)
+                        else if (sqlEx.Number == FhirSqlErrorCodes.SurrogateIdCollision && transactionConnection == null && retries++ < maxRetries)
                         {
                             _logger.LogWarning(e, $"Error from SQL database on {nameof(MergeAsync)} retries={{Retries}} (SurrogateIdCollision)", retries);
                             await _sqlRetryService.TryLogEvent(nameof(MergeAsync), "Warn", $"retries={retries}, error={e}, ", null, cancellationToken);
@@ -264,7 +287,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             addDatabaseMilliseconds?.Invoke(stopwatch.ElapsedMilliseconds);
         }
 
-        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null)
+        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null)
         {
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
             if (resources == null || resources.Count == 0)
@@ -542,7 +565,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         try
                         {
-                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
+                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken, transactionConnection), addDatabaseMilliseconds);
                             break;
                         }
                         catch (Exception e)
@@ -965,7 +988,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken)
+        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null)
         {
             try
             {
@@ -1025,7 +1048,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 var commandTimeout = 300 + (int)(3600.0 / 10000 * (timeoutRetries + 1) * mergeWrappers.Count);
                 cmd.CommandTimeout = commandTimeout;
 
-                if (enlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+                if (transactionConnection != null)
+                {
+                    // The connection belongs to the external transaction, so it is not disposed here.
+                    cmd.Connection = await transactionConnection(cancellationToken);
+                    await cmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+                else if (enlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
                 {
                     using var conn = await _sqlConnectionWrapperFactory.ObtainSqlConnectionWrapperAsync(cancellationToken, enlistInTransaction);
                     cmd.Connection = conn.SqlConnection;

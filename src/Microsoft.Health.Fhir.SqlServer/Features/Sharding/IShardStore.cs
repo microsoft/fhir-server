@@ -35,6 +35,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Merges resources inside a cross-shard transaction, on this database's enlisted connection. Nothing is retried.
+        /// </summary>
+        Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Writes copies of resources committed in another database, keeping their versions.
         /// </summary>
         Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken);

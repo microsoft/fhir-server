@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
@@ -36,12 +37,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
     {
         private const short PractitionerTypeId = 42;
 
+        private static readonly MergeOptions ParallelTransaction = new(enlistTransaction: false, isBundleTransaction: true);
+
         private readonly ShardMapSnapshot _map = ShardMapSnapshot.CreateDefault(new short[] { 0, 1, 2 });
         private readonly List<string> _log = new();
         private readonly Dictionary<short, FakeShardStore> _shards;
         private readonly FakeShardStore _catalog;
         private readonly IShardCatalogStore _catalogStore = Substitute.For<IShardCatalogStore>();
         private readonly TestMeterFactory _meterFactory = new();
+        private readonly FakeCrossShardTransactionFactory _transactions = new();
+        private readonly ICrossShardTransactionContext _transactionContext = Substitute.For<ICrossShardTransactionContext>();
+        private readonly ShardingConfiguration _configuration = new();
+        private readonly DefaultHttpContext _httpContext = new();
         private readonly ResourcePlacementPolicy _placement;
         private readonly ShardedFhirDataStore _store;
 
@@ -88,6 +95,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
                 Substitute.For<ISqlRetryService>(),
                 new ShardingMetrics(_meterFactory),
+                _transactions,
+                _transactionContext,
+                new ShardingResponseHeaders(HttpContextAccessor()),
+                Options.Create(_configuration),
                 NullLogger<ShardedFhirDataStore>.Instance);
         }
 
@@ -227,18 +238,156 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public async Task GivenATransactionAcrossShards_WhenMerged_ThenItIsRejectedBeforeAnyResourceIsWritten()
+        public async Task GivenCrossShardTransactionsAreDisabled_WhenATransactionSpansShards_ThenItIsRejectedBeforeAnyResourceIsWritten()
         {
+            _configuration.CrossShardTransactionMode = CrossShardTransactionMode.Disabled;
+
+            await Assert.ThrowsAsync<BadRequestException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Empty(_transactions.Started);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Merged));
+        }
+
+        [Fact]
+        public async Task GivenAParallelTransactionAcrossShards_WhenMerged_ThenItCommitsInOneCrossShardTransaction()
+        {
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            FakeCrossShardTransaction transaction = Assert.Single(_transactions.Started);
+            Assert.True(transaction.Committed);
+            Assert.True(transaction.Disposed);
+            Assert.Equal(new short[] { 0, 1 }, transaction.Enlisted);
+            Assert.Single(_shards[0].Merged);
+            Assert.Single(_shards[1].Merged);
+            Assert.DoesNotContain(_log, e => e.StartsWith("merge:", StringComparison.Ordinal));
+            AssertTransactionHeaders(retries: 0, shards: 2);
+        }
+
+        [Fact]
+        public async Task GivenAConflictInACrossShardTransaction_WhenMerged_ThenTheWholeTransactionIsRetried()
+        {
+            _shards[1].TransactionMergeExceptions.Enqueue(new ResourceConflictException("conflict"));
+
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Collection(
+                _transactions.Started,
+                first => Assert.True(first.RolledBack),
+                second => Assert.True(second.Committed));
+            AssertTransactionHeaders(retries: 1, shards: 2);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardTransactionThatKeepsConflicting_WhenMerged_ThenItStopsAfterTheRetryLimit()
+        {
+            _configuration.MaxCrossShardTransactionRetries = 1;
+            _shards[1].TransactionMergeExceptions.Enqueue(new ResourceConflictException("conflict"));
+            _shards[1].TransactionMergeExceptions.Enqueue(new ResourceConflictException("conflict"));
+
+            await Assert.ThrowsAsync<ResourceConflictException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Equal(2, _transactions.Started.Count);
+            Assert.All(_transactions.Started, t => Assert.True(t.RolledBack));
+            AssertTransactionHeaders(retries: 1, shards: 2);
+        }
+
+        [Fact]
+        public async Task GivenANonRetriableFailureInACrossShardTransaction_WhenMerged_ThenItRollsBackWithoutRetrying()
+        {
+            _shards[0].TransactionMergeExceptions.Enqueue(new InvalidOperationException("boom"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            FakeCrossShardTransaction transaction = Assert.Single(_transactions.Started);
+            Assert.True(transaction.RolledBack);
+            Assert.False(transaction.Committed);
+        }
+
+        [Fact]
+        public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenItRollsBackAndWritesNoReplicas()
+        {
+            _shards[1].FailTransactionMerge = true;
             ResourceWrapperOperation[] operations =
             {
                 Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
                 Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(1))),
+                Operation(Wrapper(KnownResourceTypes.Practitioner, "practitioner-1")),
             };
 
-            await Assert.ThrowsAsync<BadRequestException>(
-                () => _store.MergeAsync(operations, new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
+            MergeOutcome outcome = await _store.MergeAsync(operations, ParallelTransaction, CancellationToken.None);
 
-            Assert.All(_shards.Values, shard => Assert.Empty(shard.Merged));
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            FakeCrossShardTransaction transaction = Assert.Single(_transactions.Started);
+            Assert.True(transaction.RolledBack);
+            Assert.False(transaction.Committed);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
+        }
+
+        [Fact]
+        public async Task GivenAParallelTransactionOnOneShard_WhenMerged_ThenItUsesTheShardsOwnTransaction()
+        {
+            ResourceWrapperOperation[] operations = { Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(2))) };
+
+            await _store.MergeAsync(operations, ParallelTransaction, CancellationToken.None);
+
+            Assert.Empty(_transactions.Started);
+            Assert.Equal(new[] { "merge:2" }, _log);
+            AssertTransactionHeaders(retries: 0, shards: 1);
+        }
+
+        [Fact]
+        public async Task GivenResourcesOnSeveralShardsOutsideATransaction_WhenMerged_ThenNoCrossShardTransactionIsStarted()
+        {
+            await _store.MergeAsync(TwoShardTransaction(), MergeOptions.Default, CancellationToken.None);
+
+            Assert.Empty(_transactions.Started);
+            Assert.False(_httpContext.Response.Headers.ContainsKey(ShardingResponseHeaders.TransactionShards));
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransaction_WhenMerged_ThenShardWritesEnlistAndReplicationWaitsForTheCommit()
+        {
+            var transaction = new FakeCrossShardTransaction();
+            _transactionContext.Current.Returns(transaction);
+            ResourceWrapperOperation[] operations =
+            {
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(1))),
+                Operation(Wrapper(KnownResourceTypes.SearchParameter, "sp-1")),
+            };
+
+            await _store.MergeAsync(operations, new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None);
+
+            Assert.Empty(_transactions.Started);
+            Assert.Contains("txMerge:0", _log);
+            Assert.Contains("txMerge:1", _log);
+            Assert.Contains($"merge:{ShardStoreProvider.CatalogShardId}", _log);
+            Assert.Equal(new short[] { ShardStoreProvider.CatalogShardId, 0, 1 }, transaction.Writes.Order());
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
+
+            await transaction.CommitAsync(CancellationToken.None);
+            await transaction.RunCommittedActionsAsync(CancellationToken.None);
+
+            Assert.All(_shards.Values, shard => Assert.Single(shard.Replicas));
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatRollsBack_WhenMerged_ThenNoReplicasAreWritten()
+        {
+            var transaction = new FakeCrossShardTransaction();
+            _transactionContext.Current.Returns(transaction);
+
+            await _store.MergeAsync(new[] { Operation(Wrapper(KnownResourceTypes.SearchParameter, "sp-1")) }, new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None);
+            transaction.Dispose();
+
+            Assert.True(transaction.RolledBack);
+            Assert.Equal(0, transaction.PendingCommittedActions);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
         }
 
         [Fact]
@@ -283,6 +432,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Empty(_shards[2].Pointers);
             Assert.Empty(_shards[0].Locators);
         }
+
+        private static ResourceWrapperOperation[] TwoShardTransaction() =>
+            new[]
+            {
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(1))),
+            };
 
         private static string PatientOnShard(short shardId, string prefix = "patient")
             => FindId(prefix, id => ShardPlacementHash.GetPatientBucket(id), shardId);
@@ -331,5 +487,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         private static SearchIndexEntry Reference(string code, string patientId)
             => new(new SearchParameterInfo(code, code), new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, KnownResourceTypes.Patient, patientId));
+
+        private IHttpContextAccessor HttpContextAccessor()
+        {
+            IHttpContextAccessor accessor = Substitute.For<IHttpContextAccessor>();
+            accessor.HttpContext.Returns(_httpContext);
+            return accessor;
+        }
+
+        private void AssertTransactionHeaders(int retries, int shards)
+        {
+            Assert.Equal(retries.ToString(System.Globalization.CultureInfo.InvariantCulture), _httpContext.Response.Headers[ShardingResponseHeaders.TransactionRetries].ToString());
+            Assert.Equal(shards.ToString(System.Globalization.CultureInfo.InvariantCulture), _httpContext.Response.Headers[ShardingResponseHeaders.TransactionShards].ToString());
+        }
     }
 }

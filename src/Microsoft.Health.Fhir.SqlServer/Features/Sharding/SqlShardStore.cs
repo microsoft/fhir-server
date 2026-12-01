@@ -55,6 +55,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
             => _dataStore.MergeAsync(resources, mergeOptions, cancellationToken);
 
+        public Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(transaction, nameof(transaction));
+            return _dataStore.MergeInTransactionAsync(resources, mergeOptions, ct => transaction.GetConnectionAsync(ShardId, ct), cancellationToken);
+        }
+
         public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
             => _dataStore.MergeReplicaAsync(resources, cancellationToken);
 

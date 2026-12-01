@@ -9,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
@@ -78,6 +79,13 @@ namespace Microsoft.Extensions.DependencyInjection
             services.Add<ResourcePlacementPolicy>().Singleton().AsSelf();
             services.Add<ShardingMetrics>().Singleton().AsSelf();
             services.Add<ShardStoreProvider>().Scoped().AsSelf().AsService<IShardStoreProvider>();
+
+            // Transactions pair the catalog's local transaction with a cross-shard transaction over the shards (ADR 2611 section 5).
+            services.AddHttpContextAccessor();
+            services.Add<ShardingResponseHeaders>().Singleton().AsSelf();
+            services.Add<ElasticCrossShardTransactionFactory>().Singleton().AsSelf().AsService<ICrossShardTransactionFactory>();
+            services.RemoveAll<ITransactionHandler>();
+            services.Add<ShardedTransactionHandler>().Scoped().AsSelf().AsService<ITransactionHandler>().AsService<ICrossShardTransactionContext>();
 
             // Writes go through the sharded store. SqlServerFhirDataStore stays registered as itself: it is the catalog's store.
             services.RemoveAll<IFhirDataStore>();

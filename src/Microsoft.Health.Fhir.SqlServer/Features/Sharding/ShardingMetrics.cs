@@ -31,6 +31,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _crossShardIncludes;
         private readonly Counter<long> _includesWithheld;
         private readonly Counter<long> _chainsEvaluatedPerShard;
+        private readonly Counter<long> _transactionCommits;
+        private readonly Counter<long> _transactionRollbacks;
+        private readonly Counter<long> _transactionRetries;
+        private readonly Histogram<int> _transactionShards;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -61,6 +65,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _crossShardIncludes = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludes", description: "Included resources read from other shards than their matches.");
             _includesWithheld = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludesWithheld", description: "Search pages whose cross-shard includes were withheld because fine-grained access control applies.");
             _chainsEvaluatedPerShard = meter.CreateCounter<long>("Sharding.Search.ChainsEvaluatedPerShard", description: "Cross-shard chained searches evaluated within each shard because fine-grained access control applies.");
+            _transactionCommits = meter.CreateCounter<long>("Sharding.Transaction.Commits", description: "Cross-shard transactions committed.");
+            _transactionRollbacks = meter.CreateCounter<long>("Sharding.Transaction.Rollbacks", description: "Cross-shard transactions rolled back.");
+            _transactionRetries = meter.CreateCounter<long>("Sharding.Transaction.Retries", description: "Whole cross-shard transactions retried after a transient failure or conflict.");
+            _transactionShards = meter.CreateHistogram<int>("Sharding.Transaction.Shards", description: "Shards enlisted by a transaction bundle.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -133,6 +141,29 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Records a cross-shard chained search evaluated within each shard because fine-grained access control applies.
         /// </summary>
         public void ChainEvaluatedPerShard() => _chainsEvaluatedPerShard.Add(1);
+
+        /// <summary>
+        /// Records the end of a transaction bundle's write.
+        /// </summary>
+        /// <param name="shards">The number of shards the transaction enlisted.</param>
+        /// <param name="committed">Whether the transaction committed.</param>
+        public void TransactionCompleted(int shards, bool committed)
+        {
+            _transactionShards.Record(shards);
+            if (committed)
+            {
+                _transactionCommits.Add(1, new KeyValuePair<string, object>("shards", shards));
+            }
+            else
+            {
+                _transactionRollbacks.Add(1, new KeyValuePair<string, object>("shards", shards));
+            }
+        }
+
+        /// <summary>
+        /// Records a whole cross-shard transaction retry.
+        /// </summary>
+        public void TransactionRetried() => _transactionRetries.Add(1);
 
         /// <summary>
         /// Records the included resources a search page read from other shards than their matches.
