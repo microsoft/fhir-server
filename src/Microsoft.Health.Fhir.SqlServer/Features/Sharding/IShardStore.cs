@@ -203,6 +203,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Ranks strings by the collation of the string search parameter table, which every shard shares.
+        /// </summary>
+        /// <param name="values">The strings.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The dense rank of each string, in input order. Strings the collation considers equal have the same rank.</returns>
+        Task<IReadOnlyList<int>> RankStringsAsync(IReadOnlyList<string> values, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Searches this database, as the single-database <see cref="ISearchService.SearchAsync(SearchOptions, CancellationToken)"/> does.
         /// </summary>
         Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken);

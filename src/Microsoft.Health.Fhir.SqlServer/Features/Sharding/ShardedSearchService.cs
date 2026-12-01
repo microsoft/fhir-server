@@ -1494,7 +1494,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     .ToList();
             }
 
-            List<ShardEntry> page = MergePage(shardMatches, results, new ShardEntryComparer(order, direction), searchOptions.MaxItemCount);
+            IReadOnlyDictionary<string, int> stringRanks = order == MergeOrder.CustomSort ? await RankStringSortValuesAsync(queries, shardMatches, cancellationToken) : null;
+            List<ShardEntry> page = MergePage(shardMatches, results, new ShardEntryComparer(order, direction, stringRanks), searchOptions.MaxItemCount);
 
             int[] consumed = new int[queries.Count];
             int[] lastConsumed = Enumerable.Repeat(-1, queries.Count).ToArray();
@@ -2048,6 +2049,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return page;
         }
 
+        /// <summary>
+        /// Ranks the string sort values of the shards' matches by the column's SQL collation, so the merge orders them as each shard does.
+        /// The collation's word sort, which gives apostrophes and hyphens minimal weight, has no exact .NET equivalent.
+        /// </summary>
+        /// <returns>The rank of each distinct value, or <c>null</c> when no two queries hold string values.</returns>
+        private async Task<IReadOnlyDictionary<string, int>> RankStringSortValuesAsync(IReadOnlyList<ShardQuery> queries, List<ShardEntry>[] shardMatches, CancellationToken cancellationToken)
+        {
+            // The merge only compares the heads of different queries, so the ranks matter only when two of them hold strings.
+            if (shardMatches.Count(m => m.Exists(e => e.SortValue is string)) < 2)
+            {
+                return null;
+            }
+
+            List<string> values = shardMatches.SelectMany(m => m).Select(e => e.SortValue).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
+            IReadOnlyList<int> ranks = await _stores.GetShard(queries[0].Shard.ShardId).RankStringsAsync(values, cancellationToken);
+            var result = new Dictionary<string, int>(values.Count, StringComparer.Ordinal);
+            for (int i = 0; i < values.Count; i++)
+            {
+                result[values[i]] = ranks[i];
+            }
+
+            return result;
+        }
+
         private ShardEntry CreateEntry(short shardId, int queryIndex, int position, SearchResultEntry entry, SortValueCollector sortValues)
         {
             short typeId = _model.GetResourceTypeId(entry.Resource.ResourceTypeName);
@@ -2086,16 +2111,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         private sealed class ShardEntryComparer : IComparer<ShardEntry>
         {
-            // Approximates the case- and accent-insensitive collation of the string search parameter table.
+            // Approximates the case- and accent-insensitive collation of the string search parameter table. Used only for strings
+            // without a SQL rank, which the merge never compares across shards.
             private const CompareOptions StringSortOptions = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreKanaType | CompareOptions.IgnoreWidth;
 
             private readonly MergeOrder _order;
             private readonly int _sign;
+            private readonly IReadOnlyDictionary<string, int> _stringRanks;
 
-            public ShardEntryComparer(MergeOrder order, SortOrder direction)
+            public ShardEntryComparer(MergeOrder order, SortOrder direction, IReadOnlyDictionary<string, int> stringRanks = null)
             {
                 _order = order;
                 _sign = direction == SortOrder.Descending ? -1 : 1;
+                _stringRanks = stringRanks;
             }
 
             public int Compare(ShardEntry x, ShardEntry y)
@@ -2137,11 +2165,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 return result != 0 ? result : x.ShardId.CompareTo(y.ShardId);
             }
 
-            private static int CompareSortValues(object x, object y)
+            private int CompareSortValues(object x, object y)
             {
                 return (x, y) switch
                 {
                     (DateTime a, DateTime b) => a.CompareTo(b),
+                    (string a, string b) when _stringRanks != null && _stringRanks.TryGetValue(a, out int rankA) && _stringRanks.TryGetValue(b, out int rankB) => rankA.CompareTo(rankB),
                     (string a, string b) => CultureInfo.InvariantCulture.CompareInfo.Compare(a, b, StringSortOptions),
                     _ => string.CompareOrdinal(FormatSortValue(x), FormatSortValue(y)),
                 };

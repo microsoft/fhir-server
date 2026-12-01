@@ -111,6 +111,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<SearchOptions> Searches { get; } = new();
 
+        /// <summary>
+        /// Gets or sets the comparer that stands for the database collation when ranking strings.
+        /// </summary>
+        public IComparer<string> StringCollation { get; set; } = StringComparer.Create(System.Globalization.CultureInfo.InvariantCulture, System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace);
+
+        /// <summary>
+        /// Gets the string lists ranked by <see cref="RankStringsAsync"/>.
+        /// </summary>
+        public List<IReadOnlyList<string>> RankedStrings { get; } = new();
+
         public List<string> UsedResourceTypes { get; } = new();
 
         /// <summary>
@@ -490,6 +500,30 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 .Take(limit)
                 .ToList();
             return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<int>> RankStringsAsync(IReadOnlyList<string> values, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                RankedStrings.Add(values);
+            }
+
+            var rankOf = new Dictionary<string, int>(StringComparer.Ordinal);
+            List<string> sorted = values.Distinct(StringComparer.Ordinal).OrderBy(v => v, StringCollation).ToList();
+            int rank = 0;
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                if (i == 0 || StringCollation.Compare(sorted[i - 1], sorted[i]) != 0)
+                {
+                    rank++;
+                }
+
+                rankOf[sorted[i]] = rank;
+            }
+
+            IReadOnlyList<int> ranks = values.Select(v => rankOf[v]).ToList();
+            return Task.FromResult(ranks);
         }
 
         public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
