@@ -367,6 +367,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                         // Update supported profiles;
                         await _builder.SyncProfilesAsync(cancellationToken, true);
                         break;
+
+                    case RebuildPart.Instantiates:
+                        try
+                        {
+                            await _builder.SyncProfilesAsync(cancellationToken);
+                            await UpdateInstantiatesCapabilitiesAsync(cancellationToken);
+                        }
+                        catch (Exception e) when (e is not OperationCanceledException)
+                        {
+                            // The background loop retries on its next rebuild.
+                            _logger.LogWarning(e, "SystemConformanceProvider: Failed to refresh profiles and instantiates capabilities.");
+                        }
+
+                        break;
                 }
             }
 

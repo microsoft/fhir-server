@@ -6,9 +6,12 @@
 using System;
 using System.Collections.Generic;
 using Microsoft.Extensions.Options;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -266,6 +269,100 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.False(policy.IsReplicated("Organization"));
             Assert.False(policy.IsLocated("Observation"));
         }
+
+        [Fact]
+        public void GivenAbsoluteReferencesToTheServersOwnBase_WhenPlacing_ThenTheyCountAsLocalLikeRelativeReferences()
+        {
+            // The REST request context's base includes the path base, as FhirRequestContextMiddleware builds it.
+            var restBase = new Uri("https://fhir.example.com/fhir/");
+            ReferenceSearchValueParser parser = CreateParser(restBase, instanceBase: null);
+            ResourcePlacementPolicy policy = CreatePolicy();
+
+            SearchIndexEntry[] absolute =
+            {
+                Parsed(parser, "performer", "https://fhir.example.com/fhir/Patient/p-2"),
+                Parsed(parser, "subject", "https://fhir.example.com/fhir/Patient/p-1"),
+            };
+            SearchIndexEntry[] relative =
+            {
+                Parsed(parser, "performer", "Patient/p-2"),
+                Parsed(parser, "subject", "Patient/p-1"),
+            };
+
+            Assert.All(absolute, e => Assert.Null(((ReferenceSearchValue)e.Value).BaseUri));
+            AssertSamePlacement(policy.Place("Observation", "obs-1", relative), policy.Place("Observation", "obs-1", absolute));
+            Assert.Equal(PlacementKind.PatientCompartment, policy.Place("Observation", "obs-1", absolute).Kind);
+            Assert.Equal(new[] { "p-1", "p-2" }, policy.GetCompartmentPatients("Observation", absolute));
+            Assert.Equal("p-1", _resolver.ResolvePrimaryPatient("Observation", absolute));
+
+            // A rule-placed type follows the same rule.
+            SearchIndexEntry[] device = { Parsed(parser, "patient", "https://fhir.example.com/fhir/Patient/p-1") };
+            ResourcePlacement devicePlacement = policy.Place("Device", "d-1", device);
+            Assert.Equal(PlacementKind.Rule, devicePlacement.Kind);
+            Assert.Equal(ShardPlacementHash.GetPatientBucket("p-1"), devicePlacement.Bucket);
+        }
+
+        [Fact]
+        public void GivenAbsoluteReferencesToAnotherServer_WhenPlacing_ThenTheyOnlyGetPointers()
+        {
+            ReferenceSearchValueParser parser = CreateParser(new Uri("https://fhir.example.com/fhir/"), instanceBase: null);
+            ResourcePlacementPolicy policy = CreatePolicy();
+
+            SearchIndexEntry[] indices =
+            {
+                Parsed(parser, "subject", "https://other.example.org/fhir/Patient/p-1"),
+
+                // Same host, different path base: not this server.
+                Parsed(parser, "performer", "https://fhir.example.com/other/Patient/p-2"),
+            };
+
+            ResourcePlacement placement = policy.Place("Observation", "obs-1", indices);
+
+            Assert.Equal(PlacementKind.Hashed, placement.Kind);
+            Assert.Equal(ShardPlacementHash.GetResourceBucket("Observation", "obs-1"), placement.Bucket);
+            Assert.Null(_resolver.ResolvePrimaryPatient("Observation", indices));
+            Assert.Equal(new[] { "p-1", "p-2" }, policy.GetCompartmentPatients("Observation", indices));
+        }
+
+        [Fact]
+        public void GivenNoRequestContext_WhenPlacingAReferenceToTheInstanceBase_ThenItCountsAsLocal()
+        {
+            // Background work without a request context falls back to the base recorded from the first non-loopback request.
+            ReferenceSearchValueParser parser = CreateParser(contextBase: null, instanceBase: new Uri("https://fhir.example.com/fhir/"));
+
+            ResourcePlacement placement = CreatePolicy().Place("Observation", "obs-1", new[] { Parsed(parser, "subject", "https://fhir.example.com/fhir/Patient/p-1") });
+
+            Assert.Equal(PlacementKind.PatientCompartment, placement.Kind);
+            Assert.Equal("p-1", placement.PrimaryPatientId);
+            Assert.Equal(ShardPlacementHash.GetPatientBucket("p-1"), placement.Bucket);
+        }
+
+        private static void AssertSamePlacement(ResourcePlacement expected, ResourcePlacement actual)
+        {
+            Assert.Equal(expected.Kind, actual.Kind);
+            Assert.Equal(expected.Bucket, actual.Bucket);
+            Assert.Equal(expected.PrimaryPatientId, actual.PrimaryPatientId);
+            Assert.Equal(expected.SecondaryPatientIds, actual.SecondaryPatientIds);
+        }
+
+        private static ReferenceSearchValueParser CreateParser(Uri contextBase, Uri instanceBase)
+        {
+            RequestContextAccessor<IFhirRequestContext> accessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            if (contextBase != null)
+            {
+                IFhirRequestContext context = Substitute.For<IFhirRequestContext>();
+                context.BaseUri.Returns(contextBase);
+                accessor.RequestContext.Returns(context);
+            }
+
+            IFhirServerInstanceConfiguration instanceConfiguration = Substitute.For<IFhirServerInstanceConfiguration>();
+            instanceConfiguration.BaseUri.Returns(instanceBase);
+
+            return new ReferenceSearchValueParser(accessor, instanceConfiguration, ResourceIdPolicy.Standard);
+        }
+
+        private static SearchIndexEntry Parsed(ReferenceSearchValueParser parser, string code, string reference)
+            => new SearchIndexEntry(new SearchParameterInfo(code, code), parser.Parse(reference));
 
         private ResourcePlacementPolicy CreatePolicy(ShardingConfiguration configuration = null)
             => new ResourcePlacementPolicy(_resolver, Options.Create(configuration ?? new ShardingConfiguration()));

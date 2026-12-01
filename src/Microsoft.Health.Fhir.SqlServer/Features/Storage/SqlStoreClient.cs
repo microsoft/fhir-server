@@ -190,9 +190,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         internal async Task MergeResourcesPutTransactionHeartbeatAsync(long transactionId, TimeSpan heartbeatPeriod, CancellationToken cancellationToken)
         {
-            await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesPutTransactionHeartbeat", CommandType = CommandType.StoredProcedure, CommandTimeout = (heartbeatPeriod.Seconds / 3) + 1 }; // +1 to avoid = SQL default timeout value
+            await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesPutTransactionHeartbeat", CommandType = CommandType.StoredProcedure, CommandTimeout = GetHeartbeatCommandTimeout(heartbeatPeriod) };
             cmd.Parameters.AddWithValue("@TransactionId", transactionId);
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        /// <summary>
+        /// Gets the heartbeat's command timeout in seconds: a third of the whole heartbeat period, plus one so it's never 0 (no timeout).
+        /// </summary>
+        internal static int GetHeartbeatCommandTimeout(TimeSpan heartbeatPeriod)
+        {
+            return (int)(heartbeatPeriod.TotalSeconds / 3) + 1;
         }
 
         private ResourceDateKey ReadResourceDateKeyWrapper(SqlDataReader reader)

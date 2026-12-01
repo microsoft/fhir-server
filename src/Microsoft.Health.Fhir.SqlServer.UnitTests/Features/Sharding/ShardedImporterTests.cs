@@ -11,12 +11,16 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
+using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -301,6 +305,50 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(7, progress.CurrentIndex);
             await _errorStore.Received(1).UploadErrorsAsync(Arg.Is<string[]>(e => e.Single() == "bad line"), Arg.Any<CancellationToken>());
         }
+
+        [Fact]
+        public async Task GivenReferencesToTheImportRequestsBase_WhenImported_ThenTheyArePlacedAndPointedLikeRelativeReferences()
+        {
+            // ImportProcessingJob indexes under a FhirRequestContext whose base comes from the job definition:
+            // CreateImportRequestHandler records the $import request's scheme and authority.
+            var importContext = new FhirRequestContext(
+                method: "Import",
+                uriString: "https://fhir.example.com/$import",
+                baseUriString: new Uri(new Uri("https://fhir.example.com/$import").GetLeftPart(UriPartial.Authority)).ToString(),
+                correlationId: "1",
+                requestHeaders: new Dictionary<string, StringValues>(),
+                responseHeaders: new Dictionary<string, StringValues>())
+            {
+                IsBackgroundTask = true,
+            };
+            RequestContextAccessor<IFhirRequestContext> accessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            accessor.RequestContext.Returns(importContext);
+            var parser = new ReferenceSearchValueParser(accessor, Substitute.For<IFhirServerInstanceConfiguration>(), ResourceIdPolicy.Standard);
+
+            string primary = PatientOnShard(0);
+            string secondary = PatientOnShard(2);
+            ResourceWrapper relative = Wrapper(
+                KnownResourceTypes.Observation,
+                "obs-relative",
+                new[] { Parsed(parser, "subject", $"Patient/{primary}"), Parsed(parser, "performer", $"Patient/{secondary}") });
+            ResourceWrapper absolute = Wrapper(
+                KnownResourceTypes.Observation,
+                "obs-absolute",
+                new[] { Parsed(parser, "subject", $"https://fhir.example.com/Patient/{primary}"), Parsed(parser, "performer", $"https://fhir.example.com/Patient/{secondary}") });
+
+            await ImportAsync(Import(relative), Import(absolute, index: 1));
+
+            short home = ShardPlacementHash.GetPatientBucket(primary);
+            Assert.Equal(new[] { "obs-absolute", "obs-relative" }, _shards[0].Imported.Select(i => i.Wrapper.ResourceId).OrderBy(id => id, StringComparer.Ordinal));
+            Assert.All(_shards[0].Imported, i => Assert.Equal(home, i.Bucket));
+            Assert.Contains(new CompartmentPointerEntry(secondary, KnownResourceTypes.Observation, "obs-relative", home), _shards[2].Pointers);
+            Assert.Contains(new CompartmentPointerEntry(secondary, KnownResourceTypes.Observation, "obs-absolute", home), _shards[2].Pointers);
+            short locatorShard = (short)ShardMapSnapshot.GetDefaultShardOrdinal(ShardPlacementHash.GetResourceBucket(KnownResourceTypes.Observation, "obs-absolute"), 3);
+            Assert.Equal(home, _shards[locatorShard].Locators[new ShardResourceKey(KnownResourceTypes.Observation, "obs-absolute")]);
+        }
+
+        private static SearchIndexEntry Parsed(ReferenceSearchValueParser parser, string code, string reference)
+            => new(new SearchParameterInfo(code, code), parser.Parse(reference));
 
         private static string PatientOnShard(short shardId, string prefix = "patient")
             => FindId(prefix, id => ShardPlacementHash.GetPatientBucket(id), shardId);

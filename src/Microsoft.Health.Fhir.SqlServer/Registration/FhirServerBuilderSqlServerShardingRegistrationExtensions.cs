@@ -3,6 +3,8 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System.Collections.Generic;
+using System.Linq;
 using EnsureThat;
 using Medino;
 using Microsoft.Extensions.Configuration;
@@ -11,10 +13,13 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Extensions.DependencyInjection;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Messages.Reindex;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
@@ -49,6 +54,7 @@ namespace Microsoft.Extensions.DependencyInjection
             sharding.Validate();
 
             IServiceCollection services = fhirServerBuilder.Services;
+            sharding.DisabledOperations = DisableUnsupportedOperations(services);
             services.AddSingleton<IOptions<ShardingConfiguration>>(Options.Options.Create(sharding));
 
             if (!string.IsNullOrWhiteSpace(sharding.CatalogConnectionString))
@@ -105,6 +111,48 @@ namespace Microsoft.Extensions.DependencyInjection
             services.Add<ShardedSearchService>().Scoped().AsSelf().AsService<ISearchService>();
 
             return fhirServerBuilder;
+        }
+
+        /// <summary>
+        /// Turns off <c>$export</c>, bulk <c>$reindex</c> and bulk update, which need surrogate id ranges that the sharded search service
+        /// doesn't provide yet. Otherwise they'd be accepted with 202 and their jobs would fail in the background.
+        /// With them off, the controllers return 400 and the capability statement omits export and bulk update. <c>$reindex</c> stays
+        /// listed because single-resource <c>$reindex</c> still works.
+        /// </summary>
+        /// <remarks>
+        /// <c>AddFhirServer</c> registers the operation settings as fixed <see cref="IOptions{TOptions}"/> instances, which
+        /// <c>PostConfigure</c> doesn't reach, and the per-operation options share these objects. So the registered instance is changed in place.
+        /// </remarks>
+        private static List<string> DisableUnsupportedOperations(IServiceCollection services)
+        {
+            var disabled = new List<string>();
+            ServiceDescriptor descriptor = services.LastOrDefault(d => d.ServiceType == typeof(IOptions<OperationsConfiguration>) && d.ImplementationInstance != null);
+            if (descriptor?.ImplementationInstance is not IOptions<OperationsConfiguration> options || options.Value == null)
+            {
+                return disabled;
+            }
+
+            OperationsConfiguration operations = options.Value;
+            if (operations.Export.Enabled)
+            {
+                operations.Export.Enabled = false;
+                disabled.Add(OperationsConstants.Export);
+            }
+
+            // Single-resource $reindex shares this flag and works sharded, so bulk reindex jobs are rejected by ShardedBulkReindexBehavior instead.
+            if (operations.Reindex.Enabled)
+            {
+                services.AddTransient<IPipelineBehavior<CreateReindexRequest, CreateReindexResponse>, ShardedBulkReindexBehavior>();
+                disabled.Add(OperationsConstants.Reindex + " (bulk jobs)");
+            }
+
+            if (operations.BulkUpdate.Enabled)
+            {
+                operations.BulkUpdate.Enabled = false;
+                disabled.Add(OperationsConstants.BulkUpdate);
+            }
+
+            return disabled;
         }
     }
 }
