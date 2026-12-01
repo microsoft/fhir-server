@@ -169,6 +169,21 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
+        public async Task GivenAFileFailsAfterAnotherWasWritten_WhenPartitioned_ThenTheOutputFilesAreClosed()
+        {
+            // Inputs run largest first, so with one worker Patient.ndjson is fully written before Observation.ndjson fails.
+            File.WriteAllLines(Path.Combine(_root, "in", "Patient.ndjson"), Enumerable.Range(0, 50).Select(i => Patient("p" + i)));
+            File.Delete(Path.Combine(_root, "in", "Practitioner.ndjson"));
+            File.WriteAllText(Path.Combine(_root, "in", "Observation.ndjson"), "not json\n");
+            var options = new PartitionOptions { ShardCount = Shards, ReplicateReferenceTypes = true, Parallelism = 1 };
+
+            await Assert.ThrowsAnyAsync<Exception>(() => new Partitioner(FileStore.Open(Path.Combine(_root, "in")), FileStore.Open(Path.Combine(_root, "out")), options, TextWriter.Null).RunAsync(default));
+
+            Assert.NotEmpty(Directory.GetFiles(Path.Combine(_root, "out"), "Patient-*.ndjson", SearchOption.AllDirectories));
+            Directory.Delete(Path.Combine(_root, "out"), recursive: true);
+        }
+
+        [Fact]
         public async Task GivenPartitionedOutput_WhenImportInputsAreListed_ThenShardsGetTheirFolderPlusSharedAndTheBaselineGetsEverything()
         {
             await PartitionAsync(copies: (0, 0), replicate: true);
