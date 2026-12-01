@@ -337,6 +337,47 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             Assert.Equal(undated.OrderBy(x => x, StringComparer.Ordinal), descending.Skip(dated.Count).OrderBy(x => x, StringComparer.Ordinal));
         }
 
+        [Fact]
+        public async Task GivenAbsoluteReferencesToTheServersOwnBase_WhenWritten_ThenTheyBehaveLikeRelativeReferences()
+        {
+            // The server resolves an absolute reference whose base equals its own as local, so it places the resource,
+            // puts it in the Patient compartment and gets pointers exactly as Patient/{id} would.
+            string tag = NewTag();
+            string subject = await CreatePatientAsync(low: true, tag);
+            string performer = await CreatePatientAsync(low: false, tag);
+            Uri serverBase = _client.HttpClient.BaseAddress;
+            Assert.EndsWith("/", serverBase.AbsoluteUri, StringComparison.Ordinal);
+
+            Observation updated = NewObservation(tag, subject: null, subjectReference: new Uri(serverBase, $"Patient/{subject}").AbsoluteUri);
+            updated.Performer = new List<ResourceReference> { new ResourceReference(new Uri(serverBase, $"Patient/{performer}").AbsoluteUri) };
+            updated = await UpsertAsync(updated);
+
+            Observation posted = NewObservation(tag, subject: null, subjectReference: new Uri(serverBase, $"Patient/{performer}").AbsoluteUri, assignId: false);
+            var bundle = new Bundle
+            {
+                Type = Bundle.BundleType.Transaction,
+                Entry = new List<Bundle.EntryComponent>
+                {
+                    new Bundle.EntryComponent { Resource = posted, Request = new Bundle.RequestComponent { Method = Bundle.HTTPVerb.POST, Url = "Observation" } },
+                },
+            };
+            Bundle response = await _client.PostBundleAsync(bundle);
+            string postedId = IdFromLocation(response.Entry[0].Response.Location);
+
+            await AssertMatchesAsync($"Observation?subject=Patient/{subject}&_tag={tag}", updated.Id);
+            await AssertMatchesAsync($"Observation?subject={new Uri(serverBase, $"Patient/{subject}").AbsoluteUri}&_tag={tag}", updated.Id);
+            await AssertMatchesAsync($"Observation?performer=Patient/{performer}&_tag={tag}", updated.Id);
+            await AssertMatchesAsync($"Patient/{subject}/Observation?_tag={tag}", updated.Id);
+            await AssertMatchesAsync($"Patient/{subject}/*?_tag={tag}", updated.Id);
+            await AssertMatchesAsync($"Patient/{performer}/Observation?_tag={tag}", updated.Id, postedId);
+            await AssertMatchesAsync($"Patient?_id={subject}&_revinclude=Observation:subject", subject, updated.Id);
+            await AssertMatchesAsync($"Patient?_id={performer}&_revinclude=Observation:performer", performer, updated.Id);
+
+            List<string> everything = await SearchAllPagesAsync($"Patient/{performer}/$everything");
+            Assert.Contains(updated.Id, everything);
+            Assert.Contains(postedId, everything);
+        }
+
         private static string NewTag() => Guid.NewGuid().ToString("N");
 
         private static Meta Tagged(string tag) => new Meta { Tag = new List<Coding> { new Coding("testTag", tag) } };
