@@ -6,6 +6,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -385,6 +388,66 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             await importTask;
 
             Assert.Equal(expectedResourceCount, actualResourceCount);
+        }
+
+        [Fact]
+        public void GivenAFileWithInvalidUtf8Bytes_WhenReadInConsecutiveRanges_ThenEveryLineIsReadExactlyOnce()
+        {
+            // Each line carries one Latin-1 byte (0xE9, "é"), which is invalid UTF-8. The loader decodes it to U+FFFD and
+            // then counts that as 3 bytes, so each range's byte count runs ahead of the real file position.
+            const int lineCount = 200;
+            var blob = new List<byte>();
+            for (int i = 0; i < lineCount; i++)
+            {
+                blob.AddRange(Encoding.ASCII.GetBytes($"{{\"resourceType\":\"Patient\",\"id\":\"p{i:D4}\",\"name\":[{{\"family\":\"Jim"));
+                blob.Add(0xE9);
+                blob.AddRange(Encoding.ASCII.GetBytes("nez\"}]}\n"));
+            }
+
+            List<string> ids = ReadAllRanges(blob.ToArray(), bytesToRead: 1000);
+
+            Assert.Equal(Enumerable.Range(0, lineCount).Select(i => $"p{i:D4}"), ids);
+        }
+
+        [Fact]
+        public void GivenAValidUtf8FileWhereARangeStartsInsideAMultiByteCharacter_WhenReadInConsecutiveRanges_ThenEveryLineIsReadExactlyOnce()
+        {
+            // Every line is 128 bytes of valid UTF-8 with the 2-byte "é" (C3 A9) at bytes 63-64. A 448-byte range size puts
+            // the second range's start (448 = 3 * 128 + 64) on the A9 continuation byte. The skipped partial first line then
+            // decodes A9 to U+FFFD and counts 3 bytes for 1, so line 7, which starts exactly at the next boundary (896), is
+            // counted as starting at 898, is not read by the second range, and is skipped as the "partial" first line of the third.
+            const int lineLength = 128;
+            const int lineCount = 10;
+            var blob = new List<byte>();
+            for (int i = 0; i < lineCount; i++)
+            {
+                byte[] line = Encoding.UTF8.GetBytes(
+                    $"{{\"resourceType\":\"Patient\",\"id\":\"p{i:D4}\",\"family\":\"".PadRight((lineLength / 2) - 1, 'a') + "\u00E9" + "\"}".PadLeft((lineLength / 2) - 2, 'b') + "\n");
+                Assert.Equal(lineLength, line.Length);
+                Assert.Equal(0xC3, line[(lineLength / 2) - 1]);
+                blob.AddRange(line);
+            }
+
+            List<string> ids = ReadAllRanges(blob.ToArray(), bytesToRead: (3 * lineLength) + (lineLength / 2));
+
+            Assert.Equal(Enumerable.Range(0, lineCount).Select(i => $"p{i:D4}"), ids);
+        }
+
+        // Mirrors how import splits a blob: ranges start at multiples of bytesToRead (ImportOrchestratorJob.GetOffsets), and each
+        // range reads the blob from exactly its offset (AzureBlobSourceStream) through ImportResourceLoader.ReadLines.
+        private static List<string> ReadAllRanges(byte[] blob, int bytesToRead)
+        {
+            var ids = new List<string>();
+            for (long offset = 0; offset < blob.Length; offset += bytesToRead)
+            {
+                using var reader = new StreamReader(new MemoryStream(blob, (int)offset, blob.Length - (int)offset));
+                foreach (var item in ImportResourceLoader.ReadLines(offset, bytesToRead, reader))
+                {
+                    ids.Add(Regex.Match(item.Line, "\"id\":\"(p\\d+)\"").Groups[1].Value);
+                }
+            }
+
+            return ids;
         }
 
         private async Task VerifyResourceLoaderAsync(int resourcCount, int batchSize, long startIndex)
