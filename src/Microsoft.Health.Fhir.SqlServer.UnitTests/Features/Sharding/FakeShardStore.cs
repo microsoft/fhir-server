@@ -8,6 +8,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 
@@ -54,6 +56,33 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         public Exception MergeException { get; set; }
 
         public Exception ReplicaException { get; set; }
+
+        public Exception ImportException { get; set; }
+
+        public List<(ResourceWrapper Wrapper, short? Bucket)> Imported { get; } = new();
+
+        /// <summary>
+        /// Gets or sets an action run after a successful import, for example to change <see cref="PatientReferences"/>.
+        /// </summary>
+        public Action OnImported { get; set; }
+
+        public Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        {
+            _log.Add($"import:{ShardId}");
+            if (ImportException != null)
+            {
+                throw ImportException;
+            }
+
+            foreach (ImportResource resource in resources)
+            {
+                Imported.Add((resource.ResourceWrapper, BucketIdProvider?.Invoke(resource.ResourceWrapper)));
+                Resources[Key(resource.ResourceWrapper)] = resource.ResourceWrapper;
+            }
+
+            OnImported?.Invoke();
+            return Task.FromResult(new ShardImportResult(Array.Empty<string>(), 1, Array.Empty<OverlongReferenceIdCount>(), resources));
+        }
 
         public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
         {

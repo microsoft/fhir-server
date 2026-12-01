@@ -11,6 +11,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
@@ -82,6 +83,10 @@ namespace Microsoft.Extensions.DependencyInjection
             services.Add<ShardedFhirDataStore>().Scoped().AsSelf().AsService<IFhirDataStore>();
 
             services.Add<ReplicaRepairWorker>().Singleton().AsSelf().AsService<IHostedService>();
+
+            // $import loads each batch into its home shards.
+            services.RemoveAll<IImporter>();
+            services.Add<ShardedImporter>().Transient().AsSelf().AsService<IImporter>();
 
             return fhirServerBuilder;
         }

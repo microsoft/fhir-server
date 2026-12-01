@@ -25,6 +25,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _replicaFailures;
         private readonly Counter<long> _replicaRepairs;
         private readonly Histogram<double> _replicaLatency;
+        private readonly Counter<long> _importedResources;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -49,6 +50,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _replicaFailures = meter.CreateCounter<long>("Sharding.Replica.Failures", description: "Replica copies that failed and were queued for repair.");
             _replicaRepairs = meter.CreateCounter<long>("Sharding.Replica.Repairs", description: "Queued replica copies that were repaired.");
             _replicaLatency = meter.CreateHistogram<double>("Sharding.Replica.Latency", unit: "ms", description: "Time to copy a replicated resource to the other shards.");
+            _importedResources = meter.CreateCounter<long>("Sharding.Import.Resources", description: "Resources imported into a shard.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -93,6 +95,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         /// <param name="milliseconds">The elapsed time.</param>
         public void RecordReplicaLatency(double milliseconds) => _replicaLatency.Record(milliseconds);
+
+        /// <summary>
+        /// Records resources imported into a shard.
+        /// </summary>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="count">The number of resources.</param>
+        public void ResourcesImported(short shardId, int count) => _importedResources.Add(count, new KeyValuePair<string, object>("shard", shardId));
 
         /// <summary>
         /// Updates the repair backlog statistics reported by the gauges.

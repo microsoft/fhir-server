@@ -613,11 +613,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        internal async Task<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        internal async Task<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds, IReadOnlyList<ImportResource> Loaded)> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
         {
             if (resources.Count == 0) // do not go to the database
             {
-                return (new List<string>(), 0, Array.Empty<OverlongReferenceIdCount>());
+                return (new List<string>(), 0, Array.Empty<OverlongReferenceIdCount>(), Array.Empty<ImportResource>());
             }
 
             long? databaseMilliseconds = 0;
@@ -667,7 +667,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 OverlongReferenceIdCount.Add(overlongReferenceIds, resource.ResourceWrapper);
             }
 
-            return (GetCollisionErrors().Concat(GetErrors(dups, results.Conflicts)).ToList(), databaseMilliseconds, overlongReferenceIds);
+            return (GetCollisionErrors().Concat(GetErrors(dups, results.Conflicts)).ToList(), databaseMilliseconds, overlongReferenceIds, results.Loaded);
 
             List<string> GetCollisionErrors()
             {

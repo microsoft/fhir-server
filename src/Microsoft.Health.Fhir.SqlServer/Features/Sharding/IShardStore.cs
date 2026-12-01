@@ -7,6 +7,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
@@ -35,6 +37,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Writes copies of resources committed in another database, keeping their versions.
         /// </summary>
         Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Imports resources, as the single-database <c>$import</c> does. Each resource's bucket comes from <see cref="BucketIdProvider"/>.
+        /// </summary>
+        Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken);
 
         /// <summary>
         /// Reads resources.
@@ -86,7 +93,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Reads the local Patient references of the current versions of resources.
+        /// Reads the Patient references (local or external) of the current versions of resources.
         /// </summary>
         Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
     }
@@ -121,4 +128,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <param name="Key">The referencing resource.</param>
     /// <param name="PatientId">The referenced Patient id.</param>
     internal readonly record struct PatientReferenceEntry(ShardResourceKey Key, string PatientId);
+
+    /// <summary>
+    /// The result of importing resources into one database.
+    /// </summary>
+    /// <param name="Errors">The serialized import errors.</param>
+    /// <param name="DatabaseMilliseconds">The database time, or <c>null</c> when unknown.</param>
+    /// <param name="OverlongReferenceIds">The counts of truncated reference ids.</param>
+    /// <param name="Loaded">The resources that were loaded or were already present.</param>
+    internal sealed record ShardImportResult(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds, IReadOnlyList<ImportResource> Loaded);
 }

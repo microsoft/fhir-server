@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
@@ -52,6 +53,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
             => _dataStore.MergeReplicaAsync(resources, cancellationToken);
+
+        public async Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        {
+            var result = await _dataStore.ImportResourcesAsync(resources, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
+            return new ShardImportResult(result.Errors, result.DatabaseMilliseconds, result.OverlongReferenceIds, result.Loaded);
+        }
 
         public Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken)
             => _dataStore.GetAsync(keys, cancellationToken);
