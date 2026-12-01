@@ -1,0 +1,137 @@
+// Default workload for the sharding load test (shard-sweep). Comments and trailing commas are allowed.
+// Placeholders in "query": {patientId} {identifier} {code} {codeSystem} {codeValue} {observationId} {date} {dateFrom} {dateTo}.
+// Values come from the samples file produced by shard-sample. dateFrom/dateTo are date -/+ dateWindowHours/2.
+// Cross-patient placeholders (from the samples' crossPatient section or crossPatientSamplesPaths):
+//   {secondaryPatientId} {inboundType} {inboundParam} {inboundId}: a patient reached through a compartment pointer, and one
+//       resource that references it from another shard (filtered by the entry's "inboundType" and "external");
+//   {groupId} {largeGroupId} {groupMemberId}; {linkedPatientId} {linkOtherId}.
+{
+  "targets": [
+    { "label": "sharded", "role": "sharded", "endpoint": "https://sharded-fhir.example.com" },
+    { "label": "baseline", "role": "baseline", "endpoint": "https://baseline-fhir.example.com" }
+  ],
+  "samplesPath": "samples.json",
+  // Optional cross-patient-samples.json / placement-report.json from the data generator, merged into the samples.
+  "crossPatientSamplesPaths": [],
+  "outputDirectory": "shard-load-results",
+
+  // Applied on top of the mix weights; override with --profile. See "profiles" below.
+  "profile": null,
+
+  // Placement contract: bucket = XxHash64(UTF8(patientId), seed 0) % 16384; shard = bucket * shardCount / 16384.
+  // Used for both targets so they receive identical same-shard and cross-shard bundles.
+  "shardCount": 10,
+
+  "concurrencySteps": [ 32, 64, 128, 256, 512 ],
+  "warmupSeconds": 60,
+  "stepDurationSeconds": 300,
+  "cooldownSeconds": 15,
+  "requestTimeoutSeconds": 100,
+
+  // Client-side retries; a retried call is counted once, with its total latency and final status.
+  "maxRetries": 3,
+  "retryStatusCodes": [ 429, 503 ],
+  "retryBackoffMilliseconds": 200,
+  "seed": 20261130,
+
+  // Response headers from the sharded core: internal elastic-transaction retries, and how many shards a bundle enlisted.
+  // A response without a header counts as "not reported" (the baseline sends neither). Set to null to ignore.
+  "transactionRetryHeader": "x-ms-sharding-transaction-retries",
+  "transactionShardsHeader": "x-ms-sharding-transaction-shards",
+  "writePrefer": "return=minimal",
+
+  // mode: none | bearer (token, or env FHIR_BEARER_TOKEN) | azure (DefaultAzureCredential, scope defaults to {endpoint}/.default)
+  "auth": { "mode": "none" },
+
+  "transactions": {
+    // Each fraction is a separate sweep of every target.
+    "crossShardFractions": [ 0, 0.05, 0.2 ],
+    "entriesPerBundle": 4,
+    "minShardsPerCrossShardBundle": 2,
+    "maxShardsPerCrossShardBundle": 3,
+    "patientsPerSameShardBundle": 1,
+    "updateFraction": 0.5
+  },
+
+  "mix": [
+    // Single patient: routed to one shard.
+    { "name": "PatientRead", "category": "SinglePatient", "kind": "Get", "weight": 10, "query": "Patient/{patientId}" },
+    { "name": "PatientCompartment", "category": "SinglePatient", "kind": "Get", "weight": 15, "query": "Patient/{patientId}/Observation?_count=50" },
+    { "name": "ObservationBySubjectCodeDate", "category": "SinglePatient", "kind": "Get", "weight": 15, "dateWindowHours": 720, "query": "Observation?subject=Patient/{patientId}&code={code}&date=ge{dateFrom}&date=le{dateTo}" },
+    { "name": "PatientEverything", "category": "SinglePatient", "kind": "Get", "weight": 3, "query": "Patient/{patientId}/$everything?_count=100" },
+
+    // Cross patient, selective: fan out to all shards, few results.
+    { "name": "PatientByIdentifier", "category": "CrossPatientSelective", "kind": "Get", "weight": 10, "query": "Patient?identifier={identifier}" },
+    { "name": "ObservationByCodeNarrowDate", "category": "CrossPatientSelective", "kind": "Get", "weight": 8, "dateWindowHours": 1, "query": "Observation?code={code}&date=ge{dateFrom}&date=le{dateTo}&_count=50" },
+
+    // Broad: fan out to all shards, merge, sort, include.
+    { "name": "ObservationCount", "category": "Broad", "kind": "Get", "weight": 3, "query": "Observation?_count=100" },
+    { "name": "PatientSortLastUpdated", "category": "Broad", "kind": "Get", "weight": 3, "query": "Patient?_sort=-_lastUpdated&_count=50" },
+    { "name": "ObservationIncludeSubject", "category": "Broad", "kind": "Get", "weight": 3, "query": "Observation?code={code}&_include=Observation:subject&_count=50" },
+    { "name": "PatientRevincludeObservation", "category": "Broad", "kind": "Get", "weight": 2, "query": "Patient?_count=20&_revinclude=Observation:subject" },
+
+    // Writes.
+    { "name": "ObservationCreate", "category": "Write", "kind": "Create", "weight": 10 },
+    { "name": "ObservationUpdate", "category": "Write", "kind": "Update", "weight": 8 },
+
+    // Transaction bundles; reported as Transaction.SameShard and Transaction.CrossShard.
+    { "name": "Transaction", "category": "Bundle", "kind": "Transaction", "weight": 10 },
+
+    // Pointer path (weight 0 here; enabled by the pointer-stress profile). Each targets a patient reached through compartment
+    // pointers: resources that reference it live on another patient's shard.
+    { "name": "SecondaryEverything", "category": "PointerSearch", "kind": "Get", "weight": 0, "query": "Patient/{secondaryPatientId}/$everything?_count=100" },
+    { "name": "SecondaryCompartment", "category": "PointerSearch", "kind": "Get", "weight": 0, "query": "Patient/{secondaryPatientId}/*?_count=100" },
+    { "name": "SecondaryInboundSearch", "category": "PointerSearch", "kind": "Get", "weight": 0, "external": false, "query": "{inboundType}?{inboundParam}=Patient/{secondaryPatientId}" },
+    { "name": "CoverageBySubscriber", "category": "PointerSearch", "kind": "Get", "weight": 0, "inboundType": "Coverage.subscriber", "query": "Coverage?subscriber=Patient/{secondaryPatientId}" },
+    { "name": "ObservationByPerformerPatient", "category": "PointerSearch", "kind": "Get", "weight": 0, "inboundType": "Observation.performer", "query": "Observation?performer=Patient/{secondaryPatientId}" },
+    { "name": "AppointmentByActor", "category": "PointerSearch", "kind": "Get", "weight": 0, "inboundType": "Appointment.actor", "query": "Appointment?actor=Patient/{secondaryPatientId}" },
+    // Absolute or foreign-URL Patient references; the core keeps pointers for them by id.
+    { "name": "ExternalReferenceSearch", "category": "PointerSearch", "kind": "Get", "weight": 0, "external": true, "query": "{inboundType}?{inboundParam}=Patient/{secondaryPatientId}" },
+    { "name": "PatientRevincludeCoverage", "category": "PointerSearch", "kind": "Get", "weight": 0, "inboundType": "Coverage.subscriber", "query": "Patient?_id={secondaryPatientId}&_revinclude=Coverage:subscriber" },
+    { "name": "PatientByLink", "category": "PointerSearch", "kind": "Get", "weight": 0, "query": "Patient?link=Patient/{linkOtherId}" },
+    { "name": "GroupByMember", "category": "PointerSearch", "kind": "Get", "weight": 0, "query": "Group?member=Patient/{groupMemberId}&_summary=true" },
+    { "name": "LargeGroupRead", "category": "PointerSearch", "kind": "Get", "weight": 0, "query": "Group/{largeGroupId}" },
+
+    // Membership changes: PUT harness-owned ids (poolSize per entry) whose home patient is fixed and whose other patients are
+    // re-drawn from other shards on every write, so each write adds and removes compartment pointers.
+    { "name": "CoverageSubscriberChange", "category": "PointerWrite", "kind": "MembershipUpdate", "weight": 0, "resourceType": "Coverage", "minPatients": 2, "maxPatients": 3 },
+    { "name": "GroupMembershipChange", "category": "PointerWrite", "kind": "MembershipUpdate", "weight": 0, "resourceType": "Group", "minPatients": 2, "maxPatients": 8 },
+    { "name": "AppointmentParticipantChange", "category": "PointerWrite", "kind": "MembershipUpdate", "weight": 0, "resourceType": "Appointment", "minPatients": 2, "maxPatients": 4 },
+    { "name": "MultiPatientCareTeamCreate", "category": "PointerWrite", "kind": "MultiPatientCreate", "weight": 0, "resourceType": "CareTeam", "minPatients": 2, "maxPatients": 5 },
+    { "name": "MultiPatientCommunicationCreate", "category": "PointerWrite", "kind": "MultiPatientCreate", "weight": 0, "resourceType": "Communication", "minPatients": 2, "maxPatients": 5 },
+
+    // New household: PUT 2-5 Patients (random ids, so usually several shards) plus a Coverage each, sharing member 0 as subscriber.
+    { "name": "HouseholdTransaction", "category": "PointerBundle", "kind": "HouseholdTransaction", "weight": 0, "minPatients": 2, "maxPatients": 5 }
+  ],
+
+  "profiles": {
+    "pointer-stress": {
+      "description": "Mostly pointer-path calls, with a few primary-only calls as a reference.",
+      "defaultWeight": 0,
+      "weights": {
+        "PatientRead": 3,
+        "PatientCompartment": 4,
+        "ObservationBySubjectCodeDate": 4,
+        "PatientEverything": 2,
+        "ObservationCreate": 3,
+        "SecondaryEverything": 4,
+        "SecondaryCompartment": 6,
+        "SecondaryInboundSearch": 8,
+        "CoverageBySubscriber": 6,
+        "ObservationByPerformerPatient": 5,
+        "AppointmentByActor": 5,
+        "ExternalReferenceSearch": 3,
+        "PatientRevincludeCoverage": 5,
+        "PatientByLink": 2,
+        "GroupByMember": 5,
+        "LargeGroupRead": 2,
+        "CoverageSubscriberChange": 6,
+        "GroupMembershipChange": 4,
+        "AppointmentParticipantChange": 5,
+        "MultiPatientCareTeamCreate": 4,
+        "MultiPatientCommunicationCreate": 4,
+        "HouseholdTransaction": 5
+      }
+    }
+  }
+}

@@ -60,8 +60,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester
         private static SqlRetryService _sqlRetryService;
         private static SqlStoreClient _store;
 
-        public static void Main()
+        public static void Main(string[] args)
         {
+            if (args?.Length > 0)
+            {
+                // Sharding load harness (see ShardLoad/README.md); App.config settings are not used.
+                Environment.ExitCode = ShardLoad.ShardLoadCli.RunAsync(args).GetAwaiter().GetResult();
+                return;
+            }
+
             Console.WriteLine("!!!See App.config for the details!!!");
             ISqlConnectionBuilder iSqlConnectionBuilder = new Sql.SqlConnectionBuilder(_connectionString);
             _sqlRetryService = SqlRetryService.GetInstance(iSqlConnectionBuilder);
