@@ -178,6 +178,15 @@ namespace Microsoft.Health.Fhir.SqlServer {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to The included resources can&apos;t be counted because the search matches more than {0} resources across shards. Narrow the search..
+        /// </summary>
+        internal static string ShardingIncludesCountTooManyMatches {
+            get {
+                return ResourceManager.GetString("ShardingIncludesCountTooManyMatches", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to A chained or _has search parameter matched more than {0} resources across shards. Add criteria to narrow the search..
         /// </summary>
         internal static string ShardingChainLimitExceeded {

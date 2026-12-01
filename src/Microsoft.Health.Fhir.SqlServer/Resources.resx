@@ -132,6 +132,9 @@
   <data name="ShardingChainEvaluatedPerShard" xml:space="preserve">
     <value>Chained and _has search parameters were evaluated within each shard because fine-grained access control applies. Matches whose chained resources are stored on other shards may be missing.</value>
   </data>
+  <data name="ShardingIncludesCountTooManyMatches" xml:space="preserve">
+    <value>The included resources can't be counted because the search matches more than {0} resources across shards. Narrow the search.</value>
+  </data>
   <data name="TransactionProcessingException" xml:space="preserve">
     <value>There was an internal server error while processing the transaction.</value>
   </data>
