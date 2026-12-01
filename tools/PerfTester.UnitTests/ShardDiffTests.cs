@@ -247,6 +247,40 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         }
 
         [Fact]
+        public void GivenPatientLinks_WhenTheCorpusIsBuilt_ThenOnlyCrossShardTargetsAreQueriedForLocalAndForeignLinks()
+        {
+            const int shards = 10;
+            var ids = Enumerable.Range(0, 200).Select(i => "p" + i).ToList();
+            var source = ids[0];
+            var cross = ids.Where(id => ShardPlacement.GetShard(id, shards) != ShardPlacement.GetShard(source, shards)).Take(2).ToList();
+            var same = ids.Skip(1).First(id => ShardPlacement.GetShard(id, shards) == ShardPlacement.GetShard(source, shards));
+            var samples = TestSamples.Create(5);
+            samples.CrossPatient = new CrossPatientSamples
+            {
+                Links =
+                {
+                    new SamplePatientLink { PatientId = source, OtherId = cross[0] },
+                    new SamplePatientLink { PatientId = source, OtherId = same },
+                    new SamplePatientLink { PatientId = source, OtherId = cross[1], External = true, Reference = $"https://other.example/fhir/Patient/{cross[1]}" },
+                },
+            };
+
+            var links = new DiffCorpusBuilder(samples, 3, 7, shards).Build().Where(q => q.Query.Contains("link", StringComparison.Ordinal) || q.Query.EndsWith("/Patient", StringComparison.Ordinal)).ToList();
+
+            Assert.Equal(
+                new[]
+                {
+                    (DiffCorpusBuilder.SecondaryCompartment, $"Patient?link=Patient/{cross[0]}"),
+                    (DiffCorpusBuilder.SecondaryCompartment, $"Patient/{cross[0]}/Patient"),
+                    (DiffCorpusBuilder.ExternalReference, $"Patient?link=Patient/{cross[1]}"),
+                    (DiffCorpusBuilder.ExternalReference, $"Patient/{cross[1]}/Patient"),
+                    (DiffCorpusBuilder.ExternalReference, $"Patient?link={Uri.EscapeDataString($"https://other.example/fhir/Patient/{cross[1]}")}"),
+                },
+                links.Select(q => (q.Category, q.Query)));
+            Assert.All(links, q => Assert.EndsWith(".CrossShard", q.Name, StringComparison.Ordinal));
+        }
+
+        [Fact]
         public void GivenSampledPatients_WhenWritePatientsArePicked_ThenTheyAreOnDistinctShards()
         {
             var ids = TestSamples.Create(100).Patients.Select(p => p.Id).ToList();

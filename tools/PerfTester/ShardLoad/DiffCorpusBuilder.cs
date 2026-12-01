@@ -30,16 +30,19 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         private readonly SampleSet _samples;
         private readonly int _perTemplate;
+        private readonly int _shardCount;
         private readonly Random _random;
         private readonly List<DiffQuery> _queries = new();
         private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
 
-        public DiffCorpusBuilder(SampleSet samples, int perTemplate, int seed)
+        public DiffCorpusBuilder(SampleSet samples, int perTemplate, int seed, int shardCount = 10)
         {
             ArgumentNullException.ThrowIfNull(samples);
             ArgumentOutOfRangeException.ThrowIfLessThan(perTemplate, 1);
+            ArgumentOutOfRangeException.ThrowIfLessThan(shardCount, 1);
             _samples = samples;
             _perTemplate = perTemplate;
+            _shardCount = shardCount;
             _random = new Random(seed);
         }
 
@@ -87,10 +90,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 }
             }
 
-            foreach (var link in Pick(cross.Links.Where(l => l.PatientId != null && l.OtherId != null).ToList()))
-            {
-                Add(SecondaryCompartment, "PatientByLink", $"Patient?link=Patient/{link.OtherId}");
-            }
+            AddLinks(cross.Links);
 
             var externalInbound = secondary.SelectMany(s => s.Inbound.Where(i => i.External && i.Param != null).Select(i => (s.Id, Ref: i))).ToList();
             foreach (var (id, inbound) in Pick(externalInbound))
@@ -235,6 +235,31 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// Deleted Patients must read as 410 and leave no stale pointer behind; a resource whose subject moved must be found
         /// under its new subject, by search and in the new subject's compartment.
         /// </summary>
+        /// <summary>
+        /// Adds Patient.link queries for targets on a different shard from the linking Patient (whose compartment pointer the core
+        /// writes for the target): <c>Patient?link=Patient/B</c> and <c>Patient/B/Patient</c>, for local and foreign-URL targets.
+        /// Foreign targets also search by the reference as written. Same-shard links are used only when no cross-shard link exists.
+        /// </summary>
+        private void AddLinks(IReadOnlyList<SamplePatientLink> links)
+        {
+            var valid = links.Where(l => l.PatientId != null && l.OtherId != null).ToList();
+            foreach (var external in new[] { false, true })
+            {
+                var kind = valid.Where(l => l.External == external).ToList();
+                var crossShard = kind.Where(l => ShardPlacement.GetShard(l.PatientId, _shardCount) != ShardPlacement.GetShard(l.OtherId, _shardCount)).ToList();
+                var (category, suffix) = (external ? ExternalReference : SecondaryCompartment, crossShard.Count > 0 ? "CrossShard" : "SameShard");
+                foreach (var link in Pick(crossShard.Count > 0 ? crossShard : kind))
+                {
+                    Add(category, $"PatientByLink.{suffix}", $"Patient?link=Patient/{link.OtherId}");
+                    Add(category, $"LinkCompartment.{suffix}", $"Patient/{link.OtherId}/Patient");
+                    if (external && !string.IsNullOrEmpty(link.Reference))
+                    {
+                        Add(category, $"PatientByLinkUrl.{suffix}", $"Patient?link={Esc(link.Reference)}");
+                    }
+                }
+            }
+        }
+
         private void AddPostload(SamplePostload postload)
         {
             if (postload == null)

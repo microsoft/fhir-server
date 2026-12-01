@@ -88,7 +88,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         && value.ValueKind == JsonValueKind.String
                         && TryParsePatientReference(value.GetString(), out var id, out var external))
                     {
-                        result.Add(new PatientReference(param, id, external));
+                        result.Add(new PatientReference(param, id, external, value.GetString()));
                     }
                 }
             }

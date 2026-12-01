@@ -27,7 +27,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             List<DiffQuery> corpus = string.IsNullOrEmpty(options.CorpusPath)
-                ? new DiffCorpusBuilder(samples, options.PerTemplate, options.Seed).Build()
+                ? new DiffCorpusBuilder(samples, options.PerTemplate, options.Seed, options.ShardCount).Build()
                 : await SampleStore.LoadJsonAsync<List<DiffQuery>>(options.CorpusPath, cancellationToken);
             if (!string.IsNullOrEmpty(options.WriteCorpusPath))
             {

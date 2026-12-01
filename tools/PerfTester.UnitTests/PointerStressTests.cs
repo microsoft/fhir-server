@@ -159,6 +159,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Add(collector, """{"resourceType":"Coverage","id":"c1","beneficiary":{"reference":"Patient/b"},"subscriber":{"reference":"Patient/s"},"payor":[{"display":"x"}]}""");
             Add(collector, """{"resourceType":"Observation","id":"o1","subject":{"reference":"Patient/a"},"performer":[{"reference":"https://other.example/fhir/Patient/a"}]}""");
             Add(collector, """{"resourceType":"Group","id":"g1","quantity":5000,"member":[{"entity":{"reference":"Patient/m1"}},{"entity":{"reference":"Patient/m2"}}]}""");
+            Add(collector, """{"resourceType":"Patient","id":"p1","link":[{"other":{"reference":"Patient/p2"}},{"other":{"reference":"https://other.example/fhir/Patient/p3"}},{"other":{"reference":"Patient/p1"}}]}""");
 
             var samples = collector.Build();
 
@@ -175,6 +176,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             var group = Assert.Single(samples.Groups);
             Assert.Equal(5000, group.Size);
             Assert.Equal(new[] { "m1", "m2" }, group.MemberIds);
+            Assert.Equal(
+                new[] { ("p1", "p2", false, (string)null), ("p1", "p3", true, "https://other.example/fhir/Patient/p3") },
+                samples.Links.Select(l => (l.PatientId, l.OtherId, l.External, l.Reference)).OrderBy(l => l.OtherId, StringComparer.Ordinal));
         }
 
         [Fact]

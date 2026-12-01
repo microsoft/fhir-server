@@ -149,8 +149,11 @@ The cross-patient samples come from `shard-sample` and from any `--cross-patient
   "households": [{ "subscriberId": "p2", "memberIds": ["p1"], "coverageIds": ["c1"] }],
   "groups": [{ "id": "g1", "size": 5000, "memberIds": ["p1", "p2"] }],
   "appointments": [{ "id": "a1", "participantIds": ["p1", "p2"] }],
-  "links": [{ "patientId": "p1", "otherId": "p2" }] }
+  "links": [{ "patientId": "p1", "otherId": "p2" },
+            { "patientId": "p1", "otherId": "p3", "external": true, "reference": "https://other.example/fhir/Patient/p3" }] }
 ```
+
+`external` and `reference` on a link are optional; `shard-sample` sets them for absolute or foreign-URL `Patient.link` targets.
 
 and `placement-report.json` adds the resources without a clear patient:
 
@@ -178,8 +181,8 @@ The corpus is generated from the samples (deterministically for a `--seed`, `--p
 | Category | Queries |
 |----------|---------|
 | PrimaryCompartment | `Patient/X/*` and `$everything` for sampled patients |
-| SecondaryCompartment | The same for secondary patients, `{Type}?{param}=Patient/X` per inbound type, and `Patient?link=` |
-| ExternalReference | Searches, compartment, and reads for absolute Patient references |
+| SecondaryCompartment | The same for secondary patients, `{Type}?{param}=Patient/X` per inbound type, and `Patient?link=Patient/B` and `Patient/B/Patient` for link targets on a different shard from the linking Patient (`--shard-count`; same-shard links only if there are no cross-shard ones) |
+| ExternalReference | Searches, compartment, and reads for absolute Patient references, and the same link queries (plus `Patient?link={url}`) for foreign-URL link targets |
 | Unanchored | Reads, `_id`, and `subject:missing=true` for resources with no patient |
 | Chained | `{type}?{via}.subject=`, `Observation?subject:Patient.identifier=` |
 | ReverseChain | `Patient?_has:Observation:subject:code=`, `_has:Coverage:subscriber`, `_has:Group:member` |

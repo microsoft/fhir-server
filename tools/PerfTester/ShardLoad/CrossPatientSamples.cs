@@ -77,7 +77,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             AddNew(Households, other.Households, h => h.SubscriberId);
             AddNew(Groups, other.Groups, g => g.Id);
             AddNew(Appointments, other.Appointments, a => a.Id);
-            AddNew(Links, other.Links, l => l.PatientId + "|" + l.OtherId);
+            AddNew(Links, other.Links, l => l.PatientId + "|" + (l.External ? l.Reference ?? "ext:" + l.OtherId : l.OtherId));
             AddNew(Unanchored, other.Unanchored, r => r.Type + "/" + r.Id);
             AddNew(Indirect, other.Indirect, r => r.Type + "/" + r.Id);
             AddNew(ReferenceTypes, other.ReferenceTypes, r => r.Type + "/" + r.Id);

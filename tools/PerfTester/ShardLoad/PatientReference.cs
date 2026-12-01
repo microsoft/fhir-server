@@ -6,7 +6,7 @@
 namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 {
     /// <summary>
-    /// A Patient reference found in a compartment parameter.
+    /// A Patient reference found in a compartment parameter, with the reference string as written.
     /// </summary>
-    internal sealed record PatientReference(string Param, string PatientId, bool External);
+    internal sealed record PatientReference(string Param, string PatientId, bool External, string Reference = null);
 }

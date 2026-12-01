@@ -92,9 +92,11 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     _appointments[id] = new SampleAppointment { Id = id, ParticipantIds = local.Select(r => r.PatientId).Distinct(StringComparer.Ordinal).ToList() };
                     break;
                 case "Patient":
-                    foreach (var link in local.Where(r => r.Param == "link" && r.PatientId != id))
+                    foreach (var link in references.Where(r => r.Param == "link" && (r.External || r.PatientId != id)))
                     {
-                        _links.TryAdd(id + "|" + link.PatientId, new SamplePatientLink { PatientId = id, OtherId = link.PatientId });
+                        _links.TryAdd(
+                            id + "|" + (link.External ? link.Reference : link.PatientId),
+                            new SamplePatientLink { PatientId = id, OtherId = link.PatientId, External = link.External, Reference = link.External ? link.Reference : null });
                     }
 
                     break;
