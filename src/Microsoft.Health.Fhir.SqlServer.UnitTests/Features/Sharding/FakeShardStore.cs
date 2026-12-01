@@ -47,6 +47,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
 
+        public List<(ShardResourceKey Source, ShardResourceKey Target)> ReferencingResources { get; } = new();
+
         public Dictionary<ShardResourceKey, ResourceWrapper> Resources { get; } = new();
 
         public List<(ResourceWrapper Wrapper, short? Bucket)> Merged { get; } = new();
@@ -58,6 +60,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         public List<ResourceWrapper> BulkUpdated { get; } = new();
 
         public Exception MergeException { get; set; }
+
+        /// <summary>
+        /// Gets the ids of resources whose merges succeed without writing, as deleting a missing resource does.
+        /// </summary>
+        public HashSet<string> NoOpIds { get; } = new();
 
         public Exception ReplicaException { get; set; }
 
@@ -118,6 +125,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
             foreach (ResourceWrapperOperation operation in resources)
             {
+                if (NoOpIds.Contains(operation.Wrapper.ResourceId))
+                {
+                    results[operation.GetIdentifier()] = new DataStoreOperationOutcome((UpsertOutcome)null);
+                    continue;
+                }
+
                 Merged.Add((operation.Wrapper, BucketIdProvider?.Invoke(operation.Wrapper)));
                 Resources[Key(operation.Wrapper)] = operation.Wrapper;
                 results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, SaveOutcomeType.Created));
@@ -282,6 +295,24 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 .Where(r => r.ResourceType == resourceType && surrogateIds.Contains(r.SurrogateId) && searchParameterUrls.Contains(r.SearchParameterUrl))
                 .Select(r => r.Target)
                 .Distinct()
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"getReferencing:{ShardId}:{referencedResourceType}:{resourceType ?? "*"}");
+            }
+
+            IReadOnlyList<ShardResourceKey> found = ReferencingResources
+                .Where(r => r.Target.ResourceType == referencedResourceType
+                    && referencedResourceIds.Contains(r.Target.ResourceId)
+                    && (resourceType == null || r.Source.ResourceType == resourceType))
+                .Select(r => r.Source)
+                .Distinct()
+                .Take(limit)
                 .ToList();
             return Task.FromResult(found);
         }

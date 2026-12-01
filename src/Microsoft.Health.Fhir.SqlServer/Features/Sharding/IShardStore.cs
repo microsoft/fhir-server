@@ -114,6 +114,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<ShardResourceKey>> GetReferenceTargetsAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Reads the current, undeleted resources in this database that reference the given resources through any reference search parameter.
+        /// </summary>
+        /// <param name="referencedResourceType">The type of the referenced resources.</param>
+        /// <param name="referencedResourceIds">The ids of the referenced resources.</param>
+        /// <param name="resourceType">The type of the referencing resources, or <c>null</c> for all types.</param>
+        /// <param name="limit">The maximum number of resources to return.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The distinct referencing resources.</returns>
+        Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Searches this database, as the single-database <see cref="ISearchService.SearchAsync(SearchOptions, CancellationToken)"/> does.
         /// </summary>
         Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken);

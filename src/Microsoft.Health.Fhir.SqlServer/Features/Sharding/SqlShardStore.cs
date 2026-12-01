@@ -198,6 +198,37 @@ WHERE ResourceTypeId = @ResourceTypeId
                 isReadOnly: true);
         }
 
+        public async Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)
+        {
+            if (referencedResourceIds.Count == 0 || limit <= 0)
+            {
+                return Array.Empty<ShardResourceKey>();
+            }
+
+            // Seeks IXU_ReferenceResourceId_ReferenceResourceTypeId_SearchParamId_BaseUri_ResourceSurrogateId_ResourceTypeId by referenced id.
+            // Like the single-database wildcard revinclude, it matches any reference parameter and does not filter on BaseUri.
+            using var cmd = new SqlCommand(
+                @"SELECT DISTINCT TOP (@Limit) R.ResourceTypeId, R.ResourceId
+FROM dbo.ReferenceSearchParam RSP
+JOIN dbo.Resource R ON R.ResourceTypeId = RSP.ResourceTypeId AND R.ResourceSurrogateId = RSP.ResourceSurrogateId
+WHERE RSP.ReferenceResourceTypeId = @ReferenceResourceTypeId
+  AND RSP.ReferenceResourceId IN (SELECT value FROM OPENJSON(@ReferenceResourceIds)   WITH (value varchar(128) '$'))
+  AND (@ResourceTypeId IS NULL OR RSP.ResourceTypeId = @ResourceTypeId)
+  AND R.IsHistory = 0
+  AND R.IsDeleted = 0
+OPTION (RECOMPILE)");
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            cmd.Parameters.AddWithValue("@ReferenceResourceTypeId", _model.GetResourceTypeId(referencedResourceType));
+            cmd.Parameters.AddWithValue("@ReferenceResourceIds", JsonSerializer.Serialize(referencedResourceIds.Distinct(StringComparer.Ordinal)));
+            cmd.Parameters.AddWithValue("@ResourceTypeId", resourceType == null ? DBNull.Value : _model.GetResourceTypeId(resourceType));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
         public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
             => _searchService().SearchAsync(searchOptions, cancellationToken);
 

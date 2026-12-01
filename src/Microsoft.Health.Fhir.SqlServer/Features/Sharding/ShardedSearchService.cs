@@ -32,8 +32,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <para>
     /// A search is routed to the shards that can hold its results (see <see cref="ShardSearchRouting"/>), or to every shard.
     /// Each shard runs the single-database search, and the coordinator merges the pages in the database sort order
-    /// (resource type id, then surrogate id), breaking ties by shard id. The continuation token carries the shard map version
-    /// and the token of each shard that has more results.
+    /// (resource type id, then surrogate id), breaking ties by shard id. A sort by a date or string search parameter is merged
+    /// by the sort value each shard reports, with the resources missing the value first (ascending) or last (descending).
+    /// The continuation token carries the shard map version and the token of each shard that has more results.
     /// </para>
     /// <para>
     /// Replicated resources and SearchParameter resources have a copy on every shard. They are read from one shard of the route
@@ -99,6 +100,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         {
             TypeThenSurrogateId,
             SurrogateId,
+            CustomSort,
         }
 
         private IReadOnlyList<string> AllResourceTypes
@@ -514,26 +516,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             HashSet<ShardResourceKey> seen,
             CancellationToken cancellationToken)
         {
-            Uri[] parameterUrls = include.WildCard
-                ? _searchParameterDefinitionManagerResolver.Invoke()
-                    .GetSearchParameters(include.SourceResourceType)
-                    .Where(p => p.Type == ValueSets.SearchParamType.Reference && p.Url != null)
-                    .Select(p => p.Url)
-                    .ToArray()
-                : include.ReferenceSearchParameter?.Url == null ? Array.Empty<Uri>() : new[] { include.ReferenceSearchParameter.Url };
-
-            List<IGrouping<short, ResourceWrapper>> sources = matches
-                .Where(m => string.Equals(m.Resource.ResourceTypeName, include.SourceResourceType, StringComparison.Ordinal))
-                .GroupBy(m => m.ShardId, m => m.Resource)
+            // A wildcard include reads every reference parameter of each match's type; a system search's include has no source type.
+            List<(short ShardId, string ResourceType, Uri[] ParameterUrls, long[] SurrogateIds)> sources = matches
+                .Where(m => include.SourceResourceType == null || include.SourceResourceType == "*" || string.Equals(m.Resource.ResourceTypeName, include.SourceResourceType, StringComparison.Ordinal))
+                .GroupBy(m => (m.ShardId, m.Resource.ResourceTypeName))
+                .Select(g => (g.Key.ShardId, g.Key.ResourceTypeName, GetIncludeParameterUrls(include, g.Key.ResourceTypeName), g.Select(m => m.Resource.ResourceSurrogateId).ToArray()))
+                .Where(s => s.Item3.Length > 0)
                 .ToList();
 
-            if (parameterUrls.Length == 0 || sources.Count == 0)
+            if (sources.Count == 0)
             {
                 return Array.Empty<ResourceKey>();
             }
 
             IReadOnlyList<ShardResourceKey>[] targets = await Task.WhenAll(sources.Select(s =>
-                _stores.GetShard(s.Key).GetReferenceTargetsAsync(include.SourceResourceType, s.Select(r => r.ResourceSurrogateId).ToArray(), parameterUrls, cancellationToken)));
+                _stores.GetShard(s.ShardId).GetReferenceTargetsAsync(s.ResourceType, s.SurrogateIds, s.ParameterUrls, cancellationToken)));
 
             return targets
                 .SelectMany(t => t)
@@ -546,6 +543,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 .ToArray();
         }
 
+        private Uri[] GetIncludeParameterUrls(IncludeExpression include, string resourceType)
+        {
+            if (!include.WildCard)
+            {
+                return include.ReferenceSearchParameter?.Url == null ? Array.Empty<Uri>() : new[] { include.ReferenceSearchParameter.Url };
+            }
+
+            return _searchParameterDefinitionManagerResolver.Invoke()
+                .GetSearchParameters(resourceType)
+                .Where(p => p.Type == ValueSets.SearchParamType.Reference && p.Url != null)
+                .Select(p => p.Url)
+                .ToArray();
+        }
+
         private async Task<(IReadOnlyList<ResourceWrapper> Resources, bool More)> FindRevIncludedAsync(
             SearchOptions searchOptions,
             IncludeExpression include,
@@ -554,6 +565,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ShardMapSnapshot map,
             CancellationToken cancellationToken)
         {
+            if (include.WildCard)
+            {
+                return await FindWildcardRevIncludedAsync(include, matches, limit, map, cancellationToken);
+            }
+
             if (include.ReferenceSearchParameter == null
                 || _dataStore.IsCopiedToShards(include.SourceResourceType)
                 || !IsAllowedByScope(include, include.SourceResourceType))
@@ -602,6 +618,54 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 .ToList();
 
             return (resources, results.Any(r => r.Result.ContinuationToken != null));
+        }
+
+        /// <summary>
+        /// Finds the resources that reference the page's matches through any reference parameter, for <c>_revinclude=*:*</c> or <c>_revinclude=Type:*</c>.
+        /// </summary>
+        private async Task<(IReadOnlyList<ResourceWrapper> Resources, bool More)> FindWildcardRevIncludedAsync(
+            IncludeExpression include,
+            IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
+            int limit,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            string sourceType = include.SourceResourceType == "*" ? null : include.SourceResourceType;
+            if (sourceType != null && (_dataStore.IsCopiedToShards(sourceType) || !IsAllowedByScope(include, sourceType)))
+            {
+                return (Array.Empty<ResourceWrapper>(), false);
+            }
+
+            List<(string ResourceType, string[] Ids)> targets = matches
+                .Select(m => m.Resource)
+                .GroupBy(r => r.ResourceTypeName, StringComparer.Ordinal)
+                .Select(g => (g.Key, g.Select(r => r.ResourceId).Distinct(StringComparer.Ordinal).ToArray()))
+                .ToList();
+
+            if (targets.Count == 0 || limit <= 0)
+            {
+                return (Array.Empty<ResourceWrapper>(), false);
+            }
+
+            // Copied types are on every shard, so each shard's own include already returned them.
+            IReadOnlyList<ShardResourceKey>[] found = await Task.WhenAll(map.ShardIds.SelectMany(shardId => targets.Select(t =>
+                _stores.GetShard(shardId).GetReferencingResourcesAsync(t.ResourceType, t.Ids, sourceType, limit, cancellationToken))));
+
+            ResourceKey[] keys = found
+                .SelectMany(f => f)
+                .Distinct()
+                .Where(k => !_dataStore.IsCopiedToShards(k.ResourceType) && IsAllowedByScope(include, k.ResourceType))
+                .Select(k => new ResourceKey(k.ResourceType, k.ResourceId))
+                .ToArray();
+
+            if (keys.Length == 0)
+            {
+                return (Array.Empty<ResourceWrapper>(), false);
+            }
+
+            bool more = keys.Length > limit;
+            IReadOnlyList<ResourceWrapper> resources = await _dataStore.GetAsync(keys.Take(limit).ToArray(), cancellationToken);
+            return (resources.Where(r => !r.IsDeleted).ToList(), more || found.Any(f => f.Count >= limit));
         }
 
         private async Task<ShardSearchPlan> PlanAsync(Expression expression, ShardMapSnapshot map, CancellationToken cancellationToken)
@@ -817,7 +881,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     continue;
                 }
 
-                options = options.Clone();
+                options = order == MergeOrder.CustomSort
+                    ? new SqlSearchOptions(options) { SortValueCollector = new SortValueCollector() }
+                    : options.Clone();
                 options.ContinuationToken = shard.Token;
                 options.IncludeTotal = TotalType.None;
                 queries.Add(new ShardQuery(shard, options));
@@ -830,32 +896,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             SearchResult[] results = await FanOutAsync(queries, (store, query, ct) => store.SearchAsync(query.Options, ct), cancellationToken);
 
-            var comparer = new ShardEntryComparer(order, direction);
-            var candidates = new List<ShardEntry>();
-            ShardEntry? boundary = null;
+            var shardMatches = new List<ShardEntry>[queries.Count];
             for (int i = 0; i < queries.Count; i++)
             {
-                List<SearchResultEntry> matches = results[i].Results.Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match).ToList();
-                for (int j = 0; j < matches.Count; j++)
-                {
-                    candidates.Add(CreateEntry(queries[i].Shard.ShardId, i, j, matches[j]));
-                }
-
-                if (results[i].ContinuationToken != null && matches.Count > 0)
-                {
-                    ShardEntry last = CreateEntry(queries[i].Shard.ShardId, i, matches.Count - 1, matches[^1]);
-                    if (boundary == null || comparer.Compare(last, boundary.Value) < 0)
-                    {
-                        boundary = last;
-                    }
-                }
+                SortValueCollector sortValues = (queries[i].Options as SqlSearchOptions)?.SortValueCollector;
+                shardMatches[i] = results[i].Results
+                    .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
+                    .Select((e, j) => CreateEntry(queries[i].Shard.ShardId, i, j, e, sortValues))
+                    .ToList();
             }
 
-            candidates.Sort(comparer);
-            List<ShardEntry> page = candidates
-                .TakeWhile(e => boundary == null || comparer.Compare(e, boundary.Value) <= 0)
-                .Take(searchOptions.MaxItemCount)
-                .ToList();
+            List<ShardEntry> page = MergePage(shardMatches, results, new ShardEntryComparer(order, direction), searchOptions.MaxItemCount);
 
             int[] consumed = new int[queries.Count];
             int[] lastConsumed = Enumerable.Repeat(-1, queries.Count).ToArray();
@@ -883,7 +934,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 }
                 else
                 {
-                    SearchResultEntry last = page.Last(e => e.QueryIndex == i).Entry;
+                    ShardEntry last = page.Last(e => e.QueryIndex == i);
                     next.Add(new ShardedContinuationToken.ShardToken(queries[i].Shard.ShardId, CreateShardToken(order, last)));
                 }
             }
@@ -1154,32 +1205,101 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 {
                     return MergeOrder.TypeThenSurrogateId;
                 }
+
+                if (!isHistory
+                    && sort[0].searchParameterInfo.Type is ValueSets.SearchParamType.Date or ValueSets.SearchParamType.String
+                    && sort[0].searchParameterInfo.Name is not (SearchParameterNames.ResourceType or SearchParameterNames.LastUpdated or SearchParameterNames.Score)
+                    && (sort.Count == 1 || (sort.Count == 2 && sort[1].searchParameterInfo.Name == SearchParameterNames.LastUpdated)))
+                {
+                    return MergeOrder.CustomSort;
+                }
             }
 
-            _logger.LogInformation("A search with a custom, relevance or vector sort matched {ShardCount} shards.", shardCount);
+            _logger.LogInformation("A search with a relevance, vector or multi-parameter sort matched {ShardCount} shards.", shardCount);
             throw new SearchOperationNotSupportedException(Resources.ShardingSortNotSupported);
         }
 
-        private ShardEntry CreateEntry(short shardId, int queryIndex, int position, SearchResultEntry entry)
-            => new(shardId, queryIndex, position, _model.GetResourceTypeId(entry.Resource.ResourceTypeName), entry.Resource.ResourceSurrogateId, entry);
-
-        private string CreateShardToken(MergeOrder order, SearchResultEntry last)
+        /// <summary>
+        /// Selects the next page from the matches each shard returned, each in the shard's own order: repeatedly takes the
+        /// smallest head. It stops when the page is full, or when a shard with more results has no buffered match left,
+        /// because that shard's next match could sort first. Each shard's matches are consumed as a prefix, so a shard
+        /// resumes exactly after its last consumed match even if the comparer and a database collation disagree slightly.
+        /// </summary>
+        private static List<ShardEntry> MergePage(List<ShardEntry>[] shardMatches, SearchResult[] results, ShardEntryComparer comparer, int pageSize)
         {
-            object[] values = order == MergeOrder.TypeThenSurrogateId
-                ? new object[] { _model.GetResourceTypeId(last.Resource.ResourceTypeName), last.Resource.ResourceSurrogateId }
-                : new object[] { last.Resource.ResourceSurrogateId };
+            int[] heads = new int[shardMatches.Length];
+            var page = new List<ShardEntry>();
+            while (page.Count < pageSize)
+            {
+                int best = -1;
+                bool blocked = false;
+                for (int i = 0; i < shardMatches.Length; i++)
+                {
+                    if (heads[i] < shardMatches[i].Count)
+                    {
+                        if (best < 0 || comparer.Compare(shardMatches[i][heads[i]], shardMatches[best][heads[best]]) < 0)
+                        {
+                            best = i;
+                        }
+                    }
+                    else if (shardMatches[i].Count > 0 && results[i].ContinuationToken != null)
+                    {
+                        blocked = true;
+                    }
+                }
+
+                if (blocked || best < 0)
+                {
+                    break;
+                }
+
+                page.Add(shardMatches[best][heads[best]++]);
+            }
+
+            return page;
+        }
+
+        private ShardEntry CreateEntry(short shardId, int queryIndex, int position, SearchResultEntry entry, SortValueCollector sortValues)
+        {
+            short typeId = _model.GetResourceTypeId(entry.Resource.ResourceTypeName);
+            object sortValue = null;
+            bool hasSortValue = sortValues != null
+                && sortValues.TryGetValue(typeId, entry.Resource.ResourceSurrogateId, out sortValue)
+                && sortValue != null
+                && sortValue is not DBNull;
+            return new(shardId, queryIndex, position, typeId, entry.Resource.ResourceSurrogateId, hasSortValue, hasSortValue ? sortValue : null, entry);
+        }
+
+        /// <summary>
+        /// Creates the continuation token a shard returns after <paramref name="last"/>, in the shape the shard's search creates.
+        /// A custom sort's token holds the sort value, or null when the match was read in the phase for resources missing it.
+        /// </summary>
+        private static string CreateShardToken(MergeOrder order, ShardEntry last)
+        {
+            object[] values = order switch
+            {
+                MergeOrder.TypeThenSurrogateId => new object[] { last.ResourceTypeId, last.SurrogateId },
+                MergeOrder.CustomSort => new object[] { last.HasSortValue ? FormatSortValue(last.SortValue) : null, last.SurrogateId },
+                _ => new object[] { last.SurrogateId },
+            };
             return new SqlContinuationToken(values).ToJson();
         }
+
+        private static string FormatSortValue(object value)
+            => value is DateTime dateTime ? dateTime.ToString("o", CultureInfo.InvariantCulture) : Convert.ToString(value, CultureInfo.InvariantCulture);
 
         private static string Wrap(ShardMapSnapshot map, short shardId, string token)
             => token == null ? null : new ShardedContinuationToken(map.MapVersion, new[] { new ShardedContinuationToken.ShardToken(shardId, token) }).ToJson();
 
         private readonly record struct ShardQuery(ShardedContinuationToken.ShardToken Shard, SearchOptions Options);
 
-        private readonly record struct ShardEntry(short ShardId, int QueryIndex, int Position, short ResourceTypeId, long SurrogateId, SearchResultEntry Entry);
+        private readonly record struct ShardEntry(short ShardId, int QueryIndex, int Position, short ResourceTypeId, long SurrogateId, bool HasSortValue, object SortValue, SearchResultEntry Entry);
 
         private sealed class ShardEntryComparer : IComparer<ShardEntry>
         {
+            // Approximates the case- and accent-insensitive collation of the string search parameter table.
+            private const CompareOptions StringSortOptions = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreKanaType | CompareOptions.IgnoreWidth;
+
             private readonly MergeOrder _order;
             private readonly int _sign;
 
@@ -1192,6 +1312,29 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             public int Compare(ShardEntry x, ShardEntry y)
             {
                 int result = 0;
+                if (_order == MergeOrder.CustomSort)
+                {
+                    // Like a single database: ascending returns the resources missing the value first, descending last,
+                    // and ties on the value are broken by type and surrogate id ascending.
+                    result = _sign * x.HasSortValue.CompareTo(y.HasSortValue);
+                    if (result == 0 && x.HasSortValue)
+                    {
+                        result = _sign * CompareSortValues(x.SortValue, y.SortValue);
+                    }
+
+                    if (result == 0)
+                    {
+                        result = x.ResourceTypeId.CompareTo(y.ResourceTypeId);
+                    }
+
+                    if (result == 0)
+                    {
+                        result = x.SurrogateId.CompareTo(y.SurrogateId);
+                    }
+
+                    return result != 0 ? result : x.ShardId.CompareTo(y.ShardId);
+                }
+
                 if (_order == MergeOrder.TypeThenSurrogateId)
                 {
                     result = _sign * x.ResourceTypeId.CompareTo(y.ResourceTypeId);
@@ -1203,6 +1346,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 }
 
                 return result != 0 ? result : x.ShardId.CompareTo(y.ShardId);
+            }
+
+            private static int CompareSortValues(object x, object y)
+            {
+                return (x, y) switch
+                {
+                    (DateTime a, DateTime b) => a.CompareTo(b),
+                    (string a, string b) => CultureInfo.InvariantCulture.CompareInfo.Compare(a, b, StringSortOptions),
+                    _ => string.CompareOrdinal(FormatSortValue(x), FormatSortValue(y)),
+                };
             }
         }
 

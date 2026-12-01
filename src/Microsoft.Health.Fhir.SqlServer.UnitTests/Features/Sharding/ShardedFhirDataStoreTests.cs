@@ -213,6 +213,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenAReplicatedResourceWriteThatWritesNothing_WhenMerged_ThenNothingIsCopied()
+        {
+            string practitionerId = IdWithLocatorOnShard(KnownResourceTypes.Practitioner, 1);
+            _shards[1].NoOpIds.Add(practitionerId);
+
+            MergeOutcome outcome = await _store.MergeAsync(new[] { Operation(Wrapper(KnownResourceTypes.Practitioner, practitionerId)) }, CancellationToken.None);
+
+            Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
+            Assert.DoesNotContain(_log, l => l.StartsWith("replica:", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public async Task GivenAReplicaCopyFails_WhenMerged_ThenTheWriteSucceedsAndTheCopyIsQueuedForRepair()
         {
             string practitionerId = IdWithLocatorOnShard(KnownResourceTypes.Practitioner, 1);

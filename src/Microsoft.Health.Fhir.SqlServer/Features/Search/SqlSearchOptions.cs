@@ -14,6 +14,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         public SqlSearchOptions(SearchOptions searchOptions)
             : base(searchOptions)
         {
+            if (searchOptions is SqlSearchOptions sqlSearchOptions)
+            {
+                SortValueCollector = sqlSearchOptions.SortValueCollector;
+            }
         }
 
         /// <summary>
@@ -59,6 +63,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// include, chained or _has CTEs without compartment authorization.
         /// </summary>
         public bool IsSmartCompartmentSearch { get; internal set; }
+
+        /// <summary>
+        /// Gets or sets the collector that receives the sort value of every match of a search sorted by a search parameter,
+        /// or null when the caller doesn't need them. Sharded search uses the values to merge the results of several shards.
+        /// </summary>
+        internal SortValueCollector SortValueCollector { get; set; }
 
         /// <summary>
         /// Performs a shallow clone of this instance

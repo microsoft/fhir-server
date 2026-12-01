@@ -18,6 +18,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence.Orchestration;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -54,6 +55,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         private readonly TestMeterFactory _meterFactory = new();
         private readonly IFhirRequestContext _requestContext = Substitute.For<IFhirRequestContext>();
         private readonly AccessControlContext _accessControl = new();
+        private readonly ISearchParameterDefinitionManager _definitions = Substitute.For<ISearchParameterDefinitionManager>();
         private readonly ShardedSearchService _service;
 
         public ShardedSearchServiceTests()
@@ -116,9 +118,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 Options.Create(new ShardingConfiguration()),
                 NullLogger<ShardedFhirDataStore>.Instance);
 
-            ISearchParameterDefinitionManager definitions = Substitute.For<ISearchParameterDefinitionManager>();
-            definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType).Returns(TypeParameter);
-            definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id).Returns(IdParameter);
+            _definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType).Returns(TypeParameter);
+            _definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id).Returns(IdParameter);
 
             _requestContext.AccessControlContext.Returns(_accessControl);
             _requestContext.BundleIssues.Returns(new List<OperationOutcomeIssue>());
@@ -133,7 +134,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 placement,
                 resolver,
                 model,
-                () => definitions,
+                () => _definitions,
                 requestContextAccessor,
                 metrics,
                 NullLogger<ShardedSearchService>.Instance);
@@ -313,10 +314,46 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public async Task GivenACustomSortOverSeveralShards_WhenSearched_ThenTheSearchIsNotSupported()
+        public async Task GivenADateSortOverSeveralShards_WhenPaged_ThenResourcesMissingTheValueComeFirstThenTheValuesAscending()
+        {
+            ServeSorted(0, (1, Day(3)), (4, null), (7, Day(1)));
+            ServeSorted(1, (2, Day(2)), (5, Day(5)), (8, null));
+            ServeSorted(2, (3, Day(4)), (6, Day(2)));
+
+            List<string> results = await ReadAllPagesAsync(Types(KnownResourceTypes.Observation), pageSize: 2, sort: (DateParameter, SortOrder.Ascending));
+
+            Assert.Equal(new[] { 4, 8, 7, 2, 6, 1, 3, 5 }.Select(i => $"Observation/{i}"), results);
+        }
+
+        [Fact]
+        public async Task GivenADescendingDateSortOverSeveralShards_WhenPaged_ThenTheValuesComeFirstDescendingThenResourcesMissingTheValue()
+        {
+            ServeSorted(0, (1, Day(3)), (4, null), (7, Day(1)));
+            ServeSorted(1, (2, Day(2)), (5, Day(5)), (8, null));
+            ServeSorted(2, (3, Day(4)), (6, Day(2)));
+
+            List<string> results = await ReadAllPagesAsync(Types(KnownResourceTypes.Observation), pageSize: 3, sort: (DateParameter, SortOrder.Descending));
+
+            Assert.Equal(new[] { 5, 3, 1, 2, 6, 7, 4, 8 }.Select(i => $"Observation/{i}"), results);
+        }
+
+        [Fact]
+        public async Task GivenAStringSortOverSeveralShards_WhenPaged_ThenValuesAreOrderedIgnoringCaseAndAccents()
+        {
+            ServeSorted(0, (1, "cherry"), (2, "Éclair"));
+            ServeSorted(1, (3, "Banana"), (4, "date"));
+            ServeSorted(2, (5, "apple"), (6, "ecru"));
+
+            List<string> results = await ReadAllPagesAsync(Types(KnownResourceTypes.Observation), pageSize: 2, sort: (NameParameter, SortOrder.Ascending));
+
+            Assert.Equal(new[] { 5, 3, 1, 4, 2, 6 }.Select(i => $"Observation/{i}"), results);
+        }
+
+        [Fact]
+        public async Task GivenASortByTwoSearchParametersOverSeveralShards_WhenSearched_ThenTheSearchIsNotSupported()
         {
             await Assert.ThrowsAsync<SearchOperationNotSupportedException>(
-                () => _service.SearchAsync(Search(Types(KnownResourceTypes.Observation), sort: (DateParameter, SortOrder.Ascending)), CancellationToken.None));
+                () => _service.SearchAsync(Search(Types(KnownResourceTypes.Observation), sort: new[] { (DateParameter, SortOrder.Ascending), (NameParameter, SortOrder.Ascending) }), CancellationToken.None));
         }
 
         [Fact]
@@ -361,6 +398,52 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(new[] { "Observation/1", "Observation/2" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
             Assert.Equal(new[] { "Patient/p1", $"Patient/{remote}" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
             Assert.Contains("get:2", _log);
+        }
+
+        [Fact]
+        public async Task GivenAWildcardInclude_WhenTargetsAreOnAnotherShard_ThenEveryReferenceParameterOfTheMatchTypeIsRead()
+        {
+            string remote = PatientOnShard(2);
+            string performer = PatientOnShard(1);
+            _definitions.GetSearchParameters(KnownResourceTypes.Observation).Returns(new[] { SubjectParameter, PerformerParameter, CodeParameter });
+            Serve(0, Rows(KnownResourceTypes.Observation, 1));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, remote)));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, PerformerParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, performer)));
+            _shards[2].Resources[new ShardResourceKey(KnownResourceTypes.Patient, remote)] = Wrapper(KnownResourceTypes.Patient, remote, 50);
+            _shards[1].Resources[new ShardResourceKey(KnownResourceTypes.Patient, performer)] = Wrapper(KnownResourceTypes.Patient, performer, 51);
+            Expression include = Expression.Include(new[] { KnownResourceTypes.Observation }, null, "*", null, new[] { KnownResourceTypes.Patient }, wildCard: true, reversed: false, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), include)), CancellationToken.None);
+
+            Assert.Equal(new[] { "Observation/1" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
+            Assert.Equal(
+                new[] { $"Patient/{performer}", $"Patient/{remote}" }.OrderBy(k => k, StringComparer.Ordinal),
+                result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key).OrderBy(k => k, StringComparer.Ordinal));
+        }
+
+        [Theory]
+        [InlineData("*")]
+        [InlineData(KnownResourceTypes.Observation)]
+        public async Task GivenAWildcardRevInclude_WhenReferencingResourcesAreOnOtherShards_ThenEveryShardIsAskedForThem(string sourceType)
+        {
+            string patientId = PatientOnShard(1);
+            string observation = IdWithLocatorOnShard(KnownResourceTypes.Observation, 2);
+            string group = IdWithLocatorOnShard("Group", 0);
+            Serve(1, new[] { Wrapper(KnownResourceTypes.Patient, patientId, 3) });
+            _shards[2].ReferencingResources.Add((new ShardResourceKey(KnownResourceTypes.Observation, observation), new ShardResourceKey(KnownResourceTypes.Patient, patientId)));
+            _shards[2].Resources[new ShardResourceKey(KnownResourceTypes.Observation, observation)] = Wrapper(KnownResourceTypes.Observation, observation, 9);
+            _shards[2].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observation)] = BucketOnShard(2);
+            _shards[0].ReferencingResources.Add((new ShardResourceKey("Group", group), new ShardResourceKey(KnownResourceTypes.Patient, patientId)));
+            _shards[0].Resources[new ShardResourceKey("Group", group)] = Wrapper("Group", group, 4);
+            _shards[0].Locators[new ShardResourceKey("Group", group)] = BucketOnShard(0);
+            Expression revInclude = Expression.Include(new[] { KnownResourceTypes.Patient }, null, sourceType, null, null, wildCard: true, reversed: true, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient), Id(patientId), revInclude)), CancellationToken.None);
+
+            Assert.Equal(new[] { $"Patient/{patientId}" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
+            Assert.All(new short[] { 0, 1, 2 }, shardId => Assert.Contains(_log, l => l.StartsWith($"getReferencing:{shardId}:", StringComparison.Ordinal)));
+            string[] expected = sourceType == "*" ? new[] { $"Group/{group}", $"Observation/{observation}" } : new[] { $"Observation/{observation}" };
+            Assert.Equal(expected, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key).OrderBy(k => k, StringComparer.Ordinal));
         }
 
         [Fact]
@@ -502,6 +585,28 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 SearchParameterExpression id = Assert.Single(Descendants(outer).OfType<SearchParameterExpression>(), e => e.Parameter.Code == SearchParameterNames.Id);
                 Assert.Equal(new[] { first, second }.OrderBy(i => i, StringComparer.Ordinal), Assert.IsType<InExpression<string>>(id.Expression).Values);
                 Assert.DoesNotContain(Descendants(outer), e => e is ChainedExpression);
+            }
+        }
+
+        [Fact]
+        public async Task GivenAHasSearchWhoseReferencesHaveSeveralTargetTypes_WhenSearched_ThenEachTypeIsQualifiedByOneResourceKeyCondition()
+        {
+            string patientId = PatientOnShard(1);
+            ServeChain((shardId, options) => options.OnlyIds && shardId == 0 ? new[] { Wrapper(KnownResourceTypes.Observation, "obs-a", 10) } : Array.Empty<ResourceWrapper>());
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 10, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, patientId)));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 10, SubjectParameter.Url, new ShardResourceKey("Group", "cohort")));
+            Expression has = Expression.Chained(new[] { KnownResourceTypes.Observation }, SubjectParameter, new[] { KnownResourceTypes.Patient, "Group" }, true, Code("1234"));
+
+            await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient, "Group"), has)), CancellationToken.None);
+
+            Assert.NotEmpty(OuterSearchedShards());
+            foreach (short shardId in OuterSearchedShards())
+            {
+                Expression outer = Assert.Single(_shards[shardId].Searches, s => !s.OnlyIds).Expression;
+                SearchParameterExpression key = Assert.Single(Descendants(outer).OfType<SearchParameterExpression>(), e => ReferenceEquals(e.Parameter, SqlSearchParameters.ResourceKeyParameter));
+                var ids = Assert.IsType<ResourceIdsByType>(Assert.IsType<BinaryExpression>(key.Expression).Value);
+                Assert.Equal(new[] { "Group:[cohort]", $"Patient:[{patientId}]" }, ids.IdsByType.Select(t => $"{t.ResourceType}:[{string.Join(",", t.ResourceIds)}]"));
+                Assert.DoesNotContain(Descendants(outer), e => e is ChainedExpression || e is MultiaryExpression { MultiaryOperation: MultiaryOperator.Or });
             }
         }
 
@@ -748,6 +853,63 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                         .Select(id => new SearchResultEntry(Wrapper(KnownResourceTypes.Patient, id, 100), SearchEntryMode.Include)));
                 }
 
+                return new SearchResult(entries, next, null, options.UnsupportedSearchParams);
+            };
+        }
+
+        private static DateTime Day(int day) => new(2024, 1, day, 0, 0, 0, DateTimeKind.Unspecified);
+
+        /// <summary>
+        /// Makes a shard answer a search sorted by a search parameter like the database: Observations in two phases (the ones
+        /// missing the value first when ascending, last when descending), a page at a time, reporting each match's sort value.
+        /// The continuation token must have the database's shape: the last sort value (null in the missing phase) and surrogate id.
+        /// </summary>
+        private void ServeSorted(short shardId, params (long SurrogateId, object Value)[] rows)
+        {
+            var comparer = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
+            const System.Globalization.CompareOptions compareOptions = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
+            _shards[shardId].OnSearch = options =>
+            {
+                bool descending = options.Sort[0].sortOrder == SortOrder.Descending;
+                int sign = descending ? -1 : 1;
+                List<(long SurrogateId, object Value)> ordered = rows.ToList();
+                ordered.Sort((x, y) =>
+                {
+                    int result = sign * (x.Value != null).CompareTo(y.Value != null);
+                    if (result == 0 && x.Value != null)
+                    {
+                        result = sign * (x.Value is DateTime a ? a.CompareTo((DateTime)y.Value) : comparer.Compare((string)x.Value, (string)y.Value, compareOptions));
+                    }
+
+                    return result != 0 ? result : x.SurrogateId.CompareTo(y.SurrogateId);
+                });
+
+                int start = 0;
+                SqlContinuationToken token = SqlContinuationToken.FromString(options.ContinuationToken);
+                if (token != null)
+                {
+                    int index = ordered.FindIndex(r => r.SurrogateId == token.ResourceSurrogateId);
+                    (long _, object value) = ordered[index];
+                    Assert.Equal(value is DateTime date ? date.ToString("o") : (string)value, token.SortValue);
+                    start = index + 1;
+                }
+
+                var collector = ((SqlSearchOptions)options).SortValueCollector;
+                List<(long SurrogateId, object Value)> page = ordered.Skip(start).Take(options.MaxItemCount + 1).ToList();
+                string next = null;
+                if (page.Count > options.MaxItemCount)
+                {
+                    page.RemoveAt(page.Count - 1);
+                    (long sid, object value) = page[^1];
+                    next = new SqlContinuationToken(new object[] { value is DateTime date ? date.ToString("o") : value, sid }).ToJson();
+                }
+
+                foreach ((long sid, object value) in page.Where(r => r.Value != null))
+                {
+                    collector.Add(TypeId(KnownResourceTypes.Observation), sid, value);
+                }
+
+                var entries = page.Select(r => new SearchResultEntry(Wrapper(KnownResourceTypes.Observation, r.SurrogateId.ToString(System.Globalization.CultureInfo.InvariantCulture), r.SurrogateId))).ToList();
                 return new SearchResult(entries, next, null, options.UnsupportedSearchParams);
             };
         }

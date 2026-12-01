@@ -762,9 +762,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             var committed = new List<(short HomeShardId, ResourceWrapper Wrapper)>();
             foreach (WriteRoute route in routes.Where(r => IsCopiedToShards(r.Key.ResourceType)))
             {
-                if (TryGetSuccess(outcome, route.Operation, out DataStoreOperationOutcome result))
+                // A success without an upsert outcome (deleting a missing or already deleted resource) wrote nothing to copy.
+                if (TryGetSuccess(outcome, route.Operation, out DataStoreOperationOutcome result) && result.UpsertOutcome?.Wrapper != null)
                 {
-                    committed.Add((route.ShardId, result.UpsertOutcome?.Wrapper ?? route.Operation.Wrapper));
+                    committed.Add((route.ShardId, result.UpsertOutcome.Wrapper));
                 }
             }
 

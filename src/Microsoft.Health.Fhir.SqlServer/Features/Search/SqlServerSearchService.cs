@@ -779,6 +779,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                             sortValue = (tempSortValue as DateTime?) != null ? (tempSortValue as DateTime?).Value.ToString("o") : tempSortValue.ToString();
                                         }
 
+                                        if (isSortValueNeeded && clonedSearchOptions.SortValueCollector != null)
+                                        {
+                                            clonedSearchOptions.SortValueCollector.Add(resourceTypeId, resourceSurrogateId, reader.GetValue(SortValueColumnName));
+                                        }
+
                                         matchCount++;
                                         var resourceWrapper = new ResourceWrapper(
                                                 resourceId,
