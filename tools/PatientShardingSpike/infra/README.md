@@ -55,7 +55,9 @@ flowchart LR
   every SQL server. The servers use Entra-only authentication, so no SQL passwords exist. The
   Container Apps and the load client use this identity for SQL and ACR. The FHIR server reads and
   writes blob storage (`$import` and `$export`) with each app's system-assigned identity, which has
-  Storage Blob Data Contributor on the account.
+  Storage Blob Data Contributor on the account. So that the load harness can read Azure Monitor
+  metrics and telemetry, the identity also has Monitoring Reader on every database and both apps,
+  and Reader on Application Insights.
 - **Network:** Container Apps run in an internal environment on `snet-aca`, reached only from inside
   the VNet through a private DNS zone. The load client is on `snet-load`. Its NSG allows SSH only from
   the deploying operator's public IP. SQL and storage accept the two subnets through service
