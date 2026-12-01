@@ -89,7 +89,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly ILogger<SqlServerSearchService> _logger;
         private readonly BitColumn _isMatch = new BitColumn("IsMatch");
         private readonly BitColumn _isPartial = new BitColumn("IsPartial");
-        private readonly ISqlRetryService _sqlRetryService;
+        private ISqlRetryService _sqlRetryService;
+        private bool _isShardSearch;
         private readonly SqlServerDataStoreConfiguration _sqlServerDataStoreConfiguration;
         private readonly FhirSqlServerConfiguration _fhirSqlServerConfiguration;
         private readonly CoreFeatureConfiguration _coreFeatureConfiguration;
@@ -250,7 +251,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         public override async Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
         {
-            AddLongUriSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+            if (!_isShardSearch)
+            {
+                AddLongUriSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+                if (_fhirDataStore is SqlServerFhirDataStore store)
+                {
+                    byte numberOfShards = store.GetNumberOfShards();
+                    if (numberOfShards > 1)
+                    {
+                        return await SearchShardsAsync(searchOptions, numberOfShards, cancellationToken);
+                    }
+                }
+            }
 
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
@@ -473,6 +485,92 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return searchResult;
         }
 
+        private async Task<SearchResult> SearchShardsAsync(SearchOptions searchOptions, byte numberOfShards, CancellationToken cancellationToken)
+        {
+            ValidateShardedSearch(searchOptions);
+
+            if (_sqlRetryService is not SqlRetryService retryService)
+            {
+                throw new InvalidOperationException("Shard routing requires SqlRetryService.");
+            }
+
+            var sortOrder = searchOptions.Sort.Count == 0 ? SortOrder.Ascending : searchOptions.Sort[0].sortOrder;
+            var tasks = new Task<SearchResult>[numberOfShards];
+            for (int shardId = 0; shardId < numberOfShards; shardId++)
+            {
+                var service = (SqlServerSearchService)MemberwiseClone();
+                service._isShardSearch = true;
+                service.StoredProcedureLayerIsEnabled = false;
+                service._sqlRetryService = shardId == 0 ? retryService : retryService.ForShard(shardId);
+                var shardOptions = new SqlSearchOptions(searchOptions)
+                {
+                    Sort = new[] { (_fakeLastUpdate, sortOrder) },
+                };
+                tasks[shardId] = service.SearchAsync(shardOptions, cancellationToken);
+            }
+
+            SearchResult[] shardResults = await Task.WhenAll(tasks);
+            return MergeShardResults(searchOptions, shardResults, sortOrder);
+        }
+
+        internal static void ValidateShardedSearch(SearchOptions searchOptions)
+        {
+            if (!string.IsNullOrEmpty(searchOptions.ContinuationToken) || searchOptions.IsIncludesOperation)
+            {
+                throw new BadRequestException("Continuation tokens are not supported for sharded searches.");
+            }
+
+            if (searchOptions.Sort.Count > 1 || (searchOptions.Sort.Count == 1 && searchOptions.Sort[0].searchParameterInfo.Name != SearchParameterNames.LastUpdated))
+            {
+                throw new BadRequestException("Only sorting by _lastUpdated is supported for sharded searches.");
+            }
+
+            if (searchOptions.QueryHints != null || searchOptions.IsAsyncOperation || ContainsVectorSearch(searchOptions.Expression))
+            {
+                throw new BadRequestException("This search operation is not supported across shards.");
+            }
+        }
+
+        internal static SearchResult MergeShardResults(SearchOptions searchOptions, IReadOnlyList<SearchResult> shardResults, SortOrder sortOrder)
+        {
+            bool requiresTotal = searchOptions.CountOnly || searchOptions.IncludeTotal == TotalType.Accurate;
+            if (requiresTotal && shardResults.Any(result => !result.TotalCount.HasValue))
+            {
+                throw new InvalidOperationException("A shard did not return the requested search count.");
+            }
+
+            long totalCount = requiresTotal ? shardResults.Sum(result => (long)result.TotalCount.Value) : 0;
+            if (totalCount > int.MaxValue)
+            {
+                throw new InvalidSearchOperationException(string.Format(Core.Resources.SearchCountResultsExceedLimit, totalCount, int.MaxValue));
+            }
+
+            if (searchOptions.CountOnly)
+            {
+                return new SearchResult((int)totalCount, searchOptions.UnsupportedSearchParams);
+            }
+
+            var matches = shardResults.SelectMany((result, shardId) => result.Results.Select(entry => (Entry: entry, Shard: shardId)));
+            var sorted = sortOrder == SortOrder.Ascending
+                ? matches.OrderBy(item => item.Entry.Resource.ResourceSurrogateId).ThenBy(item => item.Shard)
+                : matches.OrderByDescending(item => item.Entry.Resource.ResourceSurrogateId).ThenBy(item => item.Shard);
+            bool truncated = shardResults.Sum(result => result.Results.LongCount()) > searchOptions.MaxItemCount || shardResults.Any(result => result.ContinuationToken != null);
+            var resultPage = sorted.Take(searchOptions.MaxItemCount).Select(item => item.Entry).ToList();
+            var issues = shardResults.SelectMany(result => result.SearchIssues).ToList();
+            if (truncated)
+            {
+                issues.Add(new OperationOutcomeIssue(OperationOutcomeConstants.IssueSeverity.Warning, OperationOutcomeConstants.IssueType.Incomplete, "Additional results are unavailable because sharded search does not support continuation tokens."));
+            }
+
+            var result = new SearchResult(resultPage, null, searchOptions.Sort, searchOptions.UnsupportedSearchParams, issues);
+            if (searchOptions.IncludeTotal == TotalType.Accurate)
+            {
+                result.TotalCount = (int)totalCount;
+            }
+
+            return result;
+        }
+
         public override bool IsValidResourceType(string resourceType)
         {
             return _model.TryGetResourceTypeId(resourceType, out _);
@@ -582,7 +680,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 ?? SqlRootExpression.WithResourceTableExpressions();
             expression = AttachSmartCompartmentMembership(expression, searchExpression, clonedSearchOptions);
 
-            await CreateStats(expression, cancellationToken);
+            if (!_isShardSearch)
+            {
+                await CreateStats(expression, cancellationToken);
+            }
 
             // Reads by resource ids is handled directly via GetAsync().
             // Search result is set only on success, otherwise it is null.
@@ -638,9 +739,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             SqlCommandSimplifier.RemoveRedundantParameters(stringBuilder, sqlCommand.Parameters, _logger);
 
                             var queryText = stringBuilder.ToString();
+                            if (_isShardSearch && queryText.Contains("ReferenceSearchParam", StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new BadRequestException("Reference search parameters are not supported for sharded searches.");
+                            }
+
                             queryText = queryGenerator.CalculateHashThenAddNormalizedQueryShape(queryText, clonedSearchOptions.NormalizedQueryShape, _queryHashCalculator, out var queryHash);
                             _logger.LogInformation("SQL Search Service query hash: {QueryHash}", queryHash);
-                            var customQuery = CustomQueries.CheckQueryHash(connection, queryHash, _logger);
+                            var customQuery = _isShardSearch ? null : CustomQueries.CheckQueryHash(connection, queryHash, _logger);
 
                             if (!string.IsNullOrEmpty(customQuery))
                             {
@@ -672,11 +778,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                     long count = reader.GetInt64(0);
                                     if (count > int.MaxValue)
                                     {
-                                        _requestContextAccessor.RequestContext.BundleIssues.Add(
-                                            new OperationOutcomeIssue(
-                                                OperationOutcomeConstants.IssueSeverity.Error,
-                                                OperationOutcomeConstants.IssueType.NotSupported,
-                                                string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue)));
+                                        if (!_isShardSearch)
+                                        {
+                                            _requestContextAccessor.RequestContext.BundleIssues.Add(
+                                                new OperationOutcomeIssue(
+                                                    OperationOutcomeConstants.IssueSeverity.Error,
+                                                    OperationOutcomeConstants.IssueType.NotSupported,
+                                                    string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue)));
+                                        }
 
                                         _logger.LogWarning("Invalid Search Operation (SearchCountResultsExceedLimit)");
                                         throw new InvalidSearchOperationException(string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue));
