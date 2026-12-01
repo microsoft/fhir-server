@@ -31,6 +31,7 @@ New-UngroupedDataset.ps1  enrich (stress|messy|moderate|moderate-messy) -> repor
                           [-> partition --routing-only, the expected routing rows for verify]
 Import-Ungrouped.ps1      $import mixed-, then late-patients-, into the sharded server and the baseline in parallel
                           -> verify -> postload (updates, deletes, transaction bundles over REST) on both servers
+                          -> report --after-postload (harness samples that match the servers after postload)
 measure                   per-type rows and bytes, and the scale factor needed for a target size
 ```
 
@@ -75,6 +76,7 @@ $dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
 .\tools\PatientShardingSpike\scripts\Import-Ungrouped.ps1 -Data https://acct.blob.core.windows.net/sharding/ungrouped `
     -Enriched D:\spike\enriched -ShardedServer https://fhir-sharded.example.net -BaselineServer https://fhir-baseline.example.net `
     -ShardedAudience https://fhir-sharded.example.net -BaselineAudience https://fhir-baseline.example.net `
+    -Shards 10 -ServerBaseUrl https://fhir-sharded.example.net/ `
     -Routing https://acct.blob.core.windows.net/sharding/routing `
     -ShardConnectionTemplate 'Server=tcp:sql-shard{0:D2}.database.windows.net;Database=fhir;Authentication=Active Directory Default' `
     -BaselineConnection 'Server=tcp:sql-baseline.database.windows.net;Database=fhir;Authentication=Active Directory Default'
@@ -174,6 +176,12 @@ targets. Use `stress` for the multi-patient share.
   - groups;
   - appointments;
   - links.
+- `report --after-postload` writes the same two files to `_report-postload/`, for sweeps that run after `postload`:
+  - It applies `_postload/updates.ndjson`, so Observations appear under their new subject.
+  - It applies `deletes.ndjson`. Deleted Patients are excluded from every sample: secondary patients, inbound entries
+    whose home patient was deleted, household, group, appointment and link members, and `indirect`.
+  - Both files gain a `postload` section with `deletedPatientIds` and `updatedResources` (type, id, new subject).
+  - Transaction-bundle resources get server-assigned ids, so they aren't included.
 
 ### Measured placement (1,151-patient seed, 10 shards)
 

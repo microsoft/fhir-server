@@ -146,6 +146,46 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
+        public async Task GivenMessyEnrichedData_WhenReportedAfterPostload_ThenDeletedPatientsAreNotSampledAndUpdatesAreApplied()
+        {
+            await EnrichAsync("messy", "out");
+            string postload = Path.Combine(_root, "out", CrossPatientEnricher.PostloadFolder);
+            HashSet<string> deleted = File.ReadLines(Path.Combine(postload, "deletes.ndjson"))
+                .Select(l => JsonNode.Parse(l)!).Where(n => (string)n["resourceType"]! == "Patient").Select(n => (string)n["id"]!).ToHashSet(StringComparer.Ordinal);
+            Dictionary<string, string> updatedSubjects = File.ReadLines(Path.Combine(postload, "updates.ndjson"))
+                .Select(l => JsonNode.Parse(l)!).ToDictionary(n => (string)n["id"]!, n => (string)n["subject"]!["reference"]!, StringComparer.Ordinal);
+            long lines = Directory.GetFiles(Path.Combine(_root, "out"), "*.ndjson").Sum(f => File.ReadLines(f).LongCount());
+            Assert.NotEmpty(deleted);
+            Assert.NotEmpty(updatedSubjects);
+
+            var options = new PlacementReportOptions { ShardCount = Shards, ServerBaseUrl = ServerBaseUrl, AfterPostload = true, OutputFolder = PlacementReport.PostloadOutputFolder };
+            await new PlacementReport(Store("out"), Store("out"), options, TextWriter.Null).RunAsync(default);
+
+            string folder = Path.Combine(_root, "out", PlacementReport.PostloadOutputFolder);
+            JsonNode report = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, PlacementReport.ReportFile)))!;
+            Assert.Equal(lines - deleted.Count, (long)report["summary"]!["resources"]!);
+            JsonNode samples = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, PlacementReport.SamplesFile)))!;
+            var sampled = new List<string>();
+            foreach (JsonNode patient in samples["secondaryPatients"]!.AsArray())
+            {
+                sampled.Add((string)patient!["id"]!);
+                sampled.AddRange(patient["inbound"]!.AsArray().Select(i => (string)i!["homePatientId"]).Where(h => h != null));
+            }
+
+            sampled.AddRange(samples["households"]!.AsArray().SelectMany(h => h!["memberIds"]!.AsArray().Select(m => (string)m!).Append((string)h["subscriberId"]!)));
+            sampled.AddRange(samples["groups"]!.AsArray().SelectMany(g => g!["memberIds"]!.AsArray().Select(m => (string)m!)));
+            sampled.AddRange(samples["appointments"]!.AsArray().SelectMany(a => a!["participantIds"]!.AsArray().Select(m => (string)m!)));
+            sampled.AddRange(samples["links"]!.AsArray().SelectMany(l => new[] { (string)l!["patientId"]!, (string)l["otherId"]! }));
+            sampled.AddRange(report["indirect"]!.AsArray().Select(i => (string)i!["patientId"]!));
+            Assert.NotEmpty(sampled);
+            Assert.DoesNotContain(sampled, deleted.Contains);
+
+            JsonNode section = samples["postload"]!;
+            Assert.Equal(deleted.Order(StringComparer.Ordinal), section["deletedPatientIds"]!.AsArray().Select(p => (string)p!));
+            Assert.All(section["updatedResources"]!.AsArray(), u => Assert.Equal(updatedSubjects[(string)u!["id"]!], (string)u["subject"]));
+        }
+
+        [Fact]
         public async Task GivenAModerateProfile_WhenEnriched_ThenSecondaryPatientsComeOnlyFromThePoolOrHouseholds()
         {
             CrossPatientEnricher enricher = await EnrichAsync("moderate", "out");

@@ -37,6 +37,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
 
         /// <summary>Gets the minimum share of patients that have at least one inbound pointer (the stress target).</summary>
         public double InboundPointerTarget { get; init; } = 0.30;
+
+        /// <summary>
+        /// Gets a value indicating whether the <c>_postload</c> updates and deletes are applied first, so the samples match
+        /// the server after <c>postload</c> (no deleted Patients, Observations under their new subject).
+        /// </summary>
+        public bool AfterPostload { get; init; }
     }
 
     /// <summary>
@@ -49,6 +55,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
     {
         public const string ReportFile = "placement-report.json";
         public const string SamplesFile = "cross-patient-samples.json";
+        public const string PostloadOutputFolder = "_report-postload";
         private const int InboundPerPatient = 20;
         private const int GroupMemberSample = 50;
         private const int TopFanOut = 20;
@@ -91,6 +98,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         private readonly SortedDictionary<string, long> _unanchoredReasons = new(StringComparer.Ordinal);
         private readonly SortedDictionary<string, long> _indirectPaths = new(StringComparer.Ordinal);
         private readonly HashSet<string> _externalIds = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, byte[]> _postloadUpdates = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _postloadDeletes = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _deletedPatients = new(StringComparer.Ordinal);
+        private int _postloadUpdatesApplied;
+        private int _postloadDeletesApplied;
         private long _externalReferences;
         private long _externalColliding;
         private long _danglingPrimary;
@@ -136,6 +148,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
             if (files.Count == 0)
             {
                 throw new InvalidOperationException("No .ndjson input files found.");
+            }
+
+            if (_options.AfterPostload)
+            {
+                await LoadPostloadAsync(cancellationToken);
             }
 
             foreach (StoredFile file in files.Where(f => MayContain(f, "Patient", "Encounter", "Specimen", "Provenance")))
@@ -282,9 +299,74 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                     continue;
                 }
 
+                if (_postloadDeletes.Count > 0 || _postloadUpdates.Count > 0)
+                {
+                    string key = string.Concat(type, "/", id);
+                    if (_postloadDeletes.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    if (_postloadUpdates.TryGetValue(key, out byte[] updated))
+                    {
+                        line = updated;
+                    }
+                }
+
                 using JsonDocument document = JsonDocument.Parse(line);
                 action(document.RootElement, type, id);
             }
+        }
+
+        /// <summary>Reads <c>_postload/updates.ndjson</c> and <c>deletes.ndjson</c>; later updates of a resource win.</summary>
+        private async Task LoadPostloadAsync(CancellationToken cancellationToken)
+        {
+            bool found = false;
+            await foreach (StoredFile file in _input.ListAsync(CrossPatientEnricher.PostloadFolder, cancellationToken))
+            {
+                bool updates = file.Name.EndsWith("/updates.ndjson", StringComparison.Ordinal);
+                bool deletes = file.Name.EndsWith("/deletes.ndjson", StringComparison.Ordinal);
+                if (!updates && !deletes)
+                {
+                    continue;
+                }
+
+                found = true;
+                await using Stream stream = await _input.OpenReadAsync(file.Name, cancellationToken);
+                var reader = new NdjsonLineReader(stream);
+                for (ReadOnlyMemory<byte> line = await reader.ReadLineAsync(cancellationToken); !line.IsEmpty; line = await reader.ReadLineAsync(cancellationToken))
+                {
+                    if (!JsonStringRewriter.TryGetTypeAndId(line.Span, out string type, out string id))
+                    {
+                        continue;
+                    }
+
+                    string key = string.Concat(type, "/", id);
+                    if (updates)
+                    {
+                        _postloadUpdates[key] = line.ToArray();
+                        _postloadDeletes.Remove(key);
+                        _postloadUpdatesApplied++;
+                    }
+                    else
+                    {
+                        _postloadDeletes.Add(key);
+                        _postloadUpdates.Remove(key);
+                        _postloadDeletesApplied++;
+                        if (type == "Patient")
+                        {
+                            _deletedPatients.Add(id);
+                        }
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                throw new InvalidOperationException($"--after-postload needs {CrossPatientEnricher.PostloadFolder}/updates.ndjson or deletes.ndjson in the input.");
+            }
+
+            _log.WriteLine($"Applying postload: {_postloadUpdates.Count:N0} updated resources, {_postloadDeletes.Count:N0} deleted ({_deletedPatients.Count:N0} Patients).");
         }
 
         private void Index(JsonElement resource, string type, string id)
@@ -453,7 +535,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
 
                 if (!_secondary.TryGetValue(patientId, out JsonArray inbound))
                 {
-                    if (_secondary.Count >= _options.SampleLimit)
+                    if (_secondary.Count >= _options.SampleLimit || _deletedPatients.Contains(patientId))
                     {
                         continue;
                     }
@@ -461,7 +543,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                     _secondary[patientId] = inbound = [];
                 }
 
-                if (inbound.Count < InboundPerPatient)
+                if (inbound.Count < InboundPerPatient && !(placement.PrimaryPatientId != null && _deletedPatients.Contains(placement.PrimaryPatientId)))
                 {
                     references ??= _placer.GetCompartmentReferences(resource);
                     bool local = placement.CompartmentPatientIds.Contains(patientId);
@@ -544,7 +626,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         {
             Stats(type).Indirect++;
             _indirectPaths[path] = _indirectPaths.GetValueOrDefault(path) + 1;
-            if (_indirect.Count < _options.SampleLimit)
+            if (_indirect.Count < _options.SampleLimit && !_deletedPatients.Contains(patientId))
             {
                 _indirect.Add(new JsonObject { ["type"] = type, ["id"] = id, ["via"] = via, ["patientId"] = patientId, ["path"] = path });
             }
@@ -586,7 +668,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 case "Coverage":
                     string subscriber = LocalPatientOf(Reference(resource, "subscriber"));
                     string beneficiary = LocalPatientOf(Reference(resource, "beneficiary"));
-                    if (subscriber == null || beneficiary == null)
+                    if (subscriber == null || beneficiary == null || _deletedPatients.Contains(subscriber) || _deletedPatients.Contains(beneficiary))
                     {
                         break;
                     }
@@ -617,7 +699,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                         if (LocalPatientOf(reference) is string member)
                         {
                             size++;
-                            if (members.Count < GroupMemberSample)
+                            if (members.Count < GroupMemberSample && !_deletedPatients.Contains(member))
                             {
                                 members.Add(member);
                             }
@@ -631,7 +713,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                     var participants = new JsonArray();
                     foreach (string reference in References(resource, "participant", "actor"))
                     {
-                        if (LocalPatientOf(reference) is string participant)
+                        if (LocalPatientOf(reference) is string participant && !_deletedPatients.Contains(participant))
                         {
                             participants.Add(participant);
                         }
@@ -647,7 +729,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 case "Patient" when _links.Count < _options.SampleLimit:
                     foreach (string reference in References(resource, "link", "other"))
                     {
-                        if (LocalPatientOf(reference) is string other)
+                        if (LocalPatientOf(reference) is string other && !_deletedPatients.Contains(other))
                         {
                             _links.Add(new JsonObject { ["patientId"] = id, ["otherId"] = other });
                         }
@@ -782,11 +864,39 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 ["links"] = _links,
             };
 
+            if (_options.AfterPostload)
+            {
+                JsonObject postload = PostloadSection();
+                report["postload"] = postload;
+                samples["postload"] = postload.DeepClone();
+            }
+
             _log.WriteLine($"Resources {resources:N0}: patient-placed {Share(patientPlaced, resources):P1}, hashed (no clear patient) {Share(hashedNoPatient, resources):P2}, hashed (other types) {Share(hashedOther, resources):P1}, replicated {Share(replicated, resources):P2}.");
             _log.WriteLine($"Compartment resources {compartment:N0}: multi-patient {multiShare:P1} (target {_options.MultiPatientTarget:P0}).");
             _log.WriteLine($"Pointers: {_shardPointers:N0} shard-level ({_groupShardPointers:N0} from Groups), {_bucketPointers:N0} bucket-level; patients with inbound {inboundShare:P1} ({inboundShareWithoutGroups:P1} without Groups; target {_options.InboundPointerTarget:P0}); p50 {pointerStats["p50"]}, p99 {pointerStats["p99"]}, max {pointerStats["max"]}.");
             _log.WriteLine($"Unanchored compartment resources {hashedNoPatient:N0}: {_types.Values.Sum(t => t.Indirect):N0} reachable indirectly, {_types.Values.Sum(t => t.NoPath):N0} with no path; external refs {_externalReferences:N0} ({_externalColliding:N0} colliding); dangling primary {_danglingPrimary:N0}.");
             return (report, samples);
+        }
+
+        private JsonObject PostloadSection()
+        {
+            var updated = new JsonArray();
+            foreach ((string key, byte[] line) in _postloadUpdates.OrderBy(u => u.Key, StringComparer.Ordinal).Take(_options.SampleLimit))
+            {
+                using JsonDocument document = JsonDocument.Parse(line);
+                int slash = key.IndexOf('/', StringComparison.Ordinal);
+                updated.Add(new JsonObject { ["type"] = key[..slash], ["id"] = key[(slash + 1)..], ["subject"] = Reference(document.RootElement, "subject") });
+            }
+
+            return new JsonObject
+            {
+                ["applied"] = true,
+                ["updates"] = _postloadUpdatesApplied,
+                ["deletes"] = _postloadDeletesApplied,
+                ["deletedPatientIds"] = new JsonArray(_deletedPatients.Order(StringComparer.Ordinal).Select(p => (JsonNode)p).ToArray()),
+                ["updatedResources"] = updated,
+                ["note"] = "Deleted Patients are excluded from the samples; updated resources are reported with their new subject. Transaction bundle resources get server-assigned ids and are not included.",
+            };
         }
 
         private async Task WriteAsync(string name, JsonObject content, CancellationToken cancellationToken)

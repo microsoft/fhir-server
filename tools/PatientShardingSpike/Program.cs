@@ -41,9 +41,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   without a clear patient, chained links, absolute/contained/missing references; writes _postload (updates,
                   deletes, transaction bundles) and _enrichment/summary.json. --copies is the copy count shuffle will use.
 
-              report --input <loc> [--output <loc>] [--shards 10] [--server-base-url <url>] [--sample-limit 2000]
+              report --input <loc> [--output <loc>] [--shards 10] [--server-base-url <url>] [--sample-limit 2000] [--after-postload]
                   Write _report/placement-report.json (patient-placed vs hashed vs replicated, pointers, per type, unanchored
-                  and indirect resources) and _report/cross-patient-samples.json for the load harness.
+                  and indirect resources) and _report/cross-patient-samples.json for the load harness. --after-postload
+                  applies _postload updates and deletes first (deleted Patients are dropped from the samples) and writes
+                  to _report-postload; the transaction bundles' resources get server ids, so they are not included.
 
               shuffle --input <loc> --output <loc> [--copies a-b] [--files 16] [--patients-last] [--seed N]
                   Interleave every type at random into mixed-*.ndjson (copies scaled like partition); --patients-last writes
@@ -139,6 +141,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                             ShardCount = options.Int("shards", 10),
                             ServerBaseUrl = options.Get("server-base-url"),
                             SampleLimit = options.Int("sample-limit", 2000),
+                            AfterPostload = options.Flag("after-postload"),
+                            OutputFolder = options.Flag("after-postload") ? PlacementReport.PostloadOutputFolder : "_report",
                         };
                         await new PlacementReport(FileStore.Open(reportInput), FileStore.Open(options.Get("output") ?? reportInput), reportOptions, Console.Out).RunAsync(cts.Token);
                         break;

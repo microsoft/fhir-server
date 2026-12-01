@@ -14,6 +14,8 @@
                  CompartmentPointer rows with `partition --routing-only` output, and the baseline's per-type counts.
     4. postload  applies the enricher's subject-changing updates, Patient deletes and transaction bundles over REST to both
                  servers. Run it after verify, because it changes what verify expects.
+    5. report --after-postload  regenerates the harness samples in <Enriched>/_report-postload without the deleted Patients
+                 and with the updated subjects. -Shards and -ServerBaseUrl must match the values given to enrich.
 
     The harness can then compare query results between the sharded server and the baseline.
 
@@ -38,6 +40,8 @@ param(
     [string] $BaselineConnection,
     [switch] $SkipImport,
     [switch] $SkipPostload,
+    [int] $Shards = 10,
+    [string] $ServerBaseUrl,
     [string] $Dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
 )
 
@@ -88,4 +92,10 @@ if (-not $SkipPostload) {
         & $Dotnet $tool postload --server $s.Url --data $Enriched @auth
         if ($LASTEXITCODE -ne 0) { Write-Warning "postload against $($s.Name) had failed requests ($LASTEXITCODE)." }
     }
+
+    # The pre-postload samples still name deleted Patients and old subjects; regenerate them for the harness.
+    $reportArgs = @('report', '--input', $Enriched, '--shards', $Shards, '--after-postload')
+    if ($ServerBaseUrl) { $reportArgs += @('--server-base-url', $ServerBaseUrl) }
+    & $Dotnet $tool @reportArgs
+    if ($LASTEXITCODE -ne 0) { throw "report --after-postload failed ($LASTEXITCODE)." }
 }
