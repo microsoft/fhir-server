@@ -62,6 +62,17 @@ internal sealed class SqlConnectionFactory
     {
         var builder = new SqlConnectionStringBuilder(BuildConnectionString(target, enlist: true)) { Pooling = true, ApplicationName = "ElasticTransactionSpike-SchemaManager" };
         builder.Remove("Max Pool Size");
+
+        // SchemaManager's --authentication-type is obsolete and no longer acquires a token, so Entra auth goes in the connection string.
+        if (_options.Auth == AuthMode.Entra)
+        {
+            builder.Authentication = SqlAuthenticationMethod.ActiveDirectoryManagedIdentity;
+            if (!string.IsNullOrEmpty(_options.ManagedIdentityClientId))
+            {
+                builder.UserID = _options.ManagedIdentityClientId;
+            }
+        }
+
         return builder.ConnectionString;
     }
 

@@ -199,3 +199,43 @@ A 3–4 h session in add-on mode costs about $6–9 beyond the dev environment. 
 
 The spike connects as the UAMI, which is the Entra admin of the servers. No SQL users or
 `db_owner` grants are needed, and `KILL` (used by `faults`) is allowed for the server admin.
+
+## Azure results (westus2, December 2026)
+
+The spike ran on the dev environment's load VM: Ubuntu 24.04, .NET 11.0.0, Microsoft.Data.SqlClient 7.1.2.
+It used 2-vCore Hyperscale and 2-vCore General Purpose databases.
+
+**Verdict: elastic transactions are viable.** Every decision criterion held for Hyperscale on the same
+server, Hyperscale across two servers joined by a communication link, and General Purpose.
+
+- **Promotion.**
+  - Every probe promoted with promoter type `1c742caf-6680-40ea-9c26-6b6846079764`.
+  - The client's `DistributedIdentifier` equalled `transaction_uow` on every participant.
+  - The non-delegating participant showed a `DTCXact` enlistment.
+  - The first, cold distributed commit took about 330–420 ms. Steady-state promotion takes about 2.5–3 ms.
+- **Overhead at c=1 (p50 total).**
+
+  | Workload | Configuration | Single-database p50 | Distributed p50 |
+  |---|---|---|---|
+  | `simple` | Hyperscale | 5.4 ms | 13.5 ms |
+  | `simple` | General Purpose | 8.7 ms | 18.9 ms |
+  | `merge` | Hyperscale, same-server | 21.5 ms | 30.4 ms |
+  | `merge` | Hyperscale, cross-server | 20.9 ms | 31.3 ms |
+
+  - Lock hold time is about 2–3× the single-database value.
+  - `simple` throughput is about 40–50% of single-database throughput.
+  - With `merge` at c≥8, the distributed run is *faster* than the baseline. The single-database
+    baseline writes both participants' rows to one database, so it carries twice the load.
+- **Faults.** All 15 scenarios passed in every configuration: 3 repeats each, with no partial outcome.
+  - Killing participant 0, which holds the promotable enlistment, surfaces
+    `TransactionInDoubtException` to the client, even though the transaction resolves to rolled back.
+    The caller must treat in-doubt as "outcome unknown" and re-read.
+  - Killing participant 1 surfaces error 40197 (8522).
+  - A participant timeout surfaces error 40197 (1206).
+- **Soak.** `simple` Hyperscale same-server ran for 10 minutes at c=16 with no failures and no partial outcomes:
+  - 415,036 distributed commits, about 690 tps;
+  - p50 21.3 ms, p99 46.9 ms;
+  - the longest gap between commits was 0.13 s.
+
+The SchemaManager's `--authentication-type` option is obsolete and no longer acquires a token.
+`init-schema` therefore passes `Authentication=Active Directory Managed Identity` in the connection string.

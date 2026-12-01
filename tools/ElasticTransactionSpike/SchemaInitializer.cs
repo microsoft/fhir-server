@@ -26,16 +26,6 @@ internal static class SchemaInitializer
             start.ArgumentList.Add("--connection-string");
             start.ArgumentList.Add(factory.BuildToolConnectionString(target));
             start.ArgumentList.Add("--latest");
-            if (options.Auth == AuthMode.Entra)
-            {
-                start.ArgumentList.Add("--authentication-type");
-                start.ArgumentList.Add("ManagedIdentity");
-                if (!string.IsNullOrEmpty(options.ManagedIdentityClientId))
-                {
-                    start.ArgumentList.Add("--managed-identity-client-id");
-                    start.ArgumentList.Add(options.ManagedIdentityClientId);
-                }
-            }
 
             SpikeLog.Info($"init-schema: applying latest FHIR schema to {target.Name}");
             var sw = Stopwatch.StartNew();
