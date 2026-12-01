@@ -59,7 +59,7 @@ stages:
         # Compute the same variable values that pr-variables.yml would compute, but using
         # the triggering pipeline's build info instead of this cleanup pipeline's build info
         $uniqueResourceGroupName = "$(resourceGroupRoot)-$prName-$runId"
-        $keyVaultBaseName = "f$runName"
+        $keyVaultBaseName = "fpr${runId}p"
         $deploymentEnvironmentName = "f$runName-$runId"
         
         # Set variables for downstream stages

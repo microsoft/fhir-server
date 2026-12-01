@@ -4,8 +4,8 @@ variables:
     ResourceGroupName: '$(resourceGroupRoot)-$(prName)'
     # Unique resource group name with Build.BuildId suffix to avoid waiting for deletion of existing RG
     UniqueResourceGroupName: '$(resourceGroupRoot)-$(prName)-$(Build.BuildId)'
-    # Base name for Key Vaults (kept short due to 24 char limit)
-    KeyVaultBaseName: 'f$(build.BuildNumber)'
+    # Terminate the run ID so prefix-based cleanup cannot match a longer run ID.
+    KeyVaultBaseName: 'fpr$(Build.BuildId)p'
     # Deployment environment name includes BuildId for uniqueness across builds
     DeploymentEnvironmentName: 'f$(build.BuildNumber)-$(Build.BuildId)'
     TestEnvironmentName: 'OSS PR$(prName)'
