@@ -171,6 +171,12 @@ carries search and compartment indices when it reaches the data store (`Resource
     stored on shard `hash(type, id)`, so the locator is itself spread across shards.
   - A read takes at most 2 hops. The locator row is written before the resource. Orphaned locator rows are harmless and
     are cleaned up by a watchdog.
+  - Locator and pointer writes are **not** enlisted in the bundle's transaction. Enlisting them would turn a single-shard
+    bundle whose routing rows live on another shard into an elastic transaction. That happened for 21 of 49 bundles in
+    the dev postload. A failed write therefore leaves spare rows.
+  - **Orphan watchdog** (per shard, lease-based, batched). It removes locator rows whose resource does not exist on the
+    home shard, and pointer rows whose home-shard resource no longer references that patient. It touches only rows older
+    than a grace period that exceeds the maximum transaction timeout, so in-flight writes are never removed.
   - *Optional optimization:* for server-assigned IDs (`ResourceIdProvider`, currently `Guid.NewGuid()`), place the bucket
     in a GUID prefix so lookups skip the locator. Client-assigned IDs still use the locator.
 
@@ -218,16 +224,25 @@ routed like any other search. The intermediate id set is capped (configurable, d
 returns `400` with an `OperationOutcome` instead of partial results. This cap is a behavior difference from a single
 database and is listed as a `NotSupported` candidate; the spike reports how often real query corpora hit it.
 
+**Outer-first when the outer side is small.** When the outer query is already narrow, such as an `_id` list or one
+patient, the coordinator evaluates the outer candidates first and tests the inner condition only for them. For example,
+`Patient?_id=X&_has:Observation:subject:code=Y` checks the Observations of X, routed through X's shard and pointers,
+instead of collecting every Observation with code Y. The inner-first cap must not reject a query whose outer side is under
+the cap. Differential testing found such queries returning `400` where the single database returned one match.
+
 **Cross-shard include completion.** After the page is assembled, the coordinator completes includes whose targets live on
 other shards:
 - **Forward includes** read each match's reference keys on its own shard, then fetch the targets from their home shards.
 - **Reverse includes** run a routed search for resources that reference the matches, through patient shards plus pointer
   shards.
 
-Completion stops when the include count is reached and the response carries the standard truncated-include warning. The
-following are not completed across shards and are listed as `NotSupported` candidates:
+Completion stops when the include count is reached and the response carries the standard truncated-include warning and
+`related` link. Pages fetched through that `$includes` continuation token **must** complete across shards in the same way,
+including targets reached only through pointers (for example, foreign-subject references). Otherwise a truncated include
+silently loses resources that the single database returns. Completion must return resources unchanged. It must not
+re-serialize them in a way that changes decimal precision (`70` must not become `70.0`). The following are not completed
+across shards and are listed as `NotSupported` candidates:
 - `:iterate`;
-- pages fetched through the `$includes` continuation token;
 - reverse completion beyond the remaining include capacity.
 
 **Fine-grained access control fails closed.** Under fine-grained access control, the coordinator neither completes
@@ -358,6 +373,10 @@ unconfirmed (Open question 2).
    `TransactionScopeOption.Suppress`. They are bookkeeping in each shard's `Transactions` table. If they enlisted, the
    watermark would be tied to the distributed outcome. The shard's `Transactions` row is committed only after the scope
    completes. If the scope aborts, the row stays incomplete and `TransactionWatchdog` finds no resources to roll forward.
+   None of this may run on the enlisted connection. In the dev postload, `MergeResourcesCommitTransaction` ran inside the
+   enlisted `MergeResources`. That held the `Transactions` row's lock until the distributed outcome, so the request's own
+   heartbeat blocked on it until the 60 s scope timeout aborted the bundle. This also requires `TransactionWatchdog` to
+   run on every shard (section 2). Otherwise shard visibility never advances, and incomplete rows are never timed out.
 4. Retries are not allowed inside the scope. `SqlRetryService` must retry the whole transaction, never a single command on an
    enlisted connection.
 5. **In-doubt outcomes.**
