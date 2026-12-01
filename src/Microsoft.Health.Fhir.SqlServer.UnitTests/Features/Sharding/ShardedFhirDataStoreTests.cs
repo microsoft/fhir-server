@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -308,6 +309,22 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.False(transaction.Committed);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenACrossShardCommitWithAnUnknownOutcome_WhenMerged_ThenItIsNotRetried(bool wrapped)
+        {
+            _transactions.OnBegin = t => t.CommitException = wrapped
+                ? new TransactionFailedException(ElasticCrossShardTransaction.OutcomeUnknownMessage)
+                : new System.Transactions.TransactionInDoubtException("in doubt");
+
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.True(ex is TransactionFailedException or System.Transactions.TransactionInDoubtException);
+            Assert.Single(_transactions.Started);
+        }
+
         [Fact]
         public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenItRollsBackAndWritesNoReplicas()
         {
@@ -350,7 +367,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public async Task GivenAnOpenSequentialTransaction_WhenMerged_ThenShardWritesEnlistAndReplicationWaitsForTheCommit()
+        public async Task GivenAnOpenSequentialTransaction_WhenMerged_ThenCatalogAndShardWritesEnlistAndReplicationWaitsForTheCommit()
         {
             var transaction = new FakeCrossShardTransaction();
             _transactionContext.Current.Returns(transaction);
@@ -366,8 +383,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Empty(_transactions.Started);
             Assert.Contains("txMerge:0", _log);
             Assert.Contains("txMerge:1", _log);
-            Assert.Contains($"merge:{ShardStoreProvider.CatalogShardId}", _log);
-            Assert.Equal(new short[] { ShardStoreProvider.CatalogShardId, 0, 1 }, transaction.Writes.Order());
+            Assert.Contains($"txMerge:{ShardStoreProvider.CatalogShardId}", _log);
+            Assert.DoesNotContain(_log, e => e.StartsWith("merge:", StringComparison.Ordinal));
+            Assert.Equal(new short[] { ShardStoreProvider.CatalogShardId, 0, 1 }, transaction.Enlisted.Order());
             Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
 
             await transaction.CommitAsync(CancellationToken.None);

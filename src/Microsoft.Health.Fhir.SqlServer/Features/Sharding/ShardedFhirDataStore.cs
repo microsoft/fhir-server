@@ -183,9 +183,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         }
 
         /// <summary>
-        /// Writes inside the request's open cross-shard transaction (a sequential transaction bundle). Shard writes enlist in it;
-        /// catalog writes use the catalog's local transaction, which commits with it. Work that must only see committed data
-        /// (pointer cleanup and replica copies) runs after the commit.
+        /// Writes inside the request's open cross-shard transaction (a sequential transaction bundle). Shard and catalog writes
+        /// enlist in it, so they commit or roll back together. Work that must only see committed data (pointer cleanup and
+        /// replica copies) runs after the commit.
         /// </summary>
         private async Task<MergeOutcome> MergeInCurrentTransactionAsync(
             ICrossShardTransaction transaction,
@@ -199,15 +199,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             foreach (IGrouping<short, WriteRoute> group in groups)
             {
                 IReadOnlyList<ResourceWrapperOperation> operations = group.Select(r => r.Operation).ToList();
-                if (group.Key == ShardStoreProvider.CatalogShardId)
-                {
-                    transaction.RecordWrite(group.Key);
-                    outcomes.Add(await GetStore(group.Key).MergeAsync(operations, mergeOptions, cancellationToken));
-                }
-                else
-                {
-                    outcomes.Add(await GetStore(group.Key).MergeInTransactionAsync(operations, mergeOptions, transaction, cancellationToken));
-                }
+                outcomes.Add(await GetStore(group.Key).MergeInTransactionAsync(operations, mergeOptions, transaction, cancellationToken));
             }
 
             MergeOutcome outcome = Combine(outcomes);
@@ -290,8 +282,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         {
             Exception inner = ex is AggregateException aggregate ? aggregate.InnerException : ex;
 
-            // An in-doubt commit may have applied, so it is never retried.
-            if (inner is System.Transactions.TransactionInDoubtException)
+            // An in-doubt commit may have applied, so it is never retried. A failed promotion or an unknown outcome
+            // (TransactionFailedException) isn't retried either.
+            if (inner is System.Transactions.TransactionInDoubtException or Microsoft.Health.Abstractions.Exceptions.TransactionFailedException)
             {
                 return false;
             }

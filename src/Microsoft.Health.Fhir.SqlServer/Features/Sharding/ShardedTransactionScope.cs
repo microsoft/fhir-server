@@ -8,6 +8,7 @@ using System.Threading;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Abstractions.Features.Transactions;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
@@ -15,9 +16,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// A transaction started by <see cref="ShardedTransactionHandler"/>.
     /// </summary>
     /// <remarks>
-    /// <see cref="Complete"/> commits the shards first and then the catalog's local transaction. A failure between the two leaves
-    /// the shard writes committed and the catalog writes rolled back; sequential transaction bundles write the catalog only for
-    /// catalog-homed resources such as SearchParameter, so this window only matters for bundles that mix those with shard writes.
+    /// Resource writes to the catalog (catalog-homed resources such as SearchParameter) and to the shards all enlist in the
+    /// cross-shard transaction, so they commit together. The catalog's local transaction only serves catalog writers that join
+    /// <see cref="Microsoft.Health.SqlServer.Features.Storage.SqlTransactionHandler"/> directly; <see cref="Complete"/> refuses to
+    /// commit a transaction that wrote through both, rather than leave a window in which one committed and the other didn't.
     /// </remarks>
     internal sealed class ShardedTransactionScope : ITransactionScope
     {
@@ -28,6 +30,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly ShardingResponseHeaders _responseHeaders;
         private readonly ShardingMetrics _metrics;
         private readonly ILogger _logger;
+        private readonly Func<bool> _catalogTransactionUsed;
         private bool _completed;
         private bool _disposed;
 
@@ -37,7 +40,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ICrossShardTransaction transaction,
             ShardingResponseHeaders responseHeaders,
             ShardingMetrics metrics,
-            ILogger logger)
+            ILogger logger,
+            Func<bool> catalogTransactionUsed)
         {
             _handler = EnsureArg.IsNotNull(handler, nameof(handler));
             _catalogScope = EnsureArg.IsNotNull(catalogScope, nameof(catalogScope));
@@ -45,15 +49,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _responseHeaders = EnsureArg.IsNotNull(responseHeaders, nameof(responseHeaders));
             _metrics = EnsureArg.IsNotNull(metrics, nameof(metrics));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+            _catalogTransactionUsed = EnsureArg.IsNotNull(catalogTransactionUsed, nameof(catalogTransactionUsed));
         }
 
-        // ITransactionScope.Complete is synchronous, so the commit blocks here.
+        // TODO: ITransactionScope.Complete is synchronous, so the commit and the post-commit work block a thread here. Make this
+        // asynchronous once ITransactionScope (Microsoft.Health.Abstractions) offers an asynchronous Complete.
         public void Complete()
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_completed)
             {
                 throw new InvalidOperationException("The transaction has already completed.");
+            }
+
+            if (_transaction.ShardCount > 0 && _catalogTransactionUsed())
+            {
+                throw new BadRequestException("This transaction combines catalog writes that can't join the cross-shard transaction with shard writes, so it can't be committed atomically.");
             }
 
             _transaction.CommitAsync(CancellationToken.None).GetAwaiter().GetResult();

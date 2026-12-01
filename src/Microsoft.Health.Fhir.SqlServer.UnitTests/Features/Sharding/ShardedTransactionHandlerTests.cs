@@ -4,12 +4,14 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Abstractions.Features.Transactions;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer.Features.Storage;
@@ -50,14 +52,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public void GivenAnOpenTransaction_WhenCompleted_ThenTheShardsCommitBeforeTheCommittedActionsRun()
+        public async Task GivenAnOpenTransaction_WhenCompleted_ThenTheShardsCommitBeforeTheCommittedActionsRun()
         {
             bool committedFirst = false;
             ITransactionScope scope = _handler.BeginTransaction();
             FakeCrossShardTransaction transaction = Assert.Single(_transactions.Started);
             Assert.Same(transaction, _handler.Current);
-            transaction.RecordWrite(0);
-            transaction.RecordWrite(2);
+            await transaction.GetConnectionAsync(0, CancellationToken.None);
+            await transaction.GetConnectionAsync(2, CancellationToken.None);
             transaction.OnCommitted(_ =>
             {
                 committedFirst = transaction.Committed;
@@ -119,6 +121,30 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.True(transaction.RolledBack);
             Assert.Null(_handler.Current);
             Assert.False(_httpContext.Response.Headers.ContainsKey(ShardingResponseHeaders.TransactionShards));
+        }
+
+        [Fact]
+        public async Task GivenCatalogWritesOutsideTheCrossShardTransaction_WhenShardsWereAlsoWritten_ThenNothingCommits()
+        {
+            var transaction = new FakeCrossShardTransaction();
+            ITransactionScope catalogScope = Substitute.For<ITransactionScope>();
+            var scope = new ShardedTransactionScope(
+                _handler,
+                catalogScope,
+                transaction,
+                new ShardingResponseHeaders(Substitute.For<IHttpContextAccessor>()),
+                new ShardingMetrics(_meterFactory),
+                NullLogger<ShardedTransactionHandler>.Instance,
+                () => true);
+            await transaction.GetConnectionAsync(1, CancellationToken.None);
+
+            Assert.Throws<BadRequestException>(() => scope.Complete());
+            scope.Dispose();
+
+            Assert.False(transaction.Committed);
+            Assert.True(transaction.RolledBack);
+            catalogScope.DidNotReceive().Complete();
+            catalogScope.Received(1).Dispose();
         }
     }
 }

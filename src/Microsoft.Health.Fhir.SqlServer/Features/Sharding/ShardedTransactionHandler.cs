@@ -12,9 +12,9 @@ using Microsoft.Health.SqlServer.Features.Storage;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
     /// <summary>
-    /// The transaction handler in sharded mode. A transaction pairs the catalog's local transaction, which existing catalog
-    /// writers (such as the search parameter package writer) use through <see cref="SqlTransactionHandler"/>, with a
-    /// <see cref="ICrossShardTransaction"/> over the shards that a sequential transaction bundle writes.
+    /// The transaction handler in sharded mode. A transaction pairs a <see cref="ICrossShardTransaction"/>, in which a sequential
+    /// transaction bundle's catalog and shard writes enlist, with the catalog's local transaction, which existing catalog-only
+    /// writers (such as the search parameter package writer) use through <see cref="SqlTransactionHandler"/>.
     /// </summary>
     internal sealed class ShardedTransactionHandler : ITransactionHandler, ICrossShardTransactionContext
     {
@@ -50,7 +50,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             ITransactionScope catalogScope = _catalogHandler.BeginTransaction();
             Current = _factory.Begin();
-            return new ShardedTransactionScope(this, catalogScope, Current, _responseHeaders, _metrics, _logger);
+            return new ShardedTransactionScope(this, catalogScope, Current, _responseHeaders, _metrics, _logger, () => _catalogHandler.SqlTransactionScope?.SqlTransaction != null);
         }
 
         // The catalog handler is a scoped service that the container disposes.

@@ -29,13 +29,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<SqlConnection> GetConnectionAsync(short shardId, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Records a write to a database that commits with the transaction without being enlisted in it, such as the catalog's
-        /// local transaction in a sequential transaction bundle.
-        /// </summary>
-        /// <param name="shardId">The shard id.</param>
-        void RecordWrite(short shardId);
-
-        /// <summary>
         /// Registers work that runs after the transaction commits, such as replica writes. It never runs if the transaction rolls back.
         /// </summary>
         /// <param name="action">The work.</param>

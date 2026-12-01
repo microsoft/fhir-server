@@ -50,14 +50,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             return Task.FromResult<SqlConnection>(null);
         }
 
-        public void RecordWrite(short shardId)
-        {
-            lock (Writes)
-            {
-                Writes.Add(shardId);
-            }
-        }
-
         public void OnCommitted(Func<CancellationToken, Task> action) => _committedActions.Add(action);
 
         public Task CommitAsync(CancellationToken cancellationToken)

@@ -80,7 +80,7 @@ namespace Microsoft.Extensions.DependencyInjection
             services.Add<ShardingMetrics>().Singleton().AsSelf();
             services.Add<ShardStoreProvider>().Scoped().AsSelf().AsService<IShardStoreProvider>();
 
-            // Transactions pair the catalog's local transaction with a cross-shard transaction over the shards (ADR 2611 section 5).
+            // Transactions enlist the catalog and shard writes in one cross-shard transaction (ADR 2611 section 5).
             services.AddHttpContextAccessor();
             services.Add<ShardingResponseHeaders>().Singleton().AsSelf();
             services.Add<ElasticCrossShardTransactionFactory>().Singleton().AsSelf().AsService<ICrossShardTransactionFactory>();

@@ -12,6 +12,7 @@ using System.Transactions;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.SqlServer;
 
@@ -27,9 +28,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// as it would under <see cref="TransactionScopeOption.Suppress"/>. The enlisted connections have no retry logic: a failed
     /// command dooms the transaction, which the caller retries as a whole. With one database enlisted the transaction stays
     /// local and is never promoted.
+    /// <para>
+    /// The second enlistment promotes the transaction through SqlClient's Azure SQL promoter on every platform; MSDTC is never
+    /// used, so <see cref="TransactionManager.ImplicitDistributedTransactions"/> stays off. A promotion that doesn't produce a
+    /// distributed identifier fails the transaction before anything commits.
+    /// </para>
     /// </remarks>
     internal sealed class ElasticCrossShardTransaction : ICrossShardTransaction
     {
+        internal const string OutcomeUnknownMessage = "The outcome of the transaction is unknown: its changes may or may not have been saved. Read the resources again before retrying the request.";
+
         private readonly Func<short, ISqlConnectionBuilder> _connectionBuilders;
         private readonly TimeSpan _timeout;
         private readonly ILogger _logger;
@@ -84,6 +92,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     connection.RetryLogicProvider = null;
                     await connection.OpenAsync(cancellationToken);
                     connection.EnlistTransaction(_transaction);
+                    if (_connections.Count > 0)
+                    {
+                        EnsurePromoted(_transaction, shardId, _logger);
+                    }
                 }
                 catch (Exception ex) when (ex is PlatformNotSupportedException or NotSupportedException)
                 {
@@ -111,14 +123,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
         }
 
-        public void RecordWrite(short shardId)
-        {
-            lock (_lock)
-            {
-                _writes.Add(shardId);
-            }
-        }
-
         public void OnCommitted(Func<CancellationToken, Task> action)
         {
             EnsureArg.IsNotNull(action, nameof(action));
@@ -141,7 +145,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 if (_transaction != null)
                 {
-                    await Task.Factory.FromAsync(_transaction.BeginCommit, _transaction.EndCommit, null);
+                    await CommitAsync(_transaction, _logger);
                 }
             }
             finally
@@ -215,6 +219,43 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _disposed = true;
             _transaction?.Dispose();
             _enlistLock.Dispose();
+        }
+
+        /// <summary>
+        /// Throws when enlisting another database didn't promote <paramref name="transaction"/> to a distributed transaction.
+        /// </summary>
+        /// <param name="transaction">The transaction that has more than one database enlisted.</param>
+        /// <param name="shardId">The database that was just enlisted.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void EnsurePromoted(Transaction transaction, short shardId, ILogger logger)
+        {
+            if (transaction.TransactionInformation.DistributedIdentifier != Guid.Empty)
+            {
+                return;
+            }
+
+            logger.LogError("Enlisting shard {ShardId} didn't promote the cross-shard transaction (promoter type {PromoterType}).", shardId, transaction.PromoterType);
+            throw new TransactionFailedException("The server couldn't promote the transaction to a cross-shard (elastic) transaction, so nothing was committed.");
+        }
+
+        /// <summary>
+        /// Commits <paramref name="transaction"/>. An in-doubt outcome, which may or may not have been applied, becomes a
+        /// <see cref="TransactionFailedException"/> that is never retried.
+        /// </summary>
+        /// <param name="transaction">The transaction to commit.</param>
+        /// <param name="logger">The logger.</param>
+        /// <returns>A task that completes when the transaction has committed.</returns>
+        internal static async Task CommitAsync(CommittableTransaction transaction, ILogger logger)
+        {
+            try
+            {
+                await Task.Factory.FromAsync(transaction.BeginCommit, transaction.EndCommit, null);
+            }
+            catch (TransactionInDoubtException ex)
+            {
+                logger.LogError(ex, "The outcome of cross-shard transaction {DistributedIdentifier} is unknown.", transaction.TransactionInformation.DistributedIdentifier);
+                throw new TransactionFailedException(OutcomeUnknownMessage);
+            }
         }
 
         private async Task CloseConnectionsAsync()
