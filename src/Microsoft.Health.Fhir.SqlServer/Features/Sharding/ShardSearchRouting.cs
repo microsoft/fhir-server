@@ -21,8 +21,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// A conjunct is routable when every resource it can match lives on a shard the conjunct names:
     /// <list type="bullet">
     /// <item><c>_id</c> with known resource types names the home shards of those resources.</item>
-    /// <item>A Patient compartment search, or a Patient compartment reference parameter such as <c>subject=Patient/X</c>,
-    /// names the shard of patient X and the shards its compartment pointers name.</item>
+    /// <item>A Patient compartment search, or a reference parameter covered by compartment pointers such as <c>subject=Patient/X</c>
+    /// or a placement rule's parameter such as <c>Device?patient=Patient/X</c>, names the shard of patient X and the shards its
+    /// compartment pointers name.</item>
     /// <item>An <c>Or</c> of routable conditions names the union of their shards.</item>
     /// </list>
     /// The search must query the intersection of the shards of its routable conjuncts, or every shard when there are none.
@@ -212,7 +213,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         {
             foreach (string type in types)
             {
-                if (!_placement.HasCompartmentPointers(type) || !_primaryPatientResolver.GetOrderedParameters(type).Contains(code, StringComparer.Ordinal))
+                if (!_placement.IsPointerParameter(type, code))
                 {
                     return false;
                 }

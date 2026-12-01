@@ -123,8 +123,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <param name="searchIndices">The resource's search indices, in extraction order.</param>
         /// <returns>The Patient ids.</returns>
         public IReadOnlyList<string> GetReferencedPatientIds(string resourceType, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+            => GetReferencedPatientIds(GetOrderedParameters(resourceType), searchIndices);
+
+        /// <summary>
+        /// Gets the ids of every Patient the given parameters reference, local or external, local references first.
+        /// </summary>
+        /// <param name="orderedParameters">The search parameter codes, in priority order.</param>
+        /// <param name="searchIndices">The resource's search indices, in extraction order.</param>
+        /// <returns>The Patient ids.</returns>
+        public static IReadOnlyList<string> GetReferencedPatientIds(IReadOnlyList<string> orderedParameters, IReadOnlyCollection<SearchIndexEntry> searchIndices)
         {
-            IReadOnlyList<string> orderedParameters = GetOrderedParameters(resourceType);
             IReadOnlyList<string> local = GetPatientReferences(orderedParameters, searchIndices);
             IReadOnlyList<string> any = GetPatientReferences(orderedParameters, searchIndices, includeExternal: true);
             if (any.Count == local.Count)

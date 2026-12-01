@@ -34,7 +34,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             {
                 { "Observation", new[] { "performer", "subject" } },
                 { "ExplanationOfBenefit", new[] { "provider", "beneficiary", "patient", "subject" } },
-                { "Device", new[] { "patient" } },
                 { "Patient", new[] { "link" } },
 
                 // R4 lists Linkage in the Patient compartment without parameters.
@@ -149,15 +148,38 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public void GivenADevice_WhenPlacing_ThenItIsPatientPlacedNotReplicated()
+        public void GivenADevice_WhenPlacing_ThenItFollowsItsPatientWithALocatorNotReplicated()
         {
+            // R4 gives Device no Patient compartment parameters; the default placement rule places it by its patient.
             ResourcePlacementPolicy policy = CreatePolicy();
+            SearchIndexEntry[] indices = { Reference("patient", "Patient", "p-1") };
 
-            ResourcePlacement placement = policy.Place("Device", "d-1", new[] { Reference("patient", "Patient", "p-1") });
+            ResourcePlacement placement = policy.Place("Device", "d-1", indices);
 
             Assert.False(policy.IsReplicated("Device"));
-            Assert.Equal(PlacementKind.PatientCompartment, placement.Kind);
-            Assert.Equal(ShardPlacementHash.GetPatientBucket("p-1"), placement.Bucket);
+            Assert.True(policy.IsLocated("Device"));
+            Assert.Equal(PlacementKind.Rule, placement.Kind);
+            Assert.Equal("p-1", placement.PrimaryPatientId);
+
+            // Golden vector: xxh64("p-1") % 16384, not xxh64("Device/d-1") % 16384 = 9634.
+            Assert.Equal((short)3794, placement.Bucket);
+            Assert.False(policy.TryGetComputedBucket("Device", "d-1", out _));
+        }
+
+        [Fact]
+        public void GivenADeviceWithOnlyAnExternalPatient_WhenPlacing_ThenItIsHashedWithAPointerForThePatient()
+        {
+            ResourcePlacementPolicy policy = CreatePolicy();
+            SearchIndexEntry[] indices = { Reference("patient", "Patient", "p-ext", new Uri("https://other.example.org/fhir/")) };
+
+            ResourcePlacement placement = policy.Place("Device", "d-1", indices);
+
+            Assert.Equal(PlacementKind.Hashed, placement.Kind);
+            Assert.Equal((short)9634, placement.Bucket);
+            Assert.True(policy.HasCompartmentPointers("Device"));
+            Assert.True(policy.IsPointerParameter("Device", "patient"));
+            Assert.False(policy.IsPointerParameter("Device", "organization"));
+            Assert.Equal(new[] { "p-ext" }, policy.GetCompartmentPatients("Device", indices));
         }
 
         [Fact]
@@ -199,8 +221,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(ShardPlacementHash.GetPatientBucket("p-source"), placement.Bucket);
             Assert.Empty(placement.SecondaryPatientIds);
             Assert.True(policy.IsLocated("Linkage"));
-            Assert.False(policy.HasCompartmentPointers("Linkage"));
-            Assert.Empty(policy.GetCompartmentPatients("Linkage", indices));
+
+            // Only the rule parameter's Patients get pointers, and the placing patient needs none.
+            Assert.True(policy.HasCompartmentPointers("Linkage"));
+            Assert.Equal(new[] { "p-source" }, policy.GetCompartmentPatients("Linkage", indices));
         }
 
         [Fact]

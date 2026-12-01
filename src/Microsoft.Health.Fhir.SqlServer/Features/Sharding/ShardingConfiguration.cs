@@ -46,8 +46,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <summary>
         /// The resource types placed by a search parameter other than the Patient compartment, by default.
         /// </summary>
+        /// <remarks>
+        /// R4 gives Device no Patient compartment parameters, so without a rule it would be hashed by <c>Device/id</c>. Patient-specific
+        /// devices grow with the patient count, so Device follows its <c>patient</c> instead of being replicated.
+        /// </remarks>
         public static readonly IReadOnlyDictionary<string, string> DefaultPlacementRules = new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            { "Device", "patient" },
             { "Linkage", "source" },
         };
 
