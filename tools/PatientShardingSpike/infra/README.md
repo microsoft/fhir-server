@@ -131,14 +131,17 @@ The script exits non-zero if any check reports **FAIL**.
 
 ```powershell
 # 10-shard performance environment (prompts for DEPLOY confirmation)
-./scripts/Deploy-ShardingSpike.ps1
+./scripts/Deploy-ShardingSpike.ps1 -ParameterFile ./main.bicepparam -ConfirmFullSize
 
 # The same, with the shards spread over 2 servers, which exercises cross-server elastic transactions
-./scripts/Deploy-ShardingSpike.ps1 -ShardServerCount 2
+./scripts/Deploy-ShardingSpike.ps1 -ParameterFile ./main.bicepparam -ConfirmFullSize -ShardServerCount 2
 
 # Small dev environment: 2 shards on 2 servers, in rg-patient-sharding-spike-dev
 ./scripts/Deploy-ShardingSpike.ps1 -ParameterFile ./dev.bicepparam
 ```
+
+`-ParameterFile` is required. A parameter file with more than 40 SQL vCores also needs
+`-ConfirmFullSize`, so a dev command can't create the full-size environment by accident.
 
 The script runs these steps:
 
@@ -153,7 +156,8 @@ Useful switches:
 |--------|--------|
 | `-InfrastructureOnly` | Stop after step 2. |
 | `-SkipCommunicationLinks` | Don't redeploy the server communication links. Use this on app rollouts once the links exist; the links API can return transient 500s that leave a deployment hanging. |
-| `-SkipInfrastructure` | Skip step 2 when the infrastructure already exists. |
+| `-SkipInfrastructure` | Skip step 2 when the infrastructure already exists. The script refuses to run if the target resource group doesn't exist. |
+| `-ConfirmFullSize` | Required when the parameter file deploys more than 40 SQL vCores. |
 | `-SkipImageBuild -ImageTag <tag>` | Deploy the apps on an existing image tag. |
 | `-ImageSource Local` | Build from the local working tree instead of GitHub. This needs a normal clone, not a git worktree. |
 | `-RepoBranch <branch>` | The branch to build and to clone on the load client. |
@@ -181,8 +185,11 @@ and `SPIKE_REPO_BRANCH`.
 ```powershell
 $acr = az deployment sub show -n <infra deployment name> --query properties.outputs.acrName.value -o tsv
 $tag = ./scripts/Build-FhirImage.ps1 -RegistryName $acr
-./scripts/Deploy-ShardingSpike.ps1 -SkipPreflight -SkipInfrastructure -SkipImageBuild -SkipCommunicationLinks -ImageTag $tag -Force
+./scripts/Deploy-ShardingSpike.ps1 -ParameterFile <the environment's .bicepparam> -SkipPreflight -SkipInfrastructure -SkipImageBuild -SkipCommunicationLinks -ImageTag $tag -Force
 ```
+
+Pass the same `-ParameterFile`, `-ResourceGroupName`, `-ShardServerCount`, `-AllowedSourceIp`, and
+`-SshAllowedSources` that created the environment, because the roll redeploys the whole template.
 
 `Build-FhirImage.ps1` tags each image with the first 12 characters of the commit SHA, plus `latest`.
 

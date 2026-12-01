@@ -14,17 +14,20 @@
     -SkipInfrastructure -SkipImageBuild -ImageTag <tag> to roll the apps to another image.
 
     This script creates billable resources (roughly USD 1,000 per day at the default 10-shard size).
-    It prompts for confirmation unless -Force is given.
+    It prompts for confirmation unless -Force is given. -ParameterFile is required, a parameter file
+    with more than 40 SQL vCores also requires -ConfirmFullSize, and -SkipInfrastructure refuses to
+    run unless the target resource group already exists.
 
 .EXAMPLE
-    ./Deploy-ShardingSpike.ps1 -SubscriptionId 11a09cd2-9add-4367-9951-bbe32d977d66
+    ./Deploy-ShardingSpike.ps1 -ParameterFile ../main.bicepparam -ConfirmFullSize -SubscriptionId 11a09cd2-9add-4367-9951-bbe32d977d66
 .EXAMPLE
     ./Deploy-ShardingSpike.ps1 -ParameterFile ../dev.bicepparam -ShardServerCount 2
 #>
 [CmdletBinding()]
 param(
     [string] $SubscriptionId,
-    [string] $ParameterFile = (Join-Path $PSScriptRoot '..\main.bicepparam'),
+    [Parameter(Mandatory)]
+    [string] $ParameterFile,
     [string] $Location = 'westus2',
 
     [string] $ResourceGroupName,
@@ -47,6 +50,8 @@ param(
     [switch] $InfrastructureOnly,
     # Skip the server communication links (for redeploys once they exist).
     [switch] $SkipCommunicationLinks,
+    # Required when the parameter file deploys more than 40 SQL vCores (the full-size environment).
+    [switch] $ConfirmFullSize,
     [switch] $Force
 )
 
@@ -121,6 +126,19 @@ $summary = "Resource group $($p.resourceGroupName.value) in ${Location}: $($p.sh
     "catalog $($p.catalogVCores.value) vCores, baseline $(if ($p.deployBaseline.value) { "$($p.baselineVCores.value) vCores" } else { 'none' }), " +
     "$($p.appReplicas.value) replicas x $($p.appCpu.value) vCPU per app, load client $($p.loadClientVmSize.value). SSH allowed from $AllowedSourceIp."
 Write-Host "`n$summary" -ForegroundColor Yellow
+
+$sqlVCores = [int]$p.shardCount.value * [int]$p.shardVCores.value + [int]$p.catalogVCores.value +
+    $(if ($p.deployBaseline.value) { [int]$p.baselineVCores.value } else { 0 })
+if ($sqlVCores -gt 40 -and -not $ConfirmFullSize) {
+    throw "$ParameterFile deploys $sqlVCores SQL vCores. Pass -ConfirmFullSize to deploy a full-size environment."
+}
+if ($SkipInfrastructure) {
+    $rgState = az group show --name $p.resourceGroupName.value --query properties.provisioningState -o tsv 2>$null
+    if ($rgState -ne 'Succeeded') {
+        throw "-SkipInfrastructure was given but resource group $($p.resourceGroupName.value) is not provisioned (state: $(if ($rgState) { $rgState } else { 'not found' })). Check -ParameterFile and -ResourceGroupName."
+    }
+}
+
 if (-not $Force) {
     $answer = Read-Host 'This creates billable Azure resources. Type DEPLOY to continue'
     if ($answer -cne 'DEPLOY') { Write-Host 'Cancelled.'; return }
