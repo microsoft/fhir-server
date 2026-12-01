@@ -181,7 +181,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             }
         }
 
-        private static int CompareCounts(Dictionary<string, long> expected, List<(string Type, int Shard, long Count)> actual, List<string> lines)
+        internal static int CompareCounts(Dictionary<string, long> expected, List<(string Type, int Shard, long Count)> actual, List<string> lines)
         {
             Dictionary<string, long> byType = actual.GroupBy(a => a.Type, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Sum(a => a.Count), StringComparer.Ordinal);
             int problems = 0;
@@ -200,7 +200,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             return problems;
         }
 
-        private static async Task<List<(string Type, int Shard, long Count)>> ReadCountsAsync(SqlConnection connection, int shardCount, CancellationToken cancellationToken)
+        internal static async Task<List<(string Type, int Shard, long Count)>> ReadCountsAsync(SqlConnection connection, int shardCount, CancellationToken cancellationToken)
         {
             using SqlCommand command = connection.CreateCommand();
             command.CommandText = CountsSql;

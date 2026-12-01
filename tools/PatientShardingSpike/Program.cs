@@ -62,14 +62,19 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   Build and run $import. all = every root-level file (types omitted for mixed files); a prefix such as mixed- or
                   late-patients- selects those files; shard-NN / baseline select partition output.
 
-              postload --server <url> --data <enrich output> [--audience <aad resource>] [--parallelism 16]
+              postload --server <url> --data <enrich output> [--audience <aad resource>] [--parallelism 16] [--results <file.json>]
                   Apply _postload over REST after import: subject-changing updates (PUT), Patient deletes (DELETE), then
                   transaction bundles with urn:uuid and conditional references. Run against the sharded server and the baseline.
+                  --results records each request (status, entry locations, x-ms-sharding-transaction-* headers, errors).
 
               verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K]
                      [--baseline-connection <cs>]
+                     [--postload-results <sharded.json> --postload-data <enrich output> [--baseline-postload-results <file>]]
                   Compare per-type counts, Resource.BucketId and an exact ResourceLocator / CompartmentPointer diff with what the
-                  partitioner predicts. Run before applying _postload.
+                  partitioner predicts. Run before applying _postload. With --postload-results, verify after postload instead:
+                  the expected routing is adjusted for the recorded updates, deletes and transaction-created resources (read back
+                  from the server), urn:uuid / conditional resolution is checked, and every locator and pointer must reach its
+                  resource (orphan check).
 
               backfill --data <loc> --shards N --shard-connection "<template with {0} = shard number>"
                        [--catalog-connection <cs>] [--truncate] [--only-shard K]
@@ -240,6 +245,17 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
 
         private static async Task<int> VerifyAsync(Options options, CancellationToken cancellationToken)
         {
+            if (options.Get("postload-results") is string postloadResults)
+            {
+                using var postloadVerifier = new PostloadVerifier(
+                    FileStore.Open(options.Required("data")),
+                    FileStore.Open(options.Required("postload-data")),
+                    await PostloadResults.ReadAsync(postloadResults, cancellationToken),
+                    options.Get("baseline-postload-results") is string baselineResults ? await PostloadResults.ReadAsync(baselineResults, cancellationToken) : null,
+                    Console.Out);
+                return await postloadVerifier.RunAsync(options.Get("shard-connection"), options.Get("baseline-connection"), cancellationToken) == 0 ? 0 : 3;
+            }
+
             var verifier = new ShardVerifier(FileStore.Open(options.Required("data")), Console.Out);
             IReadOnlyList<PartitionManifest> manifests = await verifier.ReadManifestsAsync(cancellationToken);
             int problems = 0;
