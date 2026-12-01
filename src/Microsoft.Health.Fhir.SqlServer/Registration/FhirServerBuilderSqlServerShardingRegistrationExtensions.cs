@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Messages.Reindex;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
@@ -113,9 +114,10 @@ namespace Microsoft.Extensions.DependencyInjection
         }
 
         /// <summary>
-        /// Turns off <c>$export</c>, <c>$reindex</c> and bulk update, which need surrogate id ranges that the sharded search service
+        /// Turns off <c>$export</c>, bulk <c>$reindex</c> and bulk update, which need surrogate id ranges that the sharded search service
         /// doesn't provide yet. Otherwise they'd be accepted with 202 and their jobs would fail in the background.
-        /// With them off, the controllers return 400 and the capability statement omits them.
+        /// With them off, the controllers return 400 and the capability statement omits export and bulk update. <c>$reindex</c> stays
+        /// listed because single-resource <c>$reindex</c> still works.
         /// </summary>
         /// <remarks>
         /// <c>AddFhirServer</c> registers the operation settings as fixed <see cref="IOptions{TOptions}"/> instances, which
@@ -137,10 +139,11 @@ namespace Microsoft.Extensions.DependencyInjection
                 disabled.Add(OperationsConstants.Export);
             }
 
+            // Single-resource $reindex shares this flag and works sharded, so bulk reindex jobs are rejected by ShardedBulkReindexBehavior instead.
             if (operations.Reindex.Enabled)
             {
-                operations.Reindex.Enabled = false;
-                disabled.Add(OperationsConstants.Reindex);
+                services.AddTransient<IPipelineBehavior<CreateReindexRequest, CreateReindexResponse>, ShardedBulkReindexBehavior>();
+                disabled.Add(OperationsConstants.Reindex + " (bulk jobs)");
             }
 
             if (operations.BulkUpdate.Enabled)

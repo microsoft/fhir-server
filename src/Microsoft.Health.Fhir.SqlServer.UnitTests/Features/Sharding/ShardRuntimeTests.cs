@@ -14,8 +14,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Messages.CapabilityStatement;
+using Microsoft.Health.Fhir.Core.Messages.Reindex;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
@@ -106,15 +108,49 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             using ServiceProvider provider = services.BuildServiceProvider();
             OperationsConfiguration registered = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<OperationsConfiguration>>().Value;
             Assert.False(registered.Export.Enabled);
-            Assert.False(registered.Reindex.Enabled);
+            Assert.True(registered.Reindex.Enabled);
             Assert.False(registered.BulkUpdate.Enabled);
             Assert.False(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ExportJobConfiguration>>().Value.Enabled);
-            Assert.False(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ReindexJobConfiguration>>().Value.Enabled);
+            Assert.True(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ReindexJobConfiguration>>().Value.Enabled);
             Assert.True(registered.BulkDelete.Enabled);
             Assert.True(registered.Import.Enabled);
             Assert.Equal(
-                new[] { "export", "reindex", "bulk-update" },
+                new[] { "export", "reindex (bulk jobs)", "bulk-update" },
                 provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ShardingConfiguration>>().Value.DisabledOperations);
+        }
+
+        [Fact]
+        public async Task GivenShardingIsEnabled_WhenABulkReindexJobIsRequested_ThenItIsRejectedWithoutReachingTheHandler()
+        {
+            var operations = new OperationsConfiguration();
+            operations.Reindex.Enabled = true;
+            var services = new ServiceCollection();
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(operations));
+            IFhirServerBuilder builder = Substitute.For<IFhirServerBuilder>();
+            builder.Services.Returns(services);
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["SqlServer:Sharding:Enabled"] = "true",
+                    ["SqlServer:Sharding:Shards:0:Id"] = "0",
+                    ["SqlServer:Sharding:Shards:0:ConnectionString"] = "Server=shard0",
+                })
+                .Build();
+            builder.AddSqlServerSharding(configuration);
+            using ServiceProvider provider = services.BuildServiceProvider();
+            IPipelineBehavior<CreateReindexRequest, CreateReindexResponse> behavior = Assert.Single(provider.GetServices<IPipelineBehavior<CreateReindexRequest, CreateReindexResponse>>());
+            bool nextCalled = false;
+
+            await Assert.ThrowsAsync<RequestNotValidException>(() => behavior.HandleAsync(
+                new CreateReindexRequest(Array.Empty<string>(), Array.Empty<string>()),
+                () =>
+                {
+                    nextCalled = true;
+                    return Task.FromResult<CreateReindexResponse>(null);
+                },
+                CancellationToken.None));
+
+            Assert.False(nextCalled);
         }
 
         [Fact]
