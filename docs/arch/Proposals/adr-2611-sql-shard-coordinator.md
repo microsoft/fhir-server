@@ -77,6 +77,10 @@ graph TD
   (built by `CompartmentIndexer.Extract`, `CompartmentIndexer.cs:28`). Placement never follows a chain of references or
   looks up other resources, so load order does not matter. A resource whose patient link is indirect, or appears only in a
   later version, is hashed and reached through a pointer (below). It is never misplaced.
+- **Placement and compartment membership use the same rule.** Membership in a patient compartment is defined only by a
+  direct, local `Patient/{id}` reference in a compartment parameter. The existing SQL compartment rewriter applies the same
+  test. A resource with no such reference (encounter-only, Specimen-only, contained, absolute or foreign URL) is hashed by
+  `(type, id)` and is in no patient compartment, which matches single-database behavior.
 - **Primary patient.** The first patient reached through the `CompartmentDefinition` parameters, in a fixed priority order
   (`subject` / `patient` / `beneficiary` …). The bucket is recorded in `ResourceLocator` (section 3).
 
@@ -109,7 +113,12 @@ CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
   - When a version **removes** a patient, write the resource first, then delete the pointer.
   - A crash between the two steps leaves at most a spare pointer, which a watchdog removes.
 - **Large membership lists** (`Group`, `List`) produce one pointer per member on another shard. That is the same number of
-  rows as today's membership search index. Updates write only the pointers for members that changed.
+  rows as today's membership search index. Updates write only the pointers for members that changed. Pointer writes and
+  deletes are batched into one call per target shard, sent in parallel, and follow-up searches are grouped per shard, so
+  fan-out is bounded by N rather than by the number of members.
+- **External Patient references.** A plain `?subject=Patient/X` also matches absolute references such as
+  `http://other/Patient/X`. Placement ignores these, so they also get pointers, keyed by the Patient id, whenever that id
+  hashes to a different shard. Pointer-routed searches therefore find them without a broadcast.
 
 #### Changing patients and re-homing
 
@@ -186,8 +195,15 @@ The decorator receives the parsed `SearchOptions`, including the expression tree
 | Reverse chain `_has` | `Patient?_has:Observation:patient:code=X` | ✅ co-located |
 | `_include` of subject / performer | `Observation?_include=Observation:performer` | ✅ |
 | `_revinclude` onto reference type | `Practitioner?_revinclude=Encounter:participant` | Broadcast; the primary search runs on the home shard and the revinclude runs everywhere |
-| Chain or include to *another patient's* resource | `Observation.focus` → other Patient | ❌ Fallback: resolve the chain globally first, Cosmos-style (`FhirCosmosSearchService.cs:251-310`), then filter; resolve includes with the locator |
-| Chain or `_has` through a non-patient, non-reference type | `Patient?_has:Linkage:item:...`, multi-level chains | ❌ One round across all shards per hop. Placement rules (section 1) remove the most common case |
+| Chain or include to *another patient's* resource | `Observation.focus` → other Patient | ❌ Inner-first fan-out (below); resolve includes with the locator |
+| Chain or `_has` through a non-patient, non-reference type | `Observation?specimen.subject=Patient/X`, `Patient?_has:Linkage:item:...`, multi-level chains | ❌ Inner-first fan-out, one round across shards per hop. Placement rules (section 1) remove the most common case |
+
+**Cross-shard chains and `_has` (inner-first fan-out).** When a hop's target type is neither co-located nor replicated,
+the coordinator evaluates the innermost search first across shards (pruned by classification), collects the matching ids,
+and rewrites the outer predicate as a reference `In` list (for `_has`, as an `_id` `In` list). The rewritten query is then
+routed like any other search. The intermediate id set is capped (configurable, default 10,000). Above the cap the search
+returns `400` with an `OperationOutcome` instead of partial results. This cap is a behavior difference from a single
+database and is listed as a `NotSupported` candidate; the spike reports how often real query corpora hit it.
 
 A local join is exact only when both ends are on the same shard. A reference to a secondary patient, or to a patient
 whose resources have not yet been re-homed, crosses shards. For those, the coordinator runs a second pass driven by
@@ -436,9 +452,9 @@ The spike must show that each of these is handled. Reasoning alone is not enough
 | Concern | Design answer | Evidence the spike must produce |
 |---|---|---|
 | Data must be pre-grouped by patient | The server places each resource on its own, from that resource's own references (section 1). It never looks up the Patient or other resources, so load order and file layout do not matter | Load customer-shaped NDJSON through the sharded server's `$import`: Synthea and bulk-export layout, shuffled, with children before their Patients, and nothing partitioned by the client. Report the share of resources that are patient-placed vs hashed, and load throughput against the single-database baseline. Pre-partitioned input is measured only as an optional optimization |
-| No clear patient reference (encounter-only, Specimen-only, contained, absolute or foreign URL, a Patient that arrives later) | Hashed by `(type, id)`. Compartment membership in FHIR is defined only by direct references, so these resources are in no patient compartment and compartment search stays correct. Cross-patient search reaches them by broadcast | Every such resource in the test dataset is found by every query that the single database returns it for |
+| No clear patient reference (encounter-only, Specimen-only, contained, absolute or foreign URL, a Patient that arrives later) | Hashed by `(type, id)`. Compartment membership in FHIR is defined only by direct references, so these resources are in no patient compartment and compartment search stays correct. Absolute-URL Patient references get pointers so `?subject=Patient/X` still finds them. Cross-patient search reaches the rest by broadcast | Every such resource in the test dataset is found by every query that the single database returns it for |
 | Shared resources must be in every shard | Only reference types whose volume does not grow with patient count are replicated. They are written synchronously to every shard; a failed replica write is queued for repair and never fails the client write. Backlog and lag are reported as metrics | Replica lag and repair backlog stay near zero under the write mix. Reference-type chains return the same results as the single database |
-| Chained references and `_has` | Chains stay local when the target is co-located or replicated. Otherwise the coordinator resolves the inner query across shards and then filters (section 4) | Chains and reverse chains whose hops cross shards return the same results as the single database |
+| Chained references and `_has` | Chains stay local when the target is co-located or replicated. Otherwise the coordinator resolves the inner query across shards first and rewrites the outer query as an id list, capped at 10,000 intermediate ids (section 4) | Chains and reverse chains whose hops cross shards return the same results as the single database. Report how often the cap is hit |
 | A resource references several patients | A compartment pointer goes on each secondary patient's shard (section 1). The invariant is that pointers are a superset of actual memberships | The test dataset is deliberately cross-patient: at least 15% of compartment resources reference two or more patients, at least 30% of patients have inbound pointers, and Groups have up to 10,000 or more members. Updates add and remove secondary patients. Queries for secondary patients return the same results as the single database. Report pointer fan-out (p50, p99, max) and the latency of pointer-path searches |
 | Conditional and `urn:uuid` references in transactions | Placement uses the resolved Patient id | Transaction bundles that use these reference forms place resources correctly, and reading them back returns the same results as the single database |
 
