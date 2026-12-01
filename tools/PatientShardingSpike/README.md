@@ -106,6 +106,47 @@ The expected routing is adjusted:
 It also checks `urn:uuid` and conditional-reference resolution against the baseline, and that a failed transaction
 committed nothing. It lists every orphan: a locator or pointer whose resource is on no shard.
 
+### Later postload batches (`postload-plan`)
+
+`postload-plan` builds a fresh batch on data that earlier batches have already changed. Its default mix is 200
+updates, 20 Patient deletes and 50 transaction bundles. It reads every earlier `_postload` folder (`--previous`,
+which defaults to `--data`) and avoids their resources, deleted Patients and marker identifiers:
+
+```bash
+postload-plan --data <enrich output> --output <batch folder> --shards 2 [--prefix p2] [--seed 2612] \
+    [--updates 200] [--deletes 20] [--transactions 50] [--failing 5] [--subject-changes 5] [--cross-shard 10]
+```
+
+Updates move an Observation's subject to a patient on the other shard. Deletes take Patients that no batch touches.
+The bundle kinds are:
+- **standard:** a conditional-create Patient, urn:uuid chains, conditional `Patient?identifier=` references, and
+  an Observation on a patient on another shard.
+- **cross-shard-existing:** no new Patient; existing patients on both shards, one of them through a conditional
+  reference.
+- **subject-change:** a PUT that moves an existing Observation's subject to the other shard.
+- **fail-412 / fail-404:** writes on shard A (some with a pointer on B), sometimes a valid subject change, then a
+  final PUT on shard B. That PUT fails, either with a wrong `ifMatch` on an existing Observation (412) or with
+  `ifMatch` on a missing id (404). Nothing from the bundle may persist.
+
+Every written resource carries a unique marker identifier. `_postload/expected.json` records each bundle's kind,
+expected status, shards, entries, conditional targets and subject changes. Verify batches cumulatively by listing
+them in the order they were applied:
+
+```bash
+verify --data <routing> --postload-data <enrich output>,<batch folder> \
+    --postload-results p1/sharded.json,p2/sharded.json --baseline-postload-results p1/baseline.json,p2/baseline.json \
+    --shard-connection "<template>" --baseline-connection "<cs>" [--known-orphans Observation/<id>,...]
+```
+
+For a planned failure, verify checks:
+- the status on both servers;
+- that no marker can be found;
+- that rolled-back subject changes keep their old subject;
+- that the 412 target still exists and the 404 target is still missing.
+
+`--known-orphans` excludes already-diagnosed locator and pointer rows from the diffs and the orphan count, and
+reports whether they are still present.
+
 ## Placement contract
 
 These rules are implemented in `Placement/` and covered by `PatientShardingSpike.UnitTests`, including the golden
@@ -263,7 +304,7 @@ The enriched seed folder also holds:
 
 - `_enrichment/summary.json`, with every enrichment count;
 - `_report/`;
-- `_postload/`, containing `updates.ndjson`, `deletes.ndjson` and `transactions/txn-NNNN.json`.
+- `_postload/`, containing `updates.ndjson`, `deletes.ndjson` and `transactions/txn-NNNN.json` (`postload-plan` also writes `expected.json`).
 
 Pre-partitioned (`partition`; with `--routing-only`, only `_routing/` and `_manifests/` are written):
 

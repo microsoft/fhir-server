@@ -67,14 +67,25 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   transaction bundles with urn:uuid and conditional references. Run against the sharded server and the baseline.
                   --results records each request (status, entry locations, x-ms-sharding-transaction-* headers, errors).
 
+              postload-plan --data <enrich output> --output <loc> [--previous <loc,...>] [--shards 2] [--seed N] [--prefix p2]
+                            [--updates 200] [--deletes 20] [--transactions 50] [--failing 5] [--subject-changes 5] [--cross-shard 10]
+                  Plan a further postload batch on already-loaded data after the batches in --previous (default: --data):
+                  subject-changing updates, Patient deletes and transaction bundles (urn:uuid chains, conditional references,
+                  cross-shard and subject-changing PUTs, and --failing bundles that fail on a later entry with 412 or 404 on
+                  the other shard). Avoids every resource, patient and identifier earlier batches touched. Writes _postload in
+                  the layout postload reads, plus _postload/expected.json for verify.
+
               verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K]
                      [--baseline-connection <cs>]
-                     [--postload-results <sharded.json> --postload-data <enrich output> [--baseline-postload-results <file>]]
+                     [--postload-results <sharded.json,...> --postload-data <loc,...> [--baseline-postload-results <file,...>]
+                      [--known-orphans Type/id,...]]
                   Compare per-type counts, Resource.BucketId and an exact ResourceLocator / CompartmentPointer diff with what the
                   partitioner predicts. Run before applying _postload. With --postload-results, verify after postload instead:
                   the expected routing is adjusted for the recorded updates, deletes and transaction-created resources (read back
                   from the server), urn:uuid / conditional resolution is checked, and every locator and pointer must reach its
-                  resource (orphan check).
+                  resource (orphan check). List several applied batches (comma-separated, in order) to verify them cumulatively;
+                  a batch's _postload/expected.json (postload-plan) adds planned-failure checks. --known-orphans excludes already-
+                  diagnosed rows from the diffs and the orphan count, and reports whether they are still present.
 
               backfill --data <loc> --shards N --shard-connection "<template with {0} = shard number>"
                        [--catalog-connection <cs>] [--truncate] [--only-shard K]
@@ -187,6 +198,28 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
 
                         return postload.Failed == 0 ? 0 : 3;
 
+                    case "postload-plan":
+                        IFileStore planData = FileStore.Open(options.Required("data"));
+                        var planner = new PostloadPlanner(
+                            planData,
+                            options.Get("previous") is string previous ? previous.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(FileStore.Open).ToList() : [planData],
+                            FileStore.Open(options.Required("output")),
+                            new PostloadPlanOptions
+                            {
+                                ShardCount = options.Int("shards", 2),
+                                Seed = options.Int("seed", 2612),
+                                Prefix = options.Get("prefix") ?? "p2",
+                                Updates = options.Int("updates", 200),
+                                Deletes = options.Int("deletes", 20),
+                                Transactions = options.Int("transactions", 50),
+                                Failing = options.Int("failing", 5),
+                                SubjectChanges = options.Int("subject-changes", 5),
+                                CrossShardExisting = options.Int("cross-shard", 10),
+                            },
+                            Console.Out);
+                        await planner.RunAsync(cts.Token);
+                        break;
+
                     case "backfill":
                         await BackfillAsync(options, cts.Token);
                         break;
@@ -247,12 +280,26 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
         {
             if (options.Get("postload-results") is string postloadResults)
             {
-                using var postloadVerifier = new PostloadVerifier(
-                    FileStore.Open(options.Required("data")),
-                    FileStore.Open(options.Required("postload-data")),
-                    await PostloadResults.ReadAsync(postloadResults, cancellationToken),
-                    options.Get("baseline-postload-results") is string baselineResults ? await PostloadResults.ReadAsync(baselineResults, cancellationToken) : null,
-                    Console.Out);
+                static string[] List(string value) => value?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+                string[] data = List(options.Required("postload-data"));
+                string[] sharded = List(postloadResults);
+                string[] baselineResults = List(options.Get("baseline-postload-results"));
+                if (data.Length != sharded.Length || (baselineResults.Length != 0 && baselineResults.Length != sharded.Length))
+                {
+                    throw new ArgumentException("--postload-data, --postload-results and --baseline-postload-results must list the same number of batches, in order.");
+                }
+
+                var stages = new List<PostloadStage>();
+                for (int i = 0; i < data.Length; i++)
+                {
+                    stages.Add(new PostloadStage(
+                        data.Length == 1 ? "postload" : $"postload{i + 1}",
+                        FileStore.Open(data[i]),
+                        await PostloadResults.ReadAsync(sharded[i], cancellationToken),
+                        baselineResults.Length == 0 ? null : await PostloadResults.ReadAsync(baselineResults[i], cancellationToken)));
+                }
+
+                using var postloadVerifier = new PostloadVerifier(FileStore.Open(options.Required("data")), stages, List(options.Get("known-orphans")), Console.Out);
                 return await postloadVerifier.RunAsync(options.Get("shard-connection"), options.Get("baseline-connection"), cancellationToken) == 0 ? 0 : 3;
             }
 
