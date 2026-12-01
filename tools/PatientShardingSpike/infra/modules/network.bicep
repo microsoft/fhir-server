@@ -6,36 +6,48 @@ param location string
 param tags object
 param vnetName string
 
-@description('Operator public IPv4 address allowed to SSH to the load client. Empty = no inbound SSH.')
+@description('Operator public IPv4 address or CIDR allowed to SSH to the load client. Empty = no operator rule.')
 param allowedSourceIp string
+
+@description('Additional SSH sources (IPv4 addresses, CIDRs, or service tags), one NSG rule each. Use this when SSH egress differs from HTTPS egress, for example behind a corporate proxy.')
+param sshAllowedSourcePrefixes array = []
 
 var serviceEndpoints = [
   { service: 'Microsoft.Sql' }
   { service: 'Microsoft.Storage' }
 ]
 
+var sshRule = {
+  direction: 'Inbound'
+  access: 'Allow'
+  protocol: 'Tcp'
+  sourcePortRange: '*'
+  destinationAddressPrefix: '*'
+  destinationPortRange: '22'
+}
+
+var operatorSshRules = empty(allowedSourceIp)
+  ? []
+  : [
+      {
+        name: 'allow-ssh-from-operator'
+        properties: union(sshRule, { priority: 100, sourceAddressPrefix: allowedSourceIp })
+      }
+    ]
+
+var extraSshRules = [for (source, i) in sshAllowedSourcePrefixes: {
+  name: 'allow-ssh-extra-${i}'
+  properties: union(sshRule, { priority: 110 + i, sourceAddressPrefix: source })
+}]
+
+// Note: this PUT replaces the NSG's whole rule list, including rules added outside this template
+// (for example by Azure Policy); policy-managed rules are re-added by the policy's remediation.
 resource loadClientNsg 'Microsoft.Network/networkSecurityGroups@2024-01-01' = {
   name: '${vnetName}-load-nsg'
   location: location
   tags: tags
   properties: {
-    securityRules: empty(allowedSourceIp)
-      ? []
-      : [
-          {
-            name: 'allow-ssh-from-operator'
-            properties: {
-              priority: 100
-              direction: 'Inbound'
-              access: 'Allow'
-              protocol: 'Tcp'
-              sourceAddressPrefix: allowedSourceIp
-              sourcePortRange: '*'
-              destinationAddressPrefix: '*'
-              destinationPortRange: '22'
-            }
-          }
-        ]
+    securityRules: concat(operatorSshRules, extraSshRules)
   }
 }
 

@@ -44,6 +44,9 @@ param shardCount int = 10
 @maxValue(8)
 param shardServerCount int = 1
 
+@description('Create the server communication links. Set false on redeploys (for example app rollouts) once the links exist; incremental deployments leave existing links in place.')
+param deployCommunicationLinks bool = true
+
 @description('vCores per shard database.')
 param shardVCores int = 8
 
@@ -131,8 +134,11 @@ param repoBranch string = 'feature/patient-centric-sharding'
 // Operator access
 // ──────────────────────────────────────────────
 
-@description('Operator public IPv4 address. Allowed through the SQL, storage, and SSH firewalls. Empty = no operator access from outside the VNet.')
+@description('Operator public IPv4 address or CIDR range (use a range, e.g. /29, when outbound NAT rotates the source IP). Allowed through the SQL, storage, and SSH firewalls. Empty = no operator access from outside the VNet.')
 param allowedSourceIp string = ''
+
+@description('Additional SSH sources for the load client (IPv4 addresses, CIDRs, or service tags). Use this when SSH leaves your network from different addresses than HTTPS.')
+param sshAllowedSourcePrefixes array = []
 
 @description('Object ID of the operator (user or group) granted Storage Blob Data Contributor for uploading ndjson. Empty = skip.')
 param operatorPrincipalId string = ''
@@ -169,6 +175,7 @@ module environment 'modules/environment.bicep' = {
     tags: allTags
     shardCount: shardCount
     shardServerCount: shardServerCount
+    deployCommunicationLinks: deployCommunicationLinks
     shardVCores: shardVCores
     catalogVCores: catalogVCores
     deployBaseline: deployBaseline
@@ -191,6 +198,7 @@ module environment 'modules/environment.bicep' = {
     repoUrl: repoUrl
     repoBranch: repoBranch
     allowedSourceIp: allowedSourceIp
+    sshAllowedSourcePrefixes: sshAllowedSourcePrefixes
     operatorPrincipalId: operatorPrincipalId
     operatorPrincipalType: operatorPrincipalType
   }

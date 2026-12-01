@@ -8,6 +8,7 @@ param namePrefix = 'shardspike'
 
 param shardCount = 10
 param shardServerCount = int(readEnvironmentVariable('SPIKE_SHARD_SERVER_COUNT', '1'))
+param deployCommunicationLinks = bool(readEnvironmentVariable('SPIKE_DEPLOY_LINKS', 'true'))
 param shardVCores = 8
 param catalogVCores = 2
 param deployBaseline = true
@@ -27,4 +28,6 @@ param sshPublicKey = readEnvironmentVariable('SPIKE_SSH_PUBLIC_KEY', '')
 param repoBranch = readEnvironmentVariable('SPIKE_REPO_BRANCH', 'feature/patient-centric-sharding')
 
 param allowedSourceIp = readEnvironmentVariable('SPIKE_ALLOWED_SOURCE_IP', '')
+// Comma-separated extra SSH sources (IPs, CIDRs, or service tags).
+param sshAllowedSourcePrefixes = map(filter(split(readEnvironmentVariable('SPIKE_SSH_EXTRA_SOURCES', ''), ','), s => !empty(trim(s))), s => trim(s))
 param operatorPrincipalId = readEnvironmentVariable('SPIKE_OPERATOR_PRINCIPAL_ID', '')

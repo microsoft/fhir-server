@@ -151,11 +151,14 @@ Useful switches:
 | Switch | Effect |
 |--------|--------|
 | `-InfrastructureOnly` | Stop after step 2. |
+| `-SkipCommunicationLinks` | Don't redeploy the server communication links. Use this on app rollouts once the links exist; the links API can return transient 500s that leave a deployment hanging. |
 | `-SkipInfrastructure` | Skip step 2 when the infrastructure already exists. |
 | `-SkipImageBuild -ImageTag <tag>` | Deploy the apps on an existing image tag. |
 | `-ImageSource Local` | Build from the local working tree instead of GitHub. This needs a normal clone, not a git worktree. |
 | `-RepoBranch <branch>` | The branch to build and to clone on the load client. |
 | `-ResourceGroupName <name>` | Override the resource group, for example to run two environments side by side. |
+| `-AllowedSourceIp <ip or cidr>` | The operator address for the SSH, SQL, and storage firewalls. The default is your current public IP. If your outbound NAT rotates the source IP, pass a range such as `203.0.113.40/29`. |
+| `-SshAllowedSources <list>` | Extra SSH sources (IPs, CIDRs, or service tags), one NSG rule each. Use this when SSH leaves your network from different addresses than HTTPS, for example through a corporate SSH proxy. Every deployment rewrites the NSG's rule list, so pass the same value on every run. |
 | `-Force` | Skip the confirmation prompt. |
 
 To deploy without the script, set the parameters that the `.bicepparam` files read from the
@@ -177,7 +180,7 @@ and `SPIKE_REPO_BRANCH`.
 ```powershell
 $acr = az deployment sub show -n <infra deployment name> --query properties.outputs.acrName.value -o tsv
 $tag = ./scripts/Build-FhirImage.ps1 -RegistryName $acr
-./scripts/Deploy-ShardingSpike.ps1 -SkipPreflight -SkipInfrastructure -SkipImageBuild -ImageTag $tag -Force
+./scripts/Deploy-ShardingSpike.ps1 -SkipPreflight -SkipInfrastructure -SkipImageBuild -SkipCommunicationLinks -ImageTag $tag -Force
 ```
 
 `Build-FhirImage.ps1` tags each image with the first 12 characters of the commit SHA, plus `latest`.
@@ -189,6 +192,12 @@ $rg = 'rg-patient-sharding-spike'
 $ip = az vm show -d -g $rg -n vm-shardspike-load --query publicIps -o tsv
 ssh azureuser@$ip
 ```
+
+If SSH connects and then closes immediately, the NSG is probably not admitting your SSH source
+address. Behind a corporate proxy, SSH can leave from different addresses than the HTTPS calls that
+detect `-AllowedSourceIp`. Redeploy with `-SshAllowedSources` covering those addresses. Until then,
+`az vm run-command invoke -g $rg -n vm-shardspike-load --command-id RunShellScript --scripts '<cmd>'`
+runs commands on the VM without SSH.
 
 On the VM, cloud-init runs these steps:
 

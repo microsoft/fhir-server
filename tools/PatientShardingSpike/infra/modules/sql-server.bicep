@@ -17,8 +17,10 @@ param serverIdentityId string
 @description('Subnets admitted through virtual network rules.')
 param subnetIds array
 
-@description('Operator public IPv4 address admitted through a firewall rule. Empty = none.')
+@description('Operator public IPv4 address or CIDR range (e.g. 203.0.113.8/29) admitted through a firewall rule. Empty = none.')
 param allowedSourceIp string
+
+var operatorIsCidr = contains(allowedSourceIp, '/')
 
 resource server 'Microsoft.Sql/servers@2023-08-01' = {
   name: name
@@ -58,8 +60,8 @@ resource operatorRule 'Microsoft.Sql/servers/firewallRules@2023-08-01' = if (!em
   parent: server
   name: 'operator'
   properties: {
-    startIpAddress: allowedSourceIp
-    endIpAddress: allowedSourceIp
+    startIpAddress: operatorIsCidr ? parseCidr(allowedSourceIp).network : allowedSourceIp
+    endIpAddress: operatorIsCidr ? parseCidr(allowedSourceIp).broadcast : allowedSourceIp
   }
 }
 

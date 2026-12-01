@@ -7,6 +7,7 @@ param tags object
 
 param shardCount int
 param shardServerCount int
+param deployCommunicationLinks bool
 param shardVCores int
 param catalogVCores int
 param deployBaseline bool
@@ -32,6 +33,7 @@ param repoUrl string
 param repoBranch string
 
 param allowedSourceIp string
+param sshAllowedSourcePrefixes array
 param operatorPrincipalId string
 param operatorPrincipalType string
 
@@ -102,6 +104,7 @@ module network 'network.bicep' = {
     tags: tags
     vnetName: vnetName
     allowedSourceIp: allowedSourceIp
+    sshAllowedSourcePrefixes: sshAllowedSourcePrefixes
   }
 }
 
@@ -201,7 +204,7 @@ module baselineDatabase 'sql-database.bicep' = if (deployBaseline) {
 
 // Elastic transactions across logical servers need a communication link per server pair
 // (ARM equivalent of New-AzSqlServerCommunicationLink).
-module communicationLinks 'sql-communication-link.bicep' = [for pair in serverPairs: {
+module communicationLinks 'sql-communication-link.bicep' = [for pair in (deployCommunicationLinks ? serverPairs : []): {
   name: 'sql-link-${pair.a}-${pair.b}'
   dependsOn: [sqlServers]
   params: {

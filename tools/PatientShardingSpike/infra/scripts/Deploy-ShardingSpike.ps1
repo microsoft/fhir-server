@@ -33,6 +33,8 @@ param(
 
     [string] $SshPublicKeyPath,
     [string] $AllowedSourceIp,
+    # Extra SSH sources (IPs, CIDRs, or service tags) for when SSH egress differs from HTTPS egress.
+    [string[]] $SshAllowedSources,
 
     [string] $ImageTag,
     [ValidateSet('Remote', 'Local')]
@@ -43,6 +45,8 @@ param(
     [switch] $SkipInfrastructure,
     [switch] $SkipImageBuild,
     [switch] $InfrastructureOnly,
+    # Skip the server communication links (for redeploys once they exist).
+    [switch] $SkipCommunicationLinks,
     [switch] $Force
 )
 
@@ -69,14 +73,21 @@ if (-not $SshPublicKeyPath -or -not (Test-Path $SshPublicKeyPath)) {
 if (-not $AllowedSourceIp) {
     $AllowedSourceIp = (Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 15).Trim()
 }
-if ($AllowedSourceIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { throw "AllowedSourceIp '$AllowedSourceIp' is not an IPv4 address." }
+if ($AllowedSourceIp -notmatch '^\d{1,3}(\.\d{1,3}){3}(/(2[4-9]|3[0-2]))?$') {
+    throw "AllowedSourceIp '$AllowedSourceIp' must be an IPv4 address or a CIDR range from /24 to /32."
+}
+# Storage network rules reject /31 and /32 prefixes; a single address must be given without one.
+$AllowedSourceIp = $AllowedSourceIp -replace '/32$', ''
+if ($AllowedSourceIp -match '/31$') { throw 'Use a /30 or wider range, or a single IP, for AllowedSourceIp.' }
 
 $env:SPIKE_SSH_PUBLIC_KEY = (Get-Content $SshPublicKeyPath -Raw).Trim()
 $env:SPIKE_ALLOWED_SOURCE_IP = $AllowedSourceIp
+$env:SPIKE_SSH_EXTRA_SOURCES = (@($SshAllowedSources) | Where-Object { $_ }) -join ','
 $env:SPIKE_OPERATOR_PRINCIPAL_ID = az ad signed-in-user show --query id -o tsv
 $env:SPIKE_REPO_BRANCH = $RepoBranch
 if ($ResourceGroupName) { $env:SPIKE_RESOURCE_GROUP = $ResourceGroupName } else { Remove-Item Env:SPIKE_RESOURCE_GROUP -ErrorAction SilentlyContinue }
 if ($ShardServerCount) { $env:SPIKE_SHARD_SERVER_COUNT = "$ShardServerCount" } else { Remove-Item Env:SPIKE_SHARD_SERVER_COUNT -ErrorAction SilentlyContinue }
+$env:SPIKE_DEPLOY_LINKS = $(if ($SkipCommunicationLinks) { 'false' } else { 'true' })
 
 function Invoke-Deployment([string] $Name, [bool] $DeployApps, [string] $Tag) {
     $env:SPIKE_DEPLOY_APPS = $DeployApps.ToString().ToLowerInvariant()
