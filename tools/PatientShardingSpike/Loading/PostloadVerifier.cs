@@ -807,85 +807,37 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
         /// </summary>
         private async Task<int> CheckOrphansAsync(string shardTemplate, int shardCount, Dictionary<string, string> origins, CancellationToken cancellationToken)
         {
-            var references = new List<(string Table, int RowShard, string Type, string Id, short Bucket, string PatientId)>();
-            for (int shard = 0; shard < shardCount; shard++)
-            {
-                await using var connection = new SqlConnection(RoutingBackfill.ShardConnectionString(shardTemplate, shard));
-                await connection.OpenAsync(cancellationToken);
-                await foreach (object[] row in QueryAsync(connection, "SELECT rt.Name AS ResourceType, l.ResourceId, l.Bucket FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId", cancellationToken))
-                {
-                    references.Add(("ResourceLocator", shard, (string)row[0], (string)row[1], (short)row[2], null));
-                }
-
-                await foreach (object[] row in QueryAsync(connection, "SELECT rt.Name, p.ResourceId, p.HomeBucket, p.PatientId FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId", cancellationToken))
-                {
-                    references.Add(("CompartmentPointer", shard, (string)row[0], (string)row[1], (short)row[2], (string)row[3]));
-                }
-            }
-
-            // Which shards hold which (type, id)?  Only the referenced keys are checked.
-            var keys = references.Select(r => (r.Type, r.Id)).Distinct().ToList();
-            var holders = new Dictionary<(string Type, string Id), List<(int Shard, bool Deleted)>>();
-            for (int shard = 0; shard < shardCount; shard++)
-            {
-                await using var connection = new SqlConnection(RoutingBackfill.ShardConnectionString(shardTemplate, shard));
-                await connection.OpenAsync(cancellationToken);
-                await RoutingBackfill.ExecuteAsync(connection, "DROP TABLE IF EXISTS #Keys; CREATE TABLE #Keys (ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL)", cancellationToken);
-                await BulkAsync(connection, "#Keys", ["ResourceType", "ResourceId"], keys.Select(k => new object[] { k.Type, k.Id }), cancellationToken);
-                const string sql = """
-                    SELECT k.ResourceType, k.ResourceId, CAST(MAX(CASE WHEN r.IsHistory = 0 AND r.IsDeleted = 1 THEN 1 ELSE 0 END) AS int)
-                    FROM #Keys k JOIN dbo.ResourceType rt ON rt.Name = k.ResourceType
-                    JOIN dbo.Resource r ON r.ResourceTypeId = rt.ResourceTypeId AND r.ResourceId = k.ResourceId
-                    GROUP BY k.ResourceType, k.ResourceId
-                    """;
-                await foreach (object[] row in QueryAsync(connection, sql, cancellationToken))
-                {
-                    var key = ((string)row[0], (string)row[1]);
-                    if (!holders.TryGetValue(key, out List<(int, bool)> list))
-                    {
-                        holders[key] = list = [];
-                    }
-
-                    list.Add((shard, (int)row[2] == 1));
-                }
-            }
-
-            int problems = 0;
+            IReadOnlyList<OrphanTableResult> results = await new OrphanChecker(shardTemplate, shardCount, _log).RunAsync(cancellationToken);
             var known = _knownOrphans.ToHashSet();
+            int problems = 0;
             _log.WriteLine("Orphan check (every locator and pointer must reach its resource):");
-            foreach (IGrouping<string, (string Table, int RowShard, string Type, string Id, short Bucket, string PatientId)> table in references.GroupBy(r => r.Table))
+            foreach (OrphanTableResult table in results)
             {
                 var orphans = new List<string>();
                 var knownOrphans = new List<string>();
                 var elsewhere = new List<string>();
-                long deletedTargets = 0;
-                foreach ((string _, int rowShard, string type, string id, short bucket, string patientId) in table)
+                foreach (OrphanCandidate c in table.Candidates)
                 {
-                    int home = PlacementHash.ShardForBucket(bucket, shardCount);
-                    List<(int Shard, bool Deleted)> found = holders.GetValueOrDefault((type, id)) ?? [];
-                    string origin = origins.TryGetValue(type + "/" + id, out string written) ? written : known.Contains((type, id)) ? "known orphan" : "not a recorded postload write: a server-assigned id from a failed transaction, or a pre-postload row";
-                    string text = $"{type}/{id} bucket {bucket} (row on shard {rowShard}{(patientId == null ? string.Empty : ", patient " + patientId)}; {origin})";
-                    if (found.Count == 0)
+                    string origin = origins.TryGetValue(c.Type + "/" + c.Id, out string written) ? written : known.Contains((c.Type, c.Id)) ? "known orphan" : "not a recorded postload write: a server-assigned id from a failed transaction, or a pre-postload row";
+                    string text = $"{c.Type}/{c.Id} bucket {c.Bucket} (row on shard {c.RowShard}{(c.PatientId == null ? string.Empty : ", patient " + c.PatientId)}; {origin})";
+                    if (c.FoundOn.Count == 0)
                     {
-                        (known.Contains((type, id)) ? knownOrphans : orphans).Add(text);
+                        (known.Contains((c.Type, c.Id)) ? knownOrphans : orphans).Add(text);
                     }
-                    else if (!found.Any(f => f.Shard == home))
+                    else
                     {
-                        elsewhere.Add($"{text}: found on shard(s) {string.Join(",", found.Select(f => f.Shard))}, expected {home}");
-                    }
-                    else if (found.First(f => f.Shard == home).Deleted)
-                    {
-                        deletedTargets++;
+                        elsewhere.Add($"{text}: found on shard(s) {string.Join(",", c.FoundOn)}, expected {PlacementHash.ShardForBucket(c.Bucket, shardCount)}");
                     }
                 }
 
-                _log.WriteLine($"  {table.Key}: {table.Count():N0} rows, {orphans.Count} orphaned (resource on no shard), {knownOrphans.Count} known orphans (excluded), {elsewhere.Count} pointing at the wrong shard, {deletedTargets:N0} whose resource's current version is deleted.");
+                string truncated = table.Unreached > table.Candidates.Count ? $" (only the first {table.Candidates.Count:N0} of {table.Unreached:N0} unreached rows were classified)" : string.Empty;
+                _log.WriteLine($"  {table.Table}: {table.Rows:N0} rows, {orphans.Count} orphaned (resource on no shard), {knownOrphans.Count} known orphans (excluded), {elsewhere.Count} pointing at the wrong shard, {table.DeletedTargets:N0} whose resource's current version is deleted.{truncated}");
                 foreach (string line in orphans.Concat(knownOrphans).Concat(elsewhere))
                 {
                     _log.WriteLine("    " + line);
                 }
 
-                problems += (orphans.Count > 0 ? 1 : 0) + (elsewhere.Count > 0 ? 1 : 0);
+                problems += (orphans.Count > 0 || table.Unreached > table.Candidates.Count ? 1 : 0) + (elsewhere.Count > 0 ? 1 : 0);
             }
 
             if (_knownOrphans.Count > 0)
@@ -893,10 +845,38 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 _log.WriteLine("  Known orphans, one by one:");
                 foreach ((string type, string id) in _knownOrphans)
                 {
-                    var rows = references.Where(r => r.Type == type && r.Id == id).Select(r => r.PatientId == null ? $"locator on shard {r.RowShard}" : $"pointer on shard {r.RowShard} (patient {r.PatientId})").ToList();
-                    string resource = holders.TryGetValue((type, id), out List<(int Shard, bool Deleted)> found) && found.Count > 0
-                        ? "resource on shard(s) " + string.Join(",", found.Select(f => f.Shard))
-                        : "no resource";
+                    var rows = new List<string>();
+                    var resourceShards = new List<int>();
+                    for (int shard = 0; shard < shardCount; shard++)
+                    {
+                        await using var connection = new SqlConnection(RoutingBackfill.ShardConnectionString(shardTemplate, shard));
+                        await connection.OpenAsync(cancellationToken);
+                        const string sql = """
+                            DECLARE @T smallint = (SELECT ResourceTypeId FROM dbo.ResourceType WHERE Name = @Type);
+                            SELECT CAST(NULL AS varchar(128)) FROM dbo.ResourceLocator WHERE ResourceTypeId = @T AND ResourceId = @Id
+                            UNION ALL SELECT PatientId FROM dbo.CompartmentPointer WHERE ResourceTypeId = @T AND ResourceId = @Id
+                            UNION ALL SELECT TOP (1) '*' FROM dbo.Resource WHERE ResourceTypeId = @T AND ResourceId = @Id
+                            """;
+                        using SqlCommand command = connection.CreateCommand();
+                        command.CommandText = sql;
+                        command.Parameters.AddWithValue("@Type", type);
+                        command.Parameters.AddWithValue("@Id", id);
+                        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken);
+                        while (await reader.ReadAsync(cancellationToken))
+                        {
+                            string value = reader.IsDBNull(0) ? null : reader.GetString(0);
+                            if (value == "*")
+                            {
+                                resourceShards.Add(shard);
+                            }
+                            else
+                            {
+                                rows.Add(value == null ? $"locator on shard {shard}" : $"pointer on shard {shard} (patient {value})");
+                            }
+                        }
+                    }
+
+                    string resource = resourceShards.Count > 0 ? "resource on shard(s) " + string.Join(",", resourceShards) : "no resource";
                     _log.WriteLine($"    {type}/{id}: {(rows.Count == 0 ? "absent (no locator or pointer row)" : "present: " + string.Join("; ", rows) + "; " + resource)}");
                 }
             }

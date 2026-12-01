@@ -33,6 +33,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
         public bool PatientsLast { get; init; }
 
         public int Seed { get; init; } = 2611;
+
+        /// <summary>Gets a value indicating whether non-ASCII characters are written as JSON <c>\uXXXX</c> escapes (see <see cref="AsciiJsonEscaper"/>).</summary>
+        public bool EscapeNonAscii { get; init; } = true;
     }
 
     /// <summary>
@@ -64,6 +67,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
         public long Resources { get; private set; }
 
         public long LatePatients { get; private set; }
+
+        /// <summary>Gets the number of lines whose non-ASCII characters were escaped.</summary>
+        public long Escaped { get; private set; }
 
         public async Task RunAsync(CancellationToken cancellationToken)
         {
@@ -111,7 +117,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
                 }
             }
 
-            _log.WriteLine($"Shuffled {Resources:N0} resources into {mixed.Length} mixed files" + (late.Length > 0 ? $" ({LatePatients:N0} Patients into {late.Length} late-patients files)." : "."));
+            _log.WriteLine($"Shuffled {Resources:N0} resources into {mixed.Length} mixed files" + (late.Length > 0 ? $" ({LatePatients:N0} Patients             into {late.Length} late-patients files)." : ".")
+                           + (_options.EscapeNonAscii ? $" {Escaped:N0} lines had non-ASCII characters escaped; every output byte is ASCII." : " Non-ASCII characters were kept."));
         }
 
         private async Task ShuffleCopyAsync(List<StoredFile> files, int copy, Random random, Stream[] mixed, Stream[] late, CancellationToken cancellationToken)
@@ -127,6 +134,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
 
                 var scaler = new IdScaler();
                 var rewritten = new ArrayBufferWriter<byte>(64 * 1024);
+                var escaped = new ArrayBufferWriter<byte>(64 * 1024);
                 long count = 0;
                 while (sources.Count > 0)
                 {
@@ -170,6 +178,14 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
                         scaler.Begin(copy, id);
                         JsonStringRewriter.Rewrite(line.Span, scaler, rewritten);
                         output = rewritten.WrittenMemory;
+                    }
+
+                    if (_options.EscapeNonAscii && !AsciiJsonEscaper.IsAscii(output.Span))
+                    {
+                        escaped.ResetWrittenCount();
+                        AsciiJsonEscaper.Escape(output.Span, escaped);
+                        output = escaped.WrittenMemory;
+                        Escaped++;
                     }
 
                     bool isLate = late.Length > 0 && string.Equals(type, "Patient", StringComparison.Ordinal);

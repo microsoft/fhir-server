@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -42,15 +43,27 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 EXCEPT SELECT ResourceType, ResourceId, Bucket FROM #ExpectedLocator) e)
             """;
 
-        // Expected pointers follow the bucket-granularity contract (skipped only when hash(PatientId) is the home bucket), so
-        // the diff is exact in both directions.
+        // Expected pointers follow the bucket-granularity contract (skipped only when hash(PatientId) is the home bucket).
+        // Pointers ⊇ memberships: a missing pointer is a failure; a spare one is allowed (pointer adds precede the resource
+        // write and are compensated later), split by age against the grace period.
         private const string PointerDiffSql = """
-            SELECT
-              (SELECT COUNT_BIG(*) FROM (SELECT PatientId, ResourceType, ResourceId, HomeBucket FROM #ExpectedPointer
-                EXCEPT SELECT p.PatientId, rt.Name, p.ResourceId, p.HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId) m),
-              (SELECT COUNT_BIG(*) FROM (SELECT p.PatientId, rt.Name, p.ResourceId, p.HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId
-                EXCEPT SELECT PatientId, ResourceType, ResourceId, HomeBucket FROM #ExpectedPointer) e)
+            SELECT COUNT_BIG(*), CAST(0 AS bigint) FROM (SELECT PatientId, ResourceType, ResourceId, HomeBucket FROM #ExpectedPointer
+              EXCEPT SELECT p.PatientId, rt.Name, p.ResourceId, p.HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId) m
             """;
+
+        private const string SparePointerSql = """
+            SELECT TOP (@Max) p.PatientId, rt.Name, p.ResourceId, p.HomeBucket, {0}, getUTCdate()
+            FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId
+            WHERE NOT EXISTS (SELECT 1 FROM #ExpectedPointer e WHERE e.PatientId = p.PatientId AND e.ResourceType = rt.Name AND e.ResourceId = p.ResourceId AND e.HomeBucket = p.HomeBucket)
+            """;
+
+        private const string SpareCountSql = """
+            SELECT COUNT_BIG(*), SUM(CASE WHEN {0} >= dateadd(second, -@GraceSeconds, getUTCdate()) THEN 1 ELSE 0 END)
+            FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId
+            WHERE NOT EXISTS (SELECT 1 FROM #ExpectedPointer e WHERE e.PatientId = p.PatientId AND e.ResourceType = rt.Name AND e.ResourceId = p.ResourceId AND e.HomeBucket = p.HomeBucket)
+            """;
+
+        private const int SampleRows = 20;
 
         private readonly IFileStore _partitioned;
         private readonly TextWriter _log;
@@ -60,6 +73,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             _partitioned = partitioned ?? throw new ArgumentNullException(nameof(partitioned));
             _log = log ?? TextWriter.Null;
         }
+
+        /// <summary>Gets how long a spare pointer (one the partitioner does not predict) is expected to live before cleanup.</summary>
+        public TimeSpan PointerGrace { get; init; } = TimeSpan.FromHours(1);
 
         /// <summary>Reads and merges every <c>_manifests/partition-*.json</c> (one per copy range).</summary>
         public async Task<IReadOnlyList<PartitionManifest>> ReadManifestsAsync(CancellationToken cancellationToken)
@@ -155,9 +171,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             lines.Add($"ResourceLocator: expected {expectedLocators:N0}, missing {missingLocators:N0}, unexpected {extraLocators:N0}.");
             problems += (missingLocators > 0 ? 1 : 0) + (extraLocators > 0 ? 1 : 0);
 
-            (long missingPointers, long extraPointers) = await ReadPairAsync(connection, PointerDiffSql, cancellationToken);
-            lines.Add($"CompartmentPointer: expected {expectedPointers:N0}, missing {missingPointers:N0}, unexpected {extraPointers:N0}.");
-            problems += (missingPointers > 0 ? 1 : 0) + (extraPointers > 0 ? 1 : 0);
+            problems += await DiffPointersAsync(connection, expectedPointers, lines, cancellationToken);
 
             return new VerifyResult(target, problems, lines);
         }
@@ -217,16 +231,48 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             return rows;
         }
 
-        private static async Task<(long First, long Second)> ReadPairAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
+        private async Task<int> DiffPointersAsync(SqlConnection connection, long expectedPointers, List<string> lines, CancellationToken cancellationToken)
+        {
+            (long missing, _) = await ReadPairAsync(connection, PointerDiffSql, cancellationToken);
+            bool hasLastWrite = (await ReadPairAsync(connection, "SELECT CAST(CASE WHEN col_length('dbo.CompartmentPointer','LastWriteDate') IS NULL THEN 0 ELSE 1 END AS bigint), CAST(0 AS bigint)", cancellationToken)).First == 1;
+            string lastWrite = hasLastWrite ? "p.LastWriteDate" : "CAST(NULL AS datetime)";
+            (long spare, long young) = await ReadPairAsync(connection, string.Format(CultureInfo.InvariantCulture, SpareCountSql, lastWrite), cancellationToken, ("@GraceSeconds", (long)PointerGrace.TotalSeconds));
+            lines.Add($"CompartmentPointer: expected {expectedPointers:N0}, missing {missing:N0}; spare (allowed) {spare:N0}: {young:N0} younger than the {PointerGrace.TotalMinutes:F0} min grace, {spare - young:N0} older (the watchdog should remove them; not a failure).");
+            if (spare > 0)
+            {
+                using SqlCommand command = connection.CreateCommand();
+#pragma warning disable CA2100 // SQL text is a constant of this class.
+                command.CommandText = string.Format(CultureInfo.InvariantCulture, SparePointerSql, lastWrite);
+#pragma warning restore CA2100
+                command.CommandTimeout = 0;
+                command.Parameters.AddWithValue("@Max", SampleRows);
+                await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    string written = reader.IsDBNull(4) ? "(no LastWriteDate)" : reader.GetDateTime(4).ToString("u", CultureInfo.InvariantCulture);
+                    string age = reader.IsDBNull(4) ? string.Empty : $", age {(reader.GetDateTime(5) - reader.GetDateTime(4)).TotalMinutes:F0} min";
+                    lines.Add($"    spare {reader.GetString(0)} {reader.GetString(1)} {reader.GetString(2)} {reader.GetInt16(3)} written {written}{age}");
+                }
+            }
+
+            return missing > 0 ? 1 : 0;
+        }
+
+        private static async Task<(long First, long Second)> ReadPairAsync(SqlConnection connection, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
         {
             using SqlCommand command = connection.CreateCommand();
 #pragma warning disable CA2100 // SQL text is a constant of this class.
             command.CommandText = sql;
 #pragma warning restore CA2100
             command.CommandTimeout = 0;
+            foreach ((string name, object value) in parameters)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+
             await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            return (reader.GetInt64(0), reader.GetInt64(1));
+            return (reader.IsDBNull(0) ? 0 : reader.GetInt64(0), reader.IsDBNull(1) ? 0 : Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
         }
     }
 }

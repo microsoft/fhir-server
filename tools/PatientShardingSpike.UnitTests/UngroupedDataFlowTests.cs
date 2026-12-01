@@ -4,16 +4,19 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Json;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
@@ -383,6 +386,34 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
 
             // Not grouped by type: the first types seen in a mixed file are interleaved rather than one per file.
             Assert.True(mixed.Take(50).Select(r => r.GetProperty("resourceType").GetString()).Distinct().Count() > 2);
+        }
+
+        [Fact]
+        public async Task GivenNonAsciiText_WhenShuffled_ThenEveryOutputByteIsAsciiAndTheJsonValuesAreUnchanged()
+        {
+            string seed = Path.Combine(_root, "unicode");
+            Directory.CreateDirectory(seed);
+            string[] names = ["Jim\u00e9nez", "Pe\u00f1a \U0001F600", "\u5c71\u7530", "plain"];
+            File.WriteAllLines(
+                Path.Combine(seed, "Patient.ndjson"),
+                names.Select((n, i) => $$"""{"resourceType":"Patient","id":"u{{i}}","name":[{"family":"{{n}}"}]}"""),
+                new UTF8Encoding(false));
+
+            var shuffler = new Shuffler(Store("unicode"), Store("shuffled"), new ShuffleOptions { LastCopy = 1, Files = 1 }, TextWriter.Null);
+            await shuffler.RunAsync(default);
+
+            byte[] output = File.ReadAllBytes(Path.Combine(_root, "shuffled", Files("shuffled").Single()));
+            Assert.All(output, b => Assert.True(b < 0x80));
+            Assert.Equal(6, shuffler.Escaped);
+            Dictionary<string, string> families = Read(Files("shuffled")).ToDictionary(Key, r => r.GetProperty("name")[0].GetProperty("family").GetString()!);
+            for (int i = 0; i < names.Length; i++)
+            {
+                Assert.Equal(names[i], families[$"Patient/u{i}"]);
+                Assert.Equal(names[i], families["Patient/" + IdScaler.ScaledId(1, $"u{i}")]);
+            }
+
+            byte[] latin1 = [.. "{\"a\":\"Jim"u8, 0xE9, .. "nez\"}"u8];
+            Assert.Throws<InvalidDataException>(() => AsciiJsonEscaper.Escape(latin1, new ArrayBufferWriter<byte>()));
         }
 
         [Fact]
