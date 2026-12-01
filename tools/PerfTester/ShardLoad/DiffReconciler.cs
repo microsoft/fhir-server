@@ -20,7 +20,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
     /// </summary>
     internal static partial class DiffReconciler
     {
-        public const int MaxUnmatched = 50;
+        public const int MaxUnmatched = 500;
         public const int MaxDepth = 3;
 
         /// <summary>Reads "Type/id" and returns the HTTP status with the resource on success.</summary>

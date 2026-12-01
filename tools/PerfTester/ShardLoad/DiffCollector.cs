@@ -180,13 +180,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             var values = new List<string>();
             foreach (var raw in sort.Split(','))
             {
+                bool descending = raw.Trim().StartsWith('-');
                 var param = raw.Trim().TrimStart('-');
                 string value = param switch
                 {
                     "_id" => FhirBundle.GetString(resource, "id"),
                     "_lastUpdated" => resource.TryGetProperty("meta", out var meta) ? FhirBundle.GetString(meta, "lastUpdated") : null,
                     "birthdate" => FhirBundle.GetString(resource, "birthDate"),
-                    "family" => First(resource, "name", n => FhirBundle.GetString(n, "family")),
+                    "family" => Extreme(resource, "name", n => FhirBundle.GetString(n, "family"), descending),
                     "date" => FhirBundle.GetString(resource, "effectiveDateTime")
                         ?? FhirBundle.GetString(resource, "effectiveInstant")
                         ?? (resource.TryGetProperty("effectivePeriod", out var period) ? FhirBundle.GetString(period, "start") : null)
@@ -239,11 +240,18 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return true;
         }
 
-        private static string First(JsonElement resource, string property, Func<JsonElement, string> select)
+        /// <summary>
+        /// Returns the lowest value (highest when descending) across the array, as the server sorts a multi-valued parameter.
+        /// </summary>
+        private static string Extreme(JsonElement resource, string property, Func<JsonElement, string> select, bool descending)
         {
-            return resource.TryGetProperty(property, out var array) && array.ValueKind == JsonValueKind.Array
-                ? array.EnumerateArray().Select(select).FirstOrDefault(v => v != null)
-                : null;
+            if (!resource.TryGetProperty(property, out var array) || array.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var values = array.EnumerateArray().Select(select).Where(v => v != null).Order(StringComparer.OrdinalIgnoreCase).ToList();
+            return values.Count == 0 ? null : descending ? values[^1] : values[0];
         }
 
         private static void WriteCanonical(Utf8JsonWriter writer, JsonElement element, bool isRoot, bool isMeta = false)

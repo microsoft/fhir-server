@@ -102,6 +102,19 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
         }
 
+        [Theory]
+        [InlineData("family", "Abernathy524")]
+        [InlineData("-family", "Rippin620")]
+        [InlineData("birthdate", "")]
+        public void GivenAPatientWithSeveralNames_WhenItsSortValueIsRead_ThenTheLowestFamilySortsAscendingAndTheHighestDescending(string sort, string expected)
+        {
+            using var patient = JsonDocument.Parse("""{"resourceType":"Patient","id":"p","name":[{"family":"Rippin620"},{"given":["A"]},{"family":"abernathy524"},{"family":"Abernathy524"}]}""");
+
+            var value = DiffCollector.SortValue(patient.RootElement, sort);
+
+            Assert.Equal(expected, value, ignoreCase: true);
+        }
+
         [Fact]
         public void GivenTruncatedSortedResults_WhenTheLastTieGroupIsCut_ThenTheyAreNotAMismatch()
         {
