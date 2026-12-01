@@ -15,7 +15,8 @@
     4. postload  applies the enricher's subject-changing updates, Patient deletes and transaction bundles over REST to both
                  servers. Run it after verify, because it changes what verify expects.
     5. report --after-postload  regenerates the harness samples in <Enriched>/_report-postload without the deleted Patients
-                 and with the updated subjects. -Shards and -ServerBaseUrl must match the values given to enrich.
+                 and with the updated subjects. -Shards and -ServerBaseUrl must match the values given to enrich
+                 (leave -ServerBaseUrl unset for differential runs).
 
     The harness can then compare query results between the sharded server and the baseline.
 

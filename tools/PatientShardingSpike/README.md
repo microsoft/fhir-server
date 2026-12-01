@@ -69,21 +69,25 @@ $dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
 # Once, on the generator VM.
 .\tools\PatientShardingSpike\scripts\New-SeedData.ps1 -WorkDir D:\spike -Patients 1000
 .\tools\PatientShardingSpike\scripts\New-UngroupedDataset.ps1 -Seed D:\spike\seed -Enriched D:\spike\enriched `
-    -Profile messy -Shards 10 -Copies 1154 -BatchSize 50 -ServerBaseUrl https://fhir-sharded.example.net/ `
+    -Profile messy -Shards 10 -Copies 1154 -BatchSize 50 `
     -Output https://acct.blob.core.windows.net/sharding/ungrouped -Routing https://acct.blob.core.windows.net/sharding/routing
 
 # Load, verify and apply postload on both servers.
 .\tools\PatientShardingSpike\scripts\Import-Ungrouped.ps1 -Data https://acct.blob.core.windows.net/sharding/ungrouped `
     -Enriched D:\spike\enriched -ShardedServer https://fhir-sharded.example.net -BaselineServer https://fhir-baseline.example.net `
     -ShardedAudience https://fhir-sharded.example.net -BaselineAudience https://fhir-baseline.example.net `
-    -Shards 10 -ServerBaseUrl https://fhir-sharded.example.net/ `
+    -Shards 10 `
     -Routing https://acct.blob.core.windows.net/sharding/routing `
     -ShardConnectionTemplate 'Server=tcp:sql-shard{0:D2}.database.windows.net;Database=fhir;Authentication=Active Directory Default' `
     -BaselineConnection 'Server=tcp:sql-baseline.database.windows.net;Database=fhir;Authentication=Active Directory Default'
 ```
 
-`-ServerBaseUrl` must be the sharded server's public base URL. Absolute references to that URL are then treated as
-local, both by the server and by the routing rows `verify` expects.
+Leave `-ServerBaseUrl` unset for the differential load. An absolute reference to the sharded server's own base is local
+on the sharded server but external on the baseline, so the two servers would answer searches differently. Without it,
+the messy profile skips that category, and those Observations keep a relative `Patient/{id}` subject. Foreign-URL
+references stay, because they mean the same thing on both servers. To exercise own-base references on the sharded
+server alone, set `-ServerBaseUrl` to its public base URL (on both scripts). The routing rows `verify` expects then
+treat those references as local too.
 
 ## Placement contract
 
@@ -137,7 +141,7 @@ field).
   Encounter; Specimen with no subject; and Media linked only through an encounter.
 - **Chained links only.** Observation → Specimen → Patient, and Provenance → target.
 - **Reference formats.**
-  - Absolute URLs to the server's own base.
+  - Absolute URLs to the server's own base, only when `--server-base-url` is set (leave it unset for differential runs).
   - Foreign-base URLs, with ids that both collide and do not collide with local Patients.
   - Contained Patients.
   - References to Patients that are never loaded.
@@ -355,6 +359,6 @@ Run `New-SeedData.ps1 -Patients 10000`, then `New-UngroupedDataset.ps1 -Copies <
 - **`normalize-synthea` reshapes the seed.** It resolves Synthea's conditional references (`Patient?identifier=...`) to plain `Type/id`, de-duplicates Medication and drops Synthea's Provenance. The messy profile then adds its own Provenance.
 - **Consent's only Patient-compartment param is `patient`.** An `actor` that is another patient therefore creates no pointer.
 - **Groups are placed with their first member.** Large Groups fan out to thousands of pointers, up to about 5.3K per patient in the stress profile. Groups that span copies keep a `-copy0` id suffix.
-- **Configure `--server-base-url` correctly.** It must match the sharded server's public URL, otherwise those references are treated as external.
+- **`--server-base-url` is for sharded-only runs.** When set, it must match the sharded server's public URL, otherwise those references are treated as external. Leave it unset when the same data also goes to the baseline.
 - **`verify` has not yet been run against a real sharded database.** The local SQL instance is at schema 122, without the core routing tables. Run `verify` before `postload`, because postload changes the expected placement.
 - **Local throughput is not representative.** One machine ran both the FHIR server and SQL Server, so the numbers do not represent Hyperscale.

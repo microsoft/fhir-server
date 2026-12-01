@@ -11,14 +11,14 @@
     4. partition --routing-only (when -Routing is set) writes the expected ResourceLocator / CompartmentPointer rows and
                  per-shard counts for `verify`, without writing any NDJSON.
 
-    -ServerBaseUrl must be the public base URL of the server the data is imported into, so absolute references to it are
-    treated as local. Locations are a local folder or https://account.blob.core.windows.net/container[/prefix]
+    -ServerBaseUrl (optional) adds messy Observations whose subject is an absolute URL under that base, treated as local.
+    Leave it unset when the same data is also loaded into the unsharded baseline, where such references are external and
+    the differential would no longer compare like with like. Locations are a local folder or https://account.blob.core.windows.net/container[/prefix]
     (DefaultAzureCredential; the VM identity needs Storage Blob Data Contributor).
 
 .EXAMPLE
     .\New-UngroupedDataset.ps1 -Seed D:\spike\seed -Enriched D:\spike\enriched -Profile messy -Shards 10 -Copies 1154 -BatchSize 50 `
-        -Output https://acct.blob.core.windows.net/sharding/ungrouped -Routing https://acct.blob.core.windows.net/sharding/routing `
-        -ServerBaseUrl https://fhir-sharded.example.net/
+        -Output https://acct.blob.core.windows.net/sharding/ungrouped -Routing https://acct.blob.core.windows.net/sharding/routing
 #>
 param(
     [Parameter(Mandatory)] [string] $Seed,
