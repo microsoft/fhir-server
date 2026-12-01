@@ -43,6 +43,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         /// the server after <c>postload</c> (no deleted Patients, Observations under their new subject).
         /// </summary>
         public bool AfterPostload { get; init; }
+
+        /// <summary>
+        /// Gets the stores whose <c>_postload</c> batches are applied, in the order they ran on the servers. Empty means
+        /// the input's own <c>_postload</c>.
+        /// </summary>
+        public IReadOnlyList<IFileStore> PostloadInputs { get; init; } = [];
     }
 
     /// <summary>
@@ -321,47 +327,42 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
             }
         }
 
-        /// <summary>Reads <c>_postload/updates.ndjson</c> and <c>deletes.ndjson</c>; later updates of a resource win.</summary>
+        /// <summary>
+        /// Applies each batch's <c>_postload/updates.ndjson</c>, then <c>deletes.ndjson</c>, then the PUTs of transaction
+        /// bundles that <c>expected.json</c> plans to succeed, in the order <c>postload</c> runs them. Later writes win.
+        /// </summary>
         private async Task LoadPostloadAsync(CancellationToken cancellationToken)
         {
             bool found = false;
-            await foreach (StoredFile file in _input.ListAsync(CrossPatientEnricher.PostloadFolder, cancellationToken))
+            foreach (IFileStore store in _options.PostloadInputs.Count > 0 ? _options.PostloadInputs : [_input])
             {
-                bool updates = file.Name.EndsWith("/updates.ndjson", StringComparison.Ordinal);
-                bool deletes = file.Name.EndsWith("/deletes.ndjson", StringComparison.Ordinal);
-                if (!updates && !deletes)
+                var files = new List<StoredFile>();
+                await foreach (StoredFile file in store.ListAsync(CrossPatientEnricher.PostloadFolder, cancellationToken))
                 {
-                    continue;
+                    files.Add(file);
                 }
 
-                found = true;
-                await using Stream stream = await _input.OpenReadAsync(file.Name, cancellationToken);
-                var reader = new NdjsonLineReader(stream);
-                for (ReadOnlyMemory<byte> line = await reader.ReadLineAsync(cancellationToken); !line.IsEmpty; line = await reader.ReadLineAsync(cancellationToken))
+                foreach (string kind in new[] { "/updates.ndjson", "/deletes.ndjson" })
                 {
-                    if (!JsonStringRewriter.TryGetTypeAndId(line.Span, out string type, out string id))
+                    StoredFile file = files.FirstOrDefault(f => f.Name.EndsWith(kind, StringComparison.Ordinal));
+                    if (file == null)
                     {
                         continue;
                     }
 
-                    string key = string.Concat(type, "/", id);
-                    if (updates)
+                    found = true;
+                    await using Stream stream = await store.OpenReadAsync(file.Name, cancellationToken);
+                    var reader = new NdjsonLineReader(stream);
+                    for (ReadOnlyMemory<byte> line = await reader.ReadLineAsync(cancellationToken); !line.IsEmpty; line = await reader.ReadLineAsync(cancellationToken))
                     {
-                        _postloadUpdates[key] = line.ToArray();
-                        _postloadDeletes.Remove(key);
-                        _postloadUpdatesApplied++;
-                    }
-                    else
-                    {
-                        _postloadDeletes.Add(key);
-                        _postloadUpdates.Remove(key);
-                        _postloadDeletesApplied++;
-                        if (type == "Patient")
+                        if (JsonStringRewriter.TryGetTypeAndId(line.Span, out string type, out string id))
                         {
-                            _deletedPatients.Add(id);
+                            ApplyPostload(type, id, kind == "/updates.ndjson" ? line.ToArray() : null);
                         }
                     }
                 }
+
+                await ApplyTransactionPutsAsync(store, files, cancellationToken);
             }
 
             if (!found)
@@ -370,6 +371,68 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
             }
 
             _log.WriteLine($"Applying postload: {_postloadUpdates.Count:N0} updated resources, {_postloadDeletes.Count:N0} deleted ({_deletedPatients.Count:N0} Patients).");
+        }
+
+        /// <summary>Records an update (<paramref name="update"/> set) or a delete of <c>type/id</c>.</summary>
+        private void ApplyPostload(string type, string id, byte[] update)
+        {
+            string key = string.Concat(type, "/", id);
+            if (update != null)
+            {
+                _postloadUpdates[key] = update;
+                _postloadDeletes.Remove(key);
+                _postloadUpdatesApplied++;
+                return;
+            }
+
+            _postloadDeletes.Add(key);
+            _postloadUpdates.Remove(key);
+            _postloadDeletesApplied++;
+            if (type == "Patient")
+            {
+                _deletedPatients.Add(id);
+            }
+        }
+
+        /// <summary>
+        /// Transaction PUTs update existing resources (for example a subject change), so they are applied like updates.
+        /// Only batches with <c>expected.json</c> have them; bundles planned to fail are skipped.
+        /// </summary>
+        private async Task ApplyTransactionPutsAsync(IFileStore store, List<StoredFile> files, CancellationToken cancellationToken)
+        {
+            StoredFile expectedFile = files.FirstOrDefault(f => f.Name.EndsWith("/expected.json", StringComparison.Ordinal));
+            if (expectedFile == null)
+            {
+                return;
+            }
+
+            JsonObject transactions;
+            await using (Stream stream = await store.OpenReadAsync(expectedFile.Name, cancellationToken))
+            {
+                transactions = (await JsonNode.ParseAsync(stream, cancellationToken: cancellationToken))?["transactions"]?.AsObject() ?? [];
+            }
+
+            foreach (StoredFile file in files.Where(f => f.Name.Contains("/transactions/", StringComparison.Ordinal)).OrderBy(f => f.Name, StringComparer.Ordinal))
+            {
+                string name = Path.GetFileName(file.Name);
+                int status = transactions[name]?["expectedStatus"]?.GetValue<int>() ?? 0;
+                if (status < 200 || status > 299)
+                {
+                    continue;
+                }
+
+                await using Stream stream = await store.OpenReadAsync(file.Name, cancellationToken);
+                using JsonDocument bundle = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+                foreach (JsonElement entry in bundle.RootElement.GetProperty("entry").EnumerateArray())
+                {
+                    if (entry.TryGetProperty("request", out JsonElement request) && request.GetProperty("method").GetString() == "PUT"
+                        && entry.TryGetProperty("resource", out JsonElement resource)
+                        && resource.TryGetProperty("id", out JsonElement id))
+                    {
+                        ApplyPostload(resource.GetProperty("resourceType").GetString(), id.GetString(), JsonSerializer.SerializeToUtf8Bytes(resource));
+                    }
+                }
+            }
         }
 
         private void Index(JsonElement resource, string type, string id)

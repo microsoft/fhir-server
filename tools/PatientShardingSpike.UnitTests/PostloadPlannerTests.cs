@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Storage;
 using Xunit;
 
@@ -154,6 +155,37 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         private static int ShardOf(string patientId) => PlacementHash.ShardForBucket(PlacementHash.BucketForPatient(patientId), Shards);
 
         private static string Key(JsonElement resource) => resource.GetProperty("resourceType").GetString() + "/" + resource.GetProperty("id").GetString();
+
+        [Fact]
+        public async Task GivenTwoBatches_WhenReportedAfterPostload_ThenBothApplyInOrderAndOnlySuccessfulSubjectChangesCount()
+        {
+            (JsonObject plan, string output) = await PlanAsync("out");
+            Dictionary<string, string> updates = ReadNdjson(output, "updates.ndjson").ToDictionary(u => u.GetProperty("id").GetString()!, u => u.GetProperty("subject").GetProperty("reference").GetString()!);
+            List<JsonNode> changes = plan["transactions"]!.AsObject().SelectMany(t => t.Value!["subjectChanges"]?.AsArray() ?? []).Select(c => c!).ToList();
+            Dictionary<string, JsonNode> committed = plan["transactions"]!.AsObject().Where(t => (int)t.Value!["expectedStatus"]! == 200)
+                .SelectMany(t => t.Value!["subjectChanges"]?.AsArray() ?? []).ToDictionary(c => ((string)c!["key"]!)["Observation/".Length..], c => c!);
+            Assert.NotEmpty(committed);
+            Assert.Contains(changes, c => !committed.ContainsKey(((string)c["key"]!)["Observation/".Length..]));
+
+            var options = new PlacementReportOptions
+            {
+                ShardCount = Shards,
+                AfterPostload = true,
+                OutputFolder = PlacementReport.PostloadOutputFolder,
+                PostloadInputs = [FileStore.Open(_seed), FileStore.Open(output)],
+            };
+            await new PlacementReport(FileStore.Open(_seed), FileStore.Open(output), options, TextWriter.Null).RunAsync(CancellationToken.None);
+
+            JsonNode section = JsonNode.Parse(File.ReadAllText(Path.Combine(output, PlacementReport.PostloadOutputFolder, PlacementReport.SamplesFile)))!["postload"]!;
+            List<string> deleted = section["deletedPatientIds"]!.AsArray().Select(p => (string)p!).ToList();
+            Assert.Contains("pt-5", deleted);
+            Assert.Equal(21, deleted.Count);
+            Dictionary<string, string> subjects = section["updatedResources"]!.AsArray().ToDictionary(u => (string)u!["id"]!, u => (string)u!["subject"]!);
+            Assert.Equal("Patient/pt-2", subjects["obs-1-0"]);
+            Assert.All(updates, u => Assert.Equal(u.Value, subjects[u.Key]));
+            Assert.All(committed, c => Assert.Equal("Patient/" + (string)c.Value["newSubject"]!, subjects[c.Key]));
+            Assert.All(changes.Where(c => !committed.ContainsKey(((string)c["key"]!)["Observation/".Length..])), c => Assert.False(subjects.ContainsKey(((string)c["key"]!)["Observation/".Length..])));
+        }
 
         private static List<JsonElement> ReadNdjson(string output, string name) =>
             File.ReadAllLines(Path.Combine(output, CrossPatientEnricher.PostloadFolder, name)).Where(l => l.Length > 0).Select(l => JsonDocument.Parse(l).RootElement).ToList();

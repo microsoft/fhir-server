@@ -259,6 +259,8 @@ targets. Use `stress` for the multi-patient share.
     whose home patient was deleted, household, group, appointment and link members, and `indirect`.
   - Both files gain a `postload` section with `deletedPatientIds` and `updatedResources` (type, id, new subject).
   - Transaction-bundle resources get server-assigned ids, so they aren't included.
+  - `--postload <loc,...>` applies several batches in the order they ran (default: the input's own `_postload`). For
+    batches with `expected.json`, the PUTs of bundles planned to succeed (subject changes) count as updates.
 
 ### Measured placement (1,151-patient seed, 10 shards)
 
