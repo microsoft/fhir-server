@@ -1,0 +1,91 @@
+#cloud-config
+# Load client for the patient-centric sharding spike. Tokens of the form __NAME__ are replaced by
+# load-client.bicep at deployment time. Progress: /var/log/sharding-spike-setup.log; completion
+# marker: /var/lib/sharding-spike/ready.
+
+package_update: true
+packages:
+  - git
+  - jq
+  - bzip2
+  - curl
+  - ca-certificates
+  - apt-transport-https
+  - lsb-release
+  - gnupg
+  - unzip
+  - htop
+  - sysstat
+
+write_files:
+  # ~512 concurrent HTTP clients plus connection churn: widen the ephemeral port range and backlog.
+  - path: /etc/sysctl.d/90-sharding-spike.conf
+    content: |
+      net.ipv4.ip_local_port_range = 1024 65535
+      net.ipv4.tcp_tw_reuse = 1
+      net.ipv4.tcp_fin_timeout = 15
+      net.core.somaxconn = 65535
+      net.core.netdev_max_backlog = 65535
+      net.ipv4.tcp_max_syn_backlog = 65535
+      fs.file-max = 2097152
+  - path: /etc/security/limits.d/90-sharding-spike.conf
+    content: |
+      * soft nofile 1048576
+      * hard nofile 1048576
+  - path: /etc/profile.d/sharding-spike.sh
+    permissions: '0644'
+    content: |
+      export FHIR_SHARDED_URL="__FHIR_SHARDED_URL__"
+      export FHIR_BASELINE_URL="__FHIR_BASELINE_URL__"
+      export SPIKE_STORAGE_URI="__STORAGE_URI__"
+      export SPIKE_IDENTITY_CLIENT_ID="__IDENTITY_CLIENT_ID__"
+      export SPIKE_CATALOG_SQL_SERVER="__CATALOG_SERVER__"
+      export SPIKE_BASELINE_SQL_SERVER="__BASELINE_SERVER__"
+      export SPIKE_REPO_DIR="/home/__ADMIN_USER__/fhir-server"
+      export DOTNET_ROOT=/usr/share/dotnet
+      export DOTNET_CLI_TELEMETRY_OPTOUT=1
+      export PATH="$PATH:/usr/share/dotnet:/opt/sqlcmd"
+  - path: /usr/local/bin/spike-setup.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euxo pipefail
+      ADMIN_USER="__ADMIN_USER__"
+      REPO_DIR="/home/${ADMIN_USER}/fhir-server"
+
+      sysctl --system
+
+      # Azure CLI
+      curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+
+      # azcopy
+      curl -sSL https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.tgz
+      tar -xzf /tmp/azcopy.tgz -C /tmp
+      install -m 0755 /tmp/azcopy_linux_amd64_*/azcopy /usr/local/bin/azcopy
+
+      # go-sqlcmd (supports --authentication-method ActiveDirectoryManagedIdentity)
+      mkdir -p /opt/sqlcmd
+      curl -sSL https://github.com/microsoft/go-sqlcmd/releases/latest/download/sqlcmd-linux-amd64.tar.bz2 -o /tmp/sqlcmd.tar.bz2
+      tar -xjf /tmp/sqlcmd.tar.bz2 -C /opt/sqlcmd
+      ln -sf /opt/sqlcmd/sqlcmd /usr/local/bin/sqlcmd
+
+      # Repository
+      if [ ! -d "${REPO_DIR}/.git" ]; then
+        sudo -u "${ADMIN_USER}" git clone --depth 1 --branch "__REPO_BRANCH__" "__REPO_URL__" "${REPO_DIR}"
+      fi
+
+      # .NET SDK pinned by the repository's global.json (fallback: latest 11.0 channel)
+      curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+      chmod +x /tmp/dotnet-install.sh
+      /tmp/dotnet-install.sh --jsonfile "${REPO_DIR}/global.json" --install-dir /usr/share/dotnet \
+        || /tmp/dotnet-install.sh --channel 11.0 --install-dir /usr/share/dotnet
+      ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+
+      # PerfTester (non-fatal: the operator can rebuild after pulling newer commits)
+      sudo -u "${ADMIN_USER}" -H bash -lc "cd '${REPO_DIR}' && dotnet build tools/PerfTester/PerfTester.csproj -c Release" || true
+
+      mkdir -p /var/lib/sharding-spike
+      date -u > /var/lib/sharding-spike/ready
+
+runcmd:
+  - [ bash, -c, "/usr/local/bin/spike-setup.sh > /var/log/sharding-spike-setup.log 2>&1" ]
