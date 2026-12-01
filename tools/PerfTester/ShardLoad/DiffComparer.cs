@@ -102,6 +102,38 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         }
 
         /// <summary>
+        /// Gets whether an outcome is inconclusive only because the page limit cut an unsorted search that has a completion form.
+        /// </summary>
+        public static bool NeedsCompletion(DiffQuery query, DiffOutcome outcome)
+        {
+            ArgumentNullException.ThrowIfNull(query);
+            ArgumentNullException.ThrowIfNull(outcome);
+            return outcome.Status == DiffStatus.Inconclusive
+                && (outcome.Baseline?.Truncated == true || outcome.Sharded?.Truncated == true)
+                && query.CompletionQuery != null;
+        }
+
+        /// <summary>
+        /// Replaces a truncated, inconclusive outcome with the comparison of the query's complete form when that is a pass or a
+        /// mismatch; otherwise keeps the truncated outcome and notes why the completion did not settle it.
+        /// </summary>
+        public static DiffOutcome Complete(DiffOutcome truncated, DiffQuery completion, DiffResultSet baseline, DiffResultSet sharded)
+        {
+            ArgumentNullException.ThrowIfNull(truncated);
+            ArgumentNullException.ThrowIfNull(completion);
+            var completed = Compare(completion, baseline, sharded);
+            if (completed.Status is not (DiffStatus.Pass or DiffStatus.Mismatch))
+            {
+                truncated.Details.Add($"completion {completion.Query} was {completed.Status}: {string.Join("; ", completed.Details)}");
+                return truncated;
+            }
+
+            completed.Query = truncated.Query;
+            completed.Details.Insert(0, $"completed with {completion.Query}: baseline {baseline.MatchCount} matches in {baseline.Pages} pages, sharded {sharded.MatchCount} in {sharded.Pages}");
+            return completed;
+        }
+
+        /// <summary>
         /// Compares a write scenario's facts from both servers; any difference is a mismatch.
         /// </summary>
         public static DiffOutcome CompareFacts(string category, DiffScenarioResult baseline, DiffScenarioResult sharded)

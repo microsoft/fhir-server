@@ -18,6 +18,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public int MaxPages { get; set; }
 
+        public int CompleteMaxPages { get; set; }
+
         public List<DiffCategorySummary> Summary { get; set; } = new();
 
         public List<DiffOutcome> Outcomes { get; set; } = new();

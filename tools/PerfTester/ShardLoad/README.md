@@ -22,8 +22,8 @@ PerfTester shard-sweep   [--config ShardLoad/workload.json] [--profile pointer-s
 PerfTester shard-compare --baseline baseline.json --sharded sharded.json [--out dir]
 PerfTester shard-diff    --baseline URL --sharded URL [--samples path|url] [--cross-patient-samples file[,file]]
                          [--corpus corpus.json] [--write-corpus corpus.json] [--out shard-diff-results]
-                         [--max-pages 100] [--per-template 5] [--writes true|false] [--parallel 8] [--seed 1]
-                         [--shard-count 10] [--auth ...]
+                         [--max-pages 100] [--complete-max-pages 2000] [--per-template 5] [--writes true|false]
+                         [--parallel 8] [--seed 1] [--shard-count 10] [--auth ...]
 ```
 
 - **`shard-sample`** reads a loaded server and writes the inputs the workload draws from: patient ids, identifiers, and Observation ids, codes, and dates.
@@ -209,6 +209,7 @@ The corpus is generated from the samples (deterministically for a `--seed`, `--p
 Comparison rules:
 - Every page is collected, up to `--max-pages`, by following `next` links. When a page's `_include`/`_revinclude` results were truncated (the server caps them and adds a `related` link to `$includes`), that link and its `next` pages are followed too, so the full included set is compared rather than whichever subset each server returned first. Results are compared by `Type/id`, `versionId`, and a hash of the resource with `meta.versionId` and `meta.lastUpdated` removed and the properties sorted.
 - Sorted queries are compared in order; entries with equal sort values (for `_id`, `_lastUpdated`, `birthdate`, `family`, `date`) may appear in either order. Unsorted queries are compared as sets. `_include`/`_revinclude` results are compared as a separate set. Totals must match.
+- When `--max-pages` cuts an unsorted search (without `_include`, `_revinclude`, `_elements`, or `_summary`) and the sets differ within the limit, the query is completed: it is rerun on both servers with `_elements=id&_count=1000` (a tenth of the pages; `$everything`, which supports neither, is rerun without `_count`) up to `--complete-max-pages` (default 2000; 0 disables), and that complete comparison of ids, versions, and subsetted content decides Pass or Mismatch.
 - Resources the harness itself wrote (tagged `shard-load` or `shard-diff`) are excluded, so a sweep that already ran does not cause mismatches; differing totals then become *Inconclusive* rather than *Mismatch*.
 
 | Status | Meaning |
@@ -216,7 +217,7 @@ Comparison rules:
 | Pass | Same results, and any expected status or match (Postload, RulePlaced) seen on both servers |
 | Mismatch | Different results; the report shows a small diff. Fails the run. |
 | ChainCap | A chained query the baseline answered and sharded rejected with 400, the coordinator's intermediate-id cap. Reported separately; does not fail the run. |
-| Inconclusive | Only differences that cannot be judged: results truncated at `--max-pages`, or totals over harness-written data |
+| Inconclusive | Only differences that cannot be judged: results truncated at `--max-pages` that completion could not settle (sorted, with includes, or past `--complete-max-pages`), or totals over harness-written data |
 | Unsupported | Both servers returned the same error status |
 | Error | A transport error or timeout, or a write scenario that could not run. Fails the run. |
 

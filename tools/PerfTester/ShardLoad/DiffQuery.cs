@@ -50,5 +50,55 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 return null;
             }
         }
+
+        /// <summary>
+        /// Gets the form of this query that a truncated result is completed with, or null when it has none: an unsorted search
+        /// without _include, _revinclude, _elements or _summary. The form asks for <c>_elements=id&amp;_count=1000</c>, so the
+        /// complete result set takes about a tenth of the pages; <c>$everything</c>, which supports neither, is repeated without
+        /// <c>_count</c>.
+        /// </summary>
+        public string CompletionQuery
+        {
+            get
+            {
+                if (Kind != DiffKind.Search || Sort != null || string.IsNullOrEmpty(Query))
+                {
+                    return null;
+                }
+
+                var question = Query.IndexOf('?', StringComparison.Ordinal);
+                var path = question < 0 ? Query : Query[..question];
+                var parts = question < 0 ? new List<string>() : Query[(question + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries).ToList();
+                if (parts.Any(p => p.StartsWith("_include", StringComparison.Ordinal)
+                    || p.StartsWith("_revinclude", StringComparison.Ordinal)
+                    || p.StartsWith("_elements=", StringComparison.Ordinal)
+                    || p.StartsWith("_summary=", StringComparison.Ordinal)))
+                {
+                    return null;
+                }
+
+                parts.RemoveAll(p => p.StartsWith("_count=", StringComparison.Ordinal));
+                if (!path.EndsWith("/$everything", StringComparison.Ordinal))
+                {
+                    parts.Add("_elements=id");
+                    parts.Add("_count=1000");
+                }
+
+                return parts.Count == 0 ? path : path + "?" + string.Join('&', parts);
+            }
+        }
+
+        /// <summary>
+        /// Returns a copy of this query that runs <see cref="CompletionQuery"/> instead.
+        /// </summary>
+        public DiffQuery ToCompletion() => new()
+        {
+            Category = Category,
+            Name = Name,
+            Query = CompletionQuery ?? throw new InvalidOperationException($"{Query} has no completion form."),
+            Kind = Kind,
+            Chain = Chain,
+            ExpectMatch = ExpectMatch,
+        };
     }
 }

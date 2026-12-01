@@ -37,8 +37,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
               shard-diff    --baseline URL --sharded URL --samples path|url [--cross-patient-samples a.json,b.json]
                             [--corpus corpus.json] [--write-corpus corpus.json] [--out shard-diff-results]
-                            [--max-pages 100] [--per-template 5] [--writes true|false] [--parallel 8] [--seed 1]
-                            [--shard-count 10] [--auth none|bearer|azure] [--token T] [--scope S]
+                            [--max-pages 100] [--complete-max-pages 2000] [--per-template 5] [--writes true|false]
+                            [--parallel 8] [--seed 1] [--shard-count 10] [--auth none|bearer|azure] [--token T] [--scope S]
                   Correctness check: runs a query corpus (compartments, secondary and external patient references,
                   unanchored resources, chains, _has, _include/_revinclude, Group members, sort/paging, totals, history,
                   rule-placed Device/Linkage resources, and, from a post-postload report, deleted patients and moved subjects)
@@ -54,7 +54,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             ["shard-sample"] = Allowed("endpoint", "out", "patients", "observations-per-patient", "slices", "parallel", "shard-count", "cross-patient-scan"),
             ["shard-sweep"] = Allowed("config", "sharded", "baseline", "only", "samples", "cross-patient-samples", "profile", "out", "steps", "warmup", "duration", "cooldown", "cross-shard-fractions", "shard-count", "seed"),
             ["shard-compare"] = Allowed("baseline", "sharded", "out"),
-            ["shard-diff"] = Allowed("baseline", "sharded", "samples", "cross-patient-samples", "corpus", "write-corpus", "out", "max-pages", "per-template", "writes", "parallel", "seed", "shard-count"),
+            ["shard-diff"] = Allowed("baseline", "sharded", "samples", "cross-patient-samples", "corpus", "write-corpus", "out", "max-pages", "complete-max-pages", "per-template", "writes", "parallel", "seed", "shard-count"),
         };
 
         public static async Task<int> RunAsync(string[] args)
@@ -224,6 +224,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             diff.CrossPatientSamplesPaths = options.GetList("cross-patient-samples")?.ToList() ?? diff.CrossPatientSamplesPaths;
             diff.OutputDirectory = options.Get("out") ?? diff.OutputDirectory;
             diff.MaxPages = options.GetInt("max-pages") ?? diff.MaxPages;
+            diff.CompleteMaxPages = options.GetInt("complete-max-pages") ?? diff.CompleteMaxPages;
             diff.PerTemplate = options.GetInt("per-template") ?? diff.PerTemplate;
             diff.Writes = options.Get("writes") is { } writes ? bool.Parse(writes) : diff.Writes;
             diff.Parallel = options.GetInt("parallel") ?? diff.Parallel;

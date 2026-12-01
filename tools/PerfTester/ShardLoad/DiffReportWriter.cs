@@ -60,7 +60,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             sb.AppendLine();
             sb.AppendLine(CultureInfo.InvariantCulture, $"- Baseline (oracle): {report.Baseline}");
             sb.AppendLine(CultureInfo.InvariantCulture, $"- Sharded: {report.Sharded}");
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- Generated: {report.GeneratedUtc:u}; up to {report.MaxPages} pages per query");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- Generated: {report.GeneratedUtc:u}; up to {report.MaxPages} pages per query{(report.CompleteMaxPages > 0 ? $", and up to {report.CompleteMaxPages} to complete a truncated unsorted search" : string.Empty)}");
             var total = Total(report);
             sb.AppendLine(CultureInfo.InvariantCulture, $"- Verdict: **{(report.Passed ? "PASS" : "FAIL")}**: {total.Count(DiffStatus.Mismatch)} mismatches, {total.Count(DiffStatus.Error)} errors in {total.Queries} queries and scenarios");
             sb.AppendLine();

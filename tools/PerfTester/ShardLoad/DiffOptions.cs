@@ -26,6 +26,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public int MaxPages { get; set; } = 100;
 
+        /// <summary>Gets or sets the page limit for the complete form of a truncated unsorted search; 0 disables completion.</summary>
+        public int CompleteMaxPages { get; set; } = 2000;
+
         public int PerTemplate { get; set; } = 5;
 
         public bool Writes { get; set; } = true;
@@ -53,6 +56,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             ArgumentOutOfRangeException.ThrowIfLessThan(MaxPages, 1);
+            ArgumentOutOfRangeException.ThrowIfNegative(CompleteMaxPages);
             ArgumentOutOfRangeException.ThrowIfLessThan(PerTemplate, 1);
             ArgumentOutOfRangeException.ThrowIfLessThan(Parallel, 1);
             ArgumentOutOfRangeException.ThrowIfLessThan(ShardCount, 1);

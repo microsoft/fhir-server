@@ -55,6 +55,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         DiffCollector.CollectAsync(baseline, query, options.MaxPages, ct),
                         DiffCollector.CollectAsync(sharded, query, options.MaxPages, ct));
                     outcomes[i] = DiffComparer.Compare(query, results[0], results[1]);
+                    if (options.CompleteMaxPages > 0 && DiffComparer.NeedsCompletion(query, outcomes[i]))
+                    {
+                        var completion = query.ToCompletion();
+                        var complete = await Task.WhenAll(
+                            DiffCollector.CollectAsync(baseline, completion, options.CompleteMaxPages, ct),
+                            DiffCollector.CollectAsync(sharded, completion, options.CompleteMaxPages, ct));
+                        outcomes[i] = DiffComparer.Complete(outcomes[i], completion, complete[0], complete[1]);
+                    }
+
                     int count = Interlocked.Increment(ref done);
                     if (count % 50 == 0 || count == corpus.Count)
                     {
@@ -68,6 +77,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 Baseline = options.Baseline,
                 Sharded = options.Sharded,
                 MaxPages = options.MaxPages,
+                CompleteMaxPages = options.CompleteMaxPages,
             };
             report.Outcomes.AddRange(outcomes);
 

@@ -110,6 +110,46 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Equal(DiffStatus.Inconclusive, outcome.Status);
         }
 
+        [Theory]
+        [InlineData("Observation?subject:missing=true&_count=100", "Observation?subject:missing=true&_elements=id&_count=1000")]
+        [InlineData("Patient/p1/*?_count=100", "Patient/p1/*?_elements=id&_count=1000")]
+        [InlineData("Patient/p1/$everything?_count=100", "Patient/p1/$everything")]
+        [InlineData("Observation?code=x&_sort=-date", null)]
+        [InlineData("Patient?_id=p1&_revinclude=Coverage:subscriber", null)]
+        [InlineData("Observation?_summary=count", null)]
+        public void GivenAQuery_WhenItsCompletionFormIsDerived_ThenOnlyUnsortedPlainSearchesHaveOne(string query, string expected)
+        {
+            Assert.Equal(expected, new DiffQuery { Query = query }.CompletionQuery);
+        }
+
+        [Theory]
+        [InlineData("o1,o2,o3", "o3,o2,o1", "Pass")]
+        [InlineData("o1,o2,o3", "o1,o2", "Mismatch")]
+        public void GivenATruncatedInconclusiveSearch_WhenCompleted_ThenTheCompleteSetsDecide(string baseline, string sharded, string expected)
+        {
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?code=x&_count=1" };
+            var truncated = DiffComparer.Compare(query, Set("o1", truncated: true), Set("o2", truncated: true));
+            Assert.True(DiffComparer.NeedsCompletion(query, truncated));
+
+            var outcome = DiffComparer.Complete(truncated, query.ToCompletion(), Set(baseline), Set(sharded));
+
+            Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
+            Assert.Equal(query.Query, outcome.Query);
+            Assert.StartsWith("completed with Observation?code=x&_elements=id&_count=1000", outcome.Details[0], StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACompletionThatIsItselfTruncated_WhenCompleted_ThenTheOutcomeStaysInconclusive()
+        {
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?code=x&_count=1" };
+            var truncated = DiffComparer.Compare(query, Set("o1", truncated: true), Set("o2", truncated: true));
+
+            var outcome = DiffComparer.Complete(truncated, query.ToCompletion(), Set("o1,o2", truncated: true), Set("o2,o3", truncated: true));
+
+            Assert.Equal(DiffStatus.Inconclusive, outcome.Status);
+            Assert.Contains(outcome.Details, d => d.StartsWith("completion ", StringComparison.Ordinal));
+        }
+
         [Fact]
         public void GivenTheSameKeysWithDifferentVersionsOrContent_WhenCompared_ThenItIsAMismatch()
         {
