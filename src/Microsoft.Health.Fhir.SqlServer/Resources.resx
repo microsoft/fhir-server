@@ -120,6 +120,12 @@
   <data name="InvalidContinuationToken" xml:space="preserve">
     <value>The provided continuation token is not valid.</value>
   </data>
+  <data name="ShardingOperationNotSupported" xml:space="preserve">
+    <value>This operation isn't supported when the data store is sharded.</value>
+  </data>
+  <data name="ShardingSortNotSupported" xml:space="preserve">
+    <value>Sorting by a search parameter other than _type or _lastUpdated isn't supported for a search that spans more than one shard.</value>
+  </data>
   <data name="TransactionProcessingException" xml:space="preserve">
     <value>There was an internal server error while processing the transaction.</value>
   </data>

@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
@@ -96,6 +97,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Reads the Patient references (local or external) of the current versions of resources.
         /// </summary>
         Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Searches this database, as the single-database <see cref="ISearchService.SearchAsync(SearchOptions, CancellationToken)"/> does.
+        /// </summary>
+        Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Gets the resource types that have resources in this database.
+        /// </summary>
+        Task<IReadOnlyList<string>> GetUsedResourceTypesAsync(CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads the resources of a type in a surrogate id range of this database.
+        /// </summary>
+        Task<SearchResult> SearchBySurrogateIdRangeAsync(string resourceType, long startId, long endId, CancellationToken cancellationToken);
     }
 
     /// <summary>

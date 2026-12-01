@@ -14,6 +14,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -28,14 +29,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly SqlServerFhirDataStore _dataStore;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlServerFhirModel _model;
+        private readonly Func<ISearchService> _searchService;
         private readonly ILogger _logger;
 
-        internal SqlShardStore(short shardId, SqlServerFhirDataStore dataStore, ISqlRetryService sqlRetryService, ISqlServerFhirModel model, ILogger logger)
+        internal SqlShardStore(short shardId, SqlServerFhirDataStore dataStore, ISqlRetryService sqlRetryService, ISqlServerFhirModel model, Func<ISearchService> searchService, ILogger logger)
         {
             ShardId = shardId;
             _dataStore = EnsureArg.IsNotNull(dataStore, nameof(dataStore));
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _model = EnsureArg.IsNotNull(model, nameof(model));
+            _searchService = EnsureArg.IsNotNull(searchService, nameof(searchService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -162,6 +165,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _logger,
                 cancellationToken);
         }
+
+        public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
+            => _searchService().SearchAsync(searchOptions, cancellationToken);
+
+        public Task<IReadOnlyList<string>> GetUsedResourceTypesAsync(CancellationToken cancellationToken)
+            => _searchService().GetUsedResourceTypes(cancellationToken);
+
+        public Task<SearchResult> SearchBySurrogateIdRangeAsync(string resourceType, long startId, long endId, CancellationToken cancellationToken)
+            => _searchService().SearchBySurrogateIdRange(resourceType, startId, endId, cancellationToken);
 
         private ResourceLocatorEntry ReadLocator(SqlDataReader reader)
             => new(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1), reader.GetInt16(2));

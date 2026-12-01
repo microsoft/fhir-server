@@ -151,6 +151,24 @@ namespace Microsoft.Health.Fhir.SqlServer {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to This operation isn&apos;t supported when the data store is sharded..
+        /// </summary>
+        internal static string ShardingOperationNotSupported {
+            get {
+                return ResourceManager.GetString("ShardingOperationNotSupported", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Sorting by a search parameter other than _type or _lastUpdated isn&apos;t supported for a search that spans more than one shard..
+        /// </summary>
+        internal static string ShardingSortNotSupported {
+            get {
+                return ResourceManager.GetString("ShardingSortNotSupported", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to The provided continuation token for $includes operation is not valid..
         /// </summary>
         internal static string InvalidIncludesContinuationToken {

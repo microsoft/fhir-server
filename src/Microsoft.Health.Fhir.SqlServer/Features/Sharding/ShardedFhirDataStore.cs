@@ -378,7 +378,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return wrapper;
         }
 
-        private bool IsCopiedToShards(string resourceType) => IsCatalogHomed(resourceType) || _placement.IsReplicated(resourceType);
+        internal bool IsCopiedToShards(string resourceType) => IsCatalogHomed(resourceType) || _placement.IsReplicated(resourceType);
 
         private short GetPatientBucket(string patientId) => ShardPlacementHash.GetPatientBucket(patientId, _placement.BucketCount);
 
@@ -403,7 +403,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <summary>
         /// Resolves the home bucket of resources that are already placed. Located resources without a locator are omitted.
         /// </summary>
-        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> ResolveHomeShardsAsync(IEnumerable<ShardResourceKey> keys, ShardMapSnapshot map, CancellationToken cancellationToken)
+        internal async Task<IReadOnlyDictionary<ShardResourceKey, short>> ResolveHomeShardsAsync(IEnumerable<ShardResourceKey> keys, ShardMapSnapshot map, CancellationToken cancellationToken)
         {
             var shards = new Dictionary<ShardResourceKey, short>();
             var located = new List<ShardResourceKey>();

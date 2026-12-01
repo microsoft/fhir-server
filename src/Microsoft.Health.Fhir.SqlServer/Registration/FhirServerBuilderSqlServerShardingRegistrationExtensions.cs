@@ -13,6 +13,7 @@ using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
@@ -87,6 +88,10 @@ namespace Microsoft.Extensions.DependencyInjection
             // $import loads each batch into its home shards.
             services.RemoveAll<IImporter>();
             services.Add<ShardedImporter>().Transient().AsSelf().AsService<IImporter>();
+
+            // Searches fan out to the shards that can hold results. SqlServerSearchService stays registered as itself.
+            services.RemoveAll<ISearchService>();
+            services.Add<ShardedSearchService>().Scoped().AsSelf().AsService<ISearchService>();
 
             return fhirServerBuilder;
         }

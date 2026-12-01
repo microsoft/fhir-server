@@ -73,10 +73,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <summary>
         /// Determines whether a resource type has secondary-patient compartment pointers.
         /// </summary>
+        /// <remarks>
+        /// Patient is included because <c>Patient.link</c> puts a Patient in the compartments of the Patients it links to.
+        /// </remarks>
         /// <param name="resourceType">The resource type.</param>
         /// <returns><c>true</c> if the type can have pointers.</returns>
         public bool HasCompartmentPointers(string resourceType)
-            => IsLocated(resourceType) && _primaryPatientResolver.IsPatientCompartmentType(resourceType);
+            => IsLocated(resourceType)
+                ? _primaryPatientResolver.IsPatientCompartmentType(resourceType)
+                : string.Equals(resourceType, KnownResourceTypes.Patient, StringComparison.Ordinal) && _primaryPatientResolver.GetOrderedParameters(resourceType).Count > 0;
 
         /// <summary>
         /// Gets the bucket of the locator row of a resource: the hash of <c>Type/id</c>.

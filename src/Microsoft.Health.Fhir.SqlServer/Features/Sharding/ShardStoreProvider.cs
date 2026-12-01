@@ -8,6 +8,8 @@ using System.Collections.Generic;
 using EnsureThat;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
@@ -54,7 +56,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 lock (_lock)
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
-                    return _catalog ??= new SqlShardStore(CatalogShardId, _services.GetRequiredService<SqlServerFhirDataStore>(), _catalogRetryService, _model, _logger);
+                    if (_catalog == null)
+                    {
+                        SqlServerFhirDataStore dataStore = _services.GetRequiredService<SqlServerFhirDataStore>();
+                        SqlServerSearchService searchService = null;
+                        _catalog = new SqlShardStore(
+                            CatalogShardId,
+                            dataStore,
+                            _catalogRetryService,
+                            _model,
+                            () => searchService ??= ActivatorUtilities.CreateInstance<SqlServerSearchService>(_services, (IFhirDataStore)dataStore),
+                            _logger);
+                    }
+
+                    return _catalog;
                 }
             }
         }
@@ -68,7 +83,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 if (!_shards.TryGetValue(shardId, out (ShardScope Scope, SqlShardStore Store) entry))
                 {
                     ShardScope scope = _shardContextProvider.CreateScope(shardId, _services);
-                    entry = (scope, new SqlShardStore(shardId, scope.DataStore, scope.Shard.RetryService, _model, _logger));
+                    entry = (scope, new SqlShardStore(shardId, scope.DataStore, scope.Shard.RetryService, _model, () => scope.SearchService, _logger));
                     _shards.Add(shardId, entry);
                 }
 
