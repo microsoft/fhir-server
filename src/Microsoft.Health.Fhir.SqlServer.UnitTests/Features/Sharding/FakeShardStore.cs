@@ -55,6 +55,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<PatientReferenceEntry> PatientReferences { get; } = new();
 
+        /// <summary>
+        /// Gets or sets an action that runs after each patient reference read, to simulate a concurrent write.
+        /// </summary>
+        public Action OnGetPatientReferences { get; set; }
+
         public Dictionary<string, string> ParameterTexts { get; } = new();
 
         public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
@@ -435,6 +440,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         {
             _log.Add($"getPatientReferences:{ShardId}");
             IReadOnlyList<PatientReferenceEntry> found = PatientReferences.Where(r => keys.Contains(r.Key)).ToList();
+            OnGetPatientReferences?.Invoke();
             return Task.FromResult(found);
         }
 

@@ -863,7 +863,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         private async Task ReleaseFailedPlacementsAsync(IEnumerable<WriteRoute> candidates, ShardMapSnapshot map)
         {
-            List<WriteRoute> routes = candidates.Where(r => r.FirstWrite).DistinctBy(r => r.Key).ToList();
+            List<WriteRoute> failed = candidates.ToList();
+            await ReleaseFailedUpdatePointersAsync(failed, map);
+
+            List<WriteRoute> routes = failed.Where(r => r.FirstWrite).DistinctBy(r => r.Key).ToList();
             if (routes.Count == 0)
             {
                 return;
@@ -900,6 +903,50 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 _metrics.LocatorReleaseFailed(routes.Count);
                 _logger.LogWarning(ex, "Failed to release the placements of {Count} resources that weren't written.", routes.Count);
+            }
+        }
+
+        /// <summary>
+        /// Releases the compartment pointers that failed updates of existing resources wrote for patients they newly referenced.
+        /// A pointer is kept if the resource's committed version references the patient (a concurrent write may have committed it).
+        /// Never throws: a spare pointer only costs a wasted lookup, and the orphan cleanup watchdog removes it later.
+        /// </summary>
+        private async Task ReleaseFailedUpdatePointersAsync(List<WriteRoute> candidates, ShardMapSnapshot map)
+        {
+            List<WriteRoute> updates = candidates
+                .Where(r => !r.FirstWrite
+                    && !r.Unplaced
+                    && r.NewPatients.Any(p => GetPatientBucket(p) != r.Bucket && r.OldPatients?.Contains(p) != true))
+                .DistinctBy(r => r.Key)
+                .ToList();
+            if (updates.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                IReadOnlyList<PatientReferenceEntry>[] committed = await Task.WhenAll(updates
+                    .GroupBy(r => r.ShardId)
+                    .Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).ToList(), CancellationToken.None)));
+                ILookup<ShardResourceKey, string> referenced = committed.SelectMany(c => c).ToLookup(r => r.Key, r => r.PatientId);
+
+                List<CompartmentPointerEntry> added = updates
+                    .SelectMany(r => r.NewPatients
+                        .Distinct(StringComparer.Ordinal)
+                        .Where(p => r.OldPatients?.Contains(p) != true && !referenced[r.Key].Contains(p, StringComparer.Ordinal))
+                        .Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket)))
+                    .ToList();
+
+                await DeletePointersAsync(added, map, CancellationToken.None);
+                if (added.Count > 0)
+                {
+                    _logger.LogInformation("Released {Count} compartment pointers added by updates that weren't written.", added.Count);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to release the compartment pointers added by {Count} updates that weren't written.", updates.Count);
             }
         }
 
