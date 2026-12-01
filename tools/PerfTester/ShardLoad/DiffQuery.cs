@@ -3,6 +3,8 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System.Text.Json.Serialization;
+
 namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 {
     /// <summary>
@@ -27,6 +29,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         /// <summary>Gets or sets a "Type/id" both servers must return as a match, in addition to agreeing with each other.</summary>
         public string ExpectMatch { get; set; }
+
+        /// <summary>
+        /// Gets or sets whether only keys and versions are compared, not content: set for a completion form, whose <c>_elements</c>
+        /// subset each server builds per query path, so it is not comparable across servers (the full pages already were).
+        /// </summary>
+        [JsonIgnore]
+        public bool IdsOnly { get; set; }
 
         /// <summary>Gets the _sort parameter value, or null when the query is unsorted.</summary>
         public string Sort
@@ -89,16 +98,22 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         }
 
         /// <summary>
-        /// Returns a copy of this query that runs <see cref="CompletionQuery"/> instead.
+        /// Returns a copy of this query that runs <see cref="CompletionQuery"/> instead, comparing only keys and versions when the
+        /// completion form subsets the resources with <c>_elements</c>.
         /// </summary>
-        public DiffQuery ToCompletion() => new()
+        public DiffQuery ToCompletion()
         {
-            Category = Category,
-            Name = Name,
-            Query = CompletionQuery ?? throw new InvalidOperationException($"{Query} has no completion form."),
-            Kind = Kind,
-            Chain = Chain,
-            ExpectMatch = ExpectMatch,
-        };
+            var completion = CompletionQuery ?? throw new InvalidOperationException($"{Query} has no completion form.");
+            return new DiffQuery
+            {
+                Category = Category,
+                Name = Name,
+                Query = completion,
+                Kind = Kind,
+                Chain = Chain,
+                ExpectMatch = ExpectMatch,
+                IdsOnly = completion.Contains("_elements=", StringComparison.Ordinal),
+            };
+        }
     }
 }

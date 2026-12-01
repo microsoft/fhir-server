@@ -139,6 +139,24 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         }
 
         [Fact]
+        public void GivenACompletionForm_WhenItSubsetsWithElements_ThenOnlyKeysAndVersionsAreCompared()
+        {
+            var subsetted = new DiffQuery { Query = "Patient/p1/*?_count=100" }.ToCompletion();
+            var everything = new DiffQuery { Query = "Patient/p1/$everything?_count=100" }.ToCompletion();
+            using var withSubject = JsonDocument.Parse("""{"resourceType":"Bundle","entry":[{"resource":{"resourceType":"Observation","id":"o1","status":"final","subject":{"reference":"Patient/p1"}}}]}""");
+            using var withoutSubject = JsonDocument.Parse("""{"resourceType":"Bundle","entry":[{"resource":{"resourceType":"Observation","id":"o1","status":"final"}}]}""");
+            var baseline = new DiffResultSet { Status = 200 };
+            var sharded = new DiffResultSet { Status = 200 };
+
+            DiffCollector.AddPage(baseline, withSubject.RootElement, subsetted);
+            DiffCollector.AddPage(sharded, withoutSubject.RootElement, subsetted);
+
+            Assert.True(subsetted.IdsOnly);
+            Assert.False(everything.IdsOnly);
+            Assert.Equal(DiffStatus.Pass, DiffComparer.Compare(subsetted, baseline, sharded).Status);
+        }
+
+        [Fact]
         public void GivenACompletionThatIsItselfTruncated_WhenCompleted_ThenTheOutcomeStaysInconclusive()
         {
             var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?code=x&_count=1" };

@@ -129,7 +129,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             completed.Query = truncated.Query;
-            completed.Details.Insert(0, $"completed with {completion.Query}: baseline {baseline.MatchCount} matches in {baseline.Pages} pages, sharded {sharded.MatchCount} in {sharded.Pages}");
+            completed.Details.Insert(0, $"completed with {completion.Query}{(completion.IdsOnly ? " (ids and versions only)" : string.Empty)}: baseline {baseline.MatchCount} matches in {baseline.Pages} pages, sharded {sharded.MatchCount} in {sharded.Pages}");
             return completed;
         }
 

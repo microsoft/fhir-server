@@ -125,7 +125,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 key += "/_history/" + version;
             }
 
-            var entry = new DiffEntry(key, version, Hash(resource), SortValue(resource, query.Sort));
+            var entry = new DiffEntry(key, version, query.IdsOnly ? null : Hash(resource), SortValue(resource, query.Sort));
             if (include)
             {
                 set.Includes[key] = entry;
