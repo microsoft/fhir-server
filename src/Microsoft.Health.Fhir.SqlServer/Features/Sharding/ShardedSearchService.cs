@@ -44,6 +44,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <see cref="ShardChainResolver"/>, and the outer search is routed by the resulting reference or <c>_id</c> condition.
     /// <c>_include</c> and <c>_revinclude</c> run on each shard against its own resources, and the coordinator then adds the
     /// included resources that are on other shards (see <see cref="CompleteIncludesAsync"/>).
+    /// Under fine-grained access control (a SMART compartment or granular scopes), which each shard's SQL enforces, both steps
+    /// fail closed: chains are evaluated within each shard, and cross-shard includes are withheld. The bundle gets a warning.
     /// </para>
     /// </remarks>
     internal sealed class ShardedSearchService : SearchService
@@ -134,20 +136,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             if (map.ShardIds.Count > 1 && _chains.HasCrossShardChain(searchOptions.Expression))
             {
-                // Chains are resolved again on each page, so a page reflects the far-side resources that exist when it's read.
-                Expression expression = await _chains.RewriteAsync(
-                    searchOptions.Expression,
-                    GetTypes(searchOptions.Expression),
-                    (types, condition, ct) => FindChainMatchesAsync(searchOptions, types, condition, map, ct),
-                    cancellationToken);
-
-                if (expression == null)
+                if (HasFineGrainedAccessControl())
                 {
-                    return NoMatches(searchOptions);
+                    // The far side of a chain is authorized per shard by its SQL, which the inner-first rewrite would bypass, so
+                    // each shard evaluates the chain over its own resources. Matches through other shards may be missing.
+                    _metrics.ChainEvaluatedPerShard();
+                    AddWarning(Resources.ShardingChainEvaluatedPerShard);
                 }
+                else
+                {
+                    // Chains are resolved again on each page, so a page reflects the far-side resources that exist when it's read.
+                    Expression expression = await _chains.RewriteAsync(
+                        searchOptions.Expression,
+                        GetTypes(searchOptions.Expression),
+                        (types, condition, ct) => FindChainMatchesAsync(searchOptions, types, condition, map, ct),
+                        cancellationToken);
 
-                searchOptions = searchOptions.Clone();
-                searchOptions.Expression = expression;
+                    if (expression == null)
+                    {
+                        return NoMatches(searchOptions);
+                    }
+
+                    searchOptions = searchOptions.Clone();
+                    searchOptions.Expression = expression;
+                }
             }
 
             ShardSearchPlan plan = await PlanAsync(searchOptions.Expression, map, cancellationToken);
@@ -357,7 +369,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// shards. Reverse includes search the referencing type for references to the page's matches, routed like any search.
         /// Resources of types copied to every shard were already included by each shard. Iterative includes, and pages whose
         /// includes are continued by <c>$includes</c>, are not completed. The added resources count towards the include limit;
-        /// past it, the bundle gets the truncated-include warning.
+        /// past it, the bundle gets the truncated-include warning. Under fine-grained access control nothing is added, and the
+        /// bundle gets the same warning when other shards hold included resources.
         /// </remarks>
         private async Task CompleteIncludesAsync(
             SearchOptions searchOptions,
@@ -374,10 +387,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             var seen = new HashSet<ShardResourceKey>(entries.Select(e => new ShardResourceKey(e.Resource.ResourceTypeName, e.Resource.ResourceId)));
             int capacity = searchOptions.IncludeCount - (entries.Count - matches.Count);
+
+            // Each shard's SQL authorizes the resources it includes against SMART compartment and granular scopes. Completed
+            // resources would bypass that, so under fine-grained access control they are withheld and the bundle is marked partial.
+            bool restricted = HasFineGrainedAccessControl();
             var added = new List<SearchResultEntry>();
             bool truncated = false;
             foreach (IncludeExpression include in includes)
             {
+                if (restricted)
+                {
+                    truncated |= include.Reversed
+                        ? (await FindRevIncludedAsync(searchOptions, include, matches, 1, map, cancellationToken)).Resources
+                            .Any(r => !seen.Contains(new ShardResourceKey(r.ResourceTypeName, r.ResourceId)))
+                        : (await FindIncludedKeysAsync(include, matches, seen, cancellationToken)).Length > 0;
+                    continue;
+                }
+
                 (IReadOnlyList<ResourceWrapper> resources, bool more) = include.Reversed
                     ? await FindRevIncludedAsync(searchOptions, include, matches, Math.Max(capacity - added.Count, 0) + 1, map, cancellationToken)
                     : (await FindIncludedAsync(include, matches, seen, cancellationToken), false);
@@ -405,12 +431,34 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _metrics.IncludesCompleted(added.Count);
             if (truncated)
             {
+                if (restricted)
+                {
+                    _metrics.IncludesWithheld();
+                }
+
                 _logger.LogWarning("Bundle Partial Result (TruncatedIncludeMessage) for included resources on other shards.");
-                _requestContextAccessor.RequestContext?.BundleIssues.Add(new OperationOutcomeIssue(
-                    OperationOutcomeConstants.IssueSeverity.Warning,
-                    OperationOutcomeConstants.IssueType.Incomplete,
-                    Core.Resources.TruncatedIncludeMessage));
+                AddWarning(Core.Resources.TruncatedIncludeMessage);
             }
+        }
+
+        /// <summary>
+        /// Determines whether the request is restricted beyond resource types: by a SMART compartment, or by granular scopes.
+        /// </summary>
+        private bool HasFineGrainedAccessControl()
+        {
+            AccessControlContext context = _requestContextAccessor.RequestContext?.AccessControlContext;
+            return context != null
+                && (context.ApplyFineGrainedAccessControl
+                    || context.ApplyFineGrainedAccessControlWithSearchParameters
+                    || context.CompartmentResourceType != null);
+        }
+
+        private void AddWarning(string message)
+        {
+            _requestContextAccessor.RequestContext?.BundleIssues.Add(new OperationOutcomeIssue(
+                OperationOutcomeConstants.IssueSeverity.Warning,
+                OperationOutcomeConstants.IssueType.Incomplete,
+                message));
         }
 
         private static List<IncludeExpression> GetIncludes(Expression expression)
@@ -447,6 +495,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             HashSet<ShardResourceKey> seen,
             CancellationToken cancellationToken)
         {
+            ResourceKey[] keys = await FindIncludedKeysAsync(include, matches, seen, cancellationToken);
+            if (keys.Length == 0)
+            {
+                return Array.Empty<ResourceWrapper>();
+            }
+
+            IReadOnlyList<ResourceWrapper> resources = await _dataStore.GetAsync(keys, cancellationToken);
+            return resources.Where(r => !r.IsDeleted).ToList();
+        }
+
+        /// <summary>
+        /// Gets the targets of a forward include that the page doesn't hold yet.
+        /// </summary>
+        private async Task<ResourceKey[]> FindIncludedKeysAsync(
+            IncludeExpression include,
+            IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
+            HashSet<ShardResourceKey> seen,
+            CancellationToken cancellationToken)
+        {
             Uri[] parameterUrls = include.WildCard
                 ? _searchParameterDefinitionManagerResolver.Invoke()
                     .GetSearchParameters(include.SourceResourceType)
@@ -462,13 +529,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             if (parameterUrls.Length == 0 || sources.Count == 0)
             {
-                return Array.Empty<ResourceWrapper>();
+                return Array.Empty<ResourceKey>();
             }
 
             IReadOnlyList<ShardResourceKey>[] targets = await Task.WhenAll(sources.Select(s =>
                 _stores.GetShard(s.Key).GetReferenceTargetsAsync(include.SourceResourceType, s.Select(r => r.ResourceSurrogateId).ToArray(), parameterUrls, cancellationToken)));
 
-            ResourceKey[] keys = targets
+            return targets
                 .SelectMany(t => t)
                 .Distinct()
                 .Where(t => !seen.Contains(t)
@@ -477,14 +544,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     && !_dataStore.IsCopiedToShards(t.ResourceType))
                 .Select(t => new ResourceKey(t.ResourceType, t.ResourceId))
                 .ToArray();
-
-            if (keys.Length == 0)
-            {
-                return Array.Empty<ResourceWrapper>();
-            }
-
-            IReadOnlyList<ResourceWrapper> resources = await _dataStore.GetAsync(keys, cancellationToken);
-            return resources.Where(r => !r.IsDeleted).ToList();
         }
 
         private async Task<(IReadOnlyList<ResourceWrapper> Resources, bool More)> FindRevIncludedAsync(
