@@ -311,6 +311,32 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             await AssertMatchesAsync($"Specimen?_id={specimen.Id}&_revinclude=Observation:specimen", specimen.Id, observation.Id);
         }
 
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task GivenPatientsWithAndWithoutBirthDatesOnSeveralShards_WhenSortedByBirthDateAndPaged_ThenEveryPageFollowsTheSortOrder(int count)
+        {
+            string tag = NewTag();
+            var dated = new List<string>();
+            string[] birthDates = { "1950-03-01", "1961-07-15", "1975-01-31", "1988-11-02", "1999-05-20" };
+            for (int i = 0; i < birthDates.Length; i++)
+            {
+                Patient patient = await UpsertAsync(new Patient { Id = NewId(low: i % 2 == 0), Meta = Tagged(tag), BirthDate = birthDates[i] });
+                dated.Add(patient.Id);
+            }
+
+            var undated = new List<string> { await CreatePatientAsync(low: true, tag), await CreatePatientAsync(low: false, tag) };
+
+            List<string> ascending = await SearchAllPagesAsync($"Patient?_tag={tag}&_sort=birthdate&_count={count}");
+            List<string> descending = await SearchAllPagesAsync($"Patient?_tag={tag}&_sort=-birthdate&_count={count}");
+
+            // Resources missing the value sort first ascending and last descending, as in a single database.
+            Assert.Equal(undated.OrderBy(x => x, StringComparer.Ordinal), ascending.Take(undated.Count).OrderBy(x => x, StringComparer.Ordinal));
+            Assert.Equal(dated, ascending.Skip(undated.Count));
+            Assert.Equal(Enumerable.Reverse(dated), descending.Take(dated.Count));
+            Assert.Equal(undated.OrderBy(x => x, StringComparer.Ordinal), descending.Skip(dated.Count).OrderBy(x => x, StringComparer.Ordinal));
+        }
+
         private static string NewTag() => Guid.NewGuid().ToString("N");
 
         private static Meta Tagged(string tag) => new Meta { Tag = new List<Coding> { new Coding("testTag", tag) } };
