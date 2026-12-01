@@ -4,7 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Linq;
+using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using EnsureThat;
 using Microsoft.Health.Core.Features.Context;
@@ -22,9 +22,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
     {
         private const string ResourceTypeCapture = "resourceType";
         private const string ResourceIdCapture = "resourceId";
-        private static readonly string[] SupportedSchemes = new string[] { Uri.UriSchemeHttps, Uri.UriSchemeHttp };
         private static readonly string ResourceTypesPattern = string.Join('|', ModelInfoProvider.GetResourceTypeNames());
-        private static readonly string ReferenceCaptureRegexPattern = $@"(?<{ResourceTypeCapture}>{ResourceTypesPattern})\/(?<{ResourceIdCapture}>[A-Za-z0-9\-\.]+)(\/_history\/[A-Za-z0-9\-\.]{{1,64}})?";
+        private static readonly string ReferenceCaptureRegexPattern = $@"(?:\A|/)(?<{ResourceTypeCapture}>{ResourceTypesPattern})/(?<{ResourceIdCapture}>[A-Za-z0-9\-\.]+)(/_history/[A-Za-z0-9\-\.]{{1,64}})?\z";
 
         private static readonly Regex ReferenceRegex = new Regex(
             ReferenceCaptureRegexPattern,
@@ -73,19 +72,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
         {
             EnsureArg.IsNotNullOrWhiteSpace(s, nameof(s));
 
-            // The regex drops everything after the matched Type/id, so Patient/a/../b would be indexed as Patient/a even though
-            // RFC 3986 resolves it to Patient/b, which is what any client following the reference reads. Dot segments are
-            // resolved first so that the index matches the reference.
-            // A reference that cannot be normalized to a Type/id is kept as its original string, never resolved to another resource.
-            string candidate = NormalizeDotSegments(s);
-            Match match = candidate == null ? Match.Empty : ReferenceRegex.Match(candidate);
+            bool normalized = TryNormalizeReferencePath(s, out string path, out string origin);
+            Match match = normalized ? ReferenceRegex.Match(path) : Match.Empty;
 
-            if (match.Success)
+            if (match.Success && (origin != null || match.Groups[ResourceTypeCapture].Index == 0))
             {
                 string resourceTypeInString = match.Groups[ResourceTypeCapture].Value;
-
                 ModelInfoProvider.EnsureValidResourceType(resourceTypeInString, nameof(s));
-
                 string resourceId = match.Groups[ResourceIdCapture].Value;
                 int? overlongResourceIdLength = null;
 
@@ -97,64 +90,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
                     resourceId = resourceId[.._resourceIdPolicy.MaxLength];
                 }
 
-                int resourceTypeStartIndex = match.Groups[ResourceTypeCapture].Index;
+                Uri baseUri = null;
+                ReferenceKind kind = ReferenceKind.InternalOrExternal;
+                bool validBase = origin == null || Uri.TryCreate(
+                    origin + path[..match.Groups[ResourceTypeCapture].Index],
+                    UriKind.Absolute,
+                    out baseUri);
 
-                if (resourceTypeStartIndex == 0)
+                if (validBase)
                 {
-                    // This is relative URL.
-                    return new ReferenceSearchValue(
-                        ReferenceKind.InternalOrExternal,
-                        null,
-                        resourceTypeInString,
-                        resourceId)
+                    if (baseUri != null)
+                    {
+                        Uri contextBaseUri = _fhirRequestContextAccessor.RequestContext?.BaseUri ?? _instanceConfiguration.BaseUri;
+                        kind = baseUri == contextBaseUri ? ReferenceKind.Internal : ReferenceKind.External;
+                        if (kind == ReferenceKind.Internal)
+                        {
+                            baseUri = null;
+                        }
+                    }
+
+                    return new ReferenceSearchValue(kind, baseUri, resourceTypeInString, resourceId)
                     {
                         OverlongResourceIdLength = overlongResourceIdLength,
                         MaxResourceIdLength = overlongResourceIdLength == null ? null : _resourceIdPolicy.MaxLength,
                     };
-                }
-
-                Uri baseUri = null;
-
-                try
-                {
-                    baseUri = new Uri(candidate.Substring(0, resourceTypeStartIndex), UriKind.RelativeOrAbsolute);
-
-                    // Get the base URI from request context first, then fall back to global instance configuration
-                    // This ensures background operations like reindexing can access the base URI when there's no active HTTP context
-                    var requestContext = _fhirRequestContextAccessor?.RequestContext;
-                    var contextBaseUri = requestContext?.BaseUri ?? _instanceConfiguration?.BaseUri;
-
-                    if (contextBaseUri != null && baseUri == contextBaseUri)
-                    {
-                        // This is an absolute URL pointing to an internal resource.
-                        return new ReferenceSearchValue(
-                            ReferenceKind.Internal,
-                            null,
-                            resourceTypeInString,
-                            resourceId)
-                        {
-                            OverlongResourceIdLength = overlongResourceIdLength,
-                            MaxResourceIdLength = overlongResourceIdLength == null ? null : _resourceIdPolicy.MaxLength,
-                        };
-                    }
-                    else if (baseUri.IsAbsoluteUri &&
-                        SupportedSchemes.Contains(baseUri.Scheme, StringComparer.OrdinalIgnoreCase))
-                    {
-                        // This is an absolute URL pointing to an external resource.
-                        return new ReferenceSearchValue(
-                            ReferenceKind.External,
-                            baseUri,
-                            resourceTypeInString,
-                            resourceId)
-                        {
-                            OverlongResourceIdLength = overlongResourceIdLength,
-                            MaxResourceIdLength = overlongResourceIdLength == null ? null : _resourceIdPolicy.MaxLength,
-                        };
-                    }
-                }
-                catch (UriFormatException)
-                {
-                    // The reference is not a relative reference but is not a valid absolute reference either.
                 }
             }
 
@@ -172,104 +131,137 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
             };
         }
 
-        /// <summary>
-        /// Resolves "." and ".." path segments as described in RFC 3986 section 5.2.4. Only the path is changed; a query or fragment is kept as is.
-        /// Segments are separated by "/" only, and percent-encoded dots are treated like plain dots.
-        /// </summary>
-        /// <param name="value">The reference.</param>
-        /// <returns>
-        /// The reference with dot segments resolved, or <paramref name="value"/> itself when it has none.
-        /// <c>null</c> when the value is not an http(s) URL or a relative reference that <see cref="Uri"/> can resolve.
-        /// </returns>
-        private static string NormalizeDotSegments(string value)
+        private static bool TryNormalizeReferencePath(string value, out string path, out string origin)
         {
-            EnsureArg.IsNotNull(value, nameof(value));
-
-            int suffixStart = value.AsSpan().IndexOfAny('?', '#');
-            string path = suffixStart < 0 ? value : value[..suffixStart];
-            string suffix = suffixStart < 0 ? string.Empty : value[suffixStart..];
-
-            if (!ContainsDotSegment(path))
+            path = null;
+            origin = null;
+            ReadOnlySpan<char> source = value.AsSpan();
+            if (source.IndexOfAny("\\\t\r\n") >= 0)
             {
-                return value;
+                return false;
             }
 
-            // Segments are split on "/" only, but Uri treats "\" as a separator too and could resolve what was not validated.
-            if (path.Contains('\\', StringComparison.Ordinal))
+            int suffixStart = source.IndexOfAny('?', '#');
+            if (suffixStart >= 0)
             {
-                return null;
+                source = source[..suffixStart];
             }
 
-            try
+            int schemeLength = source.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? 8
+                : source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? 7 : 0;
+            if (schemeLength > 0)
             {
-                if (Uri.TryCreate(path, UriKind.Absolute, out Uri absolute))
+                int authorityEnd = source[schemeLength..].IndexOf('/');
+                if (authorityEnd < 0)
                 {
-                    // Only http(s) URLs are resolved; any other absolute URI with dot segments is not a reference we can trust.
-                    return SupportedSchemes.Contains(absolute.Scheme, StringComparer.OrdinalIgnoreCase)
-                        ? $"{absolute.GetLeftPart(UriPartial.Authority)}{absolute.AbsolutePath}{suffix}"
-                        : null;
+                    return false;
                 }
 
-                // Reject traversal above the starting directory before Uri removes the evidence of it. Uri clamps such a
-                // reference at the root, so ../Patient/b would otherwise become a local Patient/b.
-                int depth = 0;
-
-                foreach (string segment in path.Split('/'))
+                authorityEnd += schemeLength;
+                origin = source[..authorityEnd].ToString();
+                if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri authority) || string.IsNullOrEmpty(authority.Host))
                 {
-                    string decoded = segment.Replace("%2e", ".", StringComparison.OrdinalIgnoreCase);
-
-                    if (decoded == "..")
-                    {
-                        if (depth == 0)
-                        {
-                            return null;
-                        }
-
-                        depth--;
-                    }
-                    else if (decoded != ".")
-                    {
-                        depth++;
-                    }
+                    return false;
                 }
 
-                // Resolve a relative reference against a placeholder base so Uri applies the RFC 3986 dot-segment removal.
-                var placeholderBase = new Uri("http://placeholder/");
-                var resolved = new Uri(placeholderBase, path);
-
-                if (resolved.Host != placeholderBase.Host || resolved.Scheme != placeholderBase.Scheme)
-                {
-                    // A scheme-relative ("//host/...") or scheme-like ("a:b") value escaped the placeholder base.
-                    return null;
-                }
-
-                string resolvedPath = resolved.AbsolutePath;
-                bool rooted = path[0] == '/';
-
-                return $"{(rooted ? resolvedPath : resolvedPath[1..])}{suffix}";
+                source = source[authorityEnd..];
             }
-            catch (UriFormatException)
+            else
             {
-                return null;
+                if (source.IsEmpty || source[0] == '/')
+                {
+                    return false;
+                }
+
+                int firstSlash = source.IndexOf('/');
+                ReadOnlySpan<char> firstSegment = firstSlash < 0 ? source : source[..firstSlash];
+                if (firstSegment.Contains(':'))
+                {
+                    return false;
+                }
             }
+
+            path = source.Length == value.Length ? value : source.ToString();
+            path = NormalizeDotSegments(path, origin != null);
+            return path != null;
         }
 
-        private static bool ContainsDotSegment(string value)
+        private static string NormalizeDotSegments(string path, bool absolute)
         {
-            EnsureArg.IsNotNull(value, nameof(value));
-
-            foreach (string segment in value.Split('/'))
+            if (path.AsSpan().IndexOfAny('.', '%') < 0)
             {
-                // Percent-encoded dots are equivalent to plain dots (RFC 3986 section 6.2.2.2).
-                string decoded = segment.Replace("%2e", ".", StringComparison.OrdinalIgnoreCase);
+                return path;
+            }
 
-                if (decoded is "." or "..")
+            bool hasDotSegment = false;
+            foreach (Range segment in path.AsSpan().Split('/'))
+            {
+                if (GetDotSegmentLength(path.AsSpan()[segment]) > 0)
                 {
-                    return true;
+                    hasDotSegment = true;
+                    break;
                 }
             }
 
-            return false;
+            if (!hasDotSegment)
+            {
+                return path;
+            }
+
+            var output = new List<string>();
+            string[] segments = path.Split('/');
+            for (int i = 0; i < segments.Length; i++)
+            {
+                int dots = GetDotSegmentLength(segments[i]);
+                if (dots == 0)
+                {
+                    output.Add(segments[i]);
+                    continue;
+                }
+
+                if (dots == 2)
+                {
+                    if (output.Count > (absolute ? 1 : 0))
+                    {
+                        output.RemoveAt(output.Count - 1);
+                    }
+                    else if (!absolute)
+                    {
+                        // Relative underflow is a conservative FHIR policy; absolute paths clamp at the authority root.
+                        return null;
+                    }
+                }
+
+                if (i == segments.Length - 1)
+                {
+                    output.Add(string.Empty);
+                }
+            }
+
+            return string.Join('/', output);
+        }
+
+        private static int GetDotSegmentLength(ReadOnlySpan<char> segment)
+        {
+            int dots = 0;
+            for (int i = 0; i < segment.Length; i++)
+            {
+                if (segment[i] == '.')
+                {
+                    dots++;
+                }
+                else if (i + 2 < segment.Length && segment[i] == '%' && segment[i + 1] == '2' && (segment[i + 2] == 'e' || segment[i + 2] == 'E'))
+                {
+                    dots++;
+                    i += 2;
+                }
+                else
+                {
+                    return 0;
+                }
+            }
+
+            return dots is 1 or 2 ? dots : 0;
         }
     }
 }

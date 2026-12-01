@@ -17,6 +17,7 @@ using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using EvaluationContext = Hl7.FhirPath.EvaluationContext;
 using SearchParamType = Microsoft.Health.Fhir.ValueSets.SearchParamType;
@@ -34,6 +35,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly IFhirPathProvider _fhirPathProvider;
         private readonly ILogger<TypedElementSearchIndexer> _logger;
+        private readonly ResourceIdPolicy _resourceIdPolicy;
         private readonly ConcurrentDictionary<string, List<string>> _targetTypesLookup = new();
 
         /// <summary>
@@ -52,6 +54,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             IModelInfoProvider modelInfoProvider,
             IFhirPathProvider fhirPathProvider,
             ILogger<TypedElementSearchIndexer> logger)
+            : this(searchParameterDefinitionManager, fhirElementTypeConverterManager, referenceToElementResolver, modelInfoProvider, fhirPathProvider, logger, ResourceIdPolicy.Standard)
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="TypedElementSearchIndexer"/> class.
+        /// </summary>
+        /// <param name="searchParameterDefinitionManager">The search parameter definition manager.</param>
+        /// <param name="fhirElementTypeConverterManager">The search value converter manager.</param>
+        /// <param name="referenceToElementResolver">The reference resolver.</param>
+        /// <param name="modelInfoProvider">The model info provider.</param>
+        /// <param name="fhirPathProvider">The FHIRPath provider.</param>
+        /// <param name="logger">The logger.</param>
+        /// <param name="resourceIdPolicy">The active logical ID policy.</param>
+        public TypedElementSearchIndexer(
+            ISupportedSearchParameterDefinitionManager searchParameterDefinitionManager,
+            ITypedElementToSearchValueConverterManager fhirElementTypeConverterManager,
+            IReferenceToElementResolver referenceToElementResolver,
+            IModelInfoProvider modelInfoProvider,
+            IFhirPathProvider fhirPathProvider,
+            ILogger<TypedElementSearchIndexer> logger,
+            ResourceIdPolicy resourceIdPolicy)
         {
             EnsureArg.IsNotNull(searchParameterDefinitionManager, nameof(searchParameterDefinitionManager));
             EnsureArg.IsNotNull(fhirElementTypeConverterManager, nameof(fhirElementTypeConverterManager));
@@ -66,6 +90,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             _modelInfoProvider = modelInfoProvider;
             _fhirPathProvider = fhirPathProvider;
             _logger = logger;
+            _resourceIdPolicy = EnsureArg.IsNotNull(resourceIdPolicy, nameof(resourceIdPolicy));
         }
 
         /// <inheritdoc />
@@ -355,12 +380,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 {
                     if (searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count == 1)
                     {
-                        // For references, if the type is not specified in the reference string, we can set the type on the search value because
-                        // in this case it can only be of one type.
                         string singleAllowedResourceType = allowedReferenceResourceTypes[0];
                         foreach (ISearchValue searchValue in searchValues)
                         {
-                            if (searchValue is ReferenceSearchValue rsr && string.IsNullOrEmpty(rsr.ResourceType))
+                            if (searchValue is ReferenceSearchValue rsr && string.IsNullOrEmpty(rsr.ResourceType)
+                                && _resourceIdPolicy.IsValid(rsr.ResourceId) && rsr.ResourceId is not ("." or ".."))
                             {
                                 results.Add(new ReferenceSearchValue(rsr.Kind, rsr.BaseUri, singleAllowedResourceType, rsr.ResourceId)
                                 {
