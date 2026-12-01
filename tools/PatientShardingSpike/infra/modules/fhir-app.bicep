@@ -29,7 +29,11 @@ param importInitialMode bool
 @description('SqlServer / SqlServer:Sharding settings.')
 param datastoreEnvVars array
 
+@description('Principal (the load-client identity) granted Monitoring Reader on the app, for Azure Monitor metrics.')
+param monitoringReaderPrincipalId string
+
 var roleStorageBlobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var roleMonitoringReader = '43d0d8ad-25c7-4714-9337-8ba259a9fe05'
 
 // Trim the trailing slash of the blob endpoint.
 var storageAccountUri = take(storageBlobUri, length(storageBlobUri) - 1)
@@ -157,6 +161,16 @@ resource storageContributor 'Microsoft.Authorization/roleAssignments@2022-04-01'
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleStorageBlobDataContributor)
     principalId: app.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource monitoringReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(app.id, monitoringReaderPrincipalId, roleMonitoringReader)
+  scope: app
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleMonitoringReader)
+    principalId: monitoringReaderPrincipalId
     principalType: 'ServicePrincipal'
   }
 }

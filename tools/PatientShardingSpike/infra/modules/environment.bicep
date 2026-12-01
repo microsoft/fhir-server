@@ -135,6 +135,20 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
+var roleReader = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+
+// The load client (same identity) reads App Insights telemetry for the harness. The workspace uses
+// resource-context access, so Reader on the component is enough to query its tables.
+resource appInsightsReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(appInsights.id, fhirIdentity.id, roleReader)
+  scope: appInsights
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleReader)
+    principalId: fhirIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 // ──────────────────────────────────────────────
 // SQL
 // ──────────────────────────────────────────────
@@ -170,6 +184,7 @@ module catalogDatabase 'sql-database.bicep' = {
     family: hyperscaleHardware
     vCores: catalogVCores
     logAnalyticsWorkspaceId: logAnalytics.id
+    monitoringReaderPrincipalId: fhirIdentity.properties.principalId
   }
 }
 
@@ -185,6 +200,7 @@ module shardDatabases 'sql-database.bicep' = [for (name, i) in shardDatabaseName
     family: hyperscaleHardware
     vCores: shardVCores
     logAnalyticsWorkspaceId: logAnalytics.id
+    monitoringReaderPrincipalId: fhirIdentity.properties.principalId
   }
 }]
 
@@ -200,6 +216,7 @@ module baselineDatabase 'sql-database.bicep' = if (deployBaseline) {
     family: hyperscaleHardware
     vCores: baselineVCores
     logAnalyticsWorkspaceId: logAnalytics.id
+    monitoringReaderPrincipalId: fhirIdentity.properties.principalId
   }
 }
 
@@ -348,6 +365,7 @@ module apps 'fhir-app.bicep' = [for (appName, i) in appNames: if (deployApps) {
     storageBlobUri: storage.outputs.blobUri
     taskHostingMaxRunningTaskCount: taskHostingMaxRunningTaskCount
     importInitialMode: importInitialMode
+    monitoringReaderPrincipalId: fhirIdentity.properties.principalId
   }
 }]
 

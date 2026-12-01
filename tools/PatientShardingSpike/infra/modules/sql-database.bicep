@@ -14,6 +14,11 @@ param family string
 param vCores int
 param logAnalyticsWorkspaceId string
 
+@description('Principal (the load-client identity) granted Monitoring Reader on the database, for Azure Monitor metrics.')
+param monitoringReaderPrincipalId string
+
+var roleMonitoringReader = '43d0d8ad-25c7-4714-9337-8ba259a9fe05'
+
 resource server 'Microsoft.Sql/servers@2023-08-01' existing = {
   name: serverName
 }
@@ -94,6 +99,16 @@ resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
         enabled: true
       }
     ]
+  }
+}
+
+resource monitoringReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(database.id, monitoringReaderPrincipalId, roleMonitoringReader)
+  scope: database
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleMonitoringReader)
+    principalId: monitoringReaderPrincipalId
+    principalType: 'ServicePrincipal'
   }
 }
 
