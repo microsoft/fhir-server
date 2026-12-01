@@ -26,5 +26,12 @@ namespace Microsoft.Health.Fhir.Api.Configs
         /// <see cref="KnownProxies"/>. If both lists are empty, every caller is trusted (legacy behavior).
         /// </summary>
         public IList<string> KnownNetworks { get; } = new List<string>();
+
+        /// <summary>
+        /// Gets the host names accepted from the X-Forwarded-Host header (e.g. "myfhir.contoso.com" or "*.contoso.com").
+        /// When nonempty, a forwarded host that doesn't match an entry is ignored. If empty, any forwarded host
+        /// is accepted from a trusted caller (legacy behavior).
+        /// </summary>
+        public IList<string> AllowedHosts { get; } = new List<string>();
     }
 }
