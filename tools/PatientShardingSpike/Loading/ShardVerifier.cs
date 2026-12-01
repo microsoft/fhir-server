@@ -42,8 +42,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 EXCEPT SELECT ResourceType, ResourceId, Bucket FROM #ExpectedLocator) e)
             """;
 
-        // Expected pointers are at shard granularity (the partitioner contract); a runtime that writes them at bucket
-        // granularity also writes same-shard pointers, which show up as "extra" and are reported separately.
+        // Expected pointers follow the bucket-granularity contract (skipped only when hash(PatientId) is the home bucket), so
+        // the diff is exact in both directions.
         private const string PointerDiffSql = """
             SELECT
               (SELECT COUNT_BIG(*) FROM (SELECT PatientId, ResourceType, ResourceId, HomeBucket FROM #ExpectedPointer
@@ -156,8 +156,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             problems += (missingLocators > 0 ? 1 : 0) + (extraLocators > 0 ? 1 : 0);
 
             (long missingPointers, long extraPointers) = await ReadPairAsync(connection, PointerDiffSql, cancellationToken);
-            lines.Add($"CompartmentPointer: expected {expectedPointers:N0} (shard granularity), missing {missingPointers:N0}, additional {extraPointers:N0} (same-shard/bucket-granularity pointers are allowed).");
-            problems += missingPointers > 0 ? 1 : 0;
+            lines.Add($"CompartmentPointer: expected {expectedPointers:N0}, missing {missingPointers:N0}, unexpected {extraPointers:N0}.");
+            problems += (missingPointers > 0 ? 1 : 0) + (extraPointers > 0 ? 1 : 0);
 
             return new VerifyResult(target, problems, lines);
         }

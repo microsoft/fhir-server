@@ -257,12 +257,13 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
                     await AppendRoutingAsync(buffers, localRouting, locatorShard, LocatorTable, row, cancellationToken);
                 }
 
-                // Pointers live on the shard that owns hash(PatientId), only when that shard differs from the home shard.
+                // Pointers live on the shard that owns hash(PatientId); one is skipped only when the patient's bucket is the home bucket.
                 foreach (string patientId in placement.PointerPatientIds())
                 {
-                    short patientShard = PlacementHash.ShardForBucket(PlacementHash.BucketForPatient(patientId), _options.ShardCount);
-                    if (patientShard != homeShard)
+                    short patientBucket = PlacementHash.BucketForPatient(patientId);
+                    if (patientBucket != placement.HomeBucket)
                     {
+                        short patientShard = PlacementHash.ShardForBucket(patientBucket, _options.ShardCount);
                         string row = string.Create(CultureInfo.InvariantCulture, $"{patientId}\t{placement.ResourceType}\t{placement.ResourceId}\t{placement.HomeBucket}");
                         await AppendRoutingAsync(buffers, localRouting, patientShard, PointerTable, row, cancellationToken);
                     }

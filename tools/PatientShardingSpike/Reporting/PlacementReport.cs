@@ -108,7 +108,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         private long _danglingPrimary;
         private long _shardPointers;
         private long _bucketPointers;
-        private long _groupShardPointers;
+        private long _groupPointers;
         private long _pointerCandidates;
 
         public PlacementReport(IFileStore input, IFileStore output, PlacementReportOptions options, TextWriter log)
@@ -507,26 +507,28 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
             int fanOut = 0;
             foreach (string patientId in placement.PointerPatientIds())
             {
+                // Contract: a pointer exists whenever the patient's bucket differs from the home bucket; the shard-level
+                // count is kept only as a statistic.
                 _pointerCandidates++;
                 short bucket = PlacementHash.BucketForPatient(patientId);
-                if (bucket != placement.HomeBucket)
-                {
-                    stats.BucketPointers++;
-                    _bucketPointers++;
-                }
-
-                if (PlacementHash.ShardForBucket(bucket, _options.ShardCount) == homeShard)
+                if (bucket == placement.HomeBucket)
                 {
                     continue;
                 }
 
+                stats.BucketPointers++;
+                _bucketPointers++;
+                if (PlacementHash.ShardForBucket(bucket, _options.ShardCount) != homeShard)
+                {
+                    stats.ShardPointers++;
+                    _shardPointers++;
+                }
+
                 fanOut++;
-                stats.ShardPointers++;
-                _shardPointers++;
                 _inbound[patientId] = _inbound.GetValueOrDefault(patientId) + 1;
                 if (type == "Group")
                 {
-                    _groupShardPointers++;
+                    _groupPointers++;
                 }
                 else
                 {
@@ -563,7 +565,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
 
             if (fanOut > 0)
             {
-                _topFanOut.Enqueue(new JsonObject { ["type"] = type, ["id"] = id, ["shardPointers"] = fanOut, ["homePatientId"] = placement.PrimaryPatientId }, fanOut);
+                _topFanOut.Enqueue(new JsonObject { ["type"] = type, ["id"] = id, ["pointers"] = fanOut, ["homePatientId"] = placement.PrimaryPatientId }, fanOut);
                 if (_topFanOut.Count > TopFanOut)
                 {
                     _topFanOut.Dequeue();
@@ -729,9 +731,17 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 case "Patient" when _links.Count < _options.SampleLimit:
                     foreach (string reference in References(resource, "link", "other"))
                     {
-                        if (LocalPatientOf(reference) is string other && !_deletedPatients.Contains(other))
+                        PatientReferenceKind kind = _placer.Classify(reference, out string other);
+                        if (kind is PatientReferenceKind.Local or PatientReferenceKind.ServerBaseUrl or PatientReferenceKind.External
+                            && !_deletedPatients.Contains(other))
                         {
-                            _links.Add(new JsonObject { ["patientId"] = id, ["otherId"] = other });
+                            _links.Add(new JsonObject
+                            {
+                                ["patientId"] = id,
+                                ["otherId"] = other,
+                                ["external"] = kind == PatientReferenceKind.External,
+                                ["reference"] = reference,
+                            });
                         }
                     }
 
@@ -812,9 +822,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 ["pointers"] = new JsonObject
                 {
                     ["candidates"] = _pointerCandidates,
-                    ["shardGranularity"] = _shardPointers,
                     ["bucketGranularity"] = _bucketPointers,
-                    ["fromGroups"] = _groupShardPointers,
+                    ["fromGroups"] = _groupPointers,
+                    ["shardGranularity"] = _shardPointers,
                     ["crossShardShareOfCandidates"] = Share(_shardPointers, _pointerCandidates),
                     ["perPatient"] = pointerStats,
                     ["perPatientWithoutGroups"] = pointerStatsWithoutGroups,
@@ -873,7 +883,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
 
             _log.WriteLine($"Resources {resources:N0}: patient-placed {Share(patientPlaced, resources):P1}, hashed (no clear patient) {Share(hashedNoPatient, resources):P2}, hashed (other types) {Share(hashedOther, resources):P1}, replicated {Share(replicated, resources):P2}.");
             _log.WriteLine($"Compartment resources {compartment:N0}: multi-patient {multiShare:P1} (target {_options.MultiPatientTarget:P0}).");
-            _log.WriteLine($"Pointers: {_shardPointers:N0} shard-level ({_groupShardPointers:N0} from Groups), {_bucketPointers:N0} bucket-level; patients with inbound {inboundShare:P1} ({inboundShareWithoutGroups:P1} without Groups; target {_options.InboundPointerTarget:P0}); p50 {pointerStats["p50"]}, p99 {pointerStats["p99"]}, max {pointerStats["max"]}.");
+            _log.WriteLine($"Pointers: {_bucketPointers:N0} ({_groupPointers:N0} from Groups; {_shardPointers:N0} cross-shard); patients with inbound {inboundShare:P1} ({inboundShareWithoutGroups:P1} without Groups; target {_options.InboundPointerTarget:P0}); p50 {pointerStats["p50"]}, p99 {pointerStats["p99"]}, max {pointerStats["max"]}.");
             _log.WriteLine($"Unanchored compartment resources {hashedNoPatient:N0}: {_types.Values.Sum(t => t.Indirect):N0} reachable indirectly, {_types.Values.Sum(t => t.NoPath):N0} with no path; external refs {_externalReferences:N0} ({_externalColliding:N0} colliding); dangling primary {_danglingPrimary:N0}.");
             return (report, samples);
         }

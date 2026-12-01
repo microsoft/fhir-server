@@ -124,8 +124,14 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
 
             if (string.Equals(resourceType, "Patient", StringComparison.Ordinal))
             {
-                // A Patient has no secondary patients: Patient.link never produces pointers.
-                return new ResourcePlacement(resourceType, id, PlacementHash.BucketForPatient(id), PlacementReason.Patient, id, [id], false);
+                // A Patient is keyed by its own id; each Patient.link.other target (local or foreign) gets a pointer to it.
+                var links = new PatientReferences();
+                links.Add(PatientReferenceKind.Local, id);
+                WalkReferences(resource, ["link", "other"], 0, reference => links.Add(Classify(reference, out string patientId), patientId));
+                return new ResourcePlacement(resourceType, id, PlacementHash.BucketForPatient(id), PlacementReason.Patient, id, links.Local, false)
+                {
+                    ExternalPatientIds = links.External,
+                };
             }
 
             if (PlacementRules.ReplicatedTypes.Contains(resourceType))

@@ -216,6 +216,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
         /// <summary>Gets or sets the fraction of Observations that get a foreign-URL performer naming another local patient's id.</summary>
         public double ExternalPerformerRate { get; set; } = 0.01;
 
+        /// <summary>Gets or sets the fraction of Patient.link targets rewritten to a foreign URL keeping the local patient's id.</summary>
+        public double ForeignLinkCollidingRate { get; set; } = 0.2;
+
+        /// <summary>Gets or sets the fraction of Patient.link targets that gain an extra foreign-URL link with an id unknown locally.</summary>
+        public double ForeignLinkNewIdRate { get; set; } = 0.2;
+
         public double ContainedPatientRate { get; set; } = 0.005;
 
         public double MissingPatientRate { get; set; } = 0.005;

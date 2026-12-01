@@ -104,7 +104,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
-        public async Task GivenMessyEnrichedData_WhenReported_ThenEveryResourceIsClassifiedOnceAndPointersFollowTheShardRule()
+        public async Task GivenMessyEnrichedData_WhenReported_ThenEveryResourceIsClassifiedOnceAndPointersFollowTheBucketRule()
         {
             await EnrichAsync("messy", "out");
             long lines = Directory.GetFiles(Path.Combine(_root, "out"), "*.ndjson").Sum(f => File.ReadLines(f).LongCount());
@@ -134,8 +134,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
                     if (home != null)
                     {
                         Assert.NotEqual(id, home);
-                        Assert.Equal(ShardOf(id) != ShardOf(home), (bool)inbound["pointer"]!);
-                        pointers += (bool)inbound["pointer"]! ? 1 : 0;
+                        Assert.NotEqual(PlacementHash.BucketForPatient(id), PlacementHash.BucketForPatient(home));
+                        Assert.True((bool)inbound["pointer"]!);
+                        pointers++;
                     }
                 }
             }
@@ -143,6 +144,35 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
             Assert.True(pointers > 0);
             Assert.NotEmpty(samples["households"]!.AsArray());
             Assert.NotEmpty(samples["groups"]!.AsArray());
+        }
+
+        [Fact]
+        public async Task GivenMessyPatientLinksToForeignUrls_WhenReported_ThenLinkSamplesMarkExternalReferencesAndLinksCreatePointers()
+        {
+            const string foreignBase = "https://other.example.org/fhir/";
+            await EnrichAsync("messy", "out", p =>
+            {
+                p.PatientLinkRate = 1.0;
+                p.Messy.ForeignBaseUrl = foreignBase;
+                p.Messy.ForeignLinkCollidingRate = 0.3;
+                p.Messy.ForeignLinkNewIdRate = 0.3;
+            });
+
+            await new PlacementReport(Store("out"), Store("out"), new PlacementReportOptions { ShardCount = Shards, ServerBaseUrl = ServerBaseUrl }, TextWriter.Null).RunAsync(default);
+
+            JsonNode samples = JsonNode.Parse(File.ReadAllText(Path.Combine(_root, "out", "_report", PlacementReport.SamplesFile)))!;
+            List<JsonNode> links = samples["links"]!.AsArray().Select(l => l!).ToList();
+            Assert.All(links, l => Assert.Equal((bool)l["external"]!, ((string)l["reference"]!).StartsWith(foreignBase, StringComparison.Ordinal)));
+            Assert.All(links.Where(l => !(bool)l["external"]!), l => Assert.Equal("Patient/" + (string)l["otherId"]!, (string)l["reference"]!));
+            List<JsonNode> external = links.Where(l => (bool)l["external"]!).ToList();
+            Assert.Contains(external, l => ((string)l["otherId"]!).StartsWith("pt-", StringComparison.Ordinal));
+            Assert.Contains(external, l => !((string)l["otherId"]!).StartsWith("pt-", StringComparison.Ordinal));
+
+            JsonNode inboundFromPatient = samples["secondaryPatients"]!.AsArray()
+                .SelectMany(p => p!["inbound"]!.AsArray())
+                .FirstOrDefault(i => (string)i!["type"]! == "Patient");
+            Assert.NotNull(inboundFromPatient);
+            Assert.Equal("link", (string)inboundFromPatient["param"]);
         }
 
         [Fact]
@@ -344,12 +374,14 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         private List<JsonElement> Read(IEnumerable<string> files) =>
             files.SelectMany(f => File.ReadAllLines(Path.Combine(_root, "shuffled", f))).Select(l => JsonDocument.Parse(l).RootElement).ToList();
 
-        private async Task<CrossPatientEnricher> EnrichAsync(string profile, string output)
+        private async Task<CrossPatientEnricher> EnrichAsync(string profile, string output, Action<EnrichmentProfile> configure = null)
         {
+            EnrichmentProfile loaded = EnrichmentProfile.Load(profile);
+            configure?.Invoke(loaded);
             var enricher = new CrossPatientEnricher(
                 Store("seed"),
                 Store(output),
-                EnrichmentProfile.Load(profile),
+                loaded,
                 new EnrichmentOptions { ShardCount = Shards, ServerBaseUrl = ServerBaseUrl },
                 TextWriter.Null);
             await enricher.RunAsync(default);

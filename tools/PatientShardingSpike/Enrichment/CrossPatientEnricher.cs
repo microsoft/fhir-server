@@ -876,7 +876,24 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
             var links = new JsonArray();
             foreach (string other in others)
             {
-                links.Add(new JsonObject { ["other"] = Ref("Patient", other), ["type"] = "seealso" });
+                JsonObject target = Ref("Patient", other);
+                if (_profile.Messy is MessyProfile messy)
+                {
+                    double draw = _rng.NextDouble();
+                    if (draw < messy.ForeignLinkCollidingRate)
+                    {
+                        target = new JsonObject { ["reference"] = string.Concat(ResourcePlacer.NormalizeBaseUrl(messy.ForeignBaseUrl), "Patient/", other) };
+                        Count("messy.foreignLinkCollidingId");
+                    }
+                    else if (draw < messy.ForeignLinkCollidingRate + messy.ForeignLinkNewIdRate)
+                    {
+                        JsonObject foreign = new() { ["reference"] = string.Concat(ResourcePlacer.NormalizeBaseUrl(messy.ForeignBaseUrl), "Patient/", NextId("ext-link")) };
+                        links.Add(new JsonObject { ["other"] = foreign, ["type"] = "seealso" });
+                        Count("messy.foreignLinkNewId");
+                    }
+                }
+
+                links.Add(new JsonObject { ["other"] = target, ["type"] = "seealso" });
             }
 
             patient["link"] = links;

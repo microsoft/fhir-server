@@ -104,10 +104,10 @@ vectors. They must match the canonical implementation in `Microsoft.Health.Fhir.
 | Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is loaded on every shard. Replication takes precedence over compartment membership. |
 | Device | Placed with its patient (not replicated). |
 | ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no local patient reference, and for Linkage. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
-| CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)`'s shard differs from the resource's home shard. The row is written to that patient's shard. `Patient.link` and Linkage create no pointers. |
+| CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)` differs from the resource's home bucket. The row is written to the shard that owns `hash(PatientId)`. A Patient's `link.other` targets (local or foreign) get a pointer to that Patient, which keeps its own placement. Linkage creates no pointers. |
 
-The server may write pointers at bucket granularity, which gives more rows than the shard rule. `report` prints both
-counts, and `verify` accepts the extra bucket-level rows.
+`verify` expects exactly this set, with bucket granularity. `report` also prints how many pointers cross shards, as a
+statistic only.
 
 ## Enrichment profiles
 
@@ -142,7 +142,8 @@ field).
 - **Chained links only.** Observation → Specimen → Patient, and Provenance → target.
 - **Reference formats.**
   - Absolute URLs to the server's own base, only when `--server-base-url` is set (leave it unset for differential runs).
-  - Foreign-base URLs, with ids that both collide and do not collide with local Patients.
+  - Foreign-base URLs, with ids that both collide and do not collide with local Patients. This includes `Patient.link`
+    targets (`foreignLinkCollidingRate` and `foreignLinkNewIdRate`).
   - Contained Patients.
   - References to Patients that are never loaded.
 - **Arrival order.** Patients are loaded last, so references point to Patients that arrive later.
@@ -169,7 +170,7 @@ targets. Use `stress` for the multi-patient share.
 
 - `_report/placement-report.json`:
   - the share of resources that are patient-placed, hashed (no clear patient) or replicated;
-  - pointer statistics at shard and bucket level;
+  - pointer statistics (contract rows, rows from Groups, and the cross-shard share);
   - a per-type breakdown;
   - external and dangling references;
   - `unanchored`, `indirect` (with the `via` resource and the patient it leads to) and `referenceTypes` samples for the
@@ -179,7 +180,7 @@ targets. Use `stress` for the multi-patient share.
   - households;
   - groups;
   - appointments;
-  - links.
+  - links, with `external` and the original `reference` for foreign-URL targets.
 - `report --after-postload` writes the same two files to `_report-postload/`, for sweeps that run after `postload`:
   - It applies `_postload/updates.ndjson`, so Observations appear under their new subject.
   - It applies `deletes.ndjson`. Deleted Patients are excluded from every sample: secondary patients, inbound entries

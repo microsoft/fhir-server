@@ -125,24 +125,36 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
-        public async Task GivenSecondaryPatientsOnTheSameAndOtherShards_WhenPartitioned_ThenPointersExistOnlyForOtherShardsIncludingExternalReferences()
+        public async Task GivenSecondaryPatientsInTheSameAndOtherBuckets_WhenPartitioned_ThenPointersExistForEveryOtherBucketIncludingExternalAndLinkReferences()
         {
-            string sameShard = Enumerable.Range(0, 1000).Select(i => "q" + i).First(c => ShardOf(c) == ShardOf(_p1));
+            short home = PlacementHash.BucketForPatient(_p1);
+            string sameShard = Enumerable.Range(0, 1000).Select(i => "q" + i).First(c => ShardOf(c) == ShardOf(_p1) && PlacementHash.BucketForPatient(c) != home);
+            string sameBucket = Enumerable.Range(0, 2_000_000).Select(i => "s" + i).First(c => PlacementHash.BucketForPatient(c) == home);
             string externalOther = Enumerable.Range(0, 1000).Select(i => "x" + i).First(c => ShardOf(c) != ShardOf(_p1));
-            string externalSame = Enumerable.Range(0, 1000).Select(i => "y" + i).First(c => ShardOf(c) == ShardOf(_p1));
+            string externalSameBucket = Enumerable.Range(0, 2_000_000).Select(i => "y" + i).First(c => PlacementHash.BucketForPatient(c) == home);
+            File.WriteAllLines(Path.Combine(_root, "in", "Patient.ndjson"), [
+                $$"""
+                {"resourceType":"Patient","id":"{{_p1}}","link":[{"other":{"reference":"Patient/{{_p2}}"},"type":"seealso"},{"other":{"reference":"Patient/{{sameBucket}}"},"type":"seealso"},
+                {"other":{"reference":"https://other.example.org/Patient/{{externalOther}}"},"type":"seealso"}]}
+                """.ReplaceLineEndings(string.Empty),
+                Patient(_p2),
+            ]);
             File.WriteAllLines(Path.Combine(_root, "in", "Observation.ndjson"), [
                 $$"""
-                {"resourceType":"Observation","id":"o1","subject":{"reference":"Patient/{{_p1}}"},"performer":[{"reference":"Patient/{{sameShard}}"},
-                {"reference":"Patient/{{_p2}}"},{"reference":"https://other.example.org/Patient/{{externalOther}}"},{"reference":"https://other.example.org/Patient/{{externalSame}}"}]}
+                {"resourceType":"Observation","id":"o1","subject":{"reference":"Patient/{{_p1}}"},"performer":[{"reference":"Patient/{{sameShard}}"},{"reference":"Patient/{{sameBucket}}"},
+                {"reference":"Patient/{{_p2}}"},{"reference":"https://other.example.org/Patient/{{externalOther}}"},{"reference":"https://other.example.org/Patient/{{externalSameBucket}}"}]}
                 """.ReplaceLineEndings(string.Empty),
             ]);
 
             await PartitionAsync(copies: (0, 0), replicate: true);
 
             List<string[]> pointers = ReadRouting(Partitioner.PointerTable);
-            Assert.Equal([_p2, externalOther], pointers.Select(p => p[1]).Order(StringComparer.Ordinal));
+            string homeText = home.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.Equal(
+                new[] { $"{_p2}/Observation/o1", $"{_p2}/Patient/{_p1}", $"{externalOther}/Observation/o1", $"{externalOther}/Patient/{_p1}", $"{sameShard}/Observation/o1" }.Order(StringComparer.Ordinal),
+                pointers.Select(p => $"{p[1]}/{p[2]}/{p[3]}").Order(StringComparer.Ordinal));
             Assert.All(pointers, p => Assert.Equal(Partitioner.ShardFolder(ShardOf(p[1])), p[0]));
-            Assert.All(pointers, p => Assert.Equal(PlacementHash.BucketForPatient(_p1).ToString(System.Globalization.CultureInfo.InvariantCulture), p[4]));
+            Assert.All(pointers, p => Assert.Equal(homeText, p[4]));
         }
 
         [Fact]

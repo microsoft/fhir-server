@@ -49,7 +49,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
 
         /// <summary>
         /// Patient ids referenced through absolute URLs of another server in compartment params (only for located
-        /// compartment types). They never affect placement but get a <c>CompartmentPointer</c> keyed by the id.
+        /// compartment types and Patient.link). They never affect placement but get a <c>CompartmentPointer</c> keyed by the id.
         /// </summary>
         public IReadOnlyList<string> ExternalPatientIds { get; init; } = [];
 
@@ -58,11 +58,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
 
         /// <summary>
         /// Patients that need a <c>CompartmentPointer</c> candidate: non-primary local compartment patients plus external
-        /// ids, distinct, only for located compartment types. The partitioner keeps those whose shard differs from home.
+        /// ids, distinct, for located compartment types and for a Patient's <c>link.other</c> targets (never Linkage).
+        /// The partitioner keeps those whose bucket differs from the home bucket.
         /// </summary>
         public IEnumerable<string> PointerPatientIds()
         {
-            if (!NeedsLocator || Reason == PlacementReason.Linkage)
+            if (Reason != PlacementReason.Patient && (!NeedsLocator || Reason == PlacementReason.Linkage))
             {
                 yield break;
             }

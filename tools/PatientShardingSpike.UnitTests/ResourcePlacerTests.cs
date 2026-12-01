@@ -15,15 +15,18 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         private readonly ResourcePlacer _placer = new();
 
         [Fact]
-        public void GivenAPatientWithALink_WhenPlaced_ThenItIsKeyedByItsOwnIdAndTheLinkCreatesNoPointer()
+        public void GivenAPatientWithLinks_WhenPlaced_ThenItIsKeyedByItsOwnIdAndEveryLinkTargetIsAPointerCandidate()
         {
-            ResourcePlacement p = Place("""{"resourceType":"Patient","id":"a","link":[{"other":{"reference":"Patient/b"},"type":"seealso"}]}""");
+            ResourcePlacement p = Place("""
+                {"resourceType":"Patient","id":"a","link":[{"other":{"reference":"Patient/b"},"type":"seealso"},{"other":{"reference":"Patient/a"},"type":"seealso"},
+                {"other":{"reference":"https://other.example.org/fhir/Patient/c"},"type":"seealso"},{"other":{"reference":"RelatedPerson/r"},"type":"seealso"}]}
+                """);
 
             Assert.Equal(PlacementReason.Patient, p.Reason);
             Assert.Equal(PlacementHash.BucketForPatient("a"), p.HomeBucket);
-            Assert.Equal(["a"], p.CompartmentPatientIds);
+            Assert.Equal("a", p.PrimaryPatientId);
             Assert.False(p.NeedsLocator);
-            Assert.Empty(p.PointerPatientIds());
+            Assert.Equal(["b", "c"], p.PointerPatientIds());
         }
 
         [Theory]
