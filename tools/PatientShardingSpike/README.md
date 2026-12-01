@@ -3,21 +3,51 @@
 Data generation, partitioning and loading for the patient-centric sharding spike
 ([ADR 2611](../../docs/arch/Proposals/adr-2611-sql-shard-coordinator.md), sections 1, 2 and 6).
 
-The tool takes a Synthea seed population and scales it to the target size with unique ids. It places every resource
-into one of 16,384 virtual buckets, maps each bucket to a shard, and writes per-shard NDJSON ready for `$import`. It
-also writes the routing rows (`ResourceLocator`, `CompartmentPointer`) and loads them, together with the catalog
-`ShardMap`, after the import.
+The tool takes a Synthea seed population and adds cross-patient structure and messy, customer-shaped references. It
+scales the data to the target size with unique ids and shuffles it into **ungrouped** NDJSON, with every type
+interleaved and Patients arriving last. That NDJSON is then loaded through the sharded server's `$import`, which must
+place every resource itself. The tool also predicts every resource's placement (16,384 virtual buckets mapped to N shards)
+and the `ResourceLocator` and `CompartmentPointer` rows the server should write, so `verify` can check the result.
+
+The default flow deliberately does **not** pre-group resources by patient or shard. It is meant to show that
+patient-centric placement works on data as customers export it, including:
+
+- resources with no direct patient reference, or only a chained one;
+- reference types shared by every patient;
+- resources that refer to more than one patient;
+- absolute, contained and missing references.
+
+Pre-partitioning into per-shard NDJSON is kept as an optional optimization that is measured separately.
 
 > Developer tooling for a performance spike. It is not part of the product and is not shipped.
 
 ## Pipeline
 
+Default (ungrouped):
+
 ```text
-New-SeedData.ps1            Synthea -> normalize-synthea -> seed/ (one NDJSON file per type)
-Invoke-ScaledPartition.ps1  partition --copies a-b (resumable batches) -> shard-NN/, shared/, shard-NN/_routing/, _manifests/
-Import-Shards.ps1           import (every shard in parallel, plus the baseline) -> backfill (routing and catalog)
-measure                     per-type rows and bytes, and the scale factor needed for a target size
+New-SeedData.ps1          Synthea -> normalize-synthea -> seed/ (one NDJSON file per type)
+New-UngroupedDataset.ps1  enrich (stress|messy) -> report -> shuffle --copies a-b --patients-last (resumable batches)
+                          [-> partition --routing-only, the expected routing rows for verify]
+Import-Ungrouped.ps1      $import mixed-, then late-patients-, into the sharded server and the baseline in parallel
+                          -> verify -> postload (updates, deletes, transaction bundles over REST) on both servers
+measure                   per-type rows and bytes, and the scale factor needed for a target size
 ```
+
+The baseline is a plain, unsharded server that loads exactly the same files and postload, so the load harness can compare
+query results between the two.
+
+Optional (pre-partitioned, measured separately):
+
+```text
+Invoke-ScaledPartition.ps1  partition --copies a-b -> shard-NN/, shared/, shard-NN/_routing/, _manifests/
+Import-Shards.ps1           $import each shard-NN/ (+ shared/) through the sharded server; locally, through one
+                            single-database server per shard, followed by backfill
+```
+
+Do not load shards through separate single-database servers on Azure. Dictionary ids (System, QuantityCode,
+SearchParam and the rest) must come from the catalog, and separate servers assign their own. `backfill` exists only for
+local experiments.
 
 Locations are a local folder, `azurite://container/prefix` (the storage emulator), or
 `https://account.blob.core.windows.net/container/prefix`. Blob access uses `DefaultAzureCredential`, so on a VM the
@@ -32,35 +62,165 @@ $dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
 & $dotnet tools\PatientShardingSpike\bin\Release\net11.0\Fhir.PatientShardingSpike.dll --help
 ```
 
+### Azure run (10 shards, about 5 TB)
+
+```powershell
+# Once, on the generator VM.
+.\tools\PatientShardingSpike\scripts\New-SeedData.ps1 -WorkDir D:\spike -Patients 1000
+.\tools\PatientShardingSpike\scripts\New-UngroupedDataset.ps1 -Seed D:\spike\seed -Enriched D:\spike\enriched `
+    -Profile messy -Shards 10 -Copies 1154 -BatchSize 50 -ServerBaseUrl https://fhir-sharded.example.net/ `
+    -Output https://acct.blob.core.windows.net/sharding/ungrouped -Routing https://acct.blob.core.windows.net/sharding/routing
+
+# Load, verify and apply postload on both servers.
+.\tools\PatientShardingSpike\scripts\Import-Ungrouped.ps1 -Data https://acct.blob.core.windows.net/sharding/ungrouped `
+    -Enriched D:\spike\enriched -ShardedServer https://fhir-sharded.example.net -BaselineServer https://fhir-baseline.example.net `
+    -ShardedAudience https://fhir-sharded.example.net -BaselineAudience https://fhir-baseline.example.net `
+    -Routing https://acct.blob.core.windows.net/sharding/routing `
+    -ShardConnectionTemplate 'Server=tcp:sql-shard{0:D2}.database.windows.net;Database=fhir;Authentication=Active Directory Default' `
+    -BaselineConnection 'Server=tcp:sql-baseline.database.windows.net;Database=fhir;Authentication=Active Directory Default'
+```
+
+`-ServerBaseUrl` must be the sharded server's public base URL. Absolute references to that URL are then treated as
+local, both by the server and by the routing rows `verify` expects.
+
 ## Placement contract
 
-These rules are implemented in `Placement/` and covered by `PatientShardingSpike.UnitTests`. They must match the
-canonical implementation in `Microsoft.Health.Fhir.SqlServer`.
+These rules are implemented in `Placement/` and covered by `PatientShardingSpike.UnitTests`, including the golden
+vectors. They must match the canonical implementation in `Microsoft.Health.Fhir.SqlServer`.
 
 | Rule | Value |
 |------|-------|
 | Bucket | `XxHash64.HashToUInt64(UTF8(key), seed 0) % 16384` |
 | Key | the Patient id for Patient and for patient-placed resources; `"{ResourceType}/{id}"` for hashed types. Ids are hashed case-sensitively, exactly as stored. |
 | Default map | `shard = bucket * N / 16384` (integer division) |
-| Primary patient | Uses the R4 Patient CompartmentDefinition params, in the order `subject`, `patient`, `beneficiary`, then the remaining params in definition order. Within a param, the first local `Patient/{id}` reference in document order wins. Absolute URLs and contained references are ignored. |
+| Primary patient | Uses the R4 Patient CompartmentDefinition params, in the order `subject`, `patient`, `beneficiary`, then the remaining params in definition order. Within a param, the first local `Patient/{id}` reference in document order wins. A reference to the server's own base URL counts as local. Foreign absolute URLs and contained references never place a resource. A compartment resource without a local Patient reference is hashed. |
 | Linkage | Placed by its `source` item when that item is a Patient reference; otherwise hashed. |
-| Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is written to `shared/`, which every shard imports. Replication takes precedence over compartment membership. Turn it off with `--replicate-reference-types false`. |
+| Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is loaded on every shard. Replication takes precedence over compartment membership. |
 | Device | Placed with its patient (not replicated). |
-| ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no patient reference. Patient and replicated types are excluded. The row is written to the shard that owns `hash("{Type}/{id}")`. |
-| CompartmentPointer | One row for each additional patient whose compartment contains the resource, when that patient's shard differs from the resource's shard. The row is written to that patient's shard. |
+| ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no local patient reference, and for Linkage. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
+| CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)`'s shard differs from the resource's home shard. The row is written to that patient's shard. `Patient.link` and Linkage create no pointers. |
+
+The server may write pointers at bucket granularity, which gives more rows than the shard rule. `report` prints both
+counts, and `verify` accepts the extra bucket-level rows.
+
+## Enrichment profiles
+
+Synthea produces no cross-patient references, so on its own it never exercises pointers. `enrich` adds them, and every
+rate can be changed in a profile JSON file (`--profile <file.json>`; see `Enrichment/EnrichmentProfile.cs` for every
+field).
+
+**`stress`** adds cross-patient structure:
+
+- **Family coverage.** Households of 2 to 6 patients, 70% of patients. The dependent is the `beneficiary`, and another
+  member is the `subscriber` or `policyHolder`. Dependents' Claim and ExplanationOfBenefit are paid to the subscriber.
+- **Patient.link** between related patients.
+- **Group cohorts.** Skewed sizes: many of 2 to 50, some near 1K, and a few of 10K or more that span copies.
+- **Multi-patient resources.** These are:
+  - Appointment and AppointmentResponse, with 2 to 5 patient actors;
+  - CareTeam;
+  - Communication and CommunicationRequest between patients;
+  - Consent;
+  - QuestionnaireResponse authored by another patient;
+  - RelatedPerson;
+  - Observation with another patient as `performer`;
+  - DocumentReference with another patient as `author`.
+- **Ordering.** Half of the secondary patients come before the primary one in document order. The param priority, not
+  document order, must decide placement.
+- **Co-location mix.** About 10% of households are drawn from the same shard as a control. This holds for copy 0 only,
+  because scaled copies get new ids.
+
+**`messy`** adds the following on top of `stress`:
+
+- **No direct patient reference.** Observation, DiagnosticReport, DocumentReference and Claim referencing only an
+  Encounter; Specimen with no subject; and Media linked only through an encounter.
+- **Chained links only.** Observation → Specimen → Patient, and Provenance → target.
+- **Reference formats.**
+  - Absolute URLs to the server's own base.
+  - Foreign-base URLs, with ids that both collide and do not collide with local Patients.
+  - Contained Patients.
+  - References to Patients that are never loaded.
+- **Arrival order.** Patients are loaded last, so references point to Patients that arrive later.
+- **`_postload`, applied over REST after import.**
+  - Updates that move an Observation to another patient.
+  - Patient deletes.
+  - Transaction bundles with `urn:uuid` and conditional (`Patient?identifier=`) references.
+  - InitialLoad `$import` cannot carry these changes.
+
+`report` writes these outputs:
+
+- `_report/placement-report.json`:
+  - the share of resources that are patient-placed, hashed (no clear patient) or replicated;
+  - pointer statistics at shard and bucket level;
+  - a per-type breakdown;
+  - external and dangling references;
+  - `unanchored`, `indirect` (with the `via` resource and the patient it leads to) and `referenceTypes` samples for the
+    load harness.
+- `_report/cross-patient-samples.json`, listing the following for targeted pointer-path searches and updates:
+  - secondary patients and their inbound resources, with param, home patient and the `external` flag;
+  - households;
+  - groups;
+  - appointments;
+  - links.
+
+### Measured placement (1,151-patient seed, 10 shards)
+
+| | messy | stress |
+|---|---:|---:|
+| Resources | 1,557,244 | 1,547,605 |
+| Patient-placed | 96.8% | 99.8% |
+| Hashed, no clear patient | 2.95% | 0.0% |
+| Replicated | 0.22% | 0.22% |
+| Compartment resources referencing 2 or more patients (target 15% or more) | 16.2% | 16.6% |
+| CompartmentPointer rows, shard rule (from Groups) | 255,820 (9,926) | 248,072 |
+| CompartmentPointer rows, bucket granularity | 280,554 | 272,093 |
+| Patients with an inbound pointer (target 30% or more) | 100% | 100% |
+| Pointers per patient, p50 / p99 / max | 98 / 2,552 / 5,250 | 94 / 2,586 / 5,323 |
+| Unanchored compartment resources (reachable through a chain) | 45,935 (45,705) | none |
+| External Patient references (colliding with a local id) | 18,457 (12,356) | none |
+| References to Patients never loaded | 3,095 | none |
+
+The table covers copy 0. At 2 shards, messy gives 140,915 shard-level pointers (5,545 from Groups).
+
+How to read it:
+
+- Even with deliberately messy data, about 97% of resources are placed with their patient.
+- The 3% with no clear patient are hashed. They stay reachable through the ResourceLocator and, for searches, through
+  their chain.
+- The 230 unanchored resources with no path at all are Specimens created without a subject on purpose.
+- Pointers per patient are high because the stress rates (for example, `observationPerformerRate` 0.15) are set to
+  stress the pointer path. Lower them for a realistic mix.
+- The 15%, 30% and 100% figures are all well above the targets.
 
 ## Output layout
+
+Ungrouped (default):
+
+```text
+mixed-c{a}-{b}-NNNN.ndjson          every non-Patient resource of copies a..b, all types interleaved at random
+late-patients-c{a}-{b}-NNNN.ndjson  the Patients of copies a..b, imported after the resources that reference them
+```
+
+The enriched seed folder also holds:
+
+- `_enrichment/summary.json`, with every enrichment count;
+- `_report/`;
+- `_postload/`, containing `updates.ndjson`, `deletes.ndjson` and `transactions/txn-NNNN.json`.
+
+Pre-partitioned (`partition`; with `--routing-only`, only `_routing/` and `_manifests/` are written):
 
 ```text
 shared/{Type}-c{a}-{b}-{seq}.ndjson                     replicated types (emitted only by copy 0)
 shard-NN/{Type}-c{a}-{b}-{seq}.ndjson                   resources placed on shard NN
-shard-NN/_routing/ResourceLocator-c{a}-{b}-{seq}.tsv    ResourceType, ResourceId, Bucket (type name; mapped to ResourceTypeId by backfill)
+shard-NN/_routing/ResourceLocator-c{a}-{b}-{seq}.tsv    ResourceType, ResourceId, Bucket (type name; mapped to ResourceTypeId on load)
 shard-NN/_routing/CompartmentPointer-c{a}-{b}-{seq}.tsv PatientId, ResourceType, ResourceId, HomeBucket
 _manifests/partition-c{a}-{b}.json                      counts per shard, type and placement reason
 ```
 
-Shard `NN` imports `shard-NN/` plus `shared/`. The baseline imports every `shard-NN/` plus `shared/`, which is the same
-data with the shared types loaded once.
+In the pre-partitioned layout:
+
+- Shard `NN` imports `shard-NN/` plus `shared/`.
+- The baseline imports every `shard-NN/` plus `shared/`, which is the same data with the shared types loaded once.
+- The routing tables are created by the core schema (version 123).
 
 ### Scaling and resume
 
@@ -68,19 +228,17 @@ The scaling works as follows:
 
 - Copy `0` keeps the seed ids.
 - Copy `k > 0` rewrites every non-shared id to `Guid(XxHash128("{k}/{id}"))`.
-- References and string values equal to the resource's own id (for example `identifier.value`) are rewritten the same way, so every copy stays referentially intact.
+- References and string values equal to the resource's own id (for example `identifier.value`) are rewritten the same way, so every copy stays referentially intact. Absolute-URL references keep their base, and their id is rewritten.
 - Shared types are emitted once, and references to them are kept.
+- `shuffle` and `partition` scale identically.
 
-`partition` skips a copy range whose `_manifests/partition-c{a}-{b}.json` already exists, so re-running
-`Invoke-ScaledPartition.ps1` resumes after the last complete batch. If a batch failed part-way, delete its
-`*-c{a}-{b}-*` files before re-running it.
+`partition` skips a copy range whose `_manifests/partition-c{a}-{b}.json` already exists. `shuffle` does not resume. If a
+batch failed part-way, delete its `*-c{a}-{b}-*` files, then re-run `New-UngroupedDataset.ps1 -SkipEnrich`.
+## Local pre-partitioned run (placement experiment)
 
-The routing DDL (`Sql/RoutingTables.sql`, `Sql/CatalogTables.sql`) follows the ADR shape and is isolated so the core
-implementation's DDL can replace it.
-
-## Local end-to-end run
-
-This run used a 16-core developer machine, SQL Server 2025 (`.\MSSQLSERVER01`) and Azurite.
+This run predates enrichment and loads each shard through its own single-database server, so it checks placement and counts,
+not the sharded runtime (dictionary ids diverge per shard). It used a 16-core developer machine, SQL Server 2025
+(`.\MSSQLSERVER01`) and Azurite.
 
 ```powershell
 $dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
@@ -108,7 +266,7 @@ $env:PATH = "$env:LOCALAPPDATA\Microsoft\dotnet;$env:PATH"
 & $dotnet $tool measure --connection 'server=.\MSSQLSERVER01;Initial Catalog=sharding_baseline;Integrated Security=true;TrustServerCertificate=true' --patients 1151 --target-gb 500
 ```
 
-### Results
+### Pre-partitioned results
 
 | Step | Result |
 |------|--------|
@@ -152,14 +310,18 @@ The database holds 4.33 GB for 1,531,026 resources. That is **2,830 bytes per re
 | ResourceLocator rows | about 176 M, about 9 GB at 52 bytes per row (measured) | about 1.76 B |
 
 A larger seed adds variety without changing the totals. For example, 11,510 patients would need 116 copies.
-Run `New-SeedData.ps1 -Patients 10000`, then `Invoke-ScaledPartition.ps1 -Copies <total patients / seed patients>`.
+Run `New-SeedData.ps1 -Patients 10000`, then `New-UngroupedDataset.ps1 -Copies <total patients / seed patients>`.
 
 ### Time estimates (not yet measured on Azure)
 
-- **Partition.** Partitioning is CPU-bound at about 12K resources per second per core, measured to local NVMe. 1.766 B resources take about 2.5 h on a 16-core VM, or about 1.3 h on 32 cores. Writing 3.6 TB to Blob storage in the same region at more than 1 GB/s is not the bottleneck. Use a VM with local NVMe or premium disk for the seed, for example D32ds_v5. Run `Invoke-ScaledPartition.ps1 -BatchSize 50` so that each batch makes good progress and can be resumed.
-- **Shard import.** On the local machine one server imported about 1.5K resources/s. At that rate, 176.6 M resources per shard would take about 33 h, with all shards running in parallel. A Hyperscale database caps the transaction log at about 100 to 150 MB/s, which puts the floor for about 500 GB per shard at roughly 1.5 to 2 h. The real limit is import concurrency in the FHIR server: `TaskHosting:MaxRunningTaskCount`, the number of instances and their vCores. Measure throughput on the first 1% of shard-00 and scale workers until log rate or CPU saturates. Plan for 8 to 24 h.
+- **Enrich and report.** Run once on the seed: 24 s and about 1 min for 1,151 patients.
+- **Shuffle.** Measured 3.1 M resources (2 copies, 6.3 GB) in 35 s to local disk, about 89K resources/s on 16 cores. 1.766 B resources take about 5.5 h on one 16-core VM; split the copy ranges across VMs to go faster. Blob storage in the same region is not the bottleneck.
+- **Routing rows for verify.** `partition --routing-only` placed 3.1 M resources in 14 s, about 220K resources/s, so about 2.2 h in total.
+- **Partition (optional pre-partitioned path).** Partitioning is CPU-bound at about 12K resources per second per core, measured to local NVMe. 1.766 B resources take about 2.5 h on a 16-core VM, or about 1.3 h on 32 cores. Writing 3.6 TB to Blob storage in the same region at more than 1 GB/s is not the bottleneck. Use a VM with local NVMe or premium disk for the seed, for example D32ds_v5. Run `Invoke-ScaledPartition.ps1 -BatchSize 50` so that each batch makes good progress and can be resumed.
+- **Sharded import.** The sharded server places each resource and fans every batch out to the shards. Until it is measured on Azure, use the per-shard figures below as the floor.
+- **Per-shard import (pre-partitioned).** On the local machine one server imported about 1.5K resources/s. At that rate, 176.6 M resources per shard would take about 33 h, with all shards running in parallel. A Hyperscale database caps the transaction log at about 100 to 150 MB/s, which puts the floor for about 500 GB per shard at roughly 1.5 to 2 h. The real limit is import concurrency in the FHIR server: `TaskHosting:MaxRunningTaskCount`, the number of instances and their vCores. Measure throughput on the first 1% of shard-00 and scale workers until log rate or CPU saturates. Plan for 8 to 24 h.
 - **Baseline import (80 vCores, 5 TB).** The log cap is the same, so the floor is about 10 h. Expect 24 h or more unless import concurrency is raised substantially.
-- **Backfill.** The backfill bulk-copies about 176 M narrow rows per shard. Expect under 1 h per shard, in parallel.
+- **Backfill (local experiments only).** Bulk-copies about 176 M narrow rows per shard. Expect under 1 h per shard, in parallel.
 
 ## Caveats
 
@@ -167,8 +329,11 @@ Run `New-SeedData.ps1 -Patients 10000`, then `Invoke-ScaledPartition.ps1 -Copies
   - Synthea run on Windows with JDK 17 writes Latin-1 names, for example `Jiménez`. `New-SeedData.ps1` now passes `-Dfile.encoding=UTF-8`, and `normalize-synthea` re-encodes any Latin-1 lines it finds (12,579 in the seed).
   - `partition` rejects any line that is not valid UTF-8.
   - Why: `$import` splits a file into 10 MB ranges and counts each line's bytes after decoding it. An invalid byte decodes to U+FFFD, which re-encodes to 3 bytes, so the running byte count drifts ahead of the real file position. A line that straddles a range boundary is then silently skipped and still reported with 0 errors. Before the fix, 14 resources were lost this way.
-- Synthea is not payer-shaped. ExplanationOfBenefit and Claim are 1:1 with encounters here, and payer data is typically more claim-heavy. Re-run `measure` on any sample that is closer to the target shape and recompute the copies.
-- Synthea produces no cross-patient references, so `CompartmentPointer` is empty. The partitioner's pointer logic is covered by unit tests.
-- `normalize-synthea` resolves Synthea's conditional references (`Patient?identifier=...`) to plain `Type/id`, de-duplicates Medication and drops Provenance, which references many resources and is not part of the patient compartment.
-- Pointers are compared at shard granularity. A pointer row is emitted only when the additional patient's shard differs from the resource's shard.
-- Local throughput (one machine running both the FHIR server and SQL Server) does not represent Hyperscale.
+- **The seed is not payer-shaped.** In Synthea, ExplanationOfBenefit and Claim are 1:1 with encounters, and payer data is typically more claim-heavy. Re-run `measure` on any sample that is closer to the target shape and recompute the copies.
+- **Synthea itself has no cross-patient references.** Every pointer comes from `enrich`.
+- **`normalize-synthea` reshapes the seed.** It resolves Synthea's conditional references (`Patient?identifier=...`) to plain `Type/id`, de-duplicates Medication and drops Synthea's Provenance. The messy profile then adds its own Provenance.
+- **Consent's only Patient-compartment param is `patient`.** An `actor` that is another patient therefore creates no pointer.
+- **Groups are placed with their first member.** Large Groups fan out to thousands of pointers, up to about 5.3K per patient in the stress profile. Groups that span copies keep a `-copy0` id suffix.
+- **Configure `--server-base-url` correctly.** It must match the sharded server's public URL, otherwise those references are treated as external.
+- **`verify` has not yet been run against a real sharded database.** The local SQL instance is at schema 122, without the core routing tables. Run `verify` before `postload`, because postload changes the expected placement.
+- **Local throughput is not representative.** One machine ran both the FHIR server and SQL Server, so the numbers do not represent Hyperscale.

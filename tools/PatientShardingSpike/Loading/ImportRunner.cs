@@ -31,6 +31,28 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
     {
         public const string Baseline = "baseline";
 
+        /// <summary>Target that imports every root-level NDJSON file of an ungrouped (non-partitioned) data set.</summary>
+        public const string All = "all";
+
+        /// <summary>
+        /// Returns true for targets that select root-level ungrouped files: <c>all</c>, or a file-name prefix such as
+        /// <c>mixed-</c> or <c>late-patients-</c>.
+        /// </summary>
+        public static bool IsUngroupedTarget(string target) =>
+            string.Equals(target, All, StringComparison.OrdinalIgnoreCase)
+            || (target.EndsWith('-', StringComparison.Ordinal) && !target.StartsWith("shard-", StringComparison.Ordinal));
+
+        /// <summary>
+        /// Gets the resource type of an ungrouped file such as <c>Observation.ndjson</c> or <c>Group-xpat.ndjson</c>, or null for
+        /// mixed files (<c>mixed-*</c>, <c>late-patients-*</c>), whose <c>$import</c> input then omits the type.
+        /// </summary>
+        public static string TypeFromUngroupedName(string file)
+        {
+            int end = file.IndexOfAny(['-', '.']);
+            string type = end < 0 ? file : file[..end];
+            return type.Length > 0 && char.IsUpper(type[0]) ? type : null;
+        }
+
         /// <summary>Gets the resource type from a partitioner file name such as <c>shard-00/Observation-c0-3-0001.ndjson</c>.</summary>
         public static string TypeFromPartitionedName(string name)
         {
@@ -48,7 +70,23 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             await foreach (StoredFile file in store.ListAsync(string.Empty, cancellationToken))
             {
                 string[] parts = file.Name.Split('/');
-                if (parts.Length != 2 || !parts[1].EndsWith(".ndjson", StringComparison.OrdinalIgnoreCase) || file.Length == 0)
+                if (!parts[^1].EndsWith(".ndjson", StringComparison.OrdinalIgnoreCase) || file.Length == 0 || parts.Any(p => p.StartsWith('_', StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                if (IsUngroupedTarget(target))
+                {
+                    // Ungrouped input (shuffle output or one file per type): every root-level file, or those matching the prefix.
+                    if (parts.Length == 1 && (string.Equals(target, All, StringComparison.OrdinalIgnoreCase) || parts[0].StartsWith(target, StringComparison.Ordinal)))
+                    {
+                        inputs.Add(new ImportInput(TypeFromUngroupedName(parts[0]), store.GetUri(file.Name), file.Length));
+                    }
+
+                    continue;
+                }
+
+                if (parts.Length != 2)
                 {
                     continue;
                 }
@@ -63,10 +101,10 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 }
             }
 
-            // Reference types first keeps early referential reads cheap; within a type, larger files first.
+            // Shared reference types first, then by type (mixed files last); within a type, larger files first.
             return inputs
                 .OrderBy(i => i.Url.AbsolutePath.Contains("/" + Partitioner.SharedFolder + "/", StringComparison.Ordinal) ? 0 : 1)
-                .ThenBy(i => i.ResourceType, StringComparer.Ordinal)
+                .ThenBy(i => i.ResourceType ?? "~", StringComparer.Ordinal)
                 .ThenByDescending(i => i.Length)
                 .ToList();
         }
@@ -85,11 +123,13 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 parameters.Add(new JsonObject
                 {
                     ["name"] = "input",
-                    ["part"] = new JsonArray
-                    {
-                        new JsonObject { ["name"] = "type", ["valueString"] = input.ResourceType },
-                        new JsonObject { ["name"] = "url", ["valueUri"] = input.Url.ToString() },
-                    },
+                    ["part"] = input.ResourceType == null
+                        ? new JsonArray { new JsonObject { ["name"] = "url", ["valueUri"] = input.Url.ToString() } }
+                        : new JsonArray
+                        {
+                            new JsonObject { ["name"] = "type", ["valueString"] = input.ResourceType },
+                            new JsonObject { ["name"] = "url", ["valueUri"] = input.Url.ToString() },
+                        },
                 });
             }
 

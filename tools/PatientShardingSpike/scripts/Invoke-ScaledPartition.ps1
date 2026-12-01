@@ -1,8 +1,11 @@
 <#
 .SYNOPSIS
-    Scales a normalized seed to the target size and writes partitioned NDJSON, in resumable batches.
+    Optional pre-partitioned path: scales a seed to the target size and writes per-shard NDJSON, in resumable batches.
 
 .DESCRIPTION
+    The default flow is ungrouped (New-UngroupedDataset.ps1). Use this script to measure pre-partitioning as a separate
+    optimization, together with Import-Shards.ps1.
+
     Runs `partition` for copy ranges [0..BatchSize-1], [BatchSize..2*BatchSize-1], ... up to -Copies.
     Each batch writes files tagged with its copy range and a manifest under _manifests/, so a batch whose
     manifest already exists is skipped when the script is re-run.

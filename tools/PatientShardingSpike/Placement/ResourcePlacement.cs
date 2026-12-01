@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
 
 namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
@@ -45,5 +46,88 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
     {
         /// <summary>True when the resource is copied to every shard.</summary>
         public bool IsReplicated => Reason == PlacementReason.Replicated;
+
+        /// <summary>
+        /// Patient ids referenced through absolute URLs of another server in compartment params (only for located
+        /// compartment types). They never affect placement but get a <c>CompartmentPointer</c> keyed by the id.
+        /// </summary>
+        public IReadOnlyList<string> ExternalPatientIds { get; init; } = [];
+
+        /// <summary>Compartment references the placer saw but could not resolve to a local patient.</summary>
+        public UnresolvedPatientReferences Unresolved { get; init; }
+
+        /// <summary>
+        /// Patients that need a <c>CompartmentPointer</c> candidate: non-primary local compartment patients plus external
+        /// ids, distinct, only for located compartment types. The partitioner keeps those whose shard differs from home.
+        /// </summary>
+        public IEnumerable<string> PointerPatientIds()
+        {
+            if (!NeedsLocator || Reason == PlacementReason.Linkage)
+            {
+                yield break;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string patientId in CompartmentPatientIds)
+            {
+                if (!string.Equals(patientId, PrimaryPatientId, StringComparison.Ordinal) && seen.Add(patientId))
+                {
+                    yield return patientId;
+                }
+            }
+
+            foreach (string patientId in ExternalPatientIds)
+            {
+                if (!string.Equals(patientId, PrimaryPatientId, StringComparison.Ordinal) && seen.Add(patientId))
+                {
+                    yield return patientId;
+                }
+            }
+        }
+    }
+
+    /// <summary>How a compartment reference resolves.</summary>
+    internal enum PatientReferenceKind
+    {
+        /// <summary>Not a Patient reference.</summary>
+        None,
+
+        /// <summary>Local <c>Patient/{id}</c>.</summary>
+        Local,
+
+        /// <summary>Absolute URL under this server's base; treated as local.</summary>
+        ServerBaseUrl,
+
+        /// <summary>Absolute URL of another server ending in <c>/Patient/{id}</c>.</summary>
+        External,
+
+        /// <summary>Contained reference (<c>#id</c>).</summary>
+        Contained,
+
+        /// <summary>Conditional reference (<c>Patient?identifier=...</c>).</summary>
+        Conditional,
+
+        /// <summary>Bundle-local <c>urn:uuid</c>/<c>urn:oid</c> reference.</summary>
+        Urn,
+    }
+
+    /// <summary>Unresolvable compartment references seen while placing a resource.</summary>
+    [Flags]
+    internal enum UnresolvedPatientReferences
+    {
+        /// <summary>None.</summary>
+        None = 0,
+
+        /// <summary>Foreign absolute URL.</summary>
+        External = 1,
+
+        /// <summary>Contained Patient.</summary>
+        Contained = 2,
+
+        /// <summary>Conditional reference.</summary>
+        Conditional = 4,
+
+        /// <summary><c>urn:</c> reference.</summary>
+        Urn = 8,
     }
 }

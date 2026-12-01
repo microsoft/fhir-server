@@ -52,40 +52,42 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
         /// <summary>Gets the shard connection string from a template where <c>{0}</c> is the shard number.</summary>
         public static string ShardConnectionString(string template, int shard) => string.Format(CultureInfo.InvariantCulture, template, shard);
 
-        public async Task LoadCatalogAsync(string connectionString, int shardCount, int mapVersion, CancellationToken cancellationToken)
+        /// <summary>
+        /// Seeds the catalog's default map through the core's <c>dbo.InitializeShardMap</c> (schema v123+). Idempotent; fails if a
+        /// map with different counts already exists.
+        /// </summary>
+        public async Task LoadCatalogAsync(string connectionString, int shardCount, CancellationToken cancellationToken)
         {
             await using var connection = new SqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
-            await ExecuteAsync(connection, ReadScript("CatalogTables.sql"), cancellationToken);
-            await ExecuteAsync(connection, "TRUNCATE TABLE dbo.ShardMap; DELETE FROM dbo.ShardMapVersion;", cancellationToken);
-
-            using var table = new DataTable();
-            table.Locale = CultureInfo.InvariantCulture;
-            table.Columns.Add("Bucket", typeof(short));
-            table.Columns.Add("ShardId", typeof(short));
-            for (int bucket = 0; bucket < PlacementHash.BucketCount; bucket++)
-            {
-                table.Rows.Add((short)bucket, PlacementHash.ShardForBucket(bucket, shardCount));
-            }
-
-            using (var bulk = new SqlBulkCopy(connection) { DestinationTableName = "dbo.ShardMap" })
-            {
-                await bulk.WriteToServerAsync(table, cancellationToken);
-            }
+            await RequireObjectsAsync(connection, ["dbo.ShardMap", "dbo.ShardMapVersion", "dbo.InitializeShardMap"], cancellationToken);
 
             using SqlCommand command = connection.CreateCommand();
-            command.CommandText = "INSERT INTO dbo.ShardMapVersion (MapVersion, BucketCount) VALUES (@v, @b)";
-            command.Parameters.AddWithValue("@v", mapVersion);
-            command.Parameters.AddWithValue("@b", PlacementHash.BucketCount);
+            command.CommandText = "dbo.InitializeShardMap";
+            command.CommandType = CommandType.StoredProcedure;
+            command.Parameters.Add("@BucketCount", SqlDbType.SmallInt).Value = (short)PlacementHash.BucketCount;
+            command.Parameters.Add("@ShardCount", SqlDbType.SmallInt).Value = (short)shardCount;
             await command.ExecuteNonQueryAsync(cancellationToken);
-            _log.WriteLine($"Catalog: {PlacementHash.BucketCount} buckets mapped to {shardCount} shards (map version {mapVersion}).");
+
+            command.CommandType = CommandType.Text;
+            command.Parameters.Clear();
+            command.CommandText = "SELECT count(*) FROM dbo.ShardMap WHERE ShardId <> convert(smallint, Bucket * @s / @b)";
+            command.Parameters.AddWithValue("@s", shardCount);
+            command.Parameters.AddWithValue("@b", PlacementHash.BucketCount);
+            int mismatched = (int)await command.ExecuteScalarAsync(cancellationToken);
+            if (mismatched != 0)
+            {
+                throw new InvalidOperationException($"Catalog ShardMap differs from the default map in {mismatched} buckets; the partitioner assumes the default map.");
+            }
+
+            _log.WriteLine($"Catalog: {PlacementHash.BucketCount} buckets mapped to {shardCount} shards (dbo.InitializeShardMap).");
         }
 
         public async Task<(long Locators, long Pointers)> LoadShardAsync(string connectionString, int shard, bool truncate, CancellationToken cancellationToken)
         {
             await using var connection = new SqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
-            await ExecuteAsync(connection, ReadScript("RoutingTables.sql"), cancellationToken);
+            await RequireObjectsAsync(connection, ["dbo.ResourceLocator", "dbo.CompartmentPointer"], cancellationToken);
             if (truncate)
             {
                 await ExecuteAsync(connection, "TRUNCATE TABLE dbo.ResourceLocator; TRUNCATE TABLE dbo.CompartmentPointer;", cancellationToken);
@@ -112,14 +114,34 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             return (locators, pointers);
         }
 
+        /// <summary>
+        /// SQL that (re)creates a temp table shaped like a routing TSV. ResourceType later joins dbo.ResourceType.Name
+        /// (Latin1_General_100_CS_AS), whatever the tempdb collation is.
+        /// </summary>
+        public static string CreateStageSql(string table, bool isLocator) => isLocator
+            ? $"DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, Bucket smallint NOT NULL)"
+            : $"DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (PatientId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, HomeBucket smallint NOT NULL)";
+
         private async Task<long> LoadFileAsync(SqlConnection connection, string name, bool isLocator, CancellationToken cancellationToken)
         {
-            // ResourceType joins dbo.ResourceType.Name (Latin1_General_100_CS_AS), whatever the tempdb collation is.
-            string stage = isLocator
-                ? "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, Bucket smallint NOT NULL)"
-                : "DROP TABLE IF EXISTS #Stage; CREATE TABLE #Stage (PatientId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceType varchar(64) COLLATE Latin1_General_100_CS_AS NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, HomeBucket smallint NOT NULL)";
-            await ExecuteAsync(connection, stage, cancellationToken);
+            await ExecuteAsync(connection, CreateStageSql("#Stage", isLocator), cancellationToken);
+            long rows = await StageAsync(connection, name, isLocator, "#Stage", cancellationToken);
 
+            string insert = isLocator
+                ? "INSERT INTO dbo.ResourceLocator (ResourceTypeId, ResourceId, Bucket) SELECT rt.ResourceTypeId, s.ResourceId, s.Bucket FROM #Stage s JOIN dbo.ResourceType rt ON rt.Name = s.ResourceType"
+                : "INSERT INTO dbo.CompartmentPointer (PatientId, ResourceTypeId, ResourceId, HomeBucket) SELECT s.PatientId, rt.ResourceTypeId, s.ResourceId, s.HomeBucket FROM #Stage s JOIN dbo.ResourceType rt ON rt.Name = s.ResourceType";
+            long inserted = await ExecuteAsync(connection, insert, cancellationToken);
+            if (inserted != rows)
+            {
+                throw new InvalidOperationException($"{name}: staged {rows} rows but inserted {inserted}; a resource type is missing from dbo.ResourceType.");
+            }
+
+            return rows;
+        }
+
+        /// <summary>Bulk-copies one routing TSV into an existing stage table created by <see cref="CreateStageSql"/>.</summary>
+        public async Task<long> StageAsync(SqlConnection connection, string name, bool isLocator, string stageTable, CancellationToken cancellationToken)
+        {
             using var table = new DataTable();
             table.Locale = CultureInfo.InvariantCulture;
             if (!isLocator)
@@ -131,7 +153,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             table.Columns.Add("ResourceId", typeof(string));
             table.Columns.Add(isLocator ? "Bucket" : "HomeBucket", typeof(short));
 
-            using var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null) { DestinationTableName = "#Stage", BulkCopyTimeout = 0 };
+            using var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null) { DestinationTableName = stageTable, BulkCopyTimeout = 0 };
             long rows = 0;
             await using (Stream stream = await _partitioned.OpenReadAsync(name, cancellationToken))
             using (var reader = new StreamReader(stream, Encoding.UTF8))
@@ -167,19 +189,10 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 await bulk.WriteToServerAsync(table, cancellationToken);
             }
 
-            string insert = isLocator
-                ? "INSERT INTO dbo.ResourceLocator (ResourceTypeId, ResourceId, Bucket) SELECT rt.ResourceTypeId, s.ResourceId, s.Bucket FROM #Stage s JOIN dbo.ResourceType rt ON rt.Name = s.ResourceType"
-                : "INSERT INTO dbo.CompartmentPointer (PatientId, ResourceTypeId, ResourceId, HomeBucket) SELECT s.PatientId, rt.ResourceTypeId, s.ResourceId, s.HomeBucket FROM #Stage s JOIN dbo.ResourceType rt ON rt.Name = s.ResourceType";
-            long inserted = await ExecuteAsync(connection, insert, cancellationToken);
-            if (inserted != rows)
-            {
-                throw new InvalidOperationException($"{name}: staged {rows} rows but inserted {inserted}; a resource type is missing from dbo.ResourceType.");
-            }
-
             return rows;
         }
 
-        private static async Task<int> ExecuteAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
+        internal static async Task<int> ExecuteAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
         {
             using SqlCommand command = connection.CreateCommand();
 #pragma warning disable CA2100 // SQL text is embedded or constant.
@@ -187,6 +200,20 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
 #pragma warning restore CA2100
             command.CommandTimeout = 0;
             return await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        internal static async Task RequireObjectsAsync(SqlConnection connection, string[] names, CancellationToken cancellationToken)
+        {
+            foreach (string name in names)
+            {
+                using SqlCommand command = connection.CreateCommand();
+                command.CommandText = "SELECT OBJECT_ID(@n)";
+                command.Parameters.AddWithValue("@n", name);
+                if (await command.ExecuteScalarAsync(cancellationToken) is DBNull or null)
+                {
+                    throw new InvalidOperationException($"{connection.Database} has no {name}. Upgrade the database to schema v123+ (ADR 2611 sharding tables) first.");
+                }
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Text.Json;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
 using Xunit;
@@ -14,14 +15,70 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         private readonly ResourcePlacer _placer = new();
 
         [Fact]
-        public void GivenAPatient_WhenPlaced_ThenItIsKeyedByItsOwnIdAndLinkedPatientsAreInItsCompartment()
+        public void GivenAPatientWithALink_WhenPlaced_ThenItIsKeyedByItsOwnIdAndTheLinkCreatesNoPointer()
         {
             ResourcePlacement p = Place("""{"resourceType":"Patient","id":"a","link":[{"other":{"reference":"Patient/b"},"type":"seealso"}]}""");
 
             Assert.Equal(PlacementReason.Patient, p.Reason);
             Assert.Equal(PlacementHash.BucketForPatient("a"), p.HomeBucket);
-            Assert.Equal(["a", "b"], p.CompartmentPatientIds);
+            Assert.Equal(["a"], p.CompartmentPatientIds);
             Assert.False(p.NeedsLocator);
+            Assert.Empty(p.PointerPatientIds());
+        }
+
+        [Theory]
+        [InlineData("Patient/p1", "Local")]
+        [InlineData("http://localhost/fhir/Patient/p1", "ServerBaseUrl")]
+        [InlineData("http://localhost/fhir/Patient/p1/_history/2", "ServerBaseUrl")]
+        [InlineData("https://other.example.org/fhir/Patient/p1", "External")]
+        [InlineData("#p1", "Contained")]
+        [InlineData("Patient?identifier=x|1", "Conditional")]
+        [InlineData("urn:uuid:9d1c4a52-2f39-4b8e-a1f0-5d3a8e3c7b11", "Urn")]
+        [InlineData("Practitioner/p1", "None")]
+        public void GivenAReference_WhenClassified_ThenItsKindIsRecognized(string reference, string expectedKind)
+        {
+            PatientReferenceKind expected = Enum.Parse<PatientReferenceKind>(expectedKind);
+            PatientReferenceKind kind = new ResourcePlacer(serverBaseUrl: "http://localhost/fhir").Classify(reference, out string id);
+
+            Assert.Equal(expected, kind);
+            if (expected is PatientReferenceKind.Local or PatientReferenceKind.ServerBaseUrl or PatientReferenceKind.External)
+            {
+                Assert.Equal("p1", id);
+            }
+        }
+
+        [Fact]
+        public void GivenAReferenceUnderTheServerBaseUrl_WhenPlaced_ThenItIsTreatedAsLocal()
+        {
+            ResourcePlacement p = new ResourcePlacer(serverBaseUrl: "http://localhost/fhir/").Place(Parse("""{"resourceType":"Observation","id":"o","subject":{"reference":"http://localhost/fhir/Patient/p1"}}"""));
+
+            Assert.Equal(PlacementReason.PrimaryPatient, p.Reason);
+            Assert.Equal("p1", p.PrimaryPatientId);
+            Assert.Empty(p.ExternalPatientIds);
+        }
+
+        [Fact]
+        public void GivenExternalPatientReferences_WhenPlaced_ThenTheyGetPointerCandidatesWithoutChangingPlacement()
+        {
+            ResourcePlacement p = Place("""
+                {"resourceType":"Observation","id":"o","subject":{"reference":"https://other.example.org/Patient/p9"},
+                 "performer":[{"reference":"https://other.example.org/Patient/p1"},{"reference":"Patient/p2"},{"reference":"Patient/p3"}]}
+                """);
+
+            Assert.Equal(PlacementReason.PrimaryPatient, p.Reason);
+            Assert.Equal("p2", p.PrimaryPatientId);
+            Assert.Equal(["p9", "p1"], p.ExternalPatientIds);
+            Assert.True(p.Unresolved.HasFlag(UnresolvedPatientReferences.External));
+            Assert.Equal(["p3", "p9", "p1"], p.PointerPatientIds());
+        }
+
+        [Fact]
+        public void GivenOnlyAnExternalPatientReference_WhenPlaced_ThenTheResourceIsHashedAndStillGetsAPointerCandidate()
+        {
+            ResourcePlacement p = Place("""{"resourceType":"Observation","id":"o","subject":{"reference":"https://other.example.org/Patient/p1"}}""");
+
+            Assert.Equal(PlacementReason.Hashed, p.Reason);
+            Assert.Equal(["p1"], p.PointerPatientIds());
         }
 
         [Fact]
@@ -85,6 +142,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
             Assert.Equal(PlacementReason.Linkage, p.Reason);
             Assert.Equal(PlacementHash.BucketForPatient("a"), p.HomeBucket);
             Assert.True(p.NeedsLocator);
+            Assert.Empty(p.PointerPatientIds());
         }
 
         [Fact]

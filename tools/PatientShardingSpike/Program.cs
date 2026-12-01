@@ -11,9 +11,12 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Storage;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Synthea;
 
@@ -26,27 +29,55 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
             Fhir.PatientShardingSpike <command> [options]
 
             Locations are a local folder, azurite://container/prefix, or https://account.blob.core.windows.net/container/prefix.
+            Default flow (ungrouped, customer-shaped): normalize-synthea -> enrich -> report -> shuffle -> import (sharded server and
+            baseline) -> verify -> postload. Pre-partitioning (partition + per-shard import) is an optional optimization.
 
               normalize-synthea --input <loc> --output <loc> [--parallelism N]
                   Resolve Synthea conditional references, de-duplicate Medication, drop Provenance, one file per type.
 
-              partition --input <loc> --output <loc> --shards N [--copies a-b] [--replicate-reference-types true|false]
-                        [--max-file-mb 1024] [--parallelism N]
-                  Scale the seed into copies a..b with unique ids, place every resource (ADR 2611) and write per-shard NDJSON,
-                  shared reference types and routing rows. A copy range whose _manifests entry exists is skipped (resume).
+              enrich --input <loc> --output <loc> [--profile stress|messy|<file.json>] [--shards 10] [--copies N]
+                     [--server-base-url <url>]
+                  Add cross-patient structure (households, links, cohorts, multi-patient resources) and, for messy, resources
+                  without a clear patient, chained links, absolute/contained/missing references; writes _postload (updates,
+                  deletes, transaction bundles) and _enrichment/summary.json. --copies is the copy count shuffle will use.
 
-              import --server <url> --data <loc> --target shard-NN|baseline [--mode InitialLoad|IncrementalLoad]
+              report --input <loc> [--output <loc>] [--shards 10] [--server-base-url <url>] [--sample-limit 2000]
+                  Write _report/placement-report.json (patient-placed vs hashed vs replicated, pointers, per type, unanchored
+                  and indirect resources) and _report/cross-patient-samples.json for the load harness.
+
+              shuffle --input <loc> --output <loc> [--copies a-b] [--files 16] [--patients-last] [--seed N]
+                  Interleave every type at random into mixed-*.ndjson (copies scaled like partition); --patients-last writes
+                  Patients to late-patients-*.ndjson so they can be imported after the resources that reference them.
+
+              partition --input <loc> --output <loc> --shards N [--copies a-b] [--replicate-reference-types true|false]
+                        [--server-base-url <url>] [--routing-only] [--max-file-mb 1024] [--parallelism N]
+                  Scale the seed into copies a..b with unique ids, place every resource (ADR 2611) and write per-shard NDJSON,
+                  shared reference types and routing rows (--routing-only: routing rows and manifest only, for verify).
+                  A copy range whose _manifests entry exists is skipped (resume).
+
+              import --server <url> --data <loc> --target all|<prefix->|shard-NN|baseline [--mode InitialLoad|IncrementalLoad]
                      [--audience <aad resource>] [--no-wait] [--request-only <file>]
-                  Build the $import request for a shard (its folder plus shared) or the baseline (everything) and run it.
+                  Build and run $import. all = every root-level file (types omitted for mixed files); a prefix such as mixed- or
+                  late-patients- selects those files; shard-NN / baseline select partition output.
+
+              postload --server <url> --data <enrich output> [--audience <aad resource>] [--parallelism 16]
+                  Apply _postload over REST after import: subject-changing updates (PUT), Patient deletes (DELETE), then
+                  transaction bundles with urn:uuid and conditional references. Run against the sharded server and the baseline.
+
+              verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K]
+                     [--baseline-connection <cs>]
+                  Compare per-type counts, Resource.BucketId and an exact ResourceLocator / CompartmentPointer diff with what the
+                  partitioner predicts. Run before applying _postload.
 
               backfill --data <loc> --shards N --shard-connection "<template with {0} = shard number>"
-                       [--catalog-connection <cs>] [--map-version 1] [--truncate] [--only-shard K]
-                  Load ResourceLocator / CompartmentPointer into each shard and ShardMap / ShardMapVersion into the catalog.
+                       [--catalog-connection <cs>] [--truncate] [--only-shard K]
+                  Local experiments only: load ResourceLocator / CompartmentPointer from partition output and seed the catalog
+                  ShardMap (dbo.InitializeShardMap). The sharded server's $import writes these itself.
 
               measure --connection <cs> [--patients N] [--target-gb 500]
                   Per-type rows and bytes (data and indexes) and the scale factor needed to reach the target size.
 
-              place --input <file.ndjson> --shards N
+              place --input <file.ndjson> --shards N [--server-base-url <url>]
                   Print the placement of every resource in a file (debugging).
             """;
 
@@ -85,13 +116,62 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                             ReplicateReferenceTypes = options.Bool("replicate-reference-types", true),
                             MaxFileBytes = options.Int("max-file-mb", 1024) * 1024L * 1024L,
                             Parallelism = options.Int("parallelism", Environment.ProcessorCount),
+                            ServerBaseUrl = options.Get("server-base-url"),
+                            RoutingOnly = options.Flag("routing-only"),
                         };
                         await new Partitioner(FileStore.Open(options.Required("input")), FileStore.Open(options.Required("output")), partitionOptions, Console.Out).RunAsync(cts.Token);
                         break;
 
+                    case "enrich":
+                        var enricher = new CrossPatientEnricher(
+                            FileStore.Open(options.Required("input")),
+                            FileStore.Open(options.Required("output")),
+                            EnrichmentProfile.Load(options.Get("profile") ?? "stress"),
+                            new EnrichmentOptions { ShardCount = options.Int("shards", 10), Copies = options.Int("copies", 1), ServerBaseUrl = options.Get("server-base-url") },
+                            Console.Out);
+                        await enricher.RunAsync(cts.Token);
+                        break;
+
+                    case "report":
+                        string reportInput = options.Required("input");
+                        var reportOptions = new PlacementReportOptions
+                        {
+                            ShardCount = options.Int("shards", 10),
+                            ServerBaseUrl = options.Get("server-base-url"),
+                            SampleLimit = options.Int("sample-limit", 2000),
+                        };
+                        await new PlacementReport(FileStore.Open(reportInput), FileStore.Open(options.Get("output") ?? reportInput), reportOptions, Console.Out).RunAsync(cts.Token);
+                        break;
+
+                    case "shuffle":
+                        (int firstCopy, int lastCopy) = ParseRange(options.Get("copies") ?? "0-0");
+                        var shuffleOptions = new ShuffleOptions
+                        {
+                            FirstCopy = firstCopy,
+                            LastCopy = lastCopy,
+                            Files = options.Int("files", 16),
+                            PatientsLast = options.Flag("patients-last"),
+                            Seed = options.Int("seed", 2611),
+                        };
+                        await new Shuffler(FileStore.Open(options.Required("input")), FileStore.Open(options.Required("output")), shuffleOptions, Console.Out).RunAsync(cts.Token);
+                        break;
+
+                    case "verify":
+                        return await VerifyAsync(options, cts.Token);
+
                     case "import":
                         await ImportAsync(options, cts.Token);
                         break;
+
+                    case "postload":
+                        var postload = new PostloadRunner(
+                            FileStore.Open(options.Required("data")),
+                            new Uri(options.Required("server")),
+                            options.Get("audience"),
+                            options.Int("parallelism", 16),
+                            Console.Out);
+                        await postload.RunAsync(cts.Token);
+                        return postload.Failed == 0 ? 0 : 3;
 
                     case "backfill":
                         await BackfillAsync(options, cts.Token);
@@ -149,6 +229,42 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
             await ImportRunner.RunAsync(new Uri(options.Required("server").TrimEnd('/') + "/"), request, options.Get("audience"), !options.Flag("no-wait"), Console.Out, cancellationToken);
         }
 
+        private static async Task<int> VerifyAsync(Options options, CancellationToken cancellationToken)
+        {
+            var verifier = new ShardVerifier(FileStore.Open(options.Required("data")), Console.Out);
+            IReadOnlyList<PartitionManifest> manifests = await verifier.ReadManifestsAsync(cancellationToken);
+            int problems = 0;
+            string template = options.Get("shard-connection");
+            int only = options.Int("only-shard", -1);
+            if (template != null)
+            {
+                for (int shard = 0; shard < manifests[0].ShardCount; shard++)
+                {
+                    if (only < 0 || only == shard)
+                    {
+                        VerifyResult result = await verifier.VerifyShardAsync(RoutingBackfill.ShardConnectionString(template, shard), shard, manifests, cancellationToken);
+                        verifier.Print(result);
+                        problems += result.Problems;
+                    }
+                }
+            }
+
+            string baseline = options.Get("baseline-connection");
+            if (baseline != null)
+            {
+                VerifyResult result = await ShardVerifier.VerifyBaselineAsync(baseline, manifests, cancellationToken);
+                verifier.Print(result);
+                problems += result.Problems;
+            }
+
+            if (template == null && baseline == null)
+            {
+                throw new ArgumentException("Pass --shard-connection and/or --baseline-connection.");
+            }
+
+            return problems == 0 ? 0 : 3;
+        }
+
         private static async Task BackfillAsync(Options options, CancellationToken cancellationToken)
         {
             int shards = options.Int("shards", 2);
@@ -156,7 +272,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
             string catalog = options.Get("catalog-connection");
             if (catalog != null)
             {
-                await backfill.LoadCatalogAsync(catalog, shards, options.Int("map-version", 1), cancellationToken);
+                await backfill.LoadCatalogAsync(catalog, shards, cancellationToken);
             }
 
             string template = options.Required("shard-connection");
@@ -211,7 +327,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
         private static async Task PlaceAsync(Options options, CancellationToken cancellationToken)
         {
             int shards = options.Int("shards", 2);
-            var placer = new ResourcePlacer(options.Bool("replicate-reference-types", true));
+            var placer = new ResourcePlacer(options.Bool("replicate-reference-types", true), options.Get("server-base-url"));
             await foreach (string line in File.ReadLinesAsync(options.Required("input"), cancellationToken))
             {
                 if (line.Length == 0)

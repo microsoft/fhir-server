@@ -128,6 +128,21 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
         /// </summary>
         public static readonly FrozenDictionary<string, string[][]> PatientPaths = BuildPatientPaths();
 
+        /// <summary>
+        /// Patient-placed types mapped to their compartment parameters (in primary-patient priority order) and each
+        /// parameter's split element paths. Used for reporting which parameter carries a reference.
+        /// </summary>
+        public static readonly FrozenDictionary<string, (string Param, string[][] Paths)[]> ParamPaths = Definition
+            .ToFrozenDictionary(
+                d => d.Type,
+                d => d.Params
+                    .Select((p, index) => (p, Rank: Rank(p.Param), Index: index))
+                    .OrderBy(p => p.Rank)
+                    .ThenBy(p => p.Index)
+                    .Select(p => (p.p.Param, p.p.Paths.Select(path => path.Split('.')).ToArray()))
+                    .ToArray(),
+                StringComparer.Ordinal);
+
         /// <summary>Returns true if resources of this type are placed by their primary patient.</summary>
         public static bool IsPatientPlacedType(string resourceType) => PatientPaths.ContainsKey(resourceType);
 

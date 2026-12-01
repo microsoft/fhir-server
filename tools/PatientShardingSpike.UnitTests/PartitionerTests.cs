@@ -125,6 +125,27 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
+        public async Task GivenSecondaryPatientsOnTheSameAndOtherShards_WhenPartitioned_ThenPointersExistOnlyForOtherShardsIncludingExternalReferences()
+        {
+            string sameShard = Enumerable.Range(0, 1000).Select(i => "q" + i).First(c => ShardOf(c) == ShardOf(_p1));
+            string externalOther = Enumerable.Range(0, 1000).Select(i => "x" + i).First(c => ShardOf(c) != ShardOf(_p1));
+            string externalSame = Enumerable.Range(0, 1000).Select(i => "y" + i).First(c => ShardOf(c) == ShardOf(_p1));
+            File.WriteAllLines(Path.Combine(_root, "in", "Observation.ndjson"), [
+                $$"""
+                {"resourceType":"Observation","id":"o1","subject":{"reference":"Patient/{{_p1}}"},"performer":[{"reference":"Patient/{{sameShard}}"},
+                {"reference":"Patient/{{_p2}}"},{"reference":"https://other.example.org/Patient/{{externalOther}}"},{"reference":"https://other.example.org/Patient/{{externalSame}}"}]}
+                """.ReplaceLineEndings(string.Empty),
+            ]);
+
+            await PartitionAsync(copies: (0, 0), replicate: true);
+
+            List<string[]> pointers = ReadRouting(Partitioner.PointerTable);
+            Assert.Equal([_p2, externalOther], pointers.Select(p => p[1]).Order(StringComparer.Ordinal));
+            Assert.All(pointers, p => Assert.Equal(Partitioner.ShardFolder(ShardOf(p[1])), p[0]));
+            Assert.All(pointers, p => Assert.Equal(PlacementHash.BucketForPatient(_p1).ToString(System.Globalization.CultureInfo.InvariantCulture), p[4]));
+        }
+
+        [Fact]
         public async Task GivenALineThatIsNotValidUtf8_WhenPartitioned_ThenPartitioningFailsInsteadOfWritingIt()
         {
             byte[] latin1 = System.Text.Encoding.Latin1.GetBytes("""{"resourceType":"Observation","id":"bad","subject":{"display":"Jiménez"}}""" + "\n");

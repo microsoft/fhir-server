@@ -28,6 +28,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
         /// <summary>Returns true if the type is shared across copies (emitted only by copy 0).</summary>
         public static bool IsSharedType(string resourceType) => PlacementRules.ReplicatedTypes.Contains(resourceType);
 
+        /// <summary>
+        /// Returns true for files whose resources already reference ids of several copies (for example cohort Groups that span
+        /// copies). They are emitted once, by copy 0, without rewriting.
+        /// </summary>
+        public static bool IsCopyZeroOnlyFile(string fileName) => fileName.EndsWith("-copy0.ndjson", StringComparison.OrdinalIgnoreCase);
+
         /// <summary>Id of resource <paramref name="id"/> in copy <paramref name="copy"/>.</summary>
         public static string ScaledId(int copy, string id)
         {
@@ -61,12 +67,59 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling
         public bool TryRewriteReference(string reference, out string replacement)
         {
             replacement = null;
-            if (_copy == 0 || !TrySplitLocalReference(reference, out string type, out string id, out string suffix) || IsSharedType(type))
+            if (_copy == 0)
             {
                 return false;
             }
 
-            replacement = string.Concat(type, "/", ScaledId(_copy, id), suffix);
+            string prefix = string.Empty;
+            string local = reference;
+            if (TrySplitAbsoluteReference(reference, out string baseUrl, out string relative))
+            {
+                prefix = baseUrl;
+                local = relative;
+            }
+
+            if (!TrySplitLocalReference(local, out string type, out string id, out string suffix) || IsSharedType(type))
+            {
+                return false;
+            }
+
+            replacement = string.Concat(prefix, type, "/", ScaledId(_copy, id), suffix);
+            return true;
+        }
+
+        /// <summary>
+        /// Splits <c>http(s)://host/base/Type/id[/_history/v]</c> into the base (ending in <c>/</c>) and the relative part,
+        /// so copies of absolute references stay unique and consistent with their local counterparts.
+        /// </summary>
+        internal static bool TrySplitAbsoluteReference(string reference, out string baseUrl, out string relative)
+        {
+            baseUrl = relative = null;
+            if (reference == null
+                || !(reference.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || reference.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                || reference.Contains('?', StringComparison.Ordinal)
+                || reference.Contains('#', StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            int history = reference.IndexOf("/_history/", StringComparison.Ordinal);
+            int end = history >= 0 ? history : reference.Length;
+            int idSlash = reference.LastIndexOf("/", end - 1, StringComparison.Ordinal);
+            if (idSlash <= 0)
+            {
+                return false;
+            }
+
+            int typeSlash = reference.LastIndexOf("/", idSlash - 1, StringComparison.Ordinal);
+            if (typeSlash < "https://".Length - 1)
+            {
+                return false;
+            }
+
+            baseUrl = reference[..(typeSlash + 1)];
+            relative = reference[(typeSlash + 1)..];
             return true;
         }
 

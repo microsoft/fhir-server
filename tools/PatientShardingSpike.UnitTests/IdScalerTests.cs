@@ -42,14 +42,14 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
-        public void GivenACopy_WhenRewritten_ThenSharedContainedAndAbsoluteReferencesAndOtherValuesAreKept()
+        public void GivenACopy_WhenRewritten_ThenSharedAndContainedReferencesAndOtherValuesAreKeptAndAbsoluteReferencesKeepTheirBase()
         {
             JsonElement result = Rewrite(Observation, 3);
 
             JsonElement performers = result.GetProperty("performer");
             Assert.Equal("Practitioner/dr", performers[0].GetProperty("reference").GetString());
             Assert.Equal("#c1", performers[1].GetProperty("reference").GetString());
-            Assert.Equal("https://example.org/Patient/p1", performers[2].GetProperty("reference").GetString());
+            Assert.Equal("https://example.org/Patient/" + IdScaler.ScaledId(3, "p1"), performers[2].GetProperty("reference").GetString());
             Assert.Equal("say \"hi\" \u00e9", result.GetProperty("note")[0].GetProperty("text").GetString());
             Assert.Equal("p1", result.GetProperty("valueString").GetString());
         }

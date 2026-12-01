@@ -37,6 +37,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
 
         public int Parallelism { get; init; } = Environment.ProcessorCount;
 
+        /// <summary>Gets this server's base URL; absolute Patient references under it are treated as local.</summary>
+        public string ServerBaseUrl { get; init; }
+
+        /// <summary>Gets a value indicating whether only routing rows and counts are written (expected routing for an ungrouped load).</summary>
+        public bool RoutingOnly { get; init; }
+
         /// <summary>Gets a tag that keeps file names unique when several machines write different copy ranges.</summary>
         public string Tag => string.Create(CultureInfo.InvariantCulture, $"c{FirstCopy}-{LastCopy}");
     }
@@ -145,6 +151,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
 
             var work = Enumerable.Range(_options.FirstCopy, copies)
                 .SelectMany(copy => files.OrderByDescending(f => f.Length).Select(f => (Copy: copy, File: f)))
+                .Where(item => item.Copy == 0 || !IdScaler.IsCopyZeroOnlyFile(item.File.Name))
                 .ToList();
 
             var stopwatch = Stopwatch.StartNew();
@@ -171,13 +178,13 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
                 await JsonSerializer.SerializeAsync(stream, manifest, PartitionManifest.SerializerOptions, cancellationToken);
             }
 
-            _log.WriteLine($"Done in {stopwatch.Elapsed}: {manifest.TotalResources:N0} resources, {manifest.TotalBytes / 1e9:F2} GB written.");
+            _log.WriteLine($"Done in {stopwatch.Elapsed}: {manifest.TotalResources:N0} resources, {manifest.TotalBytes / 1e9:F2} GB " + (_options.RoutingOnly ? "placed (routing rows only)." : "written."));
             return manifest;
         }
 
         private async Task ProcessFileAsync(StoredFile file, int copy, CancellationToken cancellationToken)
         {
-            var placer = new ResourcePlacer(_options.ReplicateReferenceTypes);
+            var placer = new ResourcePlacer(_options.ReplicateReferenceTypes, _options.ServerBaseUrl);
             var scaler = new IdScaler();
             var rewritten = new ArrayBufferWriter<byte>(64 * 1024);
             var buffers = new Dictionary<(string Folder, string Name, string Extension), ArrayBufferWriter<byte>>();
@@ -235,7 +242,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
 
                 short homeShard = PlacementHash.ShardForBucket(placement.HomeBucket, _options.ShardCount);
                 string target = placement.IsReplicated ? SharedFolder : ShardFolder(homeShard);
-                await AppendAsync(buffers, (target, placement.ResourceType, ".ndjson"), resourceBytes.Span, cancellationToken);
+                if (!_options.RoutingOnly)
+                {
+                    await AppendAsync(buffers, (target, placement.ResourceType, ".ndjson"), resourceBytes.Span, cancellationToken);
+                }
+
                 Increment(localCounts, (target, placement.ResourceType), resourceBytes.Length + 1);
                 localReasons[placement.Reason] = localReasons.GetValueOrDefault(placement.Reason) + 1;
 
@@ -246,13 +257,9 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
                     await AppendRoutingAsync(buffers, localRouting, locatorShard, LocatorTable, row, cancellationToken);
                 }
 
-                foreach (string patientId in placement.CompartmentPatientIds)
+                // Pointers live on the shard that owns hash(PatientId), only when that shard differs from the home shard.
+                foreach (string patientId in placement.PointerPatientIds())
                 {
-                    if (string.Equals(patientId, placement.PrimaryPatientId, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
                     short patientShard = PlacementHash.ShardForBucket(PlacementHash.BucketForPatient(patientId), _options.ShardCount);
                     if (patientShard != homeShard)
                     {
