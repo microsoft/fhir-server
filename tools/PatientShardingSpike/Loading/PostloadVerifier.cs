@@ -845,6 +845,19 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 problems += (orphans.Count > 0 ? 1 : 0) + (elsewhere.Count > 0 ? 1 : 0);
             }
 
+            if (_knownOrphans.Count > 0)
+            {
+                _log.WriteLine("  Known orphans, one by one:");
+                foreach ((string type, string id) in _knownOrphans)
+                {
+                    var rows = references.Where(r => r.Type == type && r.Id == id).Select(r => r.PatientId == null ? $"locator on shard {r.RowShard}" : $"pointer on shard {r.RowShard} (patient {r.PatientId})").ToList();
+                    string resource = holders.TryGetValue((type, id), out List<(int Shard, bool Deleted)> found) && found.Count > 0
+                        ? "resource on shard(s) " + string.Join(",", found.Select(f => f.Shard))
+                        : "no resource";
+                    _log.WriteLine($"    {type}/{id}: {(rows.Count == 0 ? "absent (no locator or pointer row)" : "present: " + string.Join("; ", rows) + "; " + resource)}");
+                }
+            }
+
             return problems;
         }
 
