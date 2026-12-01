@@ -25,7 +25,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(log);
             using var client = FhirHttp.CreateClient(options.Auth, options.Endpoint);
-            var http = new SamplerHttp(client, options.Endpoint, TimeSpan.FromSeconds(options.RequestTimeoutSeconds));
+            var http = new FhirJsonClient(client, options.Endpoint, TimeSpan.FromSeconds(options.RequestTimeoutSeconds));
+            var collector = new CrossPatientCollector();
 
             var patients = await SamplePatientsAsync(http, options, log, cancellationToken);
             log.WriteLine($"Sampled {patients.Count} patients; reading up to {options.ObservationsPerPatient} Observations each.");
@@ -36,8 +37,18 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, options.Parallel), CancellationToken = cancellationToken },
                 async (patient, ct) =>
                 {
-                    using var bundle = await http.GetJsonAsync($"Observation?subject=Patient/{Uri.EscapeDataString(patient.Id)}&_count={options.ObservationsPerPatient}&_elements=id,code,effective,issued", ct);
-                    patient.Observations.AddRange(Resources(bundle).Select(ParseObservation).Where(o => o != null).Take(options.ObservationsPerPatient));
+                    // subject and performer let the collector see external (absolute-URL) and cross-patient references.
+                    using var bundle = await http.GetJsonAsync($"Observation?subject=Patient/{Uri.EscapeDataString(patient.Id)}&_count={options.ObservationsPerPatient}&_elements=id,code,effective,issued,subject,performer", ct);
+                    var resources = FhirBundle.Matches(bundle).ToList();
+                    patient.Observations.AddRange(resources.Select(ParseObservation).Where(o => o != null).Take(options.ObservationsPerPatient));
+                    if (options.CrossPatientScan > 0)
+                    {
+                        lock (collector)
+                        {
+                            resources.ForEach(collector.Add);
+                        }
+                    }
+
                     int n = Interlocked.Increment(ref done);
                     if (n % 500 == 0)
                     {
@@ -46,6 +57,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 });
 
             var samples = new SampleSet { GeneratedUtc = DateTimeOffset.UtcNow, Patients = patients };
+            if (options.CrossPatientScan > 0)
+            {
+                log.WriteLine($"Scanning up to {options.CrossPatientScan} resources per cross-patient query.");
+                await CrossPatientScanner.ScanAsync(http, collector, patients, options.CrossPatientScan, options.Parallel, log, cancellationToken);
+                samples.CrossPatient = collector.Build();
+            }
+
             await SampleStore.SaveAsync(samples, options.Output, cancellationToken);
             WriteStats(samples, options.ShardCount, log);
             log.WriteLine($"Wrote {options.Output}");
@@ -64,10 +82,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             {
                 foreach (var identifier in identifiers.EnumerateArray())
                 {
-                    var value = GetString(identifier, "value");
+                    var value = FhirBundle.GetString(identifier, "value");
                     if (!string.IsNullOrEmpty(value))
                     {
-                        var system = GetString(identifier, "system");
+                        var system = FhirBundle.GetString(identifier, "system");
                         patient.Identifiers.Add(string.IsNullOrEmpty(system) ? value : system + "|" + value);
                     }
                 }
@@ -78,7 +96,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         internal static SampleObservation ParseObservation(JsonElement resource)
         {
-            var id = GetString(resource, "id");
+            var id = FhirBundle.GetString(resource, "id");
             if (string.IsNullOrEmpty(id))
             {
                 return null;
@@ -89,20 +107,20 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             {
                 foreach (var coding in codings.EnumerateArray())
                 {
-                    var value = GetString(coding, "code");
+                    var value = FhirBundle.GetString(coding, "code");
                     if (!string.IsNullOrEmpty(value))
                     {
-                        var system = GetString(coding, "system");
+                        var system = FhirBundle.GetString(coding, "system");
                         code = string.IsNullOrEmpty(system) ? value : system + "|" + value;
                         break;
                     }
                 }
             }
 
-            string date = GetString(resource, "effectiveDateTime") ?? GetString(resource, "effectiveInstant") ?? GetString(resource, "issued");
+            string date = FhirBundle.GetString(resource, "effectiveDateTime") ?? FhirBundle.GetString(resource, "effectiveInstant") ?? FhirBundle.GetString(resource, "issued");
             if (date == null && resource.TryGetProperty("effectivePeriod", out var period))
             {
-                date = GetString(period, "start") ?? GetString(period, "end");
+                date = FhirBundle.GetString(period, "start") ?? FhirBundle.GetString(period, "end");
             }
 
             return new SampleObservation { Id = id, Code = code, Date = ParseFhirDate(date) };
@@ -125,7 +143,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed) ? parsed : null;
         }
 
-        private static async Task<List<SamplePatient>> SamplePatientsAsync(SamplerHttp http, SamplerOptions options, TextWriter log, CancellationToken cancellationToken)
+        private static async Task<List<SamplePatient>> SamplePatientsAsync(FhirJsonClient http, SamplerOptions options, TextWriter log, CancellationToken cancellationToken)
         {
             var found = new ConcurrentDictionary<string, SamplePatient>(StringComparer.Ordinal);
             var first = await FirstLastUpdatedAsync(http, "_lastUpdated", cancellationToken);
@@ -143,7 +161,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         var from = first.Value + (span * slice / options.Slices);
                         var query = $"Patient?_lastUpdated=ge{Uri.EscapeDataString(from.UtcDateTime.ToString(InstantFormat, CultureInfo.InvariantCulture))}&_sort=_lastUpdated&_count={perSlice}&_elements=id,identifier";
                         using var page = await http.GetJsonAsync(query, ct);
-                        foreach (var patient in Resources(page).Select(ParsePatient).Where(p => p != null))
+                        foreach (var patient in FhirBundle.Matches(page).Select(ParsePatient).Where(p => p != null))
                         {
                             found.TryAdd(patient.Id, patient);
                         }
@@ -160,12 +178,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             {
                 using var page = await http.GetJsonAsync(next, cancellationToken);
                 int before = found.Count;
-                foreach (var patient in Resources(page).Select(ParsePatient).Where(p => p != null))
+                foreach (var patient in FhirBundle.Matches(page).Select(ParsePatient).Where(p => p != null))
                 {
                     found.TryAdd(patient.Id, patient);
                 }
 
-                next = NextLink(page);
+                next = FhirBundle.NextLink(page.RootElement);
                 if (found.Count == before && next == null)
                 {
                     break;
@@ -180,15 +198,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return found.Values.OrderBy(p => p.Id, StringComparer.Ordinal).Take(options.Patients).ToList();
         }
 
-        private static async Task<DateTimeOffset?> FirstLastUpdatedAsync(SamplerHttp http, string sort, CancellationToken cancellationToken)
+        private static async Task<DateTimeOffset?> FirstLastUpdatedAsync(FhirJsonClient http, string sort, CancellationToken cancellationToken)
         {
             try
             {
                 using var bundle = await http.GetJsonAsync($"Patient?_sort={sort}&_count=1&_elements=id", cancellationToken);
-                var resource = Resources(bundle).FirstOrDefault();
+                var resource = FhirBundle.Matches(bundle).FirstOrDefault();
                 if (resource.ValueKind == JsonValueKind.Object && resource.TryGetProperty("meta", out var meta))
                 {
-                    return ParseFhirDate(GetString(meta, "lastUpdated"));
+                    return ParseFhirDate(FhirBundle.GetString(meta, "lastUpdated"));
                 }
             }
             catch (HttpRequestException)
@@ -199,42 +217,6 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return null;
         }
 
-        private static IEnumerable<JsonElement> Resources(JsonDocument bundle)
-        {
-            if (bundle.RootElement.TryGetProperty("entry", out var entries) && entries.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var entry in entries.EnumerateArray())
-                {
-                    if (entry.TryGetProperty("resource", out var resource)
-                        && (!entry.TryGetProperty("search", out var search) || GetString(search, "mode") is null or "match"))
-                    {
-                        yield return resource;
-                    }
-                }
-            }
-        }
-
-        private static string NextLink(JsonDocument bundle)
-        {
-            if (bundle.RootElement.TryGetProperty("link", out var links) && links.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var link in links.EnumerateArray())
-                {
-                    if (GetString(link, "relation") == "next")
-                    {
-                        return GetString(link, "url");
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static string GetString(JsonElement element, string property)
-        {
-            return element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-        }
-
         private static void WriteStats(SampleSet samples, int shardCount, TextWriter log)
         {
             var observations = samples.Patients.SelectMany(p => p.Observations).ToList();
@@ -242,45 +224,6 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             log.WriteLine($"Observations: {observations.Count}, with code: {observations.Count(o => o.Code != null)}, with date: {observations.Count(o => o.Date != null)}, distinct codes: {observations.Select(o => o.Code).Where(c => c != null).Distinct(StringComparer.Ordinal).Count()}");
             var byShard = samples.Patients.GroupBy(p => ShardPlacement.GetShard(p.Id, shardCount)).ToDictionary(g => g.Key, g => g.Count());
             log.WriteLine($"Patients per shard (N={shardCount}): " + string.Join(", ", Enumerable.Range(0, shardCount).Select(s => string.Create(CultureInfo.InvariantCulture, $"{s}:{byShard.GetValueOrDefault(s)}"))));
-        }
-
-        private sealed class SamplerHttp
-        {
-            private readonly HttpClient _client;
-            private readonly string _endpoint;
-            private readonly TimeSpan _timeout;
-
-            public SamplerHttp(HttpClient client, string endpoint, TimeSpan timeout)
-            {
-                _client = client;
-                _endpoint = endpoint;
-                _timeout = timeout;
-            }
-
-            public async Task<JsonDocument> GetJsonAsync(string relativeOrAbsoluteUrl, CancellationToken cancellationToken)
-            {
-                var uri = Uri.TryCreate(relativeOrAbsoluteUrl, UriKind.Absolute, out var absolute) ? absolute : FhirHttp.BuildUri(_endpoint, relativeOrAbsoluteUrl);
-                for (int attempt = 1; ; attempt++)
-                {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    timeout.CancelAfter(_timeout);
-                    using var response = await _client.GetAsync(uri, timeout.Token);
-                    if ((response.StatusCode == HttpStatusCode.TooManyRequests || response.StatusCode == HttpStatusCode.ServiceUnavailable) && attempt < 5)
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
-                        continue;
-                    }
-
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        var body = await response.Content.ReadAsStringAsync(timeout.Token);
-                        throw new HttpRequestException($"GET {uri} returned {(int)response.StatusCode}: {body[..Math.Min(body.Length, 500)]}", null, response.StatusCode);
-                    }
-
-                    await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-                    return await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
-                }
-            }
         }
     }
 }

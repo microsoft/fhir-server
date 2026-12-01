@@ -20,5 +20,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public DateTimeOffset GeneratedUtc { get; set; }
 
         public List<SamplePatient> Patients { get; set; } = new();
+
+        /// <summary>Gets or sets multi-patient and unanchored resources; null when not sampled.</summary>
+        public CrossPatientSamples CrossPatient { get; set; }
     }
 }

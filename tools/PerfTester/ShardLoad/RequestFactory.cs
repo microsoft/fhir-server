@@ -4,6 +4,8 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Globalization;
+using System.IO.Hashing;
+using System.Text;
 using System.Text.RegularExpressions;
 
 #pragma warning disable CA5394 // Load generation does not need cryptographic randomness.
@@ -31,6 +33,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             ["dateTo"] = SampleRequirements.Date,
         };
 
+        // Placeholders filled from the cross-patient samples rather than from a sampled patient.
+        private static readonly HashSet<string> CrossPatientPlaceholders = new(StringComparer.Ordinal)
+        {
+            "secondaryPatientId", "inboundId", "inboundType", "inboundParam", "groupId", "largeGroupId", "groupMemberId", "linkedPatientId", "linkOtherId",
+        };
+
         private readonly SamplePools _pools;
         private readonly TransactionBundleGenerator _bundles;
         private readonly double _crossShardFraction;
@@ -50,9 +58,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             var requirements = SampleRequirements.None;
             foreach (Match match in PlaceholderRegex().Matches(template ?? string.Empty))
             {
+                if (CrossPatientPlaceholders.Contains(match.Groups[1].Value))
+                {
+                    continue;
+                }
+
                 if (!Placeholders.TryGetValue(match.Groups[1].Value, out var requirement))
                 {
-                    throw new InvalidOperationException($"Unknown placeholder '{match.Value}' in '{template}'. Known: {string.Join(", ", Placeholders.Keys)}.");
+                    throw new InvalidOperationException($"Unknown placeholder '{match.Value}' in '{template}'. Known: {string.Join(", ", Placeholders.Keys.Concat(CrossPatientPlaceholders))}.");
                 }
 
                 requirements |= requirement;
@@ -100,6 +113,41 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     };
                 }
 
+                case CallKind.MultiPatientCreate:
+                {
+                    var patients = PickPatientsOnDistinctShards(null, entry, random);
+                    var body = PointerResourceFactory.Build(entry.ResourceType, null, patients, random);
+                    return new GeneratedRequest { CallType = entry.Name, Category = entry.Category, Method = HttpMethod.Post, RelativeUrl = entry.ResourceType, Body = body.ToJsonString() };
+                }
+
+                case CallKind.MembershipUpdate:
+                {
+                    // The id fixes the home patient, so the resource never moves; only its other patients (and so its pointers) change.
+                    // The anchor's hash is part of the id, so a different sample file never re-homes an existing resource.
+                    int slot = random.Next(entry.PoolSize);
+                    var anchor = _pools.All[slot % _pools.All.Count].Id;
+                    var anchorHash = (XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(anchor)) & 0xFFFFFFFF).ToString("x8", CultureInfo.InvariantCulture);
+                    var id = $"shard-load-{entry.ResourceType.ToLowerInvariant()}-{slot.ToString(CultureInfo.InvariantCulture)}-{anchorHash}";
+                    var patients = PickPatientsOnDistinctShards(anchor, entry, random);
+                    var body = PointerResourceFactory.Build(entry.ResourceType, id, patients, random);
+                    return new GeneratedRequest { CallType = entry.Name, Category = entry.Category, Method = HttpMethod.Put, RelativeUrl = entry.ResourceType + "/" + id, Body = body.ToJsonString() };
+                }
+
+                case CallKind.HouseholdTransaction:
+                {
+                    var bundle = PointerResourceFactory.BuildHousehold(random, random.Next(entry.MinPatients, entry.MaxPatients + 1), _pools.ShardCount);
+                    return new GeneratedRequest
+                    {
+                        CallType = entry.Name,
+                        Category = entry.Category,
+                        Method = HttpMethod.Post,
+                        RelativeUrl = string.Empty,
+                        Body = bundle.Json,
+                        IsTransaction = true,
+                        IntendedShards = bundle.Shards.Count,
+                    };
+                }
+
                 default:
                     throw new InvalidOperationException($"Unsupported call kind {entry.Kind}.");
             }
@@ -112,6 +160,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             var patient = PickPatient(requirements, random);
             var observationRequirements = requirements & ~SampleRequirements.Identifier;
             var observation = observationRequirements == SampleRequirements.None ? null : PickObservation(patient, observationRequirements, random);
+            var cross = new CrossPatientPick(_pools.CrossPatient, entry, random);
 
             return PlaceholderRegex().Replace(entry.Query, match =>
             {
@@ -126,6 +175,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     "date" => FormatDate(observation.Date.Value),
                     "dateFrom" => FormatDate(observation.Date.Value.AddHours(-entry.DateWindowHours / 2)),
                     "dateTo" => FormatDate(observation.Date.Value.AddHours(entry.DateWindowHours / 2)),
+                    "secondaryPatientId" => cross.Inbound.PatientId,
+                    "inboundId" => cross.Inbound.Inbound.Id,
+                    "inboundType" => cross.Inbound.Inbound.Type,
+                    "inboundParam" => cross.Inbound.Inbound.Param,
+                    "groupId" => cross.Group.Id,
+                    "largeGroupId" => cross.LargeGroup.Id,
+                    "groupMemberId" => cross.GroupMember.MemberId,
+                    "linkedPatientId" => cross.Link.PatientId,
+                    "linkOtherId" => cross.Link.OtherId,
                     _ => throw new InvalidOperationException($"Unknown placeholder '{match.Value}'."),
                 };
 
@@ -159,6 +217,38 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             return pool[random.Next(pool.Count)];
+        }
+
+        /// <summary>
+        /// Returns MinPatients..MaxPatients patient ids on distinct shards (capped by the shards that have samples). The anchor, or a random
+        /// patient, comes first.
+        /// </summary>
+        private List<string> PickPatientsOnDistinctShards(string anchor, MixEntry entry, Random random)
+        {
+            if (!PointerResourceFactory.IsSupported(entry.ResourceType))
+            {
+                throw new InvalidOperationException($"Mix entry '{entry.Name}' needs resourceType: {string.Join(", ", PointerResourceFactory.SupportedTypes)}.");
+            }
+
+            anchor ??= _pools.All[random.Next(_pools.All.Count)].Id;
+            int anchorShard = ShardPlacement.GetShard(anchor, _pools.ShardCount);
+            var otherShards = _pools.ShardsWithPatients.Where(s => s != anchorShard).ToArray();
+            int wanted = Math.Min(random.Next(entry.MinPatients, entry.MaxPatients + 1) - 1, otherShards.Length);
+            if (wanted < 1 && entry.MinPatients > 1)
+            {
+                throw new InvalidOperationException($"Mix entry '{entry.Name}' needs sampled patients on at least 2 shards; the samples cover {_pools.ShardsWithPatients.Count}.");
+            }
+
+            var result = new List<string> { anchor };
+            for (int i = 0; i < wanted; i++)
+            {
+                int j = random.Next(i, otherShards.Length);
+                (otherShards[i], otherShards[j]) = (otherShards[j], otherShards[i]);
+                var shardPatients = _pools.ByShard[otherShards[i]];
+                result.Add(shardPatients[random.Next(shardPatients.Length)].Id);
+            }
+
+            return result;
         }
 
         [GeneratedRegex(@"\{(\w+)\}", RegexOptions.CultureInvariant)]

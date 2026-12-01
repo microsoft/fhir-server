@@ -21,6 +21,18 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets a local path or blob URL of the sample file produced by shard-sample.</summary>
         public string SamplesPath { get; set; } = "samples.json";
 
+        /// <summary>
+        /// Gets or sets optional cross-patient-samples.json / placement-report.json files (local paths or blob URLs) merged into the
+        /// samples' cross-patient section.
+        /// </summary>
+        public List<string> CrossPatientSamplesPaths { get; set; } = new();
+
+        /// <summary>Gets or sets the profile applied on top of the mix weights; see <see cref="Profiles"/>.</summary>
+        public string Profile { get; set; }
+
+        /// <summary>Gets or sets named weight overrides, for example "pointer-stress".</summary>
+        public Dictionary<string, WorkloadProfile> Profiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
         public string OutputDirectory { get; set; } = "shard-load-results";
 
         /// <summary>
@@ -73,6 +85,43 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         {
             var json = File.ReadAllText(path);
             return JsonSerializer.Deserialize<WorkloadConfig>(json, ConfigJson.Options) ?? throw new InvalidOperationException($"Config '{path}' is empty.");
+        }
+
+        /// <summary>
+        /// Applies <see cref="Profile"/>: entries the profile names get its weight; the rest get its defaultWeight, or keep their own.
+        /// </summary>
+        public void ApplyProfile()
+        {
+            if (string.IsNullOrWhiteSpace(Profile))
+            {
+                return;
+            }
+
+            var profile = Profiles?.FirstOrDefault(p => string.Equals(p.Key, Profile, StringComparison.OrdinalIgnoreCase)).Value;
+            if (profile == null)
+            {
+                throw new InvalidOperationException($"Unknown profile '{Profile}'. Known: {string.Join(", ", Profiles?.Keys ?? Enumerable.Empty<string>())}.");
+            }
+
+            var weights = profile.Weights ?? new Dictionary<string, double>();
+            var unknown = weights.Keys.Where(k => !Mix.Any(m => string.Equals(m.Name, k, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (unknown.Count > 0)
+            {
+                throw new InvalidOperationException($"Profile '{Profile}' names unknown mix entries: {string.Join(", ", unknown)}.");
+            }
+
+            foreach (var entry in Mix)
+            {
+                var match = weights.FirstOrDefault(w => string.Equals(w.Key, entry.Name, StringComparison.OrdinalIgnoreCase));
+                if (match.Key != null)
+                {
+                    entry.Weight = match.Value;
+                }
+                else if (profile.DefaultWeight.HasValue)
+                {
+                    entry.Weight = profile.DefaultWeight.Value;
+                }
+            }
         }
 
         public void Validate()

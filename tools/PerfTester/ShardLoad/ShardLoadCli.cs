@@ -11,7 +11,7 @@ using System.Text.Json;
 namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 {
     /// <summary>
-    /// Command line entry point for the sharding load harness: shard-sample, shard-sweep and shard-compare.
+    /// Command line entry point for the sharding load harness: shard-sample, shard-sweep, shard-compare and shard-diff.
     /// </summary>
     internal static class ShardLoadCli
     {
@@ -20,11 +20,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
               shard-sample  --endpoint URL [--out samples.json|https://blob-url] [--patients 2000]
                             [--observations-per-patient 20] [--slices 100] [--parallel 16] [--shard-count 10]
-                            [--auth none|bearer|azure] [--token T] [--scope S]
-                  Queries a loaded FHIR server and writes patient ids, identifiers, and Observation ids/codes/dates.
+                            [--cross-patient-scan 500] [--auth none|bearer|azure] [--token T] [--scope S]
+                  Queries a loaded FHIR server and writes patient ids, identifiers, and Observation ids/codes/dates,
+                  plus cross-patient samples (multi-patient resources, links, unanchored and chain-only resources).
 
               shard-sweep   [--config ShardLoad/workload.json] [--sharded URL] [--baseline URL] [--only label,...]
-                            [--samples path|url] [--out dir] [--steps 32,64,128,256,512] [--warmup s] [--duration s]
+                            [--samples path|url] [--cross-patient-samples a.json,b.json] [--profile pointer-stress]
+                            [--out dir] [--steps 32,64,128,256,512] [--warmup s] [--duration s]
                             [--cooldown s] [--cross-shard-fractions 0,0.05,0.2] [--shard-count 10] [--seed n]
                             [--auth none|bearer|azure] [--token T] [--scope S]
                   Runs the concurrency sweep against each target, then writes CSV/JSON per sweep and a
@@ -32,15 +34,26 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
               shard-compare --baseline baseline.json --sharded sharded.json [--out dir]
                   Writes the comparison report for two existing sweep result files.
+
+              shard-diff    --baseline URL --sharded URL --samples path|url [--cross-patient-samples a.json,b.json]
+                            [--corpus corpus.json] [--write-corpus corpus.json] [--out shard-diff-results]
+                            [--max-pages 100] [--per-template 5] [--writes true|false] [--parallel 8] [--seed 1]
+                            [--shard-count 10] [--auth none|bearer|azure] [--token T] [--scope S]
+                  Correctness check: runs a query corpus (compartments, secondary and external patient references,
+                  unanchored resources, chains, _has, _include/_revinclude, Group members, sort/paging, totals, history)
+                  against both servers, holding the same data, and compares full results with the baseline as the
+                  oracle; then runs conditional and transaction write scenarios on each. Writes diff-report.md/.json.
+                  Exit code 3 on any mismatch or error.
             """;
 
         private static readonly string[] AuthOptions = { "auth", "token", "scope" };
 
         private static readonly Dictionary<string, IReadOnlySet<string>> Commands = new(StringComparer.OrdinalIgnoreCase)
         {
-            ["shard-sample"] = Allowed("endpoint", "out", "patients", "observations-per-patient", "slices", "parallel", "shard-count"),
-            ["shard-sweep"] = Allowed("config", "sharded", "baseline", "only", "samples", "out", "steps", "warmup", "duration", "cooldown", "cross-shard-fractions", "shard-count", "seed"),
+            ["shard-sample"] = Allowed("endpoint", "out", "patients", "observations-per-patient", "slices", "parallel", "shard-count", "cross-patient-scan"),
+            ["shard-sweep"] = Allowed("config", "sharded", "baseline", "only", "samples", "cross-patient-samples", "profile", "out", "steps", "warmup", "duration", "cooldown", "cross-shard-fractions", "shard-count", "seed"),
             ["shard-compare"] = Allowed("baseline", "sharded", "out"),
+            ["shard-diff"] = Allowed("baseline", "sharded", "samples", "cross-patient-samples", "corpus", "write-corpus", "out", "max-pages", "per-template", "writes", "parallel", "seed", "shard-count"),
         };
 
         public static async Task<int> RunAsync(string[] args)
@@ -71,6 +84,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     case "SHARD-SWEEP":
                         await SweepAsync(options, cts.Token);
                         break;
+                    case "SHARD-DIFF":
+                        return await DiffAsync(options, cts.Token) ? 0 : 3;
                     default:
                         await CompareAsync(options, cts.Token);
                         break;
@@ -103,6 +118,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             config.SamplesPath = options.Get("samples") ?? config.SamplesPath;
+            config.CrossPatientSamplesPaths = options.GetList("cross-patient-samples")?.ToList() ?? config.CrossPatientSamplesPaths;
+            config.Profile = options.Get("profile") ?? config.Profile;
             config.OutputDirectory = options.Get("out") ?? config.OutputDirectory;
             config.ConcurrencySteps = options.GetList("steps")?.Select(ParseInt).ToList() ?? config.ConcurrencySteps;
             config.WarmupSeconds = options.GetInt("warmup") ?? config.WarmupSeconds;
@@ -127,6 +144,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             sampler.Slices = options.GetInt("slices") ?? sampler.Slices;
             sampler.Parallel = options.GetInt("parallel") ?? sampler.Parallel;
             sampler.ShardCount = options.GetInt("shard-count") ?? sampler.ShardCount;
+            sampler.CrossPatientScan = options.GetInt("cross-patient-scan") ?? sampler.CrossPatientScan;
             ApplyAuth(sampler.Auth, options);
             await Sampler.RunAsync(sampler, Console.Out, cancellationToken);
         }
@@ -136,11 +154,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             var configPath = options.Get("config") ?? Path.Combine(AppContext.BaseDirectory, "ShardLoad", "workload.json");
             var config = WorkloadConfig.Load(configPath);
             ApplyOverrides(config, options);
+            config.ApplyProfile();
             config.Validate();
 
-            var samples = await SampleStore.LoadAsync(config.SamplesPath, cancellationToken);
+            var samples = await SampleStore.LoadAllAsync(config.SamplesPath, config.CrossPatientSamplesPaths, cancellationToken);
             var pools = new SamplePools(samples, config.ShardCount);
             Console.WriteLine($"Loaded {samples.Patients.Count} sampled patients from {config.SamplesPath}; {pools.ShardsWithPatients.Count}/{config.ShardCount} shards have patients.");
+            Console.WriteLine($"Cross-patient samples: {pools.CrossPatient.Inbound(null, null).Count} pointer references, {pools.CrossPatient.Groups.Count} groups, {pools.CrossPatient.Links.Count} links. Profile: {config.Profile ?? "(none)"}.");
 
             var runDirectory = Path.Combine(config.OutputDirectory, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
             Directory.CreateDirectory(runDirectory);
@@ -188,6 +208,33 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
             await File.WriteAllTextAsync(Path.Combine(runDirectory, "all-results.csv"), ReportWriter.ToCsv(allResults), cancellationToken);
             Console.WriteLine($"Done. Results in {Path.GetFullPath(runDirectory)}");
+        }
+
+        private static async Task<bool> DiffAsync(CliArgs options, CancellationToken cancellationToken)
+        {
+            var diff = new DiffOptions
+            {
+                Baseline = options.Get("baseline"),
+                Sharded = options.Get("sharded"),
+                SamplesPath = options.Get("samples"),
+                CorpusPath = options.Get("corpus"),
+                WriteCorpusPath = options.Get("write-corpus"),
+            };
+            diff.CrossPatientSamplesPaths = options.GetList("cross-patient-samples")?.ToList() ?? diff.CrossPatientSamplesPaths;
+            diff.OutputDirectory = options.Get("out") ?? diff.OutputDirectory;
+            diff.MaxPages = options.GetInt("max-pages") ?? diff.MaxPages;
+            diff.PerTemplate = options.GetInt("per-template") ?? diff.PerTemplate;
+            diff.Writes = options.Get("writes") is { } writes ? bool.Parse(writes) : diff.Writes;
+            diff.Parallel = options.GetInt("parallel") ?? diff.Parallel;
+            diff.Seed = options.GetInt("seed") ?? diff.Seed;
+            diff.ShardCount = options.GetInt("shard-count") ?? diff.ShardCount;
+            ApplyAuth(diff.Auth, options);
+
+            var report = await DiffRunner.RunAsync(diff, Console.Out, cancellationToken);
+            await DiffReportWriter.WriteAsync(report, diff.OutputDirectory, cancellationToken);
+            Console.WriteLine(DiffReportWriter.SummaryTable(report));
+            Console.WriteLine($"{(report.Passed ? "PASS" : "FAIL")}. Report: {Path.GetFullPath(Path.Combine(diff.OutputDirectory, "diff-report.md"))}");
+            return report.Passed;
         }
 
         private static async Task CompareAsync(CliArgs options, CancellationToken cancellationToken)

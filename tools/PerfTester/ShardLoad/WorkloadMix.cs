@@ -64,6 +64,16 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     throw new InvalidOperationException($"Mix entry '{entry.Name}' of kind Get needs a query.");
                 }
 
+                if (entry.Kind is CallKind.MultiPatientCreate or CallKind.MembershipUpdate && !PointerResourceFactory.IsSupported(entry.ResourceType))
+                {
+                    throw new InvalidOperationException($"Mix entry '{entry.Name}' of kind {entry.Kind} needs resourceType: {string.Join(", ", PointerResourceFactory.SupportedTypes)}.");
+                }
+
+                if (entry.MinPatients < 1 || entry.MaxPatients < entry.MinPatients || entry.PoolSize < 1)
+                {
+                    throw new InvalidOperationException($"Mix entry '{entry.Name}' needs 1 <= minPatients <= maxPatients and a positive poolSize.");
+                }
+
                 RequestFactory.GetRequirements(entry.Query);
 
                 if (entry.DateWindowHours <= 0)

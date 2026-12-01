@@ -38,11 +38,45 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return Validate(await JsonSerializer.DeserializeAsync<SampleSet>(stream, JsonOptions, cancellationToken), location);
         }
 
-        public static async Task SaveAsync(SampleSet samples, string location, CancellationToken cancellationToken)
+        /// <summary>
+        /// Loads the sample file and merges the optional cross-patient-samples.json and placement-report.json files into
+        /// <see cref="SampleSet.CrossPatient"/>.
+        /// </summary>
+        public static async Task<SampleSet> LoadAllAsync(string location, IEnumerable<string> crossPatientLocations, CancellationToken cancellationToken)
+        {
+            var samples = await LoadAsync(location, cancellationToken);
+            foreach (var extra in crossPatientLocations?.Where(l => !string.IsNullOrWhiteSpace(l)) ?? Enumerable.Empty<string>())
+            {
+                samples.CrossPatient ??= new CrossPatientSamples();
+                samples.CrossPatient.Merge(await LoadJsonAsync<CrossPatientSamples>(extra, cancellationToken));
+            }
+
+            return samples;
+        }
+
+        public static async Task<T> LoadJsonAsync<T>(string location, CancellationToken cancellationToken)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(location);
+            if (IsBlobUrl(location))
+            {
+                var content = await GetBlobClient(location).DownloadContentAsync(cancellationToken);
+                return content.Value.Content.ToObjectFromJson<T>(JsonOptions) ?? throw new InvalidOperationException($"'{location}' is empty.");
+            }
+
+            await using var stream = File.OpenRead(location);
+            return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken) ?? throw new InvalidOperationException($"'{location}' is empty.");
+        }
+
+        public static Task SaveAsync(SampleSet samples, string location, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(samples);
+            return SaveJsonAsync(samples, location, cancellationToken);
+        }
+
+        public static async Task SaveJsonAsync<T>(T value, string location, CancellationToken cancellationToken)
+        {
             ArgumentException.ThrowIfNullOrEmpty(location);
-            var data = BinaryData.FromObjectAsJson(samples, JsonOptions);
+            var data = BinaryData.FromObjectAsJson(value, JsonOptions);
             if (IsBlobUrl(location))
             {
                 await GetBlobClient(location).UploadAsync(data, overwrite: true, cancellationToken);

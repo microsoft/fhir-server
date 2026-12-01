@@ -23,5 +23,17 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         /// <summary>POST of a transaction bundle; reported as name.SameShard or name.CrossShard.</summary>
         Transaction,
+
+        /// <summary>POST of a <see cref="MixEntry.ResourceType"/> referencing 2-5 sampled patients on distinct shards.</summary>
+        MultiPatientCreate,
+
+        /// <summary>
+        /// PUT (update-as-create) of a harness-owned <see cref="MixEntry.ResourceType"/> whose home patient stays fixed per id while its
+        /// other patients change, so every write adds and removes compartment pointers.
+        /// </summary>
+        MembershipUpdate,
+
+        /// <summary>Transaction bundle that creates a household: new Patients plus a Coverage per member with a shared subscriber.</summary>
+        HouseholdTransaction,
     }
 }

@@ -19,6 +19,13 @@
 #   AUTH_MODE                   none | bearer | azure (default none). bearer reads FHIR_BEARER_TOKEN.
 #   AUTH_SCOPE                  Token scope for azure mode (default {endpoint}/.default).
 #   CONFIG                      Workload file (default: the published ShardLoad/workload.json).
+#   PROFILE                     Workload profile from the config, e.g. pointer-stress (default: the config's mix).
+#   CROSS_PATIENT_SAMPLES       cross-patient-samples.json and/or placement-report.json from data generation
+#                               (comma-separated). Merged with what shard-sample derived from the server.
+#   DIFF                        1 runs shard-diff (baseline vs sharded correctness) before the sweeps; 0 skips it.
+#                               Default 1 when both SHARDED_URL and BASELINE_URL are set. A mismatch is reported
+#                               but does not stop the sweeps.
+#   DIFF_ARGS                   Extra shard-diff arguments, e.g. "--per-template 10 --max-pages 200".
 #   STEPS, WARMUP, DURATION, COOLDOWN, FRACTIONS, SHARD_COUNT, SEED, ONLY
 #                               Override the config (e.g. STEPS=32,64 DURATION=120 FRACTIONS=0,0.2).
 #   WORK_DIR                    Build output, samples, results and logs (default: ~/shard-load).
@@ -74,11 +81,31 @@ if [[ "${RESAMPLE:-0}" == "1" || ( ! -f "$SAMPLES" && "$SAMPLES" != http* ) ]]; 
     --patients "${SAMPLE_PATIENTS:-2000}" --shard-count "${SHARD_COUNT:-10}" "${auth_args[@]}"
 fi
 
-sweep_args=(--samples "$SAMPLES" --out "$WORK_DIR/results")
+cross_args=()
+[[ -n "${CROSS_PATIENT_SAMPLES:-}" ]] && cross_args+=(--cross-patient-samples "$CROSS_PATIENT_SAMPLES")
+
+# Run the diff first: the sweeps write tagged resources, and the diff compares untouched data.
+DEFAULT_DIFF=0
+[[ -n "${SHARDED_URL:-}" && -n "${BASELINE_URL:-}" ]] && DEFAULT_DIFF=1
+if [[ "${DIFF:-$DEFAULT_DIFF}" == "1" ]]; then
+  [[ -n "${SHARDED_URL:-}" && -n "${BASELINE_URL:-}" ]] || { echo "DIFF=1 needs SHARDED_URL and BASELINE_URL." >&2; exit 1; }
+  DIFF_OUT="$WORK_DIR/diff/$(date -u +%Y%m%d-%H%M%S)"
+  log "Running shard-diff into $DIFF_OUT"
+  # shellcheck disable=SC2086
+  if "$HARNESS" shard-diff --baseline "$BASELINE_URL" --sharded "$SHARDED_URL" --samples "$SAMPLES" \
+      --out "$DIFF_OUT" --shard-count "${SHARD_COUNT:-10}" "${cross_args[@]}" "${auth_args[@]}" ${DIFF_ARGS:-}; then
+    log "shard-diff PASS; report at $DIFF_OUT/diff-report.md"
+  else
+    log "shard-diff did not pass (exit $?); see $DIFF_OUT/diff-report.md. Continuing with the sweeps."
+  fi
+fi
+
+sweep_args=(--samples "$SAMPLES" --out "$WORK_DIR/results" "${cross_args[@]}")
 [[ -n "${CONFIG:-}" ]] && sweep_args+=(--config "$CONFIG")
 [[ -n "${SHARDED_URL:-}" ]] && sweep_args+=(--sharded "$SHARDED_URL")
 [[ -n "${BASELINE_URL:-}" ]] && sweep_args+=(--baseline "$BASELINE_URL")
 [[ -n "${ONLY:-}" ]] && sweep_args+=(--only "$ONLY")
+[[ -n "${PROFILE:-}" ]] && sweep_args+=(--profile "$PROFILE")
 [[ -n "${STEPS:-}" ]] && sweep_args+=(--steps "$STEPS")
 [[ -n "${WARMUP:-}" ]] && sweep_args+=(--warmup "$WARMUP")
 [[ -n "${DURATION:-}" ]] && sweep_args+=(--duration "$DURATION")

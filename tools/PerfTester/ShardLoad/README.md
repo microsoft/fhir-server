@@ -5,7 +5,7 @@
 - **sharded**: the shard coordinator in front of N shard databases.
 - **baseline**: a single database holding the same data.
 
-The harness sweeps concurrency against each endpoint and reports the two side by side.
+The harness sweeps concurrency against each endpoint and reports the two side by side. `shard-diff` also runs a query corpus against both endpoints and checks that they return the same results, the correctness evidence that sits next to the performance numbers.
 
 Running PerfTester with arguments starts the harness. Running it without arguments keeps the original SQL perf-test behavior, configured through `App.config`.
 
@@ -13,19 +13,27 @@ Running PerfTester with arguments starts the harness. Running it without argumen
 
 ```
 PerfTester shard-sample  --endpoint URL [--out samples.json|blob-url] [--patients 2000] [--observations-per-patient 20]
-                         [--slices 100] [--parallel 16] [--shard-count 10] [--auth none|bearer|azure] [--scope S]
-PerfTester shard-sweep   [--config ShardLoad/workload.json] [--sharded URL] [--baseline URL] [--only label,...]
-                         [--samples path|url] [--out dir] [--steps 32,64,128,256,512] [--warmup s] [--duration s]
-                         [--cooldown s] [--cross-shard-fractions 0,0.05,0.2] [--shard-count 10] [--seed n] [--auth ...]
+                         [--slices 100] [--parallel 16] [--shard-count 10] [--cross-patient-scan 500]
+                         [--auth none|bearer|azure] [--scope S]
+PerfTester shard-sweep   [--config ShardLoad/workload.json] [--profile pointer-stress] [--sharded URL] [--baseline URL]
+                         [--only label,...] [--samples path|url] [--cross-patient-samples file[,file]] [--out dir]
+                         [--steps 32,64,128,256,512] [--warmup s] [--duration s] [--cooldown s]
+                         [--cross-shard-fractions 0,0.05,0.2] [--shard-count 10] [--seed n] [--auth ...]
 PerfTester shard-compare --baseline baseline.json --sharded sharded.json [--out dir]
+PerfTester shard-diff    --baseline URL --sharded URL [--samples path|url] [--cross-patient-samples file[,file]]
+                         [--corpus corpus.json] [--write-corpus corpus.json] [--out shard-diff-results]
+                         [--max-pages 100] [--per-template 5] [--writes true|false] [--parallel 8] [--seed 1]
+                         [--shard-count 10] [--auth ...]
 ```
 
 - **`shard-sample`** reads a loaded server and writes the inputs the workload draws from: patient ids, identifiers, and Observation ids, codes, and dates.
   - It spreads its `Patient` queries over `_lastUpdated` time slices, so the samples cover the whole dataset rather than its first page.
   - It prints how the sampled patients fall across shards under the placement contract.
+  - It also derives cross-patient samples (see [Pointer stress](#pointer-stress)) by scanning up to `--cross-patient-scan` resources per query: `Coverage`, `Group`, `Appointment`, `CareTeam`, `Communication`, `Observation?performer`, `Patient?link`, resources with no patient (`subject:missing=true`), resources reached only through a Specimen or Encounter, and Practitioner/Organization/Location. Set it to 0 to skip.
   - Sample from either endpoint: both hold the same data.
 - **`shard-sweep`** runs every concurrency step against every target, once per cross-shard fraction. With no transactions in the mix, it runs only the first fraction.
 - **`shard-compare`** rebuilds the comparison from two saved sweep JSON files.
+- **`shard-diff`** checks correctness; see [Correctness diff](#correctness-diff). It exits with 0 on PASS and 3 when there is a mismatch or error.
 
 The `--auth` modes:
 
@@ -51,7 +59,10 @@ SHARDED_URL=https://<sharded> BASELINE_URL=https://<baseline> AUTH_MODE=azure \
 2. Publishes PerfTester in Release.
 3. Raises `ulimit -n`.
 4. Samples once, if `samples.json` does not exist yet.
-5. Runs the sweep, teeing a log to `~/shard-load/logs`.
+5. Runs `shard-diff` when both URLs are set (`DIFF=0` skips it). It runs before the sweeps, which write data; a failed diff is logged but does not stop the sweeps.
+6. Runs the sweep, teeing a log to `~/shard-load/logs`.
+
+Set `PROFILE=pointer-stress` for the pointer-path workload, and `CROSS_PATIENT_SAMPLES=cross-patient-samples.json,placement-report.json` to use the data generator's samples.
 
 Override settings through environment variables, e.g. `STEPS=32,64 DURATION=120 FRACTIONS=0,0.2`; the script header lists them all. For a quick smoke test, use `STEPS=32 WARMUP=10 DURATION=30 FRACTIONS=0.2`.
 
@@ -64,7 +75,7 @@ A full default run takes about 3 fractions × 2 targets × 5 steps × (60 s warm
 Each mix entry has:
 - a `name`, which is the report row;
 - a `category`;
-- a `kind`: `Get`, `Create`, `Update`, or `Transaction`;
+- a `kind`: `Get`, `Create`, `Update`, `Transaction`, `MultiPatientCreate`, `MembershipUpdate`, or `HouseholdTransaction`;
 - a `weight`;
 - for `Get`, a `query` template.
 
@@ -77,6 +88,9 @@ Template placeholders are filled from a randomly chosen sampled patient that can
 | `{code}`, `{codeSystem}`, `{codeValue}` | Observation code token and its parts |
 | `{observationId}` | Observation id |
 | `{date}`, `{dateFrom}`, `{dateTo}` | Sampled Observation date, and that date ∓ `dateWindowHours`/2 |
+| `{secondaryPatientId}`, `{inboundType}`, `{inboundParam}`, `{inboundId}` | A secondary patient and one resource that references it from another shard (see below) |
+| `{groupId}`, `{largeGroupId}`, `{groupMemberId}` | A sampled Group, one of the largest Groups, and a Group member |
+| `{linkedPatientId}`, `{linkOtherId}` | The two sides of a `Patient.link` |
 
 | Category | Default calls | Expected routing |
 |----------|---------------|------------------|
@@ -85,6 +99,8 @@ Template placeholders are filled from a randomly chosen sampled patient that can
 | Broad | `_count`, `_sort`, `_include`, `_revinclude` | Fan-out and merge |
 | Write | Observation create, and update of a sampled Observation | One shard |
 | Bundle | Transaction bundle of Observation creates and updates | One or 2–3 shards |
+
+A `profiles` section reweights the mix by name (`weights`, plus an optional `defaultWeight` for unnamed entries). Select one with `"profile"` in the config or `--profile`.
 
 Every write carries the tag `https://github.com/microsoft/fhir-server/tools/PerfTester|shard-load`, so test data can be found and removed. Updates keep the sampled subject and code, so they never move a resource to another shard.
 
@@ -105,6 +121,82 @@ shard  = bucket * shardCount / 16384
 ```
 
 The same `shardCount` is used for both targets, so the baseline receives the same bundles. The baseline has no shards, so its cross-shard bundles are just multi-patient bundles; they are the reference point. If the server's placement differs from this contract (for example, an explicit bucket map that is not a uniform range split), labels can be wrong; update `ShardPlacement.cs` to match the server.
+
+### Pointer stress
+
+Resources that reference several patients are stored on the shard of their *home* patient. Every other patient they reference gets a compartment pointer on its own shard. The pointer-path entries (categories `PointerSearch`, `PointerWrite`, and `PointerBundle`) have weight 0 in the default mix; the `pointer-stress` profile turns them on and the rest off. They report as their own rows in the comparison.
+
+The home patient follows the placement contract: the compartment params in the order `subject`, `patient`, `beneficiary`, then the R4 Patient compartment definition order, taking the first local `Patient/{id}` in document order. Absolute and contained references are never home; absolute `.../Patient/{id}` references are recorded as `external` inbound references, keyed by id.
+
+| Entry | What it stresses |
+|-------|------------------|
+| `SecondaryEverything`, `SecondaryCompartment` | `$everything` and compartment search for a patient whose inbound resources live on other shards |
+| `SecondaryInboundSearch`, `CoverageBySubscriber`, `ObservationByPerformerPatient`, `AppointmentByActor` | `?{param}=Patient/X` where the match is homed elsewhere |
+| `ExternalReferenceSearch` | The same, for absolute (`external`) Patient references |
+| `PatientRevincludeCoverage` | `Patient?_id=X&_revinclude=Coverage:subscriber` with cross-shard inbound resources |
+| `PatientByLink`, `GroupByMember`, `LargeGroupRead` | `Patient.link`, `Group?member=`, and reads of the largest Groups |
+| `CoverageSubscriberChange`, `GroupMembershipChange`, `AppointmentParticipantChange` | `MembershipUpdate`: a PUT to a fixed per-slot id (`poolSize` slots) that keeps the home patient and changes the other 1–N patients, on other shards, so pointers are added and removed |
+| `MultiPatientCareTeamCreate`, `MultiPatientCommunicationCreate` | `MultiPatientCreate`: a new resource referencing `minPatients`–`maxPatients` patients on distinct shards |
+| `HouseholdTransaction` | A transaction that PUTs 2–5 new Patients and a Coverage per member whose subscriber is member 0; it naturally spans shards and records its intended span |
+
+Inbound entries are filtered with `inboundType` (`Type` or `Type.param`, comma-separated) and `external` (true, false, or unset for either). Only references that need a pointer are used: an external reference, or a home patient on a different shard from the secondary patient.
+
+The cross-patient samples come from `shard-sample` and from any `--cross-patient-samples` files, which are merged. The data generator's `cross-patient-samples.json` has this shape:
+
+```json
+{ "shardCount": 10,
+  "secondaryPatients": [{ "id": "p2", "inbound": [{ "type": "Coverage", "id": "c1", "param": "subscriber", "homePatientId": "p1", "external": false }] }],
+  "households": [{ "subscriberId": "p2", "memberIds": ["p1"], "coverageIds": ["c1"] }],
+  "groups": [{ "id": "g1", "size": 5000, "memberIds": ["p1", "p2"] }],
+  "appointments": [{ "id": "a1", "participantIds": ["p1", "p2"] }],
+  "links": [{ "patientId": "p1", "otherId": "p2" }] }
+```
+
+and `placement-report.json` adds the resources without a clear patient:
+
+```json
+{ "unanchored": [{ "type": "Specimen", "id": "s1" }],
+  "indirect": [{ "type": "Observation", "id": "o1", "via": "Specimen/s1", "patientId": "p1" }],
+  "referenceTypes": [{ "type": "Practitioner", "id": "pr1", "name": "Smith" }] }
+```
+
+## Correctness diff
+
+`shard-diff` runs the same query corpus against the baseline and the sharded server, both loaded with the same dataset, and compares the results. It writes `diff-report.md` and `diff-report.json`.
+
+The corpus is generated from the samples (deterministically for a `--seed`, `--per-template` instances per template), or read with `--corpus`; `--write-corpus` saves it for reuse.
+
+| Category | Queries |
+|----------|---------|
+| PrimaryCompartment | `Patient/X/*` and `$everything` for sampled patients |
+| SecondaryCompartment | The same for secondary patients, `{Type}?{param}=Patient/X` per inbound type, and `Patient?link=` |
+| ExternalReference | Searches, compartment, and reads for absolute Patient references |
+| Unanchored | Reads, `_id`, and `subject:missing=true` for resources with no patient |
+| Chained | `{type}?{via}.subject=`, `Observation?subject:Patient.identifier=` |
+| ReverseChain | `Patient?_has:Observation:subject:code=`, `_has:Coverage:subscriber`, `_has:Group:member` |
+| Include, Revinclude | `_include` and `_revinclude` across shards, including from the Specimen/Encounter a resource is reached through |
+| GroupMember | `Group?member=` and Group reads |
+| ReferenceType | Practitioner and other non-patient resources, and `Observation?performer=Practitioner/` |
+| SortPaging | `_sort=birthdate`, `_sort=family`, `_sort=-date` across pages, and an unsorted equivalent |
+| Totals | `_summary=count` and `_total=accurate` |
+| History | Instance history for Patient, Observation, and Coverage |
+| Writes | Conditional create, update (moving the subject across shards), and delete; transactions with `urn:uuid` and conditional references; transaction atomicity. Each records facts (statuses, counts, versions, resolved references) that are read back and compared. |
+
+Comparison rules:
+- Every page is collected, up to `--max-pages`, by following `next` links. Results are compared by `Type/id`, `versionId`, and a hash of the resource with `meta.versionId` and `meta.lastUpdated` removed and the properties sorted.
+- Sorted queries are compared in order; entries with equal sort values (for `_id`, `_lastUpdated`, `birthdate`, `family`, `date`) may appear in either order. Unsorted queries are compared as sets. `_include`/`_revinclude` results are compared as a separate set. Totals must match.
+- Resources the harness itself wrote (tagged `shard-load` or `shard-diff`) are excluded, so a sweep that already ran does not cause mismatches; differing totals then become *Inconclusive* rather than *Mismatch*.
+
+| Status | Meaning |
+|--------|---------|
+| Pass | Same results |
+| Mismatch | Different results; the report shows a small diff. Fails the run. |
+| ChainCap | A chained query the baseline answered and sharded rejected with 400, the coordinator's intermediate-id cap. Reported separately; does not fail the run. |
+| Inconclusive | Only differences that cannot be judged: results truncated at `--max-pages`, or totals over harness-written data |
+| Unsupported | Both servers returned the same error status |
+| Error | A transport error or timeout, or a write scenario that could not run. Fails the run. |
+
+As a self-check, run with the same server as both `--baseline` and `--sharded`: everything should pass.
 
 ## Outputs
 

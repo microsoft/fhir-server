@@ -30,5 +30,29 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         /// <summary>Gets or sets the width of the {dateFrom}..{dateTo} window, centered on a sampled date.</summary>
         public double DateWindowHours { get; set; } = 24;
+
+        /// <summary>
+        /// Gets or sets which inbound references {secondaryPatientId} and {inboundId} come from: comma-separated "Type" or "Type.param"
+        /// (for example "Coverage.subscriber"); null for any.
+        /// </summary>
+        public string InboundType { get; set; }
+
+        /// <summary>Gets or sets whether {secondaryPatientId} must come from an external (true) or local (false) reference; null for either.</summary>
+        public bool? External { get; set; }
+
+        /// <summary>
+        /// Gets or sets the resource type for <see cref="CallKind.MultiPatientCreate"/> and <see cref="CallKind.MembershipUpdate"/>:
+        /// Coverage, Group, Appointment, CareTeam or Communication.
+        /// </summary>
+        public string ResourceType { get; set; }
+
+        /// <summary>Gets or sets the fewest patients a multi-patient resource or household references.</summary>
+        public int MinPatients { get; set; } = 2;
+
+        /// <summary>Gets or sets the most patients a multi-patient resource or household references.</summary>
+        public int MaxPatients { get; set; } = 5;
+
+        /// <summary>Gets or sets the number of harness-owned resource ids <see cref="CallKind.MembershipUpdate"/> cycles through.</summary>
+        public int PoolSize { get; set; } = 5000;
     }
 }

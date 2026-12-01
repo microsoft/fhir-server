@@ -30,9 +30,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
             ByShard = _all.GroupBy(p => ShardPlacement.GetShard(p.Id, shardCount)).ToDictionary(g => g.Key, g => g.ToArray());
             ShardsWithPatients = ByShard.Keys.OrderBy(k => k).ToArray();
+            CrossPatient = new CrossPatientPools(samples.CrossPatient, shardCount);
         }
 
         public int ShardCount { get; }
+
+        public CrossPatientPools CrossPatient { get; }
 
         public IReadOnlyDictionary<int, SamplePatient[]> ByShard { get; }
 

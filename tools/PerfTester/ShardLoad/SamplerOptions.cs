@@ -29,6 +29,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public int ShardCount { get; set; } = 10;
 
+        /// <summary>Gets or sets how many resources each cross-patient scan reads (multi-patient types, links, unanchored, ...); 0 disables.</summary>
+        public int CrossPatientScan { get; set; } = 500;
+
         public int RequestTimeoutSeconds { get; set; } = 120;
 
         public AuthConfig Auth { get; set; } = new();
