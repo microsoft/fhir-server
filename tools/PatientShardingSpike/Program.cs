@@ -175,6 +175,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                             options.Int("parallelism", 16),
                             Console.Out);
                         await postload.RunAsync(cts.Token);
+                        if (options.Get("results") is string resultsPath)
+                        {
+                            await postload.WriteResultsAsync(resultsPath, cts.Token);
+                        }
+
                         return postload.Failed == 0 ? 0 : 3;
 
                     case "backfill":
