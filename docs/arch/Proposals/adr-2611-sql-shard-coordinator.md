@@ -117,8 +117,18 @@ CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
   deletes are batched into one call per target shard, sent in parallel, and follow-up searches are grouped per shard, so
   fan-out is bounded by N rather than by the number of members.
 - **External Patient references.** A plain `?subject=Patient/X` also matches absolute references such as
-  `http://other/Patient/X`. Placement ignores these, so they also get pointers, keyed by the Patient id, whenever that id
-  hashes to a different shard. Pointer-routed searches therefore find them without a broadcast.
+  `http://other/Patient/X`. Placement ignores these, so they also get pointers, keyed by the Patient id. Pointer-routed
+  searches therefore find them without a broadcast. An absolute URL that matches the server's own base is indexed as local.
+  It can therefore set placement like any other local reference.
+- **Pointer rule.**
+  - Every Patient reference in a Patient compartment parameter, local or foreign, yields a pointer
+    `(PatientId, Type, Id, HomeBucket)` on the shard of `hash(PatientId)`.
+  - The pointer is skipped only when `hash(PatientId)` equals the resource's home bucket. The comparison is on buckets, not
+    shards, so moving buckets between shards (section 7) never invalidates a skipped pointer.
+- **`Patient.link`.** R4 puts Patient in the Patient compartment through `link`. Patient A with `link.other = Patient/B`
+  therefore writes the pointer `(B, Patient, A, bucket(A))` on B's shard, like any other secondary. A itself is still placed
+  by `hash(A)`. Linkage is not in the R4 Patient compartment and gets no pointers; it is placed by `source` through the
+  locator.
 
 #### Changing patients and re-homing
 
@@ -255,7 +265,7 @@ compartment indices. The coordinator assigns each entry a shard before anything 
 | **One shard plus compartment pointers** on other shards (an entry references a second patient) | Write the pointers first, outside the transaction, then run the single-shard transaction | Fully atomic. If the bundle fails, the pointers are spare and a watchdog removes them (section 1) |
 | **One shard plus reference-type *creates*** (Synthea-style bundle that creates a Practitioner or Organization) | Write the creates into the local replica inside the shard transaction, together with an outbox row. After commit, the outbox replicates them to the home shard and the other shards | Atomic on the patient shard. Creates have no prior version to conflict with. A client-assigned ID that already exists on the home shard is detected during replication and handled as a conflict |
 | **One shard plus reference-type conditional creates that match** (`ifNoneExist` finds the Practitioner) | No write is issued for that entry | Unchanged |
-| **Entries on several shards** (several patients, or reference-type updates) | **Azure SQL elastic database transaction** (below). Fallback if the spike fails: staged two-phase commit | Atomic and isolated, like a single database. Only the commit phase is not simultaneous across shards |
+| **Entries on several shards** (several patients, or reference-type updates) | **Azure SQL elastic database transaction** (below), validated on Hyperscale from Linux by the spike | Atomic and isolated, like a single database. Only the commit phase is not simultaneous across shards |
 
 #### Cross-shard transactions: Azure SQL elastic database transactions
 
@@ -278,6 +288,30 @@ So the current runtime (.NET on Azure Linux, `build/docker/Dockerfile:90`) shoul
 change of OS, container image, or driver. This is inferred from the code, not documented, and is the first thing the spike
 must prove. The spike must also prove that elastic transactions work on Hyperscale, which the documentation does not exclude.
 
+**Spike result: go.** The elastic transaction spike (`tools/ElasticTransactionSpike`, README "Azure results") ran on Ubuntu
+24.04, .NET 11 and `Microsoft.Data.SqlClient` 7.1.2. It ran against two Hyperscale databases on one logical server, two
+Hyperscale databases on separate servers joined by a communication link, and General Purpose for comparison. All three
+configurations went from promotion to commit:
+- **Promotion.** The non-MSDTC promoter is used. The client's `DistributedIdentifier` equals the server's
+  `transaction_uow` on both participants, and the non-delegating participant shows a `DTCXact` enlistment. The first, cold
+  promotion takes about 330–420 ms; after that, promotion takes about 3 ms.
+- **Cost.**
+  - Two rows per transaction: p50 goes from about 5.4 ms to about 13.5 ms, roughly 2.5 times. Throughput is 40–50% of a
+    single database at the same concurrency, and lock hold time is about 3 times longer.
+  - `MergeResources` on both shards: p50 goes from about 21 ms to about 31 ms, roughly 1.45 times, and lock hold time
+    doubles (8.9 to 17.6 ms).
+  - The cross-server configuration costs the same as the same-server one within noise.
+- **Faults.** 15 scenarios, each repeated 3 times across all configurations and workloads, never produced a partial
+  outcome. The scenarios include:
+  - killing either participant before or after `Complete()`;
+  - a timeout on the client or on a participant;
+  - a client crash before, after, or during commit.
+- **Soak.** A 10-minute soak at concurrency 16 committed 415K distributed transactions (about 690 per second, p99 47 ms) with
+  no failures and no partial outcomes.
+
+Still open: database failover during commit was not injected, and Azure SQL team support for this configuration is
+unconfirmed (Open question 2).
+
 **Infrastructure requirements.**
 - All shards are single databases in Azure SQL Database. Elastic transactions cannot span Azure SQL Database and Managed
   Instance.
@@ -297,6 +331,12 @@ must prove. The spike must also prove that elastic transactions work on Hypersca
    completes. If the scope aborts, the row stays incomplete and `TransactionWatchdog` finds no resources to roll forward.
 4. Retries are not allowed inside the scope. `SqlRetryService` must retry the whole transaction, never a single command on an
    enlisted connection.
+5. **In-doubt outcomes.**
+   - When the coordinating participant dies, the client gets `TransactionInDoubtException`. In the spike these always
+     resolved to rolled back, but the coordinator must treat the outcome as unknown.
+   - It re-reads the entries' current versions on every participant, then reports either success or a retryable failure.
+     It never assumes the transaction aborted.
+   - Losing a non-coordinating participant aborts the transaction with error 40197, which is retryable as a whole.
 
 **Guarantees and cost.** Writers on every shard hold normal SQL locks until the distributed commit, so isolation is the same
 as on a single database. Readers under RCSI are not blocked. During the commit phase, which lasts milliseconds, a reader
@@ -304,9 +344,11 @@ can briefly see one shard committed and another not yet committed. Cost: one ext
 service, and locks held on every participant for the duration of the transaction. Single-shard transactions never promote
 and are unchanged.
 
-#### Fallback: staged two-phase commit
+#### Fallback: staged two-phase commit (not needed)
 
-Use this only if the spike shows that elastic transactions cannot be used (Linux, Hyperscale, or lock-duration cost). The
+The spike showed that elastic transactions work on Linux and Hyperscale at an acceptable cost, so this fallback will not be
+built. It is kept for reference, in case a future deployment cannot use elastic transactions (for example, a mix of Azure SQL
+Database and Managed Instance). The
 coordinator then runs its own commit protocol. It follows Percolator: the decision is recorded on one participant, the
 **primary shard**, so the catalog is not on the commit path and no participant ever needs to roll back a visible write.
 
@@ -482,7 +524,7 @@ The full R4 end-to-end search, CRUD, and bundle suites must also pass against th
 | Broad scans, `_total=accurate`, analytics-style search | Parallelism across N shards can make these faster than today |
 | Writes | Single shard, roughly the same as today; reference-type writes cost N; writes that add a second patient add one pointer write |
 | Single-patient transaction bundles | Same as today (atomic on one shard) |
-| Cross-shard transaction bundles | Atomic through elastic transactions: one extra prepare round trip coordinated by the service, with locks held on every participant until commit |
+| Cross-shard transaction bundles | Atomic through elastic transactions, with locks held on every participant until commit. Measured cost: about 1.45 times single-shard `MergeResources` latency (p50 21 → 31 ms) and twice the lock hold time; simple two-row transactions add about 8–10 ms at p50 |
 | Read by client-assigned ID for compartment resources | Up to 2 hops (locator) |
 
 ## Status
@@ -499,9 +541,8 @@ Proposed
 ### Negative / risks
 - Every cross-patient search fans out, which multiplies DTU/vCore cost by about N for selective queries and amplifies tail latency.
 - Reference-type replicas are written synchronously, but a failed replica write is repaired in the background. Until it is repaired, a join against that replica can return stale results.
-- Cross-shard transactions depend on elastic transactions working from .NET on Linux and on Hyperscale. Both are inferred from
-  the code and not documented. If either fails, the fallback is a custom commit protocol, which is much more complex and
-  lets searches briefly see a transaction partly applied.
+- Cross-shard transactions depend on elastic transactions from .NET on Linux against Hyperscale. The spike proved that this
+  works, but the documentation still describes only .NET Framework, so Azure SQL team support must be confirmed.
 - Cross-shard transactions hold locks on every participant across extra round trips, so contention on hot resources gets worse.
 - Compartment pointers and the re-home job add bookkeeping: pointer ordering, a sweeper, and drift after patient merges.
 - Operational surface grows: N databases to provision, upgrade, back up, and keep geo-replicated; shard-aware monitoring is needed.
@@ -509,9 +550,10 @@ Proposed
 
 ### Open questions
 1. Which resource types are replicated reference types, and is eventual consistency for them acceptable to customers?
-2. Do elastic database transactions promote and commit from `Microsoft.Data.SqlClient` on .NET on Linux, against Hyperscale, with
-   `MergeResources` running inside the scope? Will the Azure SQL team support this configuration, given that the documentation
-   still describes only .NET Framework?
+2. Will the Azure SQL team support elastic transactions from `Microsoft.Data.SqlClient` on .NET on Linux against Hyperscale,
+   given that the documentation still describes only .NET Framework? The spike showed that this configuration promotes and
+   commits, with `MergeResources` running inside the scope, and that faults never leave a partial outcome. Database failover
+   during commit is still untested.
 3. Should server-assigned IDs encode the bucket (a behavior change visible to clients)?
 4. How often are resources re-assigned to a different patient (merges, `Patient.link`, corrections)? This sets the re-home
    job's load and how far data drifts.
@@ -525,7 +567,8 @@ Proposed
 1. **Spike:** run 2–4 local shards with `ShardedSearchService` and `ShardedFhirDataStore`, a static shard map, broadcast search
    with `(sid, shard)` merge, replicated reference types, and compartment pointers. Measure fan-out overhead and p50/p99
    against the F^N tail-latency model, using the E2E search suites and a large-scale test dataset.
-2. **Elastic transaction spike** (do first; it decides between elastic transactions and the fallback protocol): run the
+2. **Elastic transaction spike (done: go; see section 5).** Remaining: failover injection and confirming support with the
+   Azure SQL team. Original scope: run the
    Linux container image against two Hyperscale databases on one logical server, then on two servers joined by a
    communication link. Run a `TransactionScope` around `MergeResources` on both. Inject faults: kill the client before and
    after `Complete()`, and fail over one database. Measure latency and lock duration against single-shard transactions, and
