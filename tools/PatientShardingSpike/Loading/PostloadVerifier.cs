@@ -544,7 +544,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
         {
             var server = new Uri(stage.Sharded.Server);
             JsonElement[] entries = bundle.GetProperty("entry").EnumerateArray().ToArray();
-            Check(checks, "every entry 2xx with a location", transaction.Entries.Count == entries.Length && transaction.Entries.All(e => e.Status?.StartsWith('2', StringComparison.Ordinal) == true && e.Location != null));
+            // Both servers omit response.location on a 200 update, so only creates must carry one.
+            Check(
+                checks,
+                "every entry 2xx, creates with a location",
+                transaction.Entries.Count == entries.Length && transaction.Entries.All(e => e.Status?.StartsWith('2', StringComparison.Ordinal) == true && (e.Location != null || !e.Status.StartsWith("201", StringComparison.Ordinal))));
 
             var resources = new List<WrittenResource>();
             var read = new JsonElement?[entries.Length];
@@ -552,15 +556,16 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             for (int i = 0; i < Math.Min(entries.Length, transaction.Entries.Count); i++)
             {
                 PostloadEntryResult result = transaction.Entries[i];
-                if (result.Location == null)
+                JsonElement request = entries[i].GetProperty("request");
+                string method = request.GetProperty("method").GetString();
+                string location = result.Location ?? (method == "PUT" ? request.GetProperty("url").GetString().Split('?')[0] : null);
+                if (location == null)
                 {
                     continue;
                 }
 
-                (string type, string id) = ParseLocation(result.Location);
+                (string type, string id) = ParseLocation(location);
                 string key = string.Concat(type, "/", id);
-                JsonElement request = entries[i].GetProperty("request");
-                string method = request.GetProperty("method").GetString();
                 bool created = result.Status?.StartsWith("201", StringComparison.Ordinal) == true;
                 if (entries[i].TryGetProperty("fullUrl", out JsonElement fullUrl))
                 {
