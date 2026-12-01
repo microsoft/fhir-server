@@ -187,6 +187,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                 }
 
                 await WritePostloadAsync(cancellationToken);
+                await WriteRulePlacedAsync(cancellationToken);
             }
             finally
             {
@@ -1239,6 +1240,110 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
                 observation["valueQuantity"] = new JsonObject { ["value"] = 170, ["unit"] = "cm", ["system"] = "http://unitsofmeasure.org", ["code"] = "cm" };
                 return observation;
             }
+        }
+
+        /// <summary>
+        /// Writes the rule-placed Linkage and Device cases. A separate random stream keeps the rest of the output identical
+        /// to a run without them, so the two files can be imported incrementally on top of an earlier load.
+        /// </summary>
+        private async Task WriteRulePlacedAsync(CancellationToken cancellationToken)
+        {
+            if (_profile.Messy?.RulePlaced is not RulePlacedProfile rules)
+            {
+                return;
+            }
+
+            var rng = new Random(_profile.Seed + 2);
+            string foreignBase = ResourcePlacer.NormalizeBaseUrl(_profile.Messy.ForeignBaseUrl);
+            string PickPatient() => _patients[rng.Next(_patients.Count)];
+            string Foreign(int i) => string.Concat(foreignBase, "Patient/", i % 2 == 0 ? PickPatient() : NextId("ext-rule"));
+            JsonObject Item(string type, string reference) => new() { ["type"] = type, ["resource"] = new JsonObject { ["reference"] = reference } };
+
+            for (int i = 0; i < rules.LinkagesSingleLocal; i++)
+            {
+                var items = new JsonArray(Item("source", "Patient/" + PickPatient()));
+                if (i % 2 == 1 && _practitioners.Count > 0)
+                {
+                    items.Add(Item("alternate", "Practitioner/" + _practitioners[rng.Next(_practitioners.Count)]));
+                    Count("rule.linkageSingleLocalWithNonPatientItem");
+                }
+
+                await WriteNewAsync(Linkage("mx-lnk-single", items), true, cancellationToken);
+                Count("rule.linkageSingleLocal");
+            }
+
+            for (int i = 0; i < rules.LinkagesTwoLocal; i++)
+            {
+                string source = PickPatient();
+                string alternate = null;
+                for (int attempt = 0; attempt < 1000 && alternate == null; attempt++)
+                {
+                    string candidate = PickPatient();
+                    if (PlacementHash.BucketForPatient(candidate) != PlacementHash.BucketForPatient(source)
+                        && (_options.ShardCount == 1 || ShardOf(candidate) != ShardOf(source)))
+                    {
+                        alternate = candidate;
+                    }
+                }
+
+                if (alternate == null)
+                {
+                    Count("rule.linkageTwoLocal.skippedNoCandidate");
+                    continue;
+                }
+
+                JsonObject sourceItem = Item("source", "Patient/" + source);
+                JsonObject alternateItem = Item("alternate", "Patient/" + alternate);
+                bool alternateFirst = rng.NextDouble() < rules.LinkageAlternateFirstRate;
+                await WriteNewAsync(Linkage("mx-lnk-two", alternateFirst ? [alternateItem, sourceItem] : [sourceItem, alternateItem]), true, cancellationToken);
+                Count("rule.linkageTwoLocal");
+                if (alternateFirst)
+                {
+                    Count("rule.linkageTwoLocal.alternateFirst");
+                }
+            }
+
+            for (int i = 0; i < rules.LinkagesForeignOnly; i++)
+            {
+                await WriteNewAsync(Linkage("mx-lnk-foreign", [Item("source", Foreign(i))]), true, cancellationToken);
+                Count(i % 2 == 0 ? "rule.linkageForeignOnly.collidingId" : "rule.linkageForeignOnly.newId");
+            }
+
+            for (int i = 0; i < rules.LinkagesForeignPlusLocal; i++)
+            {
+                await WriteNewAsync(Linkage("mx-lnk-foreignlocal", [Item("source", Foreign(i)), Item("alternate", "Patient/" + PickPatient())]), true, cancellationToken);
+                Count(i % 2 == 0 ? "rule.linkageForeignPlusLocal.collidingId" : "rule.linkageForeignPlusLocal.newId");
+            }
+
+            for (int i = 0; i < rules.DevicesForeignPatient; i++)
+            {
+                JsonObject device = Device("mx-dev-foreign");
+                device["patient"] = new JsonObject { ["reference"] = Foreign(i) };
+                await WriteNewAsync(device, true, cancellationToken);
+                Count(i % 2 == 0 ? "rule.deviceForeignPatient.collidingId" : "rule.deviceForeignPatient.newId");
+            }
+
+            for (int i = 0; i < rules.DevicesWithoutPatient; i++)
+            {
+                await WriteNewAsync(Device("mx-dev-nopat"), true, cancellationToken);
+                Count("rule.deviceWithoutPatient");
+            }
+
+            JsonObject Linkage(string prefix, JsonArray items) => new()
+            {
+                ["resourceType"] = "Linkage",
+                ["id"] = NextId(prefix),
+                ["active"] = true,
+                ["item"] = items,
+            };
+
+            JsonObject Device(string prefix) => new()
+            {
+                ["resourceType"] = "Device",
+                ["id"] = NextId(prefix),
+                ["status"] = "active",
+                ["type"] = new JsonObject { ["text"] = "Glucose monitor" },
+            };
         }
     }
 }

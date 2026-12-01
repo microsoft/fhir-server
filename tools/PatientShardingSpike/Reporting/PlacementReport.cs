@@ -59,6 +59,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         private const int InboundPerPatient = 20;
         private const int GroupMemberSample = 50;
         private const int TopFanOut = 20;
+        private const int RulePlacedPerCase = 200;
 
         private static readonly string[] HistogramLabels = ["0", "1", "2", "3-5", "6-10", "11-100", "101-1000", "1001+"];
 
@@ -91,6 +92,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
         private readonly JsonArray _groups = [];
         private readonly JsonArray _appointments = [];
         private readonly JsonArray _links = [];
+        private readonly JsonArray _rulePlaced = [];
+        private readonly Dictionary<string, int> _rulePlacedCases = new(StringComparer.Ordinal);
         private readonly JsonArray _unanchored = [];
         private readonly JsonArray _indirect = [];
         private readonly Dictionary<string, int> _referenceTypeSamples = new(StringComparer.Ordinal);
@@ -498,6 +501,95 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
 
             CountPointers(resource, type, id, placement, stats);
             CollectSamples(resource, type, id);
+            if (PlacementRules.RulePlacement.TryGetValue(type, out (string Param, string[] Path) rule))
+            {
+                SampleRulePlaced(resource, type, id, placement, rule.Param, rule.Path);
+            }
+        }
+
+        /// <summary>
+        /// Samples rule-placed resources (Device, Linkage) by case, with every Patient the rule parameter references, so the
+        /// harness can query <c>Linkage?source=</c>, <c>Linkage?item=</c> and <c>Device?patient=</c> and expect each to find them.
+        /// </summary>
+        private void SampleRulePlaced(JsonElement resource, string type, string id, ResourcePlacement placement, string param, string[] path)
+        {
+            var patients = new JsonArray();
+            int local = 0;
+            int external = 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string reference in References(resource, path))
+            {
+                PatientReferenceKind kind = _placer.Classify(reference, out string patientId);
+                bool isLocal = kind is PatientReferenceKind.Local or PatientReferenceKind.ServerBaseUrl;
+                if (!isLocal && kind != PatientReferenceKind.External)
+                {
+                    continue;
+                }
+
+                if (isLocal && _deletedPatients.Contains(patientId))
+                {
+                    return;
+                }
+
+                if (isLocal)
+                {
+                    local++;
+                }
+                else
+                {
+                    external++;
+                }
+
+                bool primary = isLocal && patientId == placement.PrimaryPatientId;
+                patients.Add(new JsonObject
+                {
+                    ["patientId"] = patientId,
+                    ["reference"] = reference,
+                    ["external"] = !isLocal,
+                    ["collidingWithLocalPatient"] = !isLocal && _patients.Contains(patientId),
+                    ["primary"] = primary,
+                    ["pointer"] = seen.Add(patientId) && !primary && PlacementHash.BucketForPatient(patientId) != placement.HomeBucket,
+                });
+            }
+
+            string kase = type == "Device"
+                ? (local, external) switch
+                {
+                    (> 0, _) => "localPatient",
+                    (0, > 0) => _patients.Contains(placement.ExternalPatientIds[0]) ? "foreignPatientCollidingId" : "foreignPatientNewId",
+                    _ => "noPatient",
+                }
+                : (local, external) switch
+                {
+                    (1, 0) => "singleLocal",
+                    (> 1, 0) => "multiLocal",
+                    (0, > 0) => "foreignOnly",
+                    (> 0, > 0) => "foreignPlusLocal",
+                    _ => "noPatient",
+                };
+
+            string key = string.Concat(type, "/", kase);
+            int sampled = _rulePlacedCases.GetValueOrDefault(key);
+            if (sampled >= Math.Min(_options.SampleLimit, RulePlacedPerCase))
+            {
+                return;
+            }
+
+            _rulePlacedCases[key] = sampled + 1;
+            _rulePlaced.Add(new JsonObject
+            {
+                ["type"] = type,
+                ["id"] = id,
+                ["case"] = kase,
+                ["ruleParam"] = param,
+                ["searchParams"] = type == "Linkage" ? new JsonArray("source", "item") : new JsonArray(param),
+                ["homeBucket"] = placement.HomeBucket,
+                ["homeShard"] = PlacementHash.ShardForBucket(placement.HomeBucket, _options.ShardCount),
+                ["primaryPatientId"] = placement.PrimaryPatientId,
+                ["locator"] = placement.NeedsLocator,
+                ["compartmentMember"] = false,
+                ["patients"] = patients,
+            });
         }
 
         private void CountPointers(JsonElement resource, string type, string id, ResourcePlacement placement, TypeStats stats)
@@ -873,6 +965,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                 ["groups"] = _groups,
                 ["appointments"] = _appointments,
                 ["links"] = _links,
+                ["rulePlaced"] = _rulePlaced,
             };
 
             if (_options.AfterPostload)

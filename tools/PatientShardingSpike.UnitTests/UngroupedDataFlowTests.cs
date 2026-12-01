@@ -15,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting;
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Scaling;
@@ -229,6 +230,74 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
             Assert.Equal(15, enricher.SecondaryPool.Count);
             Assert.NotEmpty(secondary);
             Assert.All(secondary, id => Assert.Contains(id, eligible));
+        }
+
+        [Fact]
+        public async Task GivenRulePlacedCases_WhenEnriched_ThenOnlyLinkageAndDeviceFilesAreAddedAndTheRestIsUnchanged()
+        {
+            await EnrichAsync("messy", "without", p => p.Messy.RulePlaced = null);
+            await EnrichAsync("messy", "with");
+
+            string[] without = Files("without");
+            string[] with = Files("with");
+            Assert.Equal(["Device-messy.ndjson", "Linkage-messy.ndjson"], with.Except(without).Order(StringComparer.Ordinal));
+            Assert.Empty(without.Except(with));
+            foreach (string file in without.Where(f => f != CrossPatientEnricher.SummaryFile))
+            {
+                Assert.Equal(File.ReadAllBytes(Path.Combine(_root, "without", file)), File.ReadAllBytes(Path.Combine(_root, "with", file)));
+            }
+        }
+
+        [Fact]
+        public async Task GivenRulePlacedCases_WhenReportedAndPartitioned_ThenSamplesCoverEveryCaseAndMarkExactlyThePartitionersPointers()
+        {
+            await EnrichAsync("messy", "out");
+            await new PlacementReport(Store("out"), Store("out"), new PlacementReportOptions { ShardCount = Shards, ServerBaseUrl = ServerBaseUrl }, TextWriter.Null).RunAsync(default);
+            var partitionOptions = new PartitionOptions { ShardCount = Shards, FirstCopy = 0, LastCopy = 0, ReplicateReferenceTypes = true, Parallelism = 2 };
+            await new Partitioner(Store("out"), Store("partitioned"), partitionOptions, TextWriter.Null).RunAsync(default);
+
+            JsonNode samples = JsonNode.Parse(File.ReadAllText(Path.Combine(_root, "out", "_report", PlacementReport.SamplesFile)))!;
+            List<JsonNode> rulePlaced = samples["rulePlaced"]!.AsArray().Select(r => r!).ToList();
+            Assert.Equal(
+                ["Device/foreignPatientCollidingId", "Device/foreignPatientNewId", "Device/noPatient", "Linkage/foreignOnly", "Linkage/foreignPlusLocal", "Linkage/multiLocal", "Linkage/singleLocal"],
+                rulePlaced.Select(r => $"{(string)r["type"]}/{(string)r["case"]}").Distinct().Order(StringComparer.Ordinal));
+
+            HashSet<string> pointerRows = Directory.GetFiles(Path.Combine(_root, "partitioned"), Partitioner.PointerTable + "-*.tsv", SearchOption.AllDirectories)
+                .SelectMany(File.ReadAllLines)
+                .Select(l => l.Split('\t'))
+                .Where(r => r[1] is "Linkage" or "Device")
+                .Select(r => $"{r[0]}/{r[1]}/{r[2]}/{r[3]}")
+                .ToHashSet(StringComparer.Ordinal);
+            var sampledPointers = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JsonNode sample in rulePlaced)
+            {
+                string type = (string)sample["type"]!;
+                string id = (string)sample["id"]!;
+                string primary = (string)sample["primaryPatientId"];
+                List<JsonNode> patients = sample["patients"]!.AsArray().Select(p => p!).ToList();
+                Assert.True((bool)sample["locator"]!);
+                Assert.Equal(primary, (string)patients.FirstOrDefault(p => !(bool)p["external"]!)?["patientId"]);
+                short home = primary == null ? PlacementHash.BucketForResource(type, id) : PlacementHash.BucketForPatient(primary);
+                Assert.Equal(home, (short)sample["homeBucket"]!);
+                foreach (JsonNode patient in patients.Where(p => (bool)p["pointer"]!))
+                {
+                    sampledPointers.Add($"{(string)patient["patientId"]}/{type}/{id}/{home}");
+                }
+
+                if ((string)sample["case"]! == "multiLocal")
+                {
+                    Assert.NotEqual(ShardOf((string)patients[0]["patientId"]!), ShardOf((string)patients[1]["patientId"]!));
+                }
+            }
+
+            Assert.NotEmpty(sampledPointers);
+            Assert.Equal(pointerRows.Order(StringComparer.Ordinal), sampledPointers.Order(StringComparer.Ordinal));
+
+            JsonNode alternateFirst = File.ReadLines(Path.Combine(_root, "out", "Linkage-messy.ndjson"))
+                .Select(l => JsonNode.Parse(l)!)
+                .First(l => (string)l["item"]![0]!["type"] == "alternate");
+            JsonNode alternateFirstSample = rulePlaced.Single(r => (string)r["id"] == (string)alternateFirst["id"]);
+            Assert.Equal((string)alternateFirst["item"]![0]!["resource"]!["reference"], "Patient/" + (string)alternateFirstSample["primaryPatientId"]);
         }
 
         [Theory]

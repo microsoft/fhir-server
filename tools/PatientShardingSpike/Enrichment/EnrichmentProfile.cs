@@ -234,5 +234,37 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Enrichment
 
         /// <summary>Gets or sets the number of post-load transaction bundles with urn:uuid and conditional references.</summary>
         public int TransactionBundles { get; set; } = 50;
+
+        /// <summary>Gets or sets the rule-placed (Linkage, Device) cases; null disables them.</summary>
+        public RulePlacedProfile RulePlaced { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Linkage and Device resources that exercise rule placement and rule-parameter pointers. They are drawn from a separate
+    /// random stream and written to <c>Linkage-messy.ndjson</c> and <c>Device-messy.ndjson</c>, so enabling them leaves the
+    /// rest of the output unchanged and the two files can be loaded as an incremental import.
+    /// </summary>
+    internal sealed class RulePlacedProfile
+    {
+        /// <summary>Gets or sets the number of Linkages with one local Patient source (half also have a non-Patient alternate).</summary>
+        public int LinkagesSingleLocal { get; set; } = 100;
+
+        /// <summary>Gets or sets the number of Linkages with two local Patients on different shards (different buckets with one shard).</summary>
+        public int LinkagesTwoLocal { get; set; } = 100;
+
+        /// <summary>Gets or sets the fraction of two-local Linkages whose alternate item comes first, so it places the Linkage.</summary>
+        public double LinkageAlternateFirstRate { get; set; } = 0.25;
+
+        /// <summary>Gets or sets the number of Linkages whose only Patient is a foreign URL (alternating colliding and new ids).</summary>
+        public int LinkagesForeignOnly { get; set; } = 100;
+
+        /// <summary>Gets or sets the number of Linkages with a foreign-URL source and a local Patient alternate.</summary>
+        public int LinkagesForeignPlusLocal { get; set; } = 50;
+
+        /// <summary>Gets or sets the number of Devices whose patient is a foreign URL (alternating colliding and new ids).</summary>
+        public int DevicesForeignPatient { get; set; } = 100;
+
+        /// <summary>Gets or sets the number of Devices without a patient.</summary>
+        public int DevicesWithoutPatient { get; set; } = 100;
     }
 }

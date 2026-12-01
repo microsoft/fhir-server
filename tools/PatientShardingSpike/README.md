@@ -151,6 +151,15 @@ field).
   - Patient deletes.
   - Transaction bundles with `urn:uuid` and conditional (`Patient?identifier=`) references.
   - InitialLoad `$import` cannot carry these changes.
+- **Rule-placed Linkage and Device** (`rulePlaced`; set it to `null` to omit), written last to `Linkage-messy.ndjson` and
+  `Device-messy.ndjson` with their own random stream, so every other output file is unchanged and the two files can be
+  loaded as an incremental `$import`:
+  - `linkagesSingleLocal`: one local Patient source, half with an extra Practitioner `alternate` item;
+  - `linkagesTwoLocal`: two local Patient sources on different shards, with the `alternate` item first in
+    `linkageAlternateFirstRate` (25%) of them;
+  - `linkagesForeignOnly` and `linkagesForeignPlusLocal`: foreign-URL Patient sources, alone or after a local one;
+  - `devicesForeignPatient` and `devicesWithoutPatient`.
+  - Foreign ids alternate between ids that collide with a local Patient and new ids.
 
 **`moderate`** (and **`moderate-messy`**, which adds the messy cases) is a mix for performance runs. It has the same kinds
 of cross-patient resource, at lower rates, and draws secondary patients and Group members only from a pool
@@ -180,7 +189,12 @@ targets. Use `stress` for the multi-patient share.
   - households;
   - groups;
   - appointments;
-  - links, with `external` and the original `reference` for foreign-URL targets.
+  - links, with `external` and the original `reference` for foreign-URL targets;
+  - `rulePlaced`: up to 200 Linkage and Device resources per case (`singleLocal`, `multiLocal`, `foreignOnly`,
+    `foreignPlusLocal`, `noPatient` for Linkage; `localPatient`, `foreignPatientCollidingId`, `foreignPatientNewId`,
+    `noPatient` for Device). Each has `searchParams` (`source` and `item`, or `patient`), `homeBucket`, `homeShard`,
+    `primaryPatientId` (null when hashed), `locator` and `patients[]` with `patientId`, `reference`, `external`,
+    `collidingWithLocalPatient`, `primary` and `pointer` (true when the contract writes a CompartmentPointer for it).
 - `report --after-postload` writes the same two files to `_report-postload/`, for sweeps that run after `postload`:
   - It applies `_postload/updates.ndjson`, so Observations appear under their new subject.
   - It applies `deletes.ndjson`. Deleted Patients are excluded from every sample: secondary patients, inbound entries
