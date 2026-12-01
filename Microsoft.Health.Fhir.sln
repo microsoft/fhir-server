@@ -219,6 +219,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Microsoft.Health.Fhir.R5.Fi
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Microsoft.Health.Fhir.Ignixa", "src\Microsoft.Health.Fhir.Ignixa\Microsoft.Health.Fhir.Ignixa.csproj", "{87B98ECB-D37E-4DD7-A51C-1AE7CB8765F7}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PatientShardingSpike", "tools\PatientShardingSpike\PatientShardingSpike.csproj", "{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PatientShardingSpike.UnitTests", "tools\PatientShardingSpike.UnitTests\PatientShardingSpike.UnitTests.csproj", "{7CF8A5A8-F7CC-412B-82A2-40DFFC558566}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -525,6 +529,14 @@ Global
 		{87B98ECB-D37E-4DD7-A51C-1AE7CB8765F7}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{87B98ECB-D37E-4DD7-A51C-1AE7CB8765F7}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{87B98ECB-D37E-4DD7-A51C-1AE7CB8765F7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7CF8A5A8-F7CC-412B-82A2-40DFFC558566}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7CF8A5A8-F7CC-412B-82A2-40DFFC558566}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7CF8A5A8-F7CC-412B-82A2-40DFFC558566}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7CF8A5A8-F7CC-412B-82A2-40DFFC558566}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -627,6 +639,8 @@ Global
 		{B94DB985-4C1C-424A-883F-5768C712EEB7} = {586EF3B3-1999-4C3B-A9E2-DFD9BDCCB7FE}
 		{403956B2-D125-4EA2-A33D-3C4B73AC114B} = {586EF3B3-1999-4C3B-A9E2-DFD9BDCCB7FE}
 		{87B98ECB-D37E-4DD7-A51C-1AE7CB8765F7} = {586EF3B3-1999-4C3B-A9E2-DFD9BDCCB7FE}
+		{F4F08D1B-C2BB-4AD2-8CC2-3D5DD07FF488} = {B70945F4-01A6-4351-955B-C4A2943B5E3B}
+		{7CF8A5A8-F7CC-412B-82A2-40DFFC558566} = {B70945F4-01A6-4351-955B-C4A2943B5E3B}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {E370FB31-CF95-47D1-B1E1-863A77973FF8}

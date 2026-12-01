@@ -1,0 +1,4 @@
+<Project>
+  <!-- tools/Directory.Build.props turns test settings off for tool projects; this test project imports the root props directly. -->
+  <Import Project="$(MSBuildThisFileDirectory)../../Directory.Build.props" />
+</Project>
