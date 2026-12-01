@@ -30,6 +30,7 @@
 #                               Override the config (e.g. STEPS=32,64 DURATION=120 FRACTIONS=0,0.2).
 #   WORK_DIR                    Build output, samples, results and logs (default: ~/shard-load).
 #   SKIP_BUILD=1                Reuse the last published build.
+#   TARGET_FRAMEWORK            Framework to publish (default: the last of the repo's TargetFrameworks).
 # Any extra arguments are passed to shard-sweep.
 
 set -euo pipefail
@@ -48,19 +49,35 @@ log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
 # The SDK pinned in global.json; installed per user if missing.
 SDK_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/global.json" | head -n 1)"
-export DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
+# DOTNET_ROOT must name the real install, or the published apphost cannot find the runtime.
+if [[ -z "${DOTNET_ROOT:-}" ]]; then
+  if [[ -x "$HOME/.dotnet/dotnet" ]]; then
+    DOTNET_ROOT="$HOME/.dotnet"
+  elif command -v dotnet >/dev/null 2>&1; then
+    DOTNET_ROOT="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+  else
+    DOTNET_ROOT="$HOME/.dotnet"
+  fi
+fi
+export DOTNET_ROOT
 export PATH="$DOTNET_ROOT:$PATH"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   if ! dotnet --list-sdks 2>/dev/null | grep -q "^$SDK_VERSION "; then
+    # A system install (e.g. /usr/share/dotnet) is not user-writable; install side by side per user.
+    [[ -w "$DOTNET_ROOT" ]] || DOTNET_ROOT="$HOME/.dotnet"
+    export DOTNET_ROOT PATH="$DOTNET_ROOT:$PATH"
     log "Installing .NET SDK $SDK_VERSION into $DOTNET_ROOT"
     curl -sSL https://dot.net/v1/dotnet-install.sh -o "$WORK_DIR/dotnet-install.sh"
     bash "$WORK_DIR/dotnet-install.sh" --version "$SDK_VERSION" --install-dir "$DOTNET_ROOT"
   fi
 
-  log "Publishing PerfTester (Release) to $BIN_DIR"
-  dotnet publish "$REPO_ROOT/tools/PerfTester/PerfTester.csproj" -c Release -o "$BIN_DIR" -nologo -v q
+  # The repo multi-targets (TargetFrameworks), and publish needs exactly one; default to the last listed.
+  PROJECT="$REPO_ROOT/tools/PerfTester/PerfTester.csproj"
+  TFM="${TARGET_FRAMEWORK:-$(dotnet msbuild "$PROJECT" -getProperty:TargetFrameworks -nologo | tr ';' '\n' | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '[:space:]')}"
+  log "Publishing PerfTester (Release, $TFM) to $BIN_DIR"
+  dotnet publish "$PROJECT" -c Release -f "$TFM" -o "$BIN_DIR" -nologo -v q
 fi
 
 HARNESS="$BIN_DIR/Microsoft.Health.Internal.Fhir.PerfTester"
