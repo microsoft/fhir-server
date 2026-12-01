@@ -22,5 +22,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         public static readonly Uri PrimaryKeyUri = new Uri("http://fhirserverforazure.microsoft.com/fhir/SearchParameter/Resource-primaryKey");
 
         public static readonly SearchParameterInfo PrimaryKeyParameter = new SearchParameterInfo(PrimaryKeyParameterName, PrimaryKeyParameterName, SearchParamType.Number, PrimaryKeyUri, null);
+
+        /// <summary>
+        /// The name of the internal parameter that matches resources by type-qualified id. Its value is a <see cref="ResourceIdsByType"/>.
+        /// </summary>
+        public const string ResourceKeyParameterName = "_resourceKey";
+
+        public static readonly Uri ResourceKeyUri = new Uri("http://fhirserverforazure.microsoft.com/fhir/SearchParameter/Resource-resourceKey");
+
+        public static readonly SearchParameterInfo ResourceKeyParameter = new SearchParameterInfo(ResourceKeyParameterName, ResourceKeyParameterName, SearchParamType.Token, ResourceKeyUri, null);
     }
 }

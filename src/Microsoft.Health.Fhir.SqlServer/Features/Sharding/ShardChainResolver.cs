@@ -13,6 +13,8 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
@@ -180,7 +182,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 : RewriteForward(chain, matches);
         }
 
-        private static Expression RewriteForward(ChainedExpression chain, IReadOnlyList<Match> matches)
+        private static SearchParameterExpression RewriteForward(ChainedExpression chain, IReadOnlyList<Match> matches)
         {
             var conditions = new List<Expression>();
             foreach (IGrouping<string, Match> type in matches
@@ -189,18 +191,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 .OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 string[] ids = type.Select(m => m.ResourceId).Distinct(StringComparer.Ordinal).OrderBy(i => i, StringComparer.Ordinal).ToArray();
-                conditions.Add(Expression.SearchParameter(
-                    chain.ReferenceSearchParameter,
-                    Expression.And(
-                        Expression.StringEquals(FieldName.ReferenceResourceType, null, type.Key, false),
-                        Expression.In(FieldName.ReferenceResourceId, null, ids))));
+                conditions.Add(Expression.And(
+                    Expression.StringEquals(FieldName.ReferenceResourceType, null, type.Key, false),
+                    Expression.In(FieldName.ReferenceResourceId, null, ids)));
             }
 
             return conditions.Count switch
             {
                 0 => null,
-                1 => conditions[0],
-                _ => Expression.Or(conditions),
+                1 => Expression.SearchParameter(chain.ReferenceSearchParameter, conditions[0]),
+                _ => Expression.SearchParameter(chain.ReferenceSearchParameter, Expression.Or(conditions)),
             };
         }
 
@@ -225,23 +225,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             ISearchParameterDefinitionManager definitions = _searchParameterDefinitionManagerResolver.Invoke();
-            SearchParameterInfo idParameter = definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id);
-            SearchParameterInfo typeParameter = definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
-
-            var conditions = new List<Expression>(byType.Count);
-            foreach (IGrouping<string, ShardResourceKey> type in byType)
+            if (byType.Count > 1)
             {
-                string[] ids = type.Select(t => t.ResourceId).OrderBy(i => i, StringComparer.Ordinal).ToArray();
-                Expression id = Expression.SearchParameter(idParameter, Expression.In(FieldName.TokenCode, null, ids));
-
-                // An id list applies only to its type, unless the search can't return another type.
-                bool onlyType = resourceTypes?.Count == 1 && resourceTypes.Contains(type.Key, StringComparer.Ordinal);
-                conditions.Add(onlyType
-                    ? id
-                    : Expression.And(Expression.SearchParameter(typeParameter, Expression.StringEquals(FieldName.TokenCode, null, type.Key, false)), id));
+                // SQL can't OR resource-table conditions at the top level, so several types' ids form one type-qualified condition.
+                var idsByType = new ResourceIdsByType(byType
+                    .Select(t => (t.Key, (IReadOnlyList<string>)t.Select(k => k.ResourceId).OrderBy(i => i, StringComparer.Ordinal).ToArray()))
+                    .ToList());
+                return Expression.SearchParameter(SqlSearchParameters.ResourceKeyParameter, new BinaryExpression(BinaryOperator.Equal, SqlFieldName.ResourceKey, null, idsByType));
             }
 
-            return conditions.Count == 1 ? conditions[0] : Expression.Or(conditions);
+            IGrouping<string, ShardResourceKey> type = byType[0];
+            string[] ids = type.Select(t => t.ResourceId).OrderBy(i => i, StringComparer.Ordinal).ToArray();
+            Expression id = Expression.SearchParameter(definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id), Expression.In(FieldName.TokenCode, null, ids));
+
+            // An id list applies only to its type, unless the search can't return another type.
+            if (resourceTypes?.Count == 1 && resourceTypes.Contains(type.Key, StringComparer.Ordinal))
+            {
+                return id;
+            }
+
+            SearchParameterInfo typeParameter = definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
+            return Expression.And(Expression.SearchParameter(typeParameter, Expression.StringEquals(FieldName.TokenCode, null, type.Key, false)), id);
         }
 
         /// <summary>

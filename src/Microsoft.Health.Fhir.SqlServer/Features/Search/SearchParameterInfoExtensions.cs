@@ -25,6 +25,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 case SqlSearchParameters.PrimaryKeyParameterName:
                     return SearchParameterColumnLocation.ResourceTable | SearchParameterColumnLocation.SearchParamTable;
                 case SearchParameterNames.Id:
+                case SqlSearchParameters.ResourceKeyParameterName:
                     return SearchParameterColumnLocation.ResourceTable;
                 default:
                     return SearchParameterColumnLocation.SearchParamTable;

@@ -18,5 +18,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions
         public const FieldName QuantityHigh = (FieldName)106;
         public const FieldName DateTimeIsLongerThanADay = (FieldName)107;
         public const FieldName PrimaryKey = (FieldName)108;
+        public const FieldName ResourceKey = (FieldName)109;
     }
 }
