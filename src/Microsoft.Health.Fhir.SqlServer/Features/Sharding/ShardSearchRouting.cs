@@ -29,6 +29,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// </remarks>
     internal sealed class ShardSearchRouting
     {
+        /// <summary>
+        /// The largest number of patients a reference condition can name and still route the search.
+        /// </summary>
+        internal const int MaxRoutedPatients = 100;
+
         private readonly ResourcePlacementPolicy _placement;
         private readonly PrimaryPatientResolver _primaryPatientResolver;
 
@@ -235,7 +240,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
                 case MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and:
                     string type = null;
-                    string id = null;
+                    IReadOnlyCollection<string> ids = null;
                     foreach (Expression part in and.Expressions)
                     {
                         switch (part)
@@ -244,7 +249,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                                 type = typeExpression.Value;
                                 break;
                             case StringExpression { StringOperator: StringOperator.Equals, FieldName: FieldName.ReferenceResourceId } idExpression:
-                                id = idExpression.Value;
+                                ids = new[] { idExpression.Value };
+                                break;
+                            case InExpression<string> { FieldName: FieldName.ReferenceResourceId } inExpression when inExpression.Values.Count <= MaxRoutedPatients:
+                                // A resolved chain names its targets this way. A long list reads too many pointer sets to be worth routing.
+                                ids = inExpression.Values;
                                 break;
                             case StringExpression { StringOperator: StringOperator.Equals, FieldName: FieldName.ReferenceBaseUri }:
                             case MissingFieldExpression { FieldName: FieldName.ReferenceBaseUri }:
@@ -255,9 +264,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         }
                     }
 
-                    if (id != null && string.Equals(type, KnownResourceTypes.Patient, StringComparison.Ordinal))
+                    if (ids != null && string.Equals(type, KnownResourceTypes.Patient, StringComparison.Ordinal))
                     {
-                        atoms.Add(ShardRouteAtom.ForPatient(id));
+                        atoms.AddRange(ids.Select(ShardRouteAtom.ForPatient));
                         return true;
                     }
 

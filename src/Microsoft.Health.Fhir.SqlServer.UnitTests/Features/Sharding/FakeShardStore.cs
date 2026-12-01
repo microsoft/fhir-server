@@ -44,6 +44,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<PatientReferenceEntry> PatientReferences { get; } = new();
 
+        public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
+
         public Dictionary<ShardResourceKey, ResourceWrapper> Resources { get; } = new();
 
         public List<(ResourceWrapper Wrapper, short? Bucket)> Merged { get; } = new();
@@ -221,6 +223,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         {
             _log.Add($"getPatientReferences:{ShardId}");
             IReadOnlyList<PatientReferenceEntry> found = PatientReferences.Where(r => keys.Contains(r.Key)).ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<ShardResourceKey>> GetReferenceTargetsAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            lock (_log)
+            {
+                _log.Add($"getReferenceTargets:{ShardId}:{resourceType}");
+            }
+
+            IReadOnlyList<ShardResourceKey> found = ReferenceTargets
+                .Where(r => r.ResourceType == resourceType && surrogateIds.Contains(r.SurrogateId) && searchParameterUrls.Contains(r.SearchParameterUrl))
+                .Select(r => r.Target)
+                .Distinct()
+                .ToList();
             return Task.FromResult(found);
         }
 

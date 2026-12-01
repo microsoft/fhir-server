@@ -18,5 +18,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             return context;
         }
+
+        public override SearchParameterQueryGeneratorContext VisitIn<T>(InExpression<T> expression, SearchParameterQueryGeneratorContext context)
+            => VisitJsonStringIn(context, VLatest.Resource.ResourceId, expression.Values);
     }
 }

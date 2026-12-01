@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -164,6 +165,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 reader => new PatientReferenceEntry(new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)), reader.GetString(3)),
                 _logger,
                 cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<ShardResourceKey>> GetReferenceTargetsAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            if (surrogateIds.Count == 0 || searchParameterUrls.Count == 0)
+            {
+                return Array.Empty<ShardResourceKey>();
+            }
+
+            using var cmd = new SqlCommand(
+                @"SELECT DISTINCT ReferenceResourceTypeId, ReferenceResourceId
+FROM dbo.ReferenceSearchParam
+WHERE ResourceTypeId = @ResourceTypeId
+  AND ResourceSurrogateId IN (SELECT value FROM OPENJSON(@SurrogateIds) WITH (value bigint '$'))
+  AND SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
+  AND ReferenceResourceTypeId IS NOT NULL");
+            cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
+            cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
+            cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
         }
 
         public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)

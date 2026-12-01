@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,7 +40,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// (the first), and the other shards exclude their types, so each resource is returned once.
     /// </para>
     /// <para>
-    /// Chained searches, <c>_has</c>, <c>_include</c> and <c>_revinclude</c> run on each shard against its own resources.
+    /// Chained searches and <c>_has</c> whose far side can be on another shard are resolved inner-first by
+    /// <see cref="ShardChainResolver"/>, and the outer search is routed by the resulting reference or <c>_id</c> condition.
+    /// <c>_include</c> and <c>_revinclude</c> run on each shard against its own resources.
     /// </para>
     /// </remarks>
     internal sealed class ShardedSearchService : SearchService
@@ -55,6 +58,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly ISqlServerFhirModel _model;
         private readonly ISearchParameterDefinitionManager.SearchableSearchParameterDefinitionManagerResolver _searchParameterDefinitionManagerResolver;
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
+        private readonly ShardingMetrics _metrics;
+        private readonly ShardChainResolver _chains;
         private readonly ILogger<ShardedSearchService> _logger;
         private IReadOnlyList<string> _allResourceTypes;
 
@@ -69,9 +74,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ISqlServerFhirModel model,
             ISearchParameterDefinitionManager.SearchableSearchParameterDefinitionManagerResolver searchParameterDefinitionManagerResolver,
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
+            ShardingMetrics metrics,
             ILogger<ShardedSearchService> logger)
             : base(searchOptionsFactory, dataStore, logger)
         {
+            _metrics = EnsureArg.IsNotNull(metrics, nameof(metrics));
+            _chains = new ShardChainResolver(stores, dataStore, metrics, searchParameterDefinitionManagerResolver);
             _dataStore = EnsureArg.IsNotNull(dataStore, nameof(dataStore));
             _stores = EnsureArg.IsNotNull(stores, nameof(stores));
             _shardMap = EnsureArg.IsNotNull(shardMap, nameof(shardMap));
@@ -122,6 +130,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             await _readiness.EnsureReadyAsync(cancellationToken);
             ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
+
+            if (map.ShardIds.Count > 1 && _chains.HasCrossShardChain(searchOptions.Expression))
+            {
+                // Chains are resolved again on each page, so a page reflects the far-side resources that exist when it's read.
+                Expression expression = await _chains.RewriteAsync(
+                    searchOptions.Expression,
+                    GetTypes(searchOptions.Expression),
+                    (types, condition, ct) => FindChainMatchesAsync(searchOptions, types, condition, map, ct),
+                    cancellationToken);
+
+                if (expression == null)
+                {
+                    return NoMatches(searchOptions);
+                }
+
+                searchOptions = searchOptions.Clone();
+                searchOptions.Expression = expression;
+            }
+
             ShardSearchPlan plan = await PlanAsync(searchOptions.Expression, map, cancellationToken);
 
             if (searchOptions.IsIncludesOperation)
@@ -181,6 +208,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         private static bool IsCatalogSearch(Expression expression)
         {
+            HashSet<string> types = GetTypes(expression);
+            return types?.Count == 1 && ShardedFhirDataStore.IsCatalogHomed(types.First());
+        }
+
+        /// <summary>
+        /// Gets the resource types the <c>_type</c> conditions of a search allow, or <c>null</c> when it has none.
+        /// </summary>
+        private static HashSet<string> GetTypes(Expression expression)
+        {
             var conjuncts = new List<Expression>();
             if (expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and)
             {
@@ -201,7 +237,104 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 }
             }
 
-            return types?.Count == 1 && ShardedFhirDataStore.IsCatalogHomed(types.First());
+            return types;
+        }
+
+        private static SearchResult NoMatches(SearchOptions searchOptions)
+        {
+            if (searchOptions.CountOnly)
+            {
+                return new SearchResult(0, searchOptions.UnsupportedSearchParams);
+            }
+
+            var result = SearchResult.Empty(searchOptions.UnsupportedSearchParams);
+            if (searchOptions.IncludeTotal == TotalType.Accurate && !searchOptions.IsIncludesOperation)
+            {
+                result.TotalCount = 0;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Finds the far-side resources of a chain on every shard that can hold them, for <see cref="ShardChainResolver"/>.
+        /// </summary>
+        private async Task<IReadOnlyList<ShardChainResolver.Match>> FindChainMatchesAsync(
+            SearchOptions searchOptions,
+            IReadOnlyList<string> resourceTypes,
+            Expression condition,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            Expression inner = await _chains.RewriteAsync(
+                condition,
+                resourceTypes.ToArray(),
+                (types, nested, ct) => FindChainMatchesAsync(searchOptions, types, nested, map, ct),
+                cancellationToken);
+
+            if (inner == null)
+            {
+                return Array.Empty<ShardChainResolver.Match>();
+            }
+
+            SearchParameterInfo typeParameter = _searchParameterDefinitionManagerResolver.Invoke().GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
+            var conjuncts = new List<Expression>
+            {
+                Expression.SearchParameter(
+                    typeParameter,
+                    resourceTypes.Count == 1 ? Expression.StringEquals(FieldName.TokenCode, null, resourceTypes[0], false) : Expression.In(FieldName.TokenCode, null, resourceTypes)),
+            };
+
+            if (inner is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and)
+            {
+                conjuncts.AddRange(and.Expressions);
+            }
+            else
+            {
+                conjuncts.Add(inner);
+            }
+
+            SearchOptions options = searchOptions.Clone();
+            options.Expression = Expression.And(conjuncts);
+            options.OnlyIds = true;
+            options.MaxItemCount = ShardChainResolver.MaxIntermediateResults + 1;
+            options.Sort = Array.Empty<(SearchParameterInfo, SortOrder)>();
+            options.ContinuationToken = null;
+            options.IncludesContinuationToken = null;
+            options.IncludeContinuationTokenSearch = false;
+            options.CountOnly = false;
+            options.IncludeTotal = TotalType.None;
+            options.ResourceVersionTypes = ResourceVersionType.Latest;
+
+            ShardSearchPlan plan = await PlanAsync(options.Expression, map, cancellationToken);
+            var queries = new List<ShardQuery>(plan.Shards.Count);
+            foreach (short shardId in plan.Shards)
+            {
+                SearchOptions shardOptions = ForShard(options, plan, shardId, out bool skip);
+                if (!skip)
+                {
+                    queries.Add(new ShardQuery(new ShardedContinuationToken.ShardToken(shardId, null), shardOptions));
+                }
+            }
+
+            SearchResult[] results = await FanOutAsync(queries, (store, query, ct) => store.SearchAsync(query.Options, ct), cancellationToken);
+
+            var matches = new List<ShardChainResolver.Match>();
+            for (int i = 0; i < queries.Count; i++)
+            {
+                matches.AddRange(results[i].Results
+                    .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
+                    .Select(e => new ShardChainResolver.Match(queries[i].Shard.ShardId, e.Resource.ResourceTypeName, e.Resource.ResourceId, e.Resource.ResourceSurrogateId)));
+            }
+
+            if (matches.Count > ShardChainResolver.MaxIntermediateResults || results.Any(r => r.ContinuationToken != null))
+            {
+                _metrics.ChainLimitExceeded();
+                _logger.LogInformation("A chained search matched more than {Limit} intermediate resources of types {ResourceTypes}.", ShardChainResolver.MaxIntermediateResults, string.Join(",", resourceTypes));
+                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.ShardingChainLimitExceeded, ShardChainResolver.MaxIntermediateResults));
+            }
+
+            return matches;
         }
 
         private async Task<ShardSearchPlan> PlanAsync(Expression expression, ShardMapSnapshot map, CancellationToken cancellationToken)

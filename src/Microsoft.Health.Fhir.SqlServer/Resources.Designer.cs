@@ -169,6 +169,15 @@ namespace Microsoft.Health.Fhir.SqlServer {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to A chained or _has search parameter matched more than {0} resources across shards. Add criteria to narrow the search..
+        /// </summary>
+        internal static string ShardingChainLimitExceeded {
+            get {
+                return ResourceManager.GetString("ShardingChainLimitExceeded", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to The provided continuation token for $includes operation is not valid..
         /// </summary>
         internal static string InvalidIncludesContinuationToken {
