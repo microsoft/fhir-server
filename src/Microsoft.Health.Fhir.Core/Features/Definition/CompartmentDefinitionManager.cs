@@ -36,6 +36,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         // This data structure stores the lookup of compartmentSearchParams (in the hash set) by ResourceType and CompartmentType.
         private Dictionary<string, Dictionary<CompartmentType, HashSet<string>>> _compartmentSearchParamsLookup;
         private Dictionary<CompartmentType, HashSet<string>> _compartmentResourceTypesLookup;
+        private Dictionary<(string ResourceType, CompartmentType CompartmentType), IReadOnlyList<string>> _orderedCompartmentSearchParamsLookup;
 
         public CompartmentDefinitionManager(IModelInfoProvider modelInfoProvider)
         {
@@ -79,6 +80,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return false;
         }
 
+        public bool TryGetSearchParamsInDefinitionOrder(string resourceType, CompartmentType compartmentType, out IReadOnlyList<string> searchParams)
+        {
+            if (_orderedCompartmentSearchParamsLookup.TryGetValue((resourceType, compartmentType), out searchParams))
+            {
+                return true;
+            }
+
+            searchParams = null;
+            return false;
+        }
+
         public bool TryGetResourceTypes(CompartmentType compartmentType, out HashSet<string> resourceTypes)
         {
             if (_compartmentResourceTypesLookup.TryGetValue(compartmentType, out resourceTypes))
@@ -101,9 +113,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             var compartmentLookup = ValidateAndGetCompartmentDict(bundle);
             _compartmentSearchParamsLookup = BuildResourceTypeLookup(compartmentLookup.Values);
             _compartmentResourceTypesLookup = new Dictionary<CompartmentType, HashSet<string>>();
+            _orderedCompartmentSearchParamsLookup = new Dictionary<(string, CompartmentType), IReadOnlyList<string>>();
             foreach ((CompartmentType key, (CompartmentType Code, Uri Url, IList<(string Resource, IList<string> Params)> Resources) value) in compartmentLookup)
             {
                 _compartmentResourceTypesLookup[key] = value.Resources.Where(x => x.Params.Any()).Select(x => x.Resource).ToHashSet();
+
+                foreach ((string resource, IList<string> parameters) in value.Resources)
+                {
+                    if (parameters?.Count > 0)
+                    {
+                        _orderedCompartmentSearchParamsLookup[(resource, key)] = parameters.ToArray();
+                    }
+                }
             }
         }
 

@@ -30,5 +30,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merg
         /// Flag indicating whether version in resource wrapper == (existing version in the database + 1)
         /// </summary>
         public bool HasVersionToCompare { get; internal set; }
+
+        /// <summary>
+        /// Placement bucket of the resource in sharded deployments (ADR 2611); <c>null</c> otherwise.
+        /// </summary>
+        public short? BucketId { get; internal set; }
     }
 }

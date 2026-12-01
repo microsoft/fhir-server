@@ -41,6 +41,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             Assert.Equal(testCount, searchParams.Count);
         }
 
+        [Fact]
+        public void GivenAValidCompartmentDefinitionBundle_WhenGettingSearchParamsInDefinitionOrder_ThenTheDefinitionOrderIsKept()
+        {
+            Assert.True(_validBuiltCompartment.TryGetSearchParamsInDefinitionOrder(nameof(ResourceType.Condition), CompartmentType.Patient, out IReadOnlyList<string> searchParams));
+            Assert.Equal(new[] { "patient", "asserter" }, searchParams);
+            Assert.False(_validBuiltCompartment.TryGetSearchParamsInDefinitionOrder("NotAResource", CompartmentType.Patient, out _));
+        }
+
         [Theory]
         [InlineData(CompartmentType.Encounter)]
         [InlineData(CompartmentType.Patient)]

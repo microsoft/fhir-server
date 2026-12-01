@@ -1,0 +1,219 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
+
+namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
+{
+    /// <summary>
+    /// An in-memory <see cref="IShardStore"/> that records its calls in a log shared by all the fake stores of a test.
+    /// </summary>
+    internal sealed class FakeShardStore : IShardStore
+    {
+        private readonly List<string> _log;
+
+        public FakeShardStore(short shardId, List<string> log)
+        {
+            ShardId = shardId;
+            _log = log;
+        }
+
+        public short ShardId { get; }
+
+        public Func<ResourceWrapper, short?> BucketIdProvider { get; set; }
+
+        public Dictionary<ShardResourceKey, short> Locators { get; } = new();
+
+        /// <summary>
+        /// Gets locators written concurrently by another request: invisible to reads, but they win the insert.
+        /// </summary>
+        public Dictionary<ShardResourceKey, short> ConcurrentLocators { get; } = new();
+
+        public HashSet<CompartmentPointerEntry> Pointers { get; } = new();
+
+        public List<PatientReferenceEntry> PatientReferences { get; } = new();
+
+        public Dictionary<ShardResourceKey, ResourceWrapper> Resources { get; } = new();
+
+        public List<(ResourceWrapper Wrapper, short? Bucket)> Merged { get; } = new();
+
+        public List<ResourceWrapper> Replicas { get; } = new();
+
+        public List<ResourceKey> HardDeleted { get; } = new();
+
+        public List<ResourceWrapper> BulkUpdated { get; } = new();
+
+        public Exception MergeException { get; set; }
+
+        public Exception ReplicaException { get; set; }
+
+        public Exception ImportException { get; set; }
+
+        public List<(ResourceWrapper Wrapper, short? Bucket)> Imported { get; } = new();
+
+        /// <summary>
+        /// Gets or sets an action run after a successful import, for example to change <see cref="PatientReferences"/>.
+        /// </summary>
+        public Action OnImported { get; set; }
+
+        public Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        {
+            _log.Add($"import:{ShardId}");
+            if (ImportException != null)
+            {
+                throw ImportException;
+            }
+
+            foreach (ImportResource resource in resources)
+            {
+                Imported.Add((resource.ResourceWrapper, BucketIdProvider?.Invoke(resource.ResourceWrapper)));
+                Resources[Key(resource.ResourceWrapper)] = resource.ResourceWrapper;
+            }
+
+            OnImported?.Invoke();
+            return Task.FromResult(new ShardImportResult(Array.Empty<string>(), 1, Array.Empty<OverlongReferenceIdCount>(), resources));
+        }
+
+        public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
+        {
+            _log.Add($"merge:{ShardId}");
+            if (MergeException != null)
+            {
+                throw MergeException;
+            }
+
+            var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            foreach (ResourceWrapperOperation operation in resources)
+            {
+                Merged.Add((operation.Wrapper, BucketIdProvider?.Invoke(operation.Wrapper)));
+                Resources[Key(operation.Wrapper)] = operation.Wrapper;
+                results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, SaveOutcomeType.Created));
+            }
+
+            return Task.FromResult(new MergeOutcome(MergeOutcomeFinalState.Completed, results));
+        }
+
+        public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
+        {
+            _log.Add($"replica:{ShardId}");
+            if (ReplicaException != null)
+            {
+                throw ReplicaException;
+            }
+
+            foreach (ResourceWrapper resource in resources)
+            {
+                Replicas.Add(resource);
+                Resources[Key(resource)] = resource;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken)
+        {
+            _log.Add($"get:{ShardId}");
+            IReadOnlyList<ResourceWrapper> found = keys
+                .Select(k => Resources.GetValueOrDefault(new ShardResourceKey(k.ResourceType, k.Id)))
+                .Where(r => r != null)
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken)
+        {
+            _log.Add($"hardDelete:{ShardId}");
+            HardDeleted.Add(key);
+            Resources.Remove(new ShardResourceKey(key.ResourceType, key.Id));
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken)
+        {
+            _log.Add($"bulkUpdate:{ShardId}");
+            BulkUpdated.AddRange(resources);
+            return Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+        }
+
+        public Task<IReadOnlyList<ResourceLocatorEntry>> PutResourceLocatorsAsync(IReadOnlyList<ResourceLocatorEntry> locators, CancellationToken cancellationToken)
+        {
+            _log.Add($"putLocators:{ShardId}");
+            var effective = new List<ResourceLocatorEntry>();
+            foreach (ResourceLocatorEntry locator in locators)
+            {
+                var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                if (ConcurrentLocators.Remove(key, out short winner))
+                {
+                    Locators[key] = winner;
+                }
+
+                Locators.TryAdd(key, locator.Bucket);
+                effective.Add(locator with { Bucket = Locators[key] });
+            }
+
+            return Task.FromResult<IReadOnlyList<ResourceLocatorEntry>>(effective);
+        }
+
+        public Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            _log.Add($"getLocators:{ShardId}");
+            IReadOnlyList<ResourceLocatorEntry> found = keys
+                .Where(Locators.ContainsKey)
+                .Select(k => new ResourceLocatorEntry(k.ResourceType, k.ResourceId, Locators[k]))
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            _log.Add($"deleteLocators:{ShardId}");
+            foreach (ShardResourceKey key in keys)
+            {
+                Locators.Remove(key);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
+        {
+            _log.Add($"putPointers:{ShardId}");
+            Pointers.UnionWith(pointers);
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
+        {
+            _log.Add($"deletePointers:{ShardId}");
+            Pointers.ExceptWith(pointers);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken)
+        {
+            IReadOnlyList<CompartmentPointerEntry> found = Pointers
+                .Where(p => p.PatientId == patientId && (resourceType == null || p.ResourceType == resourceType))
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            _log.Add($"getPatientReferences:{ShardId}");
+            IReadOnlyList<PatientReferenceEntry> found = PatientReferences.Where(r => keys.Contains(r.Key)).ToList();
+            return Task.FromResult(found);
+        }
+
+        private static ShardResourceKey Key(ResourceWrapper wrapper) => new(wrapper.ResourceTypeName, wrapper.ResourceId);
+    }
+}

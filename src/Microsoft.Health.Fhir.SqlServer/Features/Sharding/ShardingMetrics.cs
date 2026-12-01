@@ -1,0 +1,112 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics.Metrics;
+using System.Threading;
+using EnsureThat;
+
+namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
+{
+    /// <summary>
+    /// Metrics of the sharded data store: replica writes, failures and the repair backlog.
+    /// </summary>
+    public sealed class ShardingMetrics
+    {
+        /// <summary>
+        /// The meter name, shared with the server's other metrics.
+        /// </summary>
+        public const string MeterName = "FhirServer";
+
+        private readonly Counter<long> _replicaWrites;
+        private readonly Counter<long> _replicaFailures;
+        private readonly Counter<long> _replicaRepairs;
+        private readonly Histogram<double> _replicaLatency;
+        private readonly Counter<long> _importedResources;
+        private readonly TimeProvider _timeProvider;
+        private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="ShardingMetrics"/> class.
+        /// </summary>
+        /// <param name="meterFactory">The meter factory.</param>
+        public ShardingMetrics(IMeterFactory meterFactory)
+            : this(meterFactory, TimeProvider.System)
+        {
+        }
+
+        internal ShardingMetrics(IMeterFactory meterFactory, TimeProvider timeProvider)
+        {
+            EnsureArg.IsNotNull(meterFactory, nameof(meterFactory));
+            _timeProvider = EnsureArg.IsNotNull(timeProvider, nameof(timeProvider));
+
+#pragma warning disable CA2000 // The meter factory owns and disposes the meters it creates.
+            Meter meter = meterFactory.Create(MeterName);
+#pragma warning restore CA2000
+            _replicaWrites = meter.CreateCounter<long>("Sharding.Replica.Writes", description: "Replica copies written to a shard.");
+            _replicaFailures = meter.CreateCounter<long>("Sharding.Replica.Failures", description: "Replica copies that failed and were queued for repair.");
+            _replicaRepairs = meter.CreateCounter<long>("Sharding.Replica.Repairs", description: "Queued replica copies that were repaired.");
+            _replicaLatency = meter.CreateHistogram<double>("Sharding.Replica.Latency", unit: "ms", description: "Time to copy a replicated resource to the other shards.");
+            _importedResources = meter.CreateCounter<long>("Sharding.Import.Resources", description: "Resources imported into a shard.");
+            meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
+            meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
+        }
+
+        /// <summary>
+        /// Gets the last observed repair statistics.
+        /// </summary>
+        public ReplicaRepairStats RepairStats => Volatile.Read(ref _repairStats);
+
+        /// <summary>
+        /// Gets the age of the oldest pending repair in seconds, or 0 when the backlog is empty.
+        /// </summary>
+        /// <returns>The age.</returns>
+        public double GetRepairLagSeconds()
+        {
+            DateTime? oldest = Volatile.Read(ref _repairStats).OldestEnqueueDate;
+            return oldest == null ? 0 : Math.Max(0, (_timeProvider.GetUtcNow().UtcDateTime - oldest.Value).TotalSeconds);
+        }
+
+        /// <summary>
+        /// Records successful replica copies.
+        /// </summary>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="count">The number of resources.</param>
+        public void ReplicaWritten(short shardId, int count) => _replicaWrites.Add(count, new KeyValuePair<string, object>("shard", shardId));
+
+        /// <summary>
+        /// Records failed replica copies.
+        /// </summary>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="count">The number of resources.</param>
+        public void ReplicaFailed(short shardId, int count) => _replicaFailures.Add(count, new KeyValuePair<string, object>("shard", shardId));
+
+        /// <summary>
+        /// Records a repaired replica copy.
+        /// </summary>
+        /// <param name="shardId">The shard.</param>
+        public void ReplicaRepaired(short shardId) => _replicaRepairs.Add(1, new KeyValuePair<string, object>("shard", shardId));
+
+        /// <summary>
+        /// Records the time taken to copy resources to the other shards.
+        /// </summary>
+        /// <param name="milliseconds">The elapsed time.</param>
+        public void RecordReplicaLatency(double milliseconds) => _replicaLatency.Record(milliseconds);
+
+        /// <summary>
+        /// Records resources imported into a shard.
+        /// </summary>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="count">The number of resources.</param>
+        public void ResourcesImported(short shardId, int count) => _importedResources.Add(count, new KeyValuePair<string, object>("shard", shardId));
+
+        /// <summary>
+        /// Updates the repair backlog statistics reported by the gauges.
+        /// </summary>
+        /// <param name="stats">The statistics.</param>
+        public void UpdateRepairStats(ReplicaRepairStats stats) => Volatile.Write(ref _repairStats, stats ?? ReplicaRepairStats.Empty);
+    }
+}

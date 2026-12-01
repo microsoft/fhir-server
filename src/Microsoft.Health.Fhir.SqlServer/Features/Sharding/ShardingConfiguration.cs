@@ -1,0 +1,177 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
+{
+    /// <summary>
+    /// Configuration of patient-centric sharding, bound from <c>SqlServer:Sharding</c>.
+    /// </summary>
+    public class ShardingConfiguration
+    {
+        /// <summary>
+        /// The configuration section.
+        /// </summary>
+        public const string SectionName = "SqlServer:Sharding";
+
+        /// <summary>
+        /// The resource types replicated to every shard by default: types whose volume doesn't grow with patient count.
+        /// </summary>
+        public static readonly IReadOnlyList<string> DefaultReplicatedResourceTypes = new[]
+        {
+            "Practitioner",
+            "PractitionerRole",
+            "Organization",
+            "Location",
+            "HealthcareService",
+            "Medication",
+            "Substance",
+            "StructureDefinition",
+            "ValueSet",
+            "CodeSystem",
+            "ConceptMap",
+            "SearchParameter",
+            "OperationDefinition",
+            "CompartmentDefinition",
+            "CapabilityStatement",
+            "NamingSystem",
+            "ImplementationGuide",
+        };
+
+        /// <summary>
+        /// The resource types placed by a search parameter other than the Patient compartment, by default.
+        /// </summary>
+        public static readonly IReadOnlyDictionary<string, string> DefaultPlacementRules = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "Linkage", "source" },
+        };
+
+        /// <summary>
+        /// Gets or sets a value indicating whether sharding is enabled. When <c>false</c>, the server uses a single database.
+        /// </summary>
+        public bool Enabled { get; set; }
+
+        /// <summary>
+        /// Gets or sets the number of placement buckets. It can't change once data is written.
+        /// </summary>
+        public int BucketCount { get; set; } = ShardPlacementHash.DefaultBucketCount;
+
+        /// <summary>
+        /// Gets or sets the catalog connection string. When empty, the catalog is the database in <c>SqlServer:ConnectionString</c>.
+        /// </summary>
+        public string CatalogConnectionString { get; set; }
+
+        /// <summary>
+        /// Gets the shards.
+        /// </summary>
+        public IList<ShardConfiguration> Shards { get; } = new List<ShardConfiguration>();
+
+        /// <summary>
+        /// Gets or sets the replicated resource types. When <c>null</c>, <see cref="DefaultReplicatedResourceTypes"/> is used.
+        /// </summary>
+        public IReadOnlyList<string> ReplicatedResourceTypes { get; set; }
+
+        /// <summary>
+        /// Gets or sets the placement rules (resource type to search parameter code). When <c>null</c>, <see cref="DefaultPlacementRules"/> is used.
+        /// </summary>
+        public IReadOnlyDictionary<string, string> PlacementRules { get; set; }
+
+        /// <summary>
+        /// Gets or sets how often the shard map is refreshed from the catalog.
+        /// </summary>
+        public int ShardMapRefreshIntervalSeconds { get; set; } = 60;
+
+        /// <summary>
+        /// Gets or sets how often the replica repair worker runs.
+        /// </summary>
+        public int ReplicaRepairIntervalSeconds { get; set; } = 10;
+
+        /// <summary>
+        /// Gets or sets the timeout of a cross-shard transaction.
+        /// </summary>
+        public int CrossShardTransactionTimeoutSeconds { get; set; } = 60;
+
+        /// <summary>
+        /// Gets or sets the maximum number of shards queried in parallel by one request.
+        /// </summary>
+        public int MaxShardQueryParallelism { get; set; } = 16;
+
+        /// <summary>
+        /// Gets the effective replicated resource types.
+        /// </summary>
+        /// <returns>The replicated resource types.</returns>
+        public IReadOnlySet<string> ResolveReplicatedResourceTypes()
+            => (ReplicatedResourceTypes ?? DefaultReplicatedResourceTypes).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Gets the effective placement rules.
+        /// </summary>
+        /// <returns>The placement rules.</returns>
+        public IReadOnlyDictionary<string, string> ResolvePlacementRules()
+            => PlacementRules == null
+                ? DefaultPlacementRules
+                : PlacementRules.ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal);
+
+        /// <summary>
+        /// Gets the shards ordered by id. A shard's ordinal is its position in this list.
+        /// </summary>
+        /// <returns>The ordered shards.</returns>
+        public IReadOnlyList<ShardConfiguration> OrderShardsById() => Shards.OrderBy(s => s.Id).ToList();
+
+        /// <summary>
+        /// Validates an enabled configuration.
+        /// </summary>
+        public void Validate()
+        {
+            if (!Enabled)
+            {
+                return;
+            }
+
+            ShardPlacementHash.ValidateBucketCount(BucketCount);
+
+            if (Shards.Count == 0)
+            {
+                throw new InvalidOperationException($"{SectionName}:Shards must list at least one shard when sharding is enabled.");
+            }
+
+            if (Shards.Count > BucketCount)
+            {
+                throw new InvalidOperationException($"{SectionName}: there can't be more shards than buckets.");
+            }
+
+            var ids = new HashSet<short>();
+            foreach (ShardConfiguration shard in Shards)
+            {
+                if (shard.Id < 0)
+                {
+                    throw new InvalidOperationException($"{SectionName}: shard id {shard.Id} is negative.");
+                }
+
+                if (!ids.Add(shard.Id))
+                {
+                    throw new InvalidOperationException($"{SectionName}: shard id {shard.Id} is listed more than once.");
+                }
+
+                if (string.IsNullOrWhiteSpace(shard.ConnectionString))
+                {
+                    throw new InvalidOperationException($"{SectionName}: shard {shard.Id} has no connection string.");
+                }
+            }
+
+            IReadOnlySet<string> replicated = ResolveReplicatedResourceTypes();
+            foreach (string type in ResolvePlacementRules().Keys)
+            {
+                if (replicated.Contains(type))
+                {
+                    throw new InvalidOperationException($"{SectionName}: {type} can't be both replicated and have a placement rule.");
+                }
+            }
+        }
+    }
+}

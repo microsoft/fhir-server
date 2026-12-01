@@ -34,6 +34,8 @@
          version as the other OpenTelemetry core packages; see OpenTelemetryPackageVersion. -->
     <PackageVersion Include="OpenTelemetry.Api" Version="$(OpenTelemetryPackageVersion)" />
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="$(DotNetSdkPackageVersion)" />
+    <!-- Placement hash for SQL sharding (ADR 2611). -->
+    <PackageVersion Include="System.IO.Hashing" Version="$(DotNetSdkPackageVersion)" />
     <!--CVE-2023-29331-->
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="$(DotNetSdkPackageVersion)" />
     <!-- CVE-2021-26701 -->

@@ -1,0 +1,183 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using EnsureThat;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
+
+namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
+{
+    /// <summary>
+    /// An <see cref="IShardStore"/> over one database's <see cref="SqlServerFhirDataStore"/> and sharding procedures.
+    /// </summary>
+    internal sealed class SqlShardStore : IShardStore
+    {
+        private readonly SqlServerFhirDataStore _dataStore;
+        private readonly ISqlRetryService _sqlRetryService;
+        private readonly ISqlServerFhirModel _model;
+        private readonly ILogger _logger;
+
+        internal SqlShardStore(short shardId, SqlServerFhirDataStore dataStore, ISqlRetryService sqlRetryService, ISqlServerFhirModel model, ILogger logger)
+        {
+            ShardId = shardId;
+            _dataStore = EnsureArg.IsNotNull(dataStore, nameof(dataStore));
+            _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _model = EnsureArg.IsNotNull(model, nameof(model));
+            _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+        }
+
+        public short ShardId { get; }
+
+        public Func<ResourceWrapper, short?> BucketIdProvider
+        {
+            set => _dataStore.BucketIdProvider = value;
+        }
+
+        internal SqlServerFhirDataStore DataStore => _dataStore;
+
+        public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
+            => _dataStore.MergeAsync(resources, mergeOptions, cancellationToken);
+
+        public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
+            => _dataStore.MergeReplicaAsync(resources, cancellationToken);
+
+        public async Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        {
+            var result = await _dataStore.ImportResourcesAsync(resources, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
+            return new ShardImportResult(result.Errors, result.DatabaseMilliseconds, result.OverlongReferenceIds, result.Loaded);
+        }
+
+        public Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken)
+            => _dataStore.GetAsync(keys, cancellationToken);
+
+        public Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken)
+            => _dataStore.HardDeleteAsync(key, keepCurrentVersion, allowPartialSuccess, cancellationToken);
+
+        public Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken)
+            => _dataStore.BulkUpdateSearchParameterIndicesAsync(resources, cancellationToken);
+
+        public async Task<IReadOnlyList<ResourceLocatorEntry>> PutResourceLocatorsAsync(IReadOnlyList<ResourceLocatorEntry> locators, CancellationToken cancellationToken)
+        {
+            if (locators.Count == 0)
+            {
+                return Array.Empty<ResourceLocatorEntry>();
+            }
+
+            using var cmd = new SqlCommand("dbo.PutResourceLocators") { CommandType = CommandType.StoredProcedure };
+            new ResourceLocatorListTableValuedParameterDefinition("@Locators").AddParameter(
+                cmd.Parameters,
+                locators.DistinctBy(l => (l.ResourceType, l.ResourceId)).Select(l => new ResourceLocatorListRow(_model.GetResourceTypeId(l.ResourceType), l.ResourceId, l.Bucket)));
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            if (keys.Count == 0)
+            {
+                return Array.Empty<ResourceLocatorEntry>();
+            }
+
+            using var cmd = new SqlCommand("dbo.GetResourceLocators") { CommandType = CommandType.StoredProcedure };
+            AddResourceKeys(cmd, keys);
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+        }
+
+        public async Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            if (keys.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = new SqlCommand("dbo.DeleteResourceLocators") { CommandType = CommandType.StoredProcedure };
+            AddResourceKeys(cmd, keys);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
+        {
+            if (pointers.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = new SqlCommand("dbo.PutCompartmentPointers") { CommandType = CommandType.StoredProcedure };
+            AddPointers(cmd, pointers);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task DeleteCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
+        {
+            if (pointers.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = new SqlCommand("dbo.DeleteCompartmentPointers") { CommandType = CommandType.StoredProcedure };
+            AddPointers(cmd, pointers);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNullOrEmpty(patientId, nameof(patientId));
+
+            using var cmd = new SqlCommand("dbo.GetCompartmentPointers") { CommandType = CommandType.StoredProcedure };
+            cmd.Parameters.AddWithValue("@PatientId", patientId);
+            cmd.Parameters.AddWithValue("@ResourceTypeId", resourceType == null ? DBNull.Value : _model.GetResourceTypeId(resourceType));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new CompartmentPointerEntry(reader.GetString(0), _model.GetResourceTypeName(reader.GetInt16(1)), reader.GetString(2), reader.GetInt16(3)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
+        public async Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            if (keys.Count == 0)
+            {
+                return Array.Empty<PatientReferenceEntry>();
+            }
+
+            using var cmd = new SqlCommand("dbo.GetPatientReferences") { CommandType = CommandType.StoredProcedure };
+            AddResourceKeys(cmd, keys);
+            cmd.Parameters.AddWithValue("@PatientResourceTypeId", _model.GetResourceTypeId(KnownResourceTypes.Patient));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new PatientReferenceEntry(new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)), reader.GetString(3)),
+                _logger,
+                cancellationToken);
+        }
+
+        private ResourceLocatorEntry ReadLocator(SqlDataReader reader)
+            => new(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1), reader.GetInt16(2));
+
+        private void AddResourceKeys(SqlCommand cmd, IReadOnlyList<ShardResourceKey> keys)
+        {
+            new ResourceKeyListTableValuedParameterDefinition("@ResourceKeys").AddParameter(
+                cmd.Parameters,
+                keys.Distinct().Select(k => new ResourceKeyListRow(_model.GetResourceTypeId(k.ResourceType), k.ResourceId, null)));
+        }
+
+        private void AddPointers(SqlCommand cmd, IReadOnlyList<CompartmentPointerEntry> pointers)
+        {
+            new CompartmentPointerListTableValuedParameterDefinition("@Pointers").AddParameter(
+                cmd.Parameters,
+                pointers.Distinct().Select(p => new CompartmentPointerListRow(p.PatientId, _model.GetResourceTypeId(p.ResourceType), p.ResourceId, p.HomeBucket)));
+        }
+    }
+}
