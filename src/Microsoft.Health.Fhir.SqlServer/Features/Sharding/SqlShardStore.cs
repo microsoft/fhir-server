@@ -122,6 +122,51 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
         }
 
+        public async Task<ResourceLocatorReservation> ReserveResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, IReadOnlyList<ResourceLocatorEntry> placements, CancellationToken cancellationToken)
+        {
+            if (placements.Count == 0)
+            {
+                IReadOnlyList<ResourceLocatorEntry> found = await GetResourceLocatorsAsync(keys, cancellationToken);
+                return new ResourceLocatorReservation(found, Array.Empty<ResourceLocatorEntry>());
+            }
+
+            // One round trip: the locators that existed before this batch, then the effective locators of the placements. A rerun
+            // after a lost response reports the reserved locators as existing, which only makes the write skip its first-write paths.
+            using var cmd = new SqlCommand("EXEC dbo.GetResourceLocators @ResourceKeys = @ResourceKeys\r\nEXEC dbo.PutResourceLocators @Locators = @Locators");
+            AddResourceKeys(cmd, keys.Concat(placements.Select(p => new ShardResourceKey(p.ResourceType, p.ResourceId))).ToList());
+            new ResourceLocatorListTableValuedParameterDefinition("@Locators").AddParameter(
+                cmd.Parameters,
+                placements.DistinctBy(l => (l.ResourceType, l.ResourceId)).Select(l => new ResourceLocatorListRow(_model.GetResourceTypeId(l.ResourceType), l.ResourceId, l.Bucket)));
+
+            ResourceLocatorReservation result = default;
+            await _sqlRetryService.ExecuteSql(
+                cmd,
+                async (sql, ct) =>
+                {
+                    var existing = new List<ResourceLocatorEntry>();
+                    var effective = new List<ResourceLocatorEntry>();
+                    using SqlDataReader reader = await sql.ExecuteReaderAsync(ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        existing.Add(ReadLocator(reader));
+                    }
+
+                    await reader.NextResultAsync(ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        effective.Add(ReadLocator(reader));
+                    }
+
+                    result = new ResourceLocatorReservation(existing, effective);
+                },
+                _logger,
+                null,
+                cancellationToken,
+                isReadOnly: false);
+
+            return result;
+        }
+
         public async Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
         {
             if (keys.Count == 0)

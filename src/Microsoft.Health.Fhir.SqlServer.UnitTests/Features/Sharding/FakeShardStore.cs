@@ -270,6 +270,28 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         public Task<IReadOnlyList<ResourceLocatorEntry>> PutResourceLocatorsAsync(IReadOnlyList<ResourceLocatorEntry> locators, CancellationToken cancellationToken)
         {
             _log.Add($"putLocators:{ShardId}");
+            return Task.FromResult(PutLocators(locators));
+        }
+
+        public Task<ResourceLocatorReservation> ReserveResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, IReadOnlyList<ResourceLocatorEntry> placements, CancellationToken cancellationToken)
+        {
+            if (placements.Count == 0)
+            {
+                return Task.FromResult(new ResourceLocatorReservation(GetResourceLocatorsAsync(keys, cancellationToken).Result, Array.Empty<ResourceLocatorEntry>()));
+            }
+
+            _log.Add($"reserveLocators:{ShardId}");
+            List<ResourceLocatorEntry> existing = keys
+                .Concat(placements.Select(p => new ShardResourceKey(p.ResourceType, p.ResourceId)))
+                .Distinct()
+                .Where(Locators.ContainsKey)
+                .Select(k => new ResourceLocatorEntry(k.ResourceType, k.ResourceId, Locators[k]))
+                .ToList();
+            return Task.FromResult(new ResourceLocatorReservation(existing, PutLocators(placements)));
+        }
+
+        private IReadOnlyList<ResourceLocatorEntry> PutLocators(IReadOnlyList<ResourceLocatorEntry> locators)
+        {
             var effective = new List<ResourceLocatorEntry>();
             foreach (ResourceLocatorEntry locator in locators)
             {
@@ -284,7 +306,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 effective.Add(locator with { Bucket = Locators[key] });
             }
 
-            return Task.FromResult<IReadOnlyList<ResourceLocatorEntry>>(effective);
+            return effective;
         }
 
         public Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)

@@ -38,6 +38,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     {
         internal const string OutcomeUnknownMessage = "The outcome of the transaction is unknown: its changes may or may not have been saved. Read the resources again before retrying the request.";
 
+        private const int MaxConcurrentCommittedActions = 8;
+
         private readonly Func<short, ISqlConnectionBuilder> _connectionBuilders;
         private readonly TimeSpan _timeout;
         private readonly ILogger _logger;
@@ -198,17 +200,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _committedActions.Clear();
             }
 
-            foreach (Func<CancellationToken, Task> action in actions)
-            {
-                try
+            // Each merge registers its own completion, so a bundle has one action per entry; running them one after another would
+            // add a round trip per entry to the response.
+            await Parallel.ForEachAsync(
+                actions,
+                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentCommittedActions, CancellationToken = CancellationToken.None },
+                async (action, _) =>
                 {
-                    await action(cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Post-commit work of a cross-shard transaction failed.");
-                }
-            }
+                    try
+                    {
+                        await action(cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Post-commit work of a cross-shard transaction failed.");
+                    }
+                });
         }
 
         public async Task RunRolledBackActionsAsync(CancellationToken cancellationToken)

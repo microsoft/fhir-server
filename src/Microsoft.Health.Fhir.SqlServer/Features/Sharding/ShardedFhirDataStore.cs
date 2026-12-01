@@ -209,9 +209,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _responseHeaders.SetTransaction(retries: 0, shards: 1);
             }
 
-            await ConfirmFoundLocatorsAsync(routes, outcome, map, cancellationToken);
-            await CleanUpPointersAsync(routes, outcome, map, cancellationToken);
-            await ReplicateAsync(routes, outcome, map, cancellationToken);
+            await CompleteCommittedWritesAsync(routes, outcome, map, cancellationToken);
 
             if (failure != null || outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
             {
@@ -250,12 +248,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             MergeOutcome outcome = Combine(outcomes);
-            transaction.OnCommitted(async ct =>
-            {
-                await ConfirmFoundLocatorsAsync(routes, outcome, map, ct);
-                await CleanUpPointersAsync(routes, outcome, map, ct);
-                await ReplicateAsync(routes, outcome, map, ct);
-            });
+            transaction.OnCommitted(ct => CompleteCommittedWritesAsync(routes, outcome, map, ct));
 
             return outcome;
         }
@@ -311,10 +304,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         _metrics.TransactionCompleted(groups.Count, committed: true);
                         _responseHeaders.SetTransaction(attempt, groups.Count);
 
-                        await transaction.RunCommittedActionsAsync(CancellationToken.None);
-                        await ConfirmFoundLocatorsAsync(routes, outcome, map, CancellationToken.None);
-                        await CleanUpPointersAsync(routes, outcome, map, CancellationToken.None);
-                        await ReplicateAsync(routes, outcome, map, CancellationToken.None);
+                        await Task.WhenAll(
+                            transaction.RunCommittedActionsAsync(CancellationToken.None),
+                            CompleteCommittedWritesAsync(routes, outcome, map, CancellationToken.None));
                         return outcome;
                     }
                     catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
@@ -677,26 +669,34 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             var routes = resources.Select(op => new WriteRoute(op, ToShardKey(op.Wrapper))).ToList();
 
             List<WriteRoute> unresolved = routes.Where(r => !TryGetKnownBucket(r.Key, out _)).ToList();
-            IReadOnlyDictionary<ShardResourceKey, short> found = await ReadLocatorsAsync(unresolved.Select(r => r.Key).Distinct().ToList(), map, cancellationToken);
 
-            var placed = new Dictionary<ShardResourceKey, short>();
-            foreach (WriteRoute route in unresolved.Where(r => !found.ContainsKey(r.Key)))
+            // Placement is fixed on first write, so a key with a locator keeps it; the placement only matters to keys without one.
+            // Computing it up front lets one round trip per locator shard both read the existing locators and reserve the new ones.
+            var placements = new Dictionary<ShardResourceKey, short>();
+            var lookups = new HashSet<ShardResourceKey>();
+            foreach (WriteRoute route in unresolved)
             {
                 ResourceWrapper wrapper = route.Operation.Wrapper;
-                short bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
+                route.Bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
                 if (wrapper.IsDeleted)
                 {
-                    // Deleting a resource that was never written creates no locator.
-                    route.Unplaced = true;
-                    route.Bucket = bucket;
+                    lookups.Add(route.Key);
                 }
                 else
                 {
-                    placed.TryAdd(route.Key, bucket);
+                    placements.TryAdd(route.Key, route.Bucket);
                 }
             }
 
-            IReadOnlyDictionary<ShardResourceKey, short> effective = await PutLocatorsAsync(placed, map, cancellationToken);
+            (IReadOnlyDictionary<ShardResourceKey, short> found, IReadOnlyDictionary<ShardResourceKey, short> effective) = await ReserveLocatorsAsync(lookups, placements, map, cancellationToken);
+
+            var placed = placements.Where(p => !found.ContainsKey(p.Key)).ToDictionary(p => p.Key, p => p.Value);
+            foreach (WriteRoute route in unresolved.Where(r => r.Operation.Wrapper.IsDeleted && !found.ContainsKey(r.Key)))
+            {
+                // Deleting a resource that was never written creates no locator.
+                route.Unplaced = true;
+            }
+
             IReadOnlyDictionary<ShardResourceKey, short> replaced = await ReplaceStaleLocatorsAsync(routes, placed, map, cancellationToken);
 
             foreach (WriteRoute route in routes)
@@ -725,26 +725,47 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return routes;
         }
 
-        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> PutLocatorsAsync(Dictionary<ShardResourceKey, short> placed, ShardMapSnapshot map, CancellationToken cancellationToken)
+        private async Task<(IReadOnlyDictionary<ShardResourceKey, short> Found, IReadOnlyDictionary<ShardResourceKey, short> Effective)> ReserveLocatorsAsync(
+            HashSet<ShardResourceKey> lookups,
+            Dictionary<ShardResourceKey, short> placements,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
         {
+            var found = new Dictionary<ShardResourceKey, short>();
             var effective = new Dictionary<ShardResourceKey, short>();
-            if (placed.Count == 0)
+            if (lookups.Count == 0 && placements.Count == 0)
             {
-                return effective;
+                return (found, effective);
             }
 
-            List<IGrouping<short, ResourceLocatorEntry>> groups = placed
-                .Select(p => new ResourceLocatorEntry(p.Key.ResourceType, p.Key.ResourceId, p.Value))
-                .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
+            List<IGrouping<short, (ShardResourceKey Key, short? Bucket)>> groups = lookups
+                .Where(k => !placements.ContainsKey(k))
+                .Select(k => (Key: k, Bucket: (short?)null))
+                .Concat(placements.Select(p => (Key: p.Key, Bucket: (short?)p.Value)))
+                .GroupBy(k => map.GetShardId(_placement.GetLocatorBucket(k.Key.ResourceType, k.Key.ResourceId)))
                 .ToList();
 
-            IReadOnlyList<ResourceLocatorEntry>[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
-            foreach (ResourceLocatorEntry locator in results.SelectMany(r => r))
+            ResourceLocatorReservation[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).ReserveResourceLocatorsAsync(
+                g.Where(k => k.Bucket == null).Select(k => k.Key).ToList(),
+                g.Where(k => k.Bucket != null).Select(k => new ResourceLocatorEntry(k.Key.ResourceType, k.Key.ResourceId, k.Bucket.Value)).ToList(),
+                cancellationToken)));
+
+            foreach (ResourceLocatorReservation result in results)
             {
-                effective[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+                foreach (ResourceLocatorEntry locator in result.Existing)
+                {
+                    var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                    found[key] = locator.Bucket;
+                    _homeBuckets[key] = locator.Bucket;
+                }
+
+                foreach (ResourceLocatorEntry locator in result.Effective)
+                {
+                    effective[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+                }
             }
 
-            return effective;
+            return (found, effective);
         }
 
         /// <summary>
@@ -914,18 +935,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             List<IGrouping<short, WriteRoute>> existing = pointerRoutes.Where(r => !r.FirstWrite).GroupBy(r => r.ShardId).ToList();
-            if (existing.Count > 0)
-            {
-                IReadOnlyList<PatientReferenceEntry>[] references = await Task.WhenAll(
-                    existing.Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).Distinct().ToList(), cancellationToken)));
+            Task<IReadOnlyList<PatientReferenceEntry>[]> referencesTask = existing.Count == 0
+                ? Task.FromResult(Array.Empty<IReadOnlyList<PatientReferenceEntry>>())
+                : Task.WhenAll(existing.Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).Distinct().ToList(), cancellationToken)));
 
-                ILookup<ShardResourceKey, string> byKey = references.SelectMany(r => r).ToLookup(r => r.Key, r => r.PatientId);
-                foreach (WriteRoute route in existing.SelectMany(g => g))
-                {
-                    route.OldPatients = byKey[route.Key].ToHashSet(StringComparer.Ordinal);
-                }
-            }
-
+            // The new pointers don't depend on the patients the current versions reference, so they're written while those are read.
             List<IGrouping<short, CompartmentPointerEntry>> puts = pointerRoutes
                 .SelectMany(r => r.NewPatients
                     .Distinct(StringComparer.Ordinal)
@@ -933,9 +947,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     .Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket)))
                 .GroupBy(p => map.GetShardId(GetPatientBucket(p.PatientId)))
                 .ToList();
+            Task putsTask = Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
 
-            await Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
+            await Task.WhenAll(referencesTask, putsTask);
+
+            ILookup<ShardResourceKey, string> byKey = (await referencesTask).SelectMany(r => r).ToLookup(r => r.Key, r => r.PatientId);
+            foreach (WriteRoute route in existing.SelectMany(g => g))
+            {
+                route.OldPatients = byKey[route.Key].ToHashSet(StringComparer.Ordinal);
+            }
         }
+
+        /// <summary>
+        /// Runs the work that follows a committed write. The steps touch different rows, so they run concurrently.
+        /// </summary>
+        private Task CompleteCommittedWritesAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+            => Task.WhenAll(
+                ConfirmFoundLocatorsAsync(routes, outcome, map, cancellationToken),
+                CleanUpPointersAsync(routes, outcome, map, cancellationToken),
+                ReplicateAsync(routes, outcome, map, cancellationToken));
 
         /// <summary>
         /// Re-writes the locators of resources that this write created through a locator it found rather than one it reserved: a

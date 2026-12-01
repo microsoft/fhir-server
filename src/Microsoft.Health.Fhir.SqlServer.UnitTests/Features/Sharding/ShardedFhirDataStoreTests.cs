@@ -115,7 +115,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             (ResourceWrapper wrapper, short? bucket) = Assert.Single(_shards[2].Merged);
             Assert.Equal(patientId, wrapper.ResourceId);
             Assert.Equal(ShardPlacementHash.GetPatientBucket(patientId), bucket);
-            Assert.DoesNotContain(_log, e => e.StartsWith("putLocators", StringComparison.Ordinal) || e.StartsWith("getLocators", StringComparison.Ordinal));
+            Assert.DoesNotContain(_log, e => e.Contains("Locators", StringComparison.Ordinal));
         }
 
         [Fact]
@@ -130,7 +130,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(patientBucket, _shards[0].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observationId)]);
             (_, short? bucket) = Assert.Single(_shards[1].Merged);
             Assert.Equal(patientBucket, bucket);
-            Assert.Equal(new[] { "getLocators:0", "putLocators:0", "merge:1" }, _log);
+            Assert.Equal(new[] { "reserveLocators:0", "merge:1" }, _log);
         }
 
         [Fact]
@@ -148,8 +148,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             (_, short? bucket) = Assert.Single(_shards[2].Merged);
             Assert.Equal(originalBucket, bucket);
             Assert.Empty(_shards[1].Merged);
-            Assert.DoesNotContain("putLocators:0", _log);
-            Assert.DoesNotContain("replaceLocators:0", _log);
+            Assert.Equal("reserveLocators:0", Assert.Single(_log, e => e.Contains("Locators", StringComparison.Ordinal)));
             Assert.Equal(originalBucket, _shards[0].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observationId)]);
         }
 
@@ -169,8 +168,43 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             (_, short? bucket) = Assert.Single(_shards[1].Merged);
             Assert.Equal(newBucket, bucket);
             Assert.Empty(_shards[2].Merged);
-            Assert.Equal(new[] { "getLocators:0", "get:2", "replaceLocators:0", "merge:1" }, _log);
+            Assert.Equal(new[] { "reserveLocators:0", "get:2", "replaceLocators:0", "merge:1" }, _log);
             Assert.Equal(1, _meterFactory.GetSum("Sharding.Locators.Replaced"));
+        }
+
+        [Fact]
+        public async Task GivenNewLocatedResources_WhenMerged_ThenTheirLocatorsAreReadAndReservedInOneCallPerShard()
+        {
+            string patientId = PatientOnShard(1);
+            string first = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            string second = FindId("second", id => ShardPlacementHash.GetResourceBucket(KnownResourceTypes.Observation, id), 0);
+
+            await _store.MergeAsync(new[] { Operation(Observation(first, subject: patientId)), Operation(Observation(second, subject: patientId)) }, CancellationToken.None);
+
+            Assert.Equal(new[] { "reserveLocators:0" }, _log.Where(e => e.Contains("Locators", StringComparison.Ordinal)));
+            Assert.Equal(2, _shards[1].Merged.Count);
+        }
+
+        [Fact]
+        public async Task GivenADeleteOfALocatedResourceThatWasNeverWritten_WhenMerged_ThenItsLocatorIsOnlyRead()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var tombstone = new ResourceWrapper(
+                observationId,
+                "1",
+                KnownResourceTypes.Observation,
+                new RawResource("{}", FhirResourceFormat.Json, isMetaSet: false),
+                new ResourceRequest("DELETE"),
+                DateTimeOffset.UtcNow,
+                deleted: true,
+                new[] { Reference("subject", PatientOnShard(1)) },
+                compartmentIndices: null,
+                lastModifiedClaims: null);
+
+            await _store.MergeAsync(new[] { Operation(tombstone) }, CancellationToken.None);
+
+            Assert.Equal(new[] { "getLocators:0" }, _log.Where(e => e.Contains("Locators", StringComparison.Ordinal)));
+            Assert.Empty(_shards[0].Locators);
         }
 
         [Fact]

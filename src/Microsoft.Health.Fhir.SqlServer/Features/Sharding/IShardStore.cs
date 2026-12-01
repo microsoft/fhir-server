@@ -75,6 +75,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Reads the locators of <paramref name="keys"/> and the placements' keys, then inserts the placements that don't exist yet,
+        /// in one round trip.
+        /// </summary>
+        /// <param name="keys">Keys to read without reserving, such as resources being deleted.</param>
+        /// <param name="placements">The locators to insert if absent.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The locators that existed before the call, and the effective locators of the placements.</returns>
+        Task<ResourceLocatorReservation> ReserveResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, IReadOnlyList<ResourceLocatorEntry> placements, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Deletes the locators of resources.
         /// </summary>
         Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
@@ -231,6 +241,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <param name="ExpectedBucket">The bucket the locator must still hold to be changed.</param>
     /// <param name="NewBucket">The new home bucket.</param>
     internal readonly record struct ResourceLocatorReplacement(string ResourceType, string ResourceId, short ExpectedBucket, short NewBucket);
+
+    /// <summary>
+    /// The result of reserving resource locators.
+    /// </summary>
+    /// <param name="Existing">The locators of the keys that existed before the reservation.</param>
+    /// <param name="Effective">The locators of the reserved keys after it: the placement, or the locator another writer won with.</param>
+    internal readonly record struct ResourceLocatorReservation(IReadOnlyList<ResourceLocatorEntry> Existing, IReadOnlyList<ResourceLocatorEntry> Effective);
 
     /// <summary>
     /// A <c>dbo.CompartmentPointer</c> row: a resource in a secondary patient's compartment whose home bucket differs from the patient's.

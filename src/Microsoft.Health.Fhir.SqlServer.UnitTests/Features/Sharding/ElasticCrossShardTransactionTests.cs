@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -52,6 +53,27 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             transaction.Dispose();
 
             Assert.Equal(1, ran);
+        }
+
+        [Fact]
+        public async Task GivenSeveralCommittedActions_WhenOneFails_ThenTheOthersStillRun()
+        {
+            using var transaction = new ElasticCrossShardTransaction(_ => throw new InvalidOperationException(), TimeSpan.FromSeconds(30), NullLogger.Instance);
+            int ran = 0;
+            transaction.OnCommitted(_ => throw new InvalidOperationException("boom"));
+            for (int i = 0; i < 10; i++)
+            {
+                transaction.OnCommitted(_ =>
+                {
+                    Interlocked.Increment(ref ran);
+                    return Task.CompletedTask;
+                });
+            }
+
+            await transaction.RunCommittedActionsAsync(CancellationToken.None);
+            await transaction.RunCommittedActionsAsync(CancellationToken.None);
+
+            Assert.Equal(10, ran);
         }
 
         private sealed class InDoubtEnlistment : ISinglePhaseNotification

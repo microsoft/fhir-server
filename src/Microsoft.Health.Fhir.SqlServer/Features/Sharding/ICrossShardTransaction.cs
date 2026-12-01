@@ -35,6 +35,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         /// <summary>
         /// Registers work that runs after the transaction commits, such as replica writes. It never runs if the transaction rolls back.
+        /// Registered actions may run concurrently with each other, so they must not depend on one another.
         /// </summary>
         /// <param name="action">The work.</param>
         void OnCommitted(Func<CancellationToken, Task> action);
