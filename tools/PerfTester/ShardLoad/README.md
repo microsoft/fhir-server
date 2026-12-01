@@ -207,7 +207,7 @@ The corpus is generated from the samples (deterministically for a `--seed`, `--p
 | Writes | Conditional create, update (moving the subject across shards), and delete; transactions with `urn:uuid` and conditional references; transaction atomicity. Each records facts (statuses, counts, versions, resolved references) that are read back and compared. |
 
 Comparison rules:
-- Every page is collected, up to `--max-pages`, by following `next` links. Results are compared by `Type/id`, `versionId`, and a hash of the resource with `meta.versionId` and `meta.lastUpdated` removed and the properties sorted.
+- Every page is collected, up to `--max-pages`, by following `next` links. When a page's `_include`/`_revinclude` results were truncated (the server caps them and adds a `related` link to `$includes`), that link and its `next` pages are followed too, so the full included set is compared rather than whichever subset each server returned first. Results are compared by `Type/id`, `versionId`, and a hash of the resource with `meta.versionId` and `meta.lastUpdated` removed and the properties sorted.
 - Sorted queries are compared in order; entries with equal sort values (for `_id`, `_lastUpdated`, `birthdate`, `family`, `date`) may appear in either order. Unsorted queries are compared as sets. `_include`/`_revinclude` results are compared as a separate set. Totals must match.
 - Resources the harness itself wrote (tagged `shard-load` or `shard-diff`) are excluded, so a sweep that already ran does not cause mismatches; differing totals then become *Inconclusive* rather than *Mismatch*.
 

@@ -109,8 +109,8 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 sb.AppendLine();
                 if (outcome.Baseline != null && outcome.Sharded != null)
                 {
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"- baseline: status {outcome.Baseline.Status}, {outcome.Baseline.MatchCount} matches, {outcome.Baseline.IncludeCount} includes, total {Show(outcome.Baseline.Total)}, {outcome.Baseline.Pages} pages{(outcome.Baseline.Truncated ? " (truncated)" : string.Empty)}");
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"- sharded: status {outcome.Sharded.Status}, {outcome.Sharded.MatchCount} matches, {outcome.Sharded.IncludeCount} includes, total {Show(outcome.Sharded.Total)}, {outcome.Sharded.Pages} pages{(outcome.Sharded.Truncated ? " (truncated)" : string.Empty)}");
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"- baseline: status {outcome.Baseline.Status}, {outcome.Baseline.MatchCount} matches, {outcome.Baseline.IncludeCount} includes, total {Show(outcome.Baseline.Total)}, {outcome.Baseline.Pages} pages{(outcome.Baseline.IncludesPages > 0 ? $" + {outcome.Baseline.IncludesPages} $includes pages" : string.Empty)}{(outcome.Baseline.Truncated ? " (truncated)" : string.Empty)}");
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"- sharded: status {outcome.Sharded.Status}, {outcome.Sharded.MatchCount} matches, {outcome.Sharded.IncludeCount} includes, total {Show(outcome.Sharded.Total)}, {outcome.Sharded.Pages} pages{(outcome.Sharded.IncludesPages > 0 ? $" + {outcome.Sharded.IncludesPages} $includes pages" : string.Empty)}{(outcome.Sharded.Truncated ? " (truncated)" : string.Empty)}");
                 }
 
                 foreach (var detail in outcome.Details)

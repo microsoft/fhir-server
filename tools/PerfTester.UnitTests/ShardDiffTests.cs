@@ -35,6 +35,34 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         }
 
         [Fact]
+        public void GivenATruncatedIncludesPage_WhenItsIncludesLinkIsFollowed_ThenEveryResourceIsAnIncludeAndTheTotalIsKept()
+        {
+            using var search = JsonDocument.Parse("""
+                {"resourceType":"Bundle","total":1,"link":[
+                  {"relation":"self","url":"https://s/Patient?_id=p1&_revinclude=Observation:subject"},
+                  {"relation":"related","url":"https://s/Patient/$includes?_id=p1&includesCt=abc"}],
+                 "entry":[{"search":{"mode":"match"},"resource":{"resourceType":"Patient","id":"p1"}},
+                  {"search":{"mode":"include"},"resource":{"resourceType":"Observation","id":"o1"}}]}
+                """);
+            using var includes = JsonDocument.Parse("""
+                {"resourceType":"Bundle","total":99,"entry":[
+                  {"search":{"mode":"match"},"resource":{"resourceType":"Observation","id":"o2"}},
+                  {"resource":{"resourceType":"Observation","id":"o1"}},
+                  {"search":{"mode":"outcome"},"resource":{"resourceType":"OperationOutcome","id":"x"}}]}
+                """);
+            var set = new DiffResultSet { Status = 200 };
+
+            DiffCollector.AddPage(set, search.RootElement, Unsorted);
+            DiffCollector.AddIncludesPage(set, includes.RootElement, Unsorted);
+
+            Assert.Equal("https://s/Patient/$includes?_id=p1&includesCt=abc", FhirBundle.IncludesLink(search.RootElement));
+            Assert.Null(FhirBundle.IncludesLink(includes.RootElement));
+            Assert.Equal(1, set.Total);
+            Assert.Equal(new[] { "Patient/p1" }, set.Matches.Select(m => m.Key));
+            Assert.Equal(new[] { "Observation/o1", "Observation/o2" }, set.Includes.Keys.Order());
+        }
+
+        [Fact]
         public void GivenResources_WhenHashed_ThenServerAssignedMetaAndPropertyOrderAreIgnoredButContentIsNot()
         {
             string Hash(string json)

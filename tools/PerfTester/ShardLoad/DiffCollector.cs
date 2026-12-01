@@ -42,6 +42,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     }
 
                     AddPage(set, response.Json.RootElement, query);
+                    var includes = FhirBundle.IncludesLink(response.Json.RootElement);
+                    if (includes != null && !await AddIncludesAsync(client, set, includes, query, maxPages, cancellationToken))
+                    {
+                        return set;
+                    }
+
                     next = query.Kind == DiffKind.Count ? null : FhirBundle.NextLink(response.Json.RootElement);
                     if (next != null && set.Pages >= maxPages)
                     {
@@ -75,6 +81,24 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 }
 
                 AddResource(set, resource, query, mode == "include");
+            }
+        }
+
+        /// <summary>
+        /// Adds one $includes page: every resource is an include, whatever its search mode. OperationOutcome entries are skipped.
+        /// </summary>
+        public static void AddIncludesPage(DiffResultSet set, JsonElement bundle, DiffQuery query)
+        {
+            ArgumentNullException.ThrowIfNull(set);
+            ArgumentNullException.ThrowIfNull(query);
+            foreach (var (resource, mode) in FhirBundle.Entries(bundle))
+            {
+                if (mode == "outcome" || FhirBundle.GetString(resource, "resourceType") == "OperationOutcome")
+                {
+                    continue;
+                }
+
+                AddResource(set, resource, query, true);
             }
         }
 
@@ -180,6 +204,39 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             return string.Join('|', values);
+        }
+
+        /// <summary>
+        /// Follows a search page's $includes link and its next links, adding every non-OperationOutcome entry as an include, so that
+        /// truncated _include/_revinclude results are compared in full rather than as whichever subset each server returned first.
+        /// Returns false when a page failed (the failure is recorded on the set).
+        /// </summary>
+        private static async Task<bool> AddIncludesAsync(FhirJsonClient client, DiffResultSet set, string link, DiffQuery query, int maxPages, CancellationToken cancellationToken)
+        {
+            var pages = 0;
+            while (link != null)
+            {
+                if (pages >= maxPages)
+                {
+                    set.Truncated = true;
+                    return true;
+                }
+
+                using var response = await client.SendAsync(HttpMethod.Get, link, null, null, cancellationToken);
+                if (!response.IsSuccess || response.Json == null)
+                {
+                    set.Status = response.Status;
+                    set.Error = "$includes: " + Truncate(response.Text);
+                    return false;
+                }
+
+                pages++;
+                set.IncludesPages++;
+                AddIncludesPage(set, response.Json.RootElement, query);
+                link = FhirBundle.NextLink(response.Json.RootElement);
+            }
+
+            return true;
         }
 
         private static string First(JsonElement resource, string property, Func<JsonElement, string> select)

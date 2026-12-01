@@ -44,13 +44,28 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public static string NextLink(JsonElement bundle)
         {
+            return Link(bundle, "next", null);
+        }
+
+        /// <summary>
+        /// Returns the 'related' link to the server's $includes operation, which a search page carries when its _include/_revinclude
+        /// results were truncated; null when the page's includes are complete.
+        /// </summary>
+        public static string IncludesLink(JsonElement bundle)
+        {
+            return Link(bundle, "related", "$includes");
+        }
+
+        private static string Link(JsonElement bundle, string relation, string urlContains)
+        {
             if (bundle.ValueKind == JsonValueKind.Object && bundle.TryGetProperty("link", out var links) && links.ValueKind == JsonValueKind.Array)
             {
                 foreach (var link in links.EnumerateArray())
                 {
-                    if (GetString(link, "relation") == "next")
+                    var url = GetString(link, "url");
+                    if (GetString(link, "relation") == relation && url != null && (urlContains == null || url.Contains(urlContains, StringComparison.Ordinal)))
                     {
-                        return GetString(link, "url");
+                        return url;
                     }
                 }
             }

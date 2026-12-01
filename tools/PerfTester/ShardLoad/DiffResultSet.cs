@@ -24,6 +24,9 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         /// <summary>Gets or sets whether a next link remained when the page limit was reached.</summary>
         public bool Truncated { get; set; }
 
+        /// <summary>Gets or sets how many $includes continuation pages were read to complete truncated _include/_revinclude results.</summary>
+        public int IncludesPages { get; set; }
+
         /// <summary>Gets or sets how many harness-written resources (shard-load or shard-diff tag) were left out.</summary>
         public int Excluded { get; set; }
 
