@@ -322,6 +322,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenAnIncludeOfAResourceOnAnotherShard_WhenSearched_ThenItIsReadFromItsHomeShard()
+        {
+            string remote = PatientOnShard(2);
+            Serve(0, Rows(KnownResourceTypes.Observation, 1), includePatient: true);
+            Serve(1, Rows(KnownResourceTypes.Observation, 2));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, "p1")));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, remote)));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, PerformerParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, "performer")));
+            _shards[2].Resources[new ShardResourceKey(KnownResourceTypes.Patient, remote)] = Wrapper(KnownResourceTypes.Patient, remote, 50);
+            Expression include = Expression.Include(new[] { KnownResourceTypes.Observation }, SubjectParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: false, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), include)), CancellationToken.None);
+
+            Assert.Equal(new[] { "Observation/1", "Observation/2" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
+            Assert.Equal(new[] { "Patient/p1", $"Patient/{remote}" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
+            Assert.Contains("get:2", _log);
+        }
+
+        [Fact]
+        public async Task GivenARevIncludeOfResourcesHomedWithAnotherPatient_WhenSearched_ThenThePointerShardsAreSearchedForThem()
+        {
+            string patientId = PatientOnShard(1);
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "performed", BucketOnShard(2)));
+            ServeChain((shardId, options) => (SearchedType(options), shardId) switch
+            {
+                (KnownResourceTypes.Patient, 1) => new[] { Wrapper(KnownResourceTypes.Patient, patientId, 3) },
+                (KnownResourceTypes.Observation, 2) => new[] { Wrapper(KnownResourceTypes.Observation, "performed", 9) },
+                _ => Array.Empty<ResourceWrapper>(),
+            });
+            Expression revInclude = Expression.Include(new[] { KnownResourceTypes.Patient }, PerformerParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: true, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient), Id(patientId), revInclude)), CancellationToken.None);
+
+            Assert.Equal(new[] { $"Patient/{patientId}" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
+            Assert.Equal(new[] { "Observation/performed" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
+            Assert.Equal(new short[] { 1, 2 }, _shards.Where(s => s.Value.Searches.Any(o => SearchedType(o) == KnownResourceTypes.Observation)).Select(s => s.Key));
+            SearchOptions search = _shards[2].Searches.Single(o => SearchedType(o) == KnownResourceTypes.Observation);
+            Assert.Equal(new[] { patientId }, Assert.Single(Descendants(search.Expression).OfType<InExpression<string>>()).Values);
+        }
+
+        [Fact]
         public async Task GivenAForwardChainToAnotherShard_WhenSearched_ThenTheTargetsAreFoundFirstAndTheSearchIsRoutedToThem()
         {
             string patientId = PatientOnShard(1);
@@ -494,6 +535,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             {
                 Expression = expression,
                 MaxItemCount = pageSize,
+                IncludeCount = 100,
                 ContinuationToken = token,
                 Sort = sort,
                 UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),

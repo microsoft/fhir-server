@@ -42,7 +42,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// <para>
     /// Chained searches and <c>_has</c> whose far side can be on another shard are resolved inner-first by
     /// <see cref="ShardChainResolver"/>, and the outer search is routed by the resulting reference or <c>_id</c> condition.
-    /// <c>_include</c> and <c>_revinclude</c> run on each shard against its own resources.
+    /// <c>_include</c> and <c>_revinclude</c> run on each shard against its own resources, and the coordinator then adds the
+    /// included resources that are on other shards (see <see cref="CompleteIncludesAsync"/>).
     /// </para>
     /// </remarks>
     internal sealed class ShardedSearchService : SearchService
@@ -306,6 +307,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             options.IncludeTotal = TotalType.None;
             options.ResourceVersionTypes = ResourceVersionType.Latest;
 
+            IReadOnlyList<(short ShardId, SearchResult Result)> results = await SearchRoutedShardsAsync(options, map, cancellationToken);
+
+            var matches = new List<ShardChainResolver.Match>();
+            foreach ((short shardId, SearchResult result) in results)
+            {
+                matches.AddRange(result.Results
+                    .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
+                    .Select(e => new ShardChainResolver.Match(shardId, e.Resource.ResourceTypeName, e.Resource.ResourceId, e.Resource.ResourceSurrogateId)));
+            }
+
+            if (matches.Count > ShardChainResolver.MaxIntermediateResults || results.Any(r => r.Result.ContinuationToken != null))
+            {
+                _metrics.ChainLimitExceeded();
+                _logger.LogInformation("A chained search matched more than {Limit} intermediate resources of types {ResourceTypes}.", ShardChainResolver.MaxIntermediateResults, string.Join(",", resourceTypes));
+                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.ShardingChainLimitExceeded, ShardChainResolver.MaxIntermediateResults));
+            }
+
+            return matches;
+        }
+
+        /// <summary>
+        /// Runs the first page of a search on each shard its route names, without merging the pages.
+        /// </summary>
+        private async Task<IReadOnlyList<(short ShardId, SearchResult Result)>> SearchRoutedShardsAsync(SearchOptions options, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
             ShardSearchPlan plan = await PlanAsync(options.Expression, map, cancellationToken);
             var queries = new List<ShardQuery>(plan.Shards.Count);
             foreach (short shardId in plan.Shards)
@@ -318,23 +344,205 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             SearchResult[] results = await FanOutAsync(queries, (store, query, ct) => store.SearchAsync(query.Options, ct), cancellationToken);
+            return queries.Select((q, i) => (q.Shard.ShardId, results[i])).ToList();
+        }
 
-            var matches = new List<ShardChainResolver.Match>();
-            for (int i = 0; i < queries.Count; i++)
+        /// <summary>
+        /// Adds the resources that the page's <c>_include</c> and <c>_revinclude</c> parameters name on other shards than their
+        /// matches. Each shard includes only its own resources, so a reference to a resource placed elsewhere (a resource hashed
+        /// by type and id, or a secondary patient's resource) is completed here.
+        /// </summary>
+        /// <remarks>
+        /// Forward includes read the references of the page's matches on their shards and read the missing targets from their home
+        /// shards. Reverse includes search the referencing type for references to the page's matches, routed like any search.
+        /// Resources of types copied to every shard were already included by each shard. Iterative includes, and pages whose
+        /// includes are continued by <c>$includes</c>, are not completed. The added resources count towards the include limit;
+        /// past it, the bundle gets the truncated-include warning.
+        /// </remarks>
+        private async Task CompleteIncludesAsync(
+            SearchOptions searchOptions,
+            IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
+            List<SearchResultEntry> entries,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            List<IncludeExpression> includes = GetIncludes(searchOptions.Expression);
+            if (includes.Count == 0 || matches.Count == 0 || map.ShardIds.Count < 2)
             {
-                matches.AddRange(results[i].Results
-                    .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
-                    .Select(e => new ShardChainResolver.Match(queries[i].Shard.ShardId, e.Resource.ResourceTypeName, e.Resource.ResourceId, e.Resource.ResourceSurrogateId)));
+                return;
             }
 
-            if (matches.Count > ShardChainResolver.MaxIntermediateResults || results.Any(r => r.ContinuationToken != null))
+            var seen = new HashSet<ShardResourceKey>(entries.Select(e => new ShardResourceKey(e.Resource.ResourceTypeName, e.Resource.ResourceId)));
+            int capacity = searchOptions.IncludeCount - (entries.Count - matches.Count);
+            var added = new List<SearchResultEntry>();
+            bool truncated = false;
+            foreach (IncludeExpression include in includes)
             {
-                _metrics.ChainLimitExceeded();
-                _logger.LogInformation("A chained search matched more than {Limit} intermediate resources of types {ResourceTypes}.", ShardChainResolver.MaxIntermediateResults, string.Join(",", resourceTypes));
-                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.ShardingChainLimitExceeded, ShardChainResolver.MaxIntermediateResults));
+                (IReadOnlyList<ResourceWrapper> resources, bool more) = include.Reversed
+                    ? await FindRevIncludedAsync(searchOptions, include, matches, Math.Max(capacity - added.Count, 0) + 1, map, cancellationToken)
+                    : (await FindIncludedAsync(include, matches, seen, cancellationToken), false);
+
+                truncated |= more;
+                foreach (ResourceWrapper resource in resources)
+                {
+                    if (!seen.Add(new ShardResourceKey(resource.ResourceTypeName, resource.ResourceId)))
+                    {
+                        continue;
+                    }
+
+                    if (added.Count < capacity)
+                    {
+                        added.Add(new SearchResultEntry(resource, ValueSets.SearchEntryMode.Include));
+                    }
+                    else
+                    {
+                        truncated = true;
+                    }
+                }
             }
 
-            return matches;
+            entries.AddRange(added);
+            _metrics.IncludesCompleted(added.Count);
+            if (truncated)
+            {
+                _logger.LogWarning("Bundle Partial Result (TruncatedIncludeMessage) for included resources on other shards.");
+                _requestContextAccessor.RequestContext?.BundleIssues.Add(new OperationOutcomeIssue(
+                    OperationOutcomeConstants.IssueSeverity.Warning,
+                    OperationOutcomeConstants.IssueType.Incomplete,
+                    Core.Resources.TruncatedIncludeMessage));
+            }
+        }
+
+        private static List<IncludeExpression> GetIncludes(Expression expression)
+        {
+            IEnumerable<Expression> conjuncts = expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and
+                ? and.Expressions
+                : new[] { expression };
+
+            return conjuncts.OfType<IncludeExpression>().Where(i => !i.Iterate).ToList();
+        }
+
+        private static bool IsAllowedByScope(IncludeExpression include, string resourceType)
+            => include.AllowedResourceTypesByScope == null
+                || include.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All)
+                || include.AllowedResourceTypesByScope.Contains(resourceType);
+
+        /// <summary>
+        /// Gets the types an include's reference can name: its target type, or the reference parameter's target types.
+        /// </summary>
+        private static bool IsTargetType(IncludeExpression include, string resourceType)
+        {
+            if (include.TargetResourceType != null)
+            {
+                return string.Equals(include.TargetResourceType, resourceType, StringComparison.Ordinal);
+            }
+
+            IReadOnlyCollection<string> targets = include.ReferenceSearchParameter?.TargetResourceTypes;
+            return targets == null || targets.Count == 0 || targets.Contains(resourceType);
+        }
+
+        private async Task<IReadOnlyList<ResourceWrapper>> FindIncludedAsync(
+            IncludeExpression include,
+            IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
+            HashSet<ShardResourceKey> seen,
+            CancellationToken cancellationToken)
+        {
+            Uri[] parameterUrls = include.WildCard
+                ? _searchParameterDefinitionManagerResolver.Invoke()
+                    .GetSearchParameters(include.SourceResourceType)
+                    .Where(p => p.Type == ValueSets.SearchParamType.Reference && p.Url != null)
+                    .Select(p => p.Url)
+                    .ToArray()
+                : include.ReferenceSearchParameter?.Url == null ? Array.Empty<Uri>() : new[] { include.ReferenceSearchParameter.Url };
+
+            List<IGrouping<short, ResourceWrapper>> sources = matches
+                .Where(m => string.Equals(m.Resource.ResourceTypeName, include.SourceResourceType, StringComparison.Ordinal))
+                .GroupBy(m => m.ShardId, m => m.Resource)
+                .ToList();
+
+            if (parameterUrls.Length == 0 || sources.Count == 0)
+            {
+                return Array.Empty<ResourceWrapper>();
+            }
+
+            IReadOnlyList<ShardResourceKey>[] targets = await Task.WhenAll(sources.Select(s =>
+                _stores.GetShard(s.Key).GetReferenceTargetsAsync(include.SourceResourceType, s.Select(r => r.ResourceSurrogateId).ToArray(), parameterUrls, cancellationToken)));
+
+            ResourceKey[] keys = targets
+                .SelectMany(t => t)
+                .Distinct()
+                .Where(t => !seen.Contains(t)
+                    && (include.WildCard || IsTargetType(include, t.ResourceType))
+                    && IsAllowedByScope(include, t.ResourceType)
+                    && !_dataStore.IsCopiedToShards(t.ResourceType))
+                .Select(t => new ResourceKey(t.ResourceType, t.ResourceId))
+                .ToArray();
+
+            if (keys.Length == 0)
+            {
+                return Array.Empty<ResourceWrapper>();
+            }
+
+            IReadOnlyList<ResourceWrapper> resources = await _dataStore.GetAsync(keys, cancellationToken);
+            return resources.Where(r => !r.IsDeleted).ToList();
+        }
+
+        private async Task<(IReadOnlyList<ResourceWrapper> Resources, bool More)> FindRevIncludedAsync(
+            SearchOptions searchOptions,
+            IncludeExpression include,
+            IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
+            int limit,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            if (include.ReferenceSearchParameter == null
+                || _dataStore.IsCopiedToShards(include.SourceResourceType)
+                || !IsAllowedByScope(include, include.SourceResourceType))
+            {
+                return (Array.Empty<ResourceWrapper>(), false);
+            }
+
+            var conditions = new List<Expression>();
+            foreach (IGrouping<string, ResourceWrapper> type in matches
+                .Select(m => m.Resource)
+                .Where(r => IsTargetType(include, r.ResourceTypeName))
+                .GroupBy(r => r.ResourceTypeName, StringComparer.Ordinal)
+                .OrderBy(g => g.Key, StringComparer.Ordinal))
+            {
+                string[] ids = type.Select(r => r.ResourceId).Distinct(StringComparer.Ordinal).OrderBy(i => i, StringComparer.Ordinal).ToArray();
+                conditions.Add(Expression.And(
+                    Expression.StringEquals(FieldName.ReferenceResourceType, null, type.Key, false),
+                    Expression.In(FieldName.ReferenceResourceId, null, ids)));
+            }
+
+            if (conditions.Count == 0)
+            {
+                return (Array.Empty<ResourceWrapper>(), false);
+            }
+
+            SearchParameterInfo typeParameter = _searchParameterDefinitionManagerResolver.Invoke().GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
+            SearchOptions options = searchOptions.Clone();
+            options.Expression = Expression.And(
+                Expression.SearchParameter(typeParameter, Expression.StringEquals(FieldName.TokenCode, null, include.SourceResourceType, false)),
+                Expression.SearchParameter(include.ReferenceSearchParameter, conditions.Count == 1 ? conditions[0] : Expression.Or(conditions)));
+            options.MaxItemCount = limit;
+            options.Sort = Array.Empty<(SearchParameterInfo, SortOrder)>();
+            options.ContinuationToken = null;
+            options.IncludesContinuationToken = null;
+            options.IncludeContinuationTokenSearch = false;
+            options.CountOnly = false;
+            options.OnlyIds = false;
+            options.IncludeTotal = TotalType.None;
+            options.ResourceVersionTypes = ResourceVersionType.Latest;
+
+            IReadOnlyList<(short ShardId, SearchResult Result)> results = await SearchRoutedShardsAsync(options, map, cancellationToken);
+            List<ResourceWrapper> resources = results
+                .SelectMany(r => r.Result.Results)
+                .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
+                .Select(e => e.Resource)
+                .ToList();
+
+            return (resources, results.Any(r => r.Result.ContinuationToken != null));
         }
 
         private async Task<ShardSearchPlan> PlanAsync(Expression expression, ShardMapSnapshot map, CancellationToken cancellationToken)
@@ -509,8 +717,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             SearchResult result = await _stores.GetShard(shard.ShardId).SearchAsync(options, cancellationToken);
+            IEnumerable<SearchResultEntry> entries = result.Results;
+            if (plan.Analysis.HasIncludes && result.IncludesContinuationToken == null)
+            {
+                var completed = result.Results.ToList();
+                List<(short, ResourceWrapper)> matches = completed
+                    .Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match)
+                    .Select(e => (shard.ShardId, e.Resource))
+                    .ToList();
+                await CompleteIncludesAsync(searchOptions, matches, completed, map, cancellationToken);
+                entries = completed;
+            }
+
             var searchResult = new SearchResult(
-                result.Results,
+                entries,
                 Wrap(map, shard.ShardId, result.ContinuationToken),
                 result.SortOrder,
                 result.UnsupportedSearchParameters,
@@ -615,6 +835,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 (IReadOnlyList<SearchResultEntry> includes, includesContinuationToken) = await GetIncludesAsync(queries, results, consumed, entries, map, cancellationToken);
                 entries.AddRange(includes);
+                if (includesContinuationToken == null)
+                {
+                    await CompleteIncludesAsync(searchOptions, page.Select(e => (e.ShardId, e.Entry.Resource)).ToList(), entries, map, cancellationToken);
+                }
             }
 
             string continuationToken = next.Count == 0 ? null : new ShardedContinuationToken(map.MapVersion, next).ToJson();

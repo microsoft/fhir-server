@@ -28,6 +28,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _importedResources;
         private readonly Counter<long> _chainResolutions;
         private readonly Counter<long> _chainLimitExceeded;
+        private readonly Counter<long> _crossShardIncludes;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -55,6 +56,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _importedResources = meter.CreateCounter<long>("Sharding.Import.Resources", description: "Resources imported into a shard.");
             _chainResolutions = meter.CreateCounter<long>("Sharding.Search.ChainResolutions", description: "Chained or _has search parameters resolved across shards.");
             _chainLimitExceeded = meter.CreateCounter<long>("Sharding.Search.ChainLimitExceeded", description: "Cross-shard chained searches rejected because the intermediate result exceeded the limit.");
+            _crossShardIncludes = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludes", description: "Included resources read from other shards than their matches.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -117,6 +119,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Records a cross-shard chained search rejected because its intermediate result exceeded the limit.
         /// </summary>
         public void ChainLimitExceeded() => _chainLimitExceeded.Add(1);
+
+        /// <summary>
+        /// Records the included resources a search page read from other shards than their matches.
+        /// </summary>
+        /// <param name="count">The number of resources added.</param>
+        public void IncludesCompleted(int count)
+        {
+            if (count > 0)
+            {
+                _crossShardIncludes.Add(count);
+            }
+        }
 
         /// <summary>
         /// Updates the repair backlog statistics reported by the gauges.
