@@ -9,6 +9,13 @@ DECLARE @SP varchar(100) = object_name(@@procid)
        ,@Rows int
 
 BEGIN TRY
+  -- An existing pointer a write is about to rely on must not look old to the orphan cleanup watchdog, whose grace period exceeds the
+  -- 10 minute refresh threshold plus the longest write. The threshold keeps repeated writes (a large Group) from rewriting every row.
+  UPDATE B SET LastWriteDate = getUTCdate()
+    FROM @Pointers A
+         JOIN dbo.CompartmentPointer B ON B.PatientId = A.PatientId AND B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
+    WHERE B.LastWriteDate < dateadd(minute, -10, getUTCdate())
+
   INSERT INTO dbo.CompartmentPointer
          ( PatientId, ResourceTypeId, ResourceId, HomeBucket )
     SELECT PatientId, ResourceTypeId, ResourceId, HomeBucket

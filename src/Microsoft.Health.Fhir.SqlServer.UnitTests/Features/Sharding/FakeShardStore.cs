@@ -43,6 +43,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public HashSet<CompartmentPointerEntry> Pointers { get; } = new();
 
+        /// <summary>
+        /// Gets the locators written within the orphan cleanup grace period. Puts add to it; every other locator is aged.
+        /// </summary>
+        public HashSet<ShardResourceKey> YoungLocators { get; } = new();
+
+        /// <summary>
+        /// Gets the keys of the pointers written within the orphan cleanup grace period. Puts add to it; every other pointer is aged.
+        /// </summary>
+        public HashSet<(string PatientId, string ResourceType, string ResourceId)> YoungPointers { get; } = new();
+
         public List<PatientReferenceEntry> PatientReferences { get; } = new();
 
         public List<(string ResourceType, long SurrogateId, Uri SearchParameterUrl, ShardResourceKey Target)> ReferenceTargets { get; } = new();
@@ -81,6 +91,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// Gets or sets an action run after a successful import, for example to change <see cref="PatientReferences"/>.
         /// </summary>
         public Action OnImported { get; set; }
+
+        /// <summary>
+        /// Gets or sets an action run at the start of a non-transactional merge, for example to change another shard concurrently.
+        /// </summary>
+        public Action OnMerging { get; set; }
 
         /// <summary>
         /// Gets or sets the search handler. Without one, searches return no results.
@@ -127,6 +142,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
         {
             _log.Add($"merge:{ShardId}");
+            OnMerging?.Invoke();
             if (MergeException != null)
             {
                 throw MergeException;
@@ -150,8 +166,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 }
 
                 Merged.Add((operation.Wrapper, BucketIdProvider?.Invoke(operation.Wrapper)));
+                SaveOutcomeType outcomeType = Resources.ContainsKey(Key(operation.Wrapper)) ? SaveOutcomeType.Updated : SaveOutcomeType.Created;
                 Resources[Key(operation.Wrapper)] = operation.Wrapper;
-                results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, SaveOutcomeType.Created));
+                results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, outcomeType));
             }
 
             if (failed && mergeOptions.IsBundleTransaction)
@@ -261,6 +278,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 }
 
                 Locators.TryAdd(key, locator.Bucket);
+                YoungLocators.Add(key);
                 effective.Add(locator with { Bucket = Locators[key] });
             }
 
@@ -310,6 +328,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         {
             _log.Add($"putPointers:{ShardId}");
             Pointers.UnionWith(pointers);
+            YoungPointers.UnionWith(pointers.Select(PointerKey));
             return Task.CompletedTask;
         }
 
@@ -325,6 +344,57 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             IReadOnlyList<CompartmentPointerEntry> found = Pointers
                 .Where(p => p.PatientId == patientId && (resourceType == null || p.ResourceType == resourceType))
                 .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task<IReadOnlyList<ResourceLocatorEntry>> GetAgedResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            _log.Add($"getAgedLocators:{ShardId}");
+            IReadOnlyList<ResourceLocatorEntry> found = Locators
+                .Where(l => !YoungLocators.Contains(l.Key))
+                .Select(l => new ResourceLocatorEntry(l.Key.ResourceType, l.Key.ResourceId, l.Value))
+                .Where(l => after == null || CompareLocators(l, after.Value) > 0)
+                .Order(Comparer<ResourceLocatorEntry>.Create(CompareLocators))
+                .Take(count)
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task DeleteAgedResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            _log.Add($"deleteAgedLocators:{ShardId}");
+            foreach (ShardResourceKey key in keys.Where(k => !YoungLocators.Contains(k)))
+            {
+                Locators.Remove(key);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<CompartmentPointerEntry>> GetAgedCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            _log.Add($"getAgedPointers:{ShardId}");
+            IReadOnlyList<CompartmentPointerEntry> found = Pointers
+                .Where(p => !YoungPointers.Contains(PointerKey(p)))
+                .Where(p => after == null || ComparePointers(p, after.Value) > 0)
+                .Order(Comparer<CompartmentPointerEntry>.Create(ComparePointers))
+                .Take(count)
+                .ToList();
+            return Task.FromResult(found);
+        }
+
+        public Task DeleteAgedCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            _log.Add($"deleteAgedPointers:{ShardId}");
+            var keys = pointers.Where(p => !YoungPointers.Contains(PointerKey(p))).Select(PointerKey).ToHashSet();
+            Pointers.RemoveWhere(p => keys.Contains(PointerKey(p)));
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<ShardResourceKey>> GetExistingResourceKeysAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            _log.Add($"getExisting:{ShardId}");
+            IReadOnlyList<ShardResourceKey> found = keys.Distinct().Where(Resources.ContainsKey).ToList();
             return Task.FromResult(found);
         }
 
@@ -402,6 +472,22 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         private static ShardResourceKey Key(ResourceWrapper wrapper) => new(wrapper.ResourceTypeName, wrapper.ResourceId);
+
+        private static (string PatientId, string ResourceType, string ResourceId) PointerKey(CompartmentPointerEntry pointer)
+            => (pointer.PatientId, pointer.ResourceType, pointer.ResourceId);
+
+        private static int CompareLocators(ResourceLocatorEntry x, ResourceLocatorEntry y)
+        {
+            int result = string.CompareOrdinal(x.ResourceType, y.ResourceType);
+            return result != 0 ? result : string.CompareOrdinal(x.ResourceId, y.ResourceId);
+        }
+
+        private static int ComparePointers(CompartmentPointerEntry x, CompartmentPointerEntry y)
+        {
+            int result = string.CompareOrdinal(x.PatientId, y.PatientId);
+            result = result != 0 ? result : string.CompareOrdinal(x.ResourceType, y.ResourceType);
+            return result != 0 ? result : string.CompareOrdinal(x.ResourceId, y.ResourceId);
+        }
 
         private Task RecordTransactionOutcome(string outcome)
         {

@@ -57,6 +57,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public void GivenAnOrphanCleanupGracePeriodWithinTheTransactionTimeoutAndRefreshThreshold_WhenValidating_ThenItThrows()
+        {
+            ShardingConfiguration configuration = Create(Shard(0));
+            configuration.OrphanCleanupGracePeriodSeconds = configuration.CrossShardTransactionTimeoutSeconds + ShardingConfiguration.RoutingRowRefreshSeconds;
+
+            Assert.Throws<InvalidOperationException>(() => configuration.Validate());
+
+            configuration.OrphanCleanupGracePeriodSeconds++;
+            configuration.Validate();
+        }
+
+        [Fact]
         public void GivenMoreShardsThanBuckets_WhenValidating_ThenItThrows()
         {
             ShardingConfiguration configuration = Create(Shard(0), Shard(1));

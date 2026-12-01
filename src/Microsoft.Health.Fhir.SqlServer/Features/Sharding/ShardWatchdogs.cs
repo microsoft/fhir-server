@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Watchdogs;
@@ -23,6 +24,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// </summary>
     internal sealed class ShardWatchdogs : IDisposable
     {
+        private const int OrphanCleanupBatchSize = 1000;
+
         private readonly IShardContextProvider _shards;
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<ShardWatchdogs> _logger;
@@ -31,6 +34,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly ILogger<CleanupEventLogWatchdog> _eventLogLogger;
         private readonly ILogger<DefragWatchdog> _defragLogger;
         private readonly ILogger<SqlQueueClient> _queueLogger;
+        private readonly ILogger<OrphanCleanupWatchdog> _orphanLogger;
         private readonly List<IDisposable> _scopes = new();
 
         /// <summary>
@@ -47,6 +51,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _eventLogLogger = loggerFactory.CreateLogger<CleanupEventLogWatchdog>();
             _defragLogger = loggerFactory.CreateLogger<DefragWatchdog>();
             _queueLogger = loggerFactory.CreateLogger<SqlQueueClient>();
+            _orphanLogger = loggerFactory.CreateLogger<OrphanCleanupWatchdog>();
         }
 
         /// <summary>
@@ -79,6 +84,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     // Defrag tracks its work in the queue of the database it defragments.
                     var queue = new SqlQueueClient(shard.RetryService, _queueLogger);
                     tasks.Add(new DefragWatchdog(shard.RetryService, queue, _defragLogger).ExecuteAsync(cancellationToken));
+
+                    // Each shard sweeps the routing rows it holds, checking them against their home shards.
+                    IShardStoreProvider stores = services.ServiceProvider.GetRequiredService<IShardStoreProvider>();
+                    ShardingConfiguration configuration = services.ServiceProvider.GetRequiredService<IOptions<ShardingConfiguration>>().Value;
+                    var sweeper = new ShardOrphanSweeper(
+                        stores.GetShard(shard.Id),
+                        stores.GetShard,
+                        services.ServiceProvider.GetRequiredService<IShardMap>(),
+                        configuration.OrphanCleanupGracePeriodSeconds,
+                        OrphanCleanupBatchSize,
+                        _orphanLogger);
+                    tasks.Add(new OrphanCleanupWatchdog(sweeper, shard.RetryService, _orphanLogger).ExecuteAsync(cancellationToken));
                 }
             }
 

@@ -209,6 +209,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _responseHeaders.SetTransaction(retries: 0, shards: 1);
             }
 
+            await ConfirmFoundLocatorsAsync(routes, outcome, map, cancellationToken);
             await CleanUpPointersAsync(routes, outcome, map, cancellationToken);
             await ReplicateAsync(routes, outcome, map, cancellationToken);
 
@@ -251,6 +252,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             MergeOutcome outcome = Combine(outcomes);
             transaction.OnCommitted(async ct =>
             {
+                await ConfirmFoundLocatorsAsync(routes, outcome, map, ct);
                 await CleanUpPointersAsync(routes, outcome, map, ct);
                 await ReplicateAsync(routes, outcome, map, ct);
             });
@@ -310,6 +312,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         _responseHeaders.SetTransaction(attempt, groups.Count);
 
                         await transaction.RunCommittedActionsAsync(CancellationToken.None);
+                        await ConfirmFoundLocatorsAsync(routes, outcome, map, CancellationToken.None);
                         await CleanUpPointersAsync(routes, outcome, map, CancellationToken.None);
                         await ReplicateAsync(routes, outcome, map, CancellationToken.None);
                         return outcome;
@@ -932,6 +935,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 .ToList();
 
             await Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
+        }
+
+        /// <summary>
+        /// Re-writes the locators of resources that this write created through a locator it found rather than one it reserved: a
+        /// locator left by an earlier failed write. The shard's orphan cleanup watchdog may have removed it, since it had no resource,
+        /// while this write was in flight; insert-if-absent puts it back. Never throws: the next write of the resource restores it.
+        /// </summary>
+        private async Task ConfirmFoundLocatorsAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            List<IGrouping<short, ResourceLocatorEntry>> groups = routes
+                .Where(r => !r.Unplaced
+                    && !r.FirstWrite
+                    && _placement.IsLocated(r.Key.ResourceType)
+                    && TryGetSuccess(outcome, r.Operation, out DataStoreOperationOutcome result)
+                    && result.UpsertOutcome?.OutcomeType == SaveOutcomeType.Created)
+                .DistinctBy(r => r.Key)
+                .Select(r => new ResourceLocatorEntry(r.Key.ResourceType, r.Key.ResourceId, r.Bucket))
+                .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
+                .ToList();
+            if (groups.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                IReadOnlyList<ResourceLocatorEntry>[] effective = await Task.WhenAll(groups.Select(g => GetStore(g.Key).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
+                Dictionary<ShardResourceKey, short> expected = groups.SelectMany(g => g).ToDictionary(l => new ShardResourceKey(l.ResourceType, l.ResourceId), l => l.Bucket);
+                int mismatched = effective.SelectMany(e => e).Count(l => expected[new ShardResourceKey(l.ResourceType, l.ResourceId)] != l.Bucket);
+                if (mismatched > 0)
+                {
+                    _logger.LogError("{Count} created resources have locators that point to other buckets.", mismatched);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to confirm the locators of resources created through existing locators.");
+            }
         }
 
         /// <summary>

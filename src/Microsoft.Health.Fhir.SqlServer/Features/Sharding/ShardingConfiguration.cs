@@ -20,6 +20,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public const string SectionName = "SqlServer:Sharding";
 
         /// <summary>
+        /// The age after which putting an existing locator or pointer refreshes its <c>LastWriteDate</c>. It matches the
+        /// threshold in <c>dbo.PutResourceLocators</c> and <c>dbo.PutCompartmentPointers</c>.
+        /// </summary>
+        public const int RoutingRowRefreshSeconds = 600;
+
+        /// <summary>
         /// The resource types replicated to every shard by default: types whose volume doesn't grow with patient count.
         /// </summary>
         public static readonly IReadOnlyList<string> DefaultReplicatedResourceTypes = new[]
@@ -118,6 +124,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public int MaxShardQueryParallelism { get; set; } = 16;
 
         /// <summary>
+        /// Gets or sets how long a locator or compartment pointer must go unwritten before the orphan cleanup watchdog may
+        /// delete it. Routing rows are written before the resource, outside its transaction, so the grace period protects
+        /// rows whose write is still in flight. It must exceed the cross-shard transaction timeout plus the
+        /// <see cref="RoutingRowRefreshSeconds"/> after which a put refreshes an existing row.
+        /// </summary>
+        public int OrphanCleanupGracePeriodSeconds { get; set; } = 3600;
+
+        /// <summary>
         /// Gets the effective replicated resource types.
         /// </summary>
         /// <returns>The replicated resource types.</returns>
@@ -169,6 +183,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             if (MaxCrossShardTransactionRetries < 0)
             {
                 throw new InvalidOperationException($"{SectionName}:{nameof(MaxCrossShardTransactionRetries)} can't be negative.");
+            }
+
+            if (OrphanCleanupGracePeriodSeconds <= CrossShardTransactionTimeoutSeconds + RoutingRowRefreshSeconds)
+            {
+                throw new InvalidOperationException(
+                    $"{SectionName}:{nameof(OrphanCleanupGracePeriodSeconds)} must exceed {nameof(CrossShardTransactionTimeoutSeconds)} plus {RoutingRowRefreshSeconds} seconds.");
             }
 
             var ids = new HashSet<short>();

@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -134,5 +134,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
         V122 = 122,
         V123 = 123,
         V124 = 124,
+        V125 = 125,
     }
 }

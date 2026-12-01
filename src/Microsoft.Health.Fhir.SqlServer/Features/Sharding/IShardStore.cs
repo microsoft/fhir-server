@@ -105,6 +105,41 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Reads, in key order, the locators that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// </summary>
+        /// <param name="after">The last locator of the previous page, or <c>null</c> to start from the first.</param>
+        /// <param name="count">The maximum number of locators to return.</param>
+        /// <param name="minAgeSeconds">The minimum age of the locators to return.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The locators.</returns>
+        Task<IReadOnlyList<ResourceLocatorEntry>> GetAgedResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Deletes the locators of resources that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// </summary>
+        Task DeleteAgedResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, int minAgeSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Reads, in key order, the compartment pointers that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// </summary>
+        /// <param name="after">The last pointer of the previous page, or <c>null</c> to start from the first.</param>
+        /// <param name="count">The maximum number of pointers to return.</param>
+        /// <param name="minAgeSeconds">The minimum age of the pointers to return.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The pointers.</returns>
+        Task<IReadOnlyList<CompartmentPointerEntry>> GetAgedCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Deletes compartment pointers that no put has refreshed for at least <paramref name="minAgeSeconds"/>.
+        /// </summary>
+        Task DeleteAgedCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, int minAgeSeconds, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Returns the keys that have at least one version, current or history, deleted or not, in this database.
+        /// </summary>
+        Task<IReadOnlyList<ShardResourceKey>> GetExistingResourceKeysAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Reads the Patient references (local or external) of the current versions of resources.
         /// </summary>
         Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken);

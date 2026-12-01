@@ -174,6 +174,22 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenAFoundLocatorDeletedWhileTheResourceIsCreated_WhenMerged_ThenTheLocatorIsRestored()
+        {
+            string patient = PatientOnShard(1);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var key = new ShardResourceKey(KnownResourceTypes.Observation, observationId);
+            short bucket = ShardPlacementHash.GetPatientBucket(patient);
+            _shards[0].Locators[key] = bucket;
+            _shards[1].OnMerging = () => _shards[0].Locators.Remove(key);
+
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: patient)) }, CancellationToken.None);
+
+            Assert.Single(_shards[1].Merged);
+            Assert.Equal(bucket, _shards[0].Locators[key]);
+        }
+
+        [Fact]
         public async Task GivenAStaleLocatorReplacedConcurrently_WhenCreated_ThenTheWinningBucketIsUsed()
         {
             string stalePatient = PatientOnShard(2);
