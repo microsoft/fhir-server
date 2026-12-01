@@ -54,7 +54,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
 
         public async Task<int> RunAsync(string shardTemplate, string baselineConnection, CancellationToken cancellationToken)
         {
-            var verifier = new ShardVerifier(_routing, TextWriter.Null);
+            var verifier = new ShardVerifier(_routing, _log);
             IReadOnlyList<PartitionManifest> manifests = await verifier.ReadManifestsAsync(cancellationToken);
             int shardCount = manifests[0].ShardCount;
             int problems = 0;
@@ -571,7 +571,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 {
                     int home = PlacementHash.ShardForBucket(bucket, shardCount);
                     List<(int Shard, bool Deleted)> found = holders.GetValueOrDefault((type, id)) ?? [];
-                    string origin = updated.Contains(type + "/" + id) ? "postload update" : created.Contains(type + "/" + id) ? "postload transaction" : "not a postload write";
+                    string origin = updated.Contains(type + "/" + id) ? "postload update" : created.Contains(type + "/" + id) ? "postload transaction" : "not a recorded postload write: a server-assigned id from a failed transaction, or a pre-postload row";
                     string text = $"{type}/{id} bucket {bucket} (row on shard {rowShard}{(patientId == null ? string.Empty : ", patient " + patientId)}; {origin})";
                     if (found.Count == 0)
                     {
