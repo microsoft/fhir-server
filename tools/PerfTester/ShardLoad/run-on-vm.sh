@@ -31,6 +31,9 @@
 #   WORK_DIR                    Build output, samples, results and logs (default: ~/shard-load).
 #   SKIP_BUILD=1                Reuse the last published build.
 #   TARGET_FRAMEWORK            Framework to publish (default: the last of the repo's TargetFrameworks).
+#   METRICS_RESOURCES           server-resources.json for capture-metrics.py. When set, server metrics are captured
+#                               into <run-dir>/server-metrics as soon as the sweep ends (even if it failed), and the
+#                               vmstat and run logs are copied into the run directory.
 # Any extra arguments are passed to shard-sweep.
 
 set -euo pipefail
@@ -135,10 +138,25 @@ log "Running shard-sweep ${sweep_args[*]} $*"
 # Load-VM CPU and memory every 15 s, to show the harness itself is not the bottleneck.
 VMSTAT_PID=""
 if command -v vmstat >/dev/null 2>&1; then
-  vmstat -t -w 15 > "$WORK_DIR/logs/vmstat-$(date -u +%Y%m%d-%H%M%S).log" &
+  VMSTAT_LOG="$WORK_DIR/logs/vmstat-$(date -u +%Y%m%d-%H%M%S).log"
+  vmstat -t -w 15 > "$VMSTAT_LOG" &
   VMSTAT_PID=$!
   trap '[[ -n "$VMSTAT_PID" ]] && kill "$VMSTAT_PID" 2>/dev/null || true' EXIT
 fi
-"$HARNESS" shard-sweep "${sweep_args[@]}" "${auth_args[@]}" "$@"
-log "Done. Results under $WORK_DIR/results; log at $LOG"
-log "Server metrics: python3 $SCRIPT_DIR/capture-metrics.py <run-dir> --resources server-resources.json"
+SWEEP_STATUS=0
+"$HARNESS" shard-sweep "${sweep_args[@]}" "${auth_args[@]}" "$@" || SWEEP_STATUS=$?
+[[ -n "$VMSTAT_PID" ]] && kill "$VMSTAT_PID" 2>/dev/null || true
+VMSTAT_PID=""
+RUN_DIR="$(ls -1dt "$WORK_DIR/results"/*/ 2>/dev/null | head -n 1)"
+RUN_DIR="${RUN_DIR%/}"
+if [[ -n "${METRICS_RESOURCES:-}" && -n "$RUN_DIR" ]]; then
+  [[ -n "${VMSTAT_LOG:-}" ]] && cp "$VMSTAT_LOG" "$RUN_DIR/"
+  log "Capturing server metrics into $RUN_DIR/server-metrics"
+  python3 "$SCRIPT_DIR/capture-metrics.py" "$RUN_DIR" --resources "$METRICS_RESOURCES" \
+    || log "capture-metrics failed (exit $?); rerun it before the resources are deleted."
+  cp "$LOG" "$RUN_DIR/"
+else
+  log "Server metrics: python3 $SCRIPT_DIR/capture-metrics.py <run-dir> --resources server-resources.json"
+fi
+log "Done (shard-sweep exit $SWEEP_STATUS). Results under ${RUN_DIR:-$WORK_DIR/results}; log at $LOG"
+exit "$SWEEP_STATUS"
