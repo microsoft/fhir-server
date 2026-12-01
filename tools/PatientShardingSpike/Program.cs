@@ -49,9 +49,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   --postload lists the batches applied, in order (default: the input's own _postload); transaction
                   PUTs that expected.json plans to succeed are applied as updates.
 
-              shuffle --input <loc> --output <loc> [--copies a-b] [--files 16] [--patients-last] [--seed N]
+              shuffle --input <loc> --output <loc> [--copies a-b] [--files 16] [--patients-last] [--seed N] [--keep-non-ascii]
                   Interleave every type at random into mixed-*.ndjson (copies scaled like partition); --patients-last writes
                   Patients to late-patients-*.ndjson so they can be imported after the resources that reference them.
+                  Non-ASCII characters are written as \uXXXX escapes (so $import's byte counting cannot drift) unless
+                  --keep-non-ascii is set.
 
               partition --input <loc> --output <loc> --shards N [--copies a-b] [--replicate-reference-types true|false]
                         [--server-base-url <url>] [--routing-only] [--max-file-mb 1024] [--parallelism N]
@@ -176,6 +178,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                             Files = options.Int("files", 16),
                             PatientsLast = options.Flag("patients-last"),
                             Seed = options.Int("seed", 2611),
+                            EscapeNonAscii = !options.Flag("keep-non-ascii"),
                         };
                         await new Shuffler(FileStore.Open(options.Required("input")), FileStore.Open(options.Required("output")), shuffleOptions, Console.Out).RunAsync(cts.Token);
                         break;
