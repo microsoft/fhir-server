@@ -173,10 +173,16 @@ carries search and compartment indices when it reaches the data store (`Resource
     are cleaned up by a watchdog.
   - Locator and pointer writes are **not** enlisted in the bundle's transaction. Enlisting them would turn a single-shard
     bundle whose routing rows live on another shard into an elastic transaction. That happened for 21 of 49 bundles in
-    the dev postload. A failed write therefore leaves spare rows.
+    the dev postload. A failed write therefore leaves spare rows. On failure, the coordinator first removes, on a
+    best-effort basis, the locator rows it added and the pointer rows it added for newly referenced patients, including
+    pointers from failed updates. It keeps any pointer the resource's committed version still references. Spare pointers
+    never change search results, because search re-checks membership on the home shard.
   - **Orphan watchdog** (per shard, lease-based, batched). It removes locator rows whose resource does not exist on the
     home shard, and pointer rows whose home-shard resource no longer references that patient. It touches only rows older
-    than a grace period that exceeds the maximum transaction timeout, so in-flight writes are never removed.
+    than a grace period that exceeds the maximum transaction timeout, so in-flight writes are never removed. Each cycle
+    scans a bounded number of rows from a cursor persisted on the shard, so a full pass takes (table size / scan limit) ×
+    period. At the default 100,000 rows every 5 minutes, that is about 6 days for 177 million locator rows per shard. A
+    `LastWriteDate` index would shorten it if that delay matters.
   - *Optional optimization:* for server-assigned IDs (`ResourceIdProvider`, currently `Guid.NewGuid()`), place the bucket
     in a GUID prefix so lookups skip the locator. Client-assigned IDs still use the locator.
 
@@ -200,7 +206,10 @@ The decorator receives the parsed `SearchOptions`, including the expression tree
   grow with N**, unlike a vector of per-shard positions.
 - **Custom `_sort`.** Same approach using `(sortValue, sid, shard)`. This requires a new `SortValue` on `SearchResultEntry`
   (today `SearchResultEntry` exposes only `Resource` and `SearchEntryMode`). Each shard keeps the existing SQL two-phase
-  sort for missing values.
+  sort for missing values. **Spike deviation:** the spike's `_sort` token carries one position per shard (each shard
+  resumes after its last consumed `(sortValue, sid)`) instead of a single global cursor. It is correct, but the token grows
+  with N. Moving it to a single cursor is a follow-up before more than a few shards. Tie order among equal sort values
+  (for example, missing values) differs from a single database. FHIR leaves it unspecified.
 - **Over-fetch.** A broadcast page reads up to `N × _count` rows to return `_count`. Mitigation: adaptive per-shard limits,
   starting near `_count / N × k` and refilling only shards whose results run out.
 - **`_total=accurate` / `_summary=count`.** Sum the per-shard counts in parallel.
@@ -243,7 +252,11 @@ silently loses resources that the single database returns. Completion must retur
 re-serialize them in a way that changes decimal precision (`70` must not become `70.0`). The following are not completed
 across shards and are listed as `NotSupported` candidates:
 - `:iterate`;
-- reverse completion beyond the remaining include capacity.
+- reverse completion beyond the remaining include capacity;
+- wildcard `_revinclude=*` completion, which has no continuation and returns one page with the truncated-include warning;
+- de-duplication across `$includes` pages of a resource reached through two different include parameters (it can appear
+  on more than one page);
+- an exact include count: the `$includes` count is approximate across shards.
 
 **Fine-grained access control fails closed.** Under fine-grained access control, the coordinator neither completes
 includes across shards nor rewrites chains inner-first. Fine-grained access control here means a SMART compartment
@@ -491,7 +504,12 @@ they broadcast, and the race window widens across shards. This is documented, no
 | `$import` | Processing jobs compute buckets and group resources by shard before calling the bulk merge |
 | `$reindex`, bulk delete, `$bulk-update` | Each job works on one `(shard, type, range)`; reference types are processed on the home shard and replicated |
 | `$changes` feed | Each shard has its own `ResourceChangeData` stream. The consumer token becomes a vector of per-shard positions, or consumers read each shard's feed separately |
-| Watchdogs | Unchanged, run once per shard with the existing `WatchdogLeases` |
+| Watchdogs | `TransactionWatchdog`, invisible-history cleanup, event-log cleanup, defrag and `OrphanCleanupWatchdog` run once per shard, each with its own lease in that shard's `WatchdogLeases`. Job monitoring, geo-replication lag and expired-resource cleanup run once against the catalog; expired-resource cleanup enqueues a bulk delete that already fans out |
+
+**Spike status.** The spike implements only `$import`, bulk delete, single-resource `$reindex` and the watchdogs above.
+Until the range-based jobs in this table are built, sharded mode rejects `$export` (including anonymized export), bulk
+`$reindex` and `$bulk-update` with `400`, and leaves them out of the capability statement. Before this, they returned `202`
+and then failed in the background because `GetResourceSurrogateIdRanges` has no sharded implementation.
 
 ### 7. Rebalancing
 
@@ -572,7 +590,7 @@ The full R4 end-to-end search, CRUD, and bundle suites must also pass against th
 | Broad scans, `_total=accurate`, analytics-style search | Parallelism across N shards can make these faster than today |
 | Writes | Single shard, roughly the same as today; reference-type writes cost N; writes that add a second patient add one pointer write |
 | Single-patient transaction bundles | Same as today (atomic on one shard) |
-| Cross-shard transaction bundles | Atomic through elastic transactions, with locks held on every participant until commit. Measured cost: about 1.45 times single-shard `MergeResources` latency (p50 21 → 31 ms) and twice the lock hold time; simple two-row transactions add about 8–10 ms at p50 |
+| Cross-shard transaction bundles | Atomic through elastic transactions, with locks held on every participant until commit. Measured cost: about 1.45 times single-shard `MergeResources` latency (p50 21 → 31 ms) and twice the lock hold time; simple two-row transactions add about 8–10 ms at p50. End to end on the dev environment (2 Hyperscale shards vs. one database), a warm two-entry cross-shard bundle took p50 172 ms vs. 85 ms. Per-call SQL latency was the same (about 5 ms). The extra time came from about 5 more round trips (locator, pointer and home-shard lookups; 25–35 ms), opening, enlisting and promoting the second shard's connection (15–20 ms), and the two-phase commit (about 22 ms). Mixed cross-shard bundles from the dev write tests (creates, conditional references and updates) took p50 630 vs. 429 ms |
 | Read by client-assigned ID for compartment resources | Up to 2 hops (locator) |
 
 ## Status
