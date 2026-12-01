@@ -116,6 +116,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchValues
         [InlineData("https://external-server.com\\Patient/refdot-a/../refdot-b")]
         [InlineData("Patient\\refdot-a/../refdot-b")]
         [InlineData("//external-server.com/Patient/refdot-a/../refdot-b")]
+        [InlineData("https://external-server.com/Patient/refdot-a/../..?@Patient/refdot-b")]
+        [InlineData("https://external-server.com/Patient/refdot-a/../..?r=Patient/refdot-b")]
+        [InlineData("Patient/refdot-a/../..#Patient/refdot-b")]
         [InlineData("/Patient/refdot-a/../refdot-b")]
         public void GivenAReferenceWithDotSegmentsThatCannotBeResolvedToAResource_WhenParsing_ThenItIsKeptAsTheOriginalString(string reference)
         {

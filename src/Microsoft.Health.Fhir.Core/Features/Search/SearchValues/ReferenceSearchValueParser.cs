@@ -173,7 +173,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
         }
 
         /// <summary>
-        /// Resolves "." and ".." path segments as described in RFC 3986 section 5.2.4. Only the path is changed; a query or fragment is kept as is.
+        /// Resolves "." and ".." path segments as described in RFC 3986 section 5.2.4. The query and fragment are dropped from a resolved reference, so that the reference regex can only match the resolved path and never a Type/id mentioned in the suffix.
         /// Segments are separated by "/" only, and percent-encoded dots are treated like plain dots.
         /// </summary>
         /// <param name="value">The reference.</param>
@@ -187,7 +187,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
 
             int suffixStart = value.AsSpan().IndexOfAny('?', '#');
             string path = suffixStart < 0 ? value : value[..suffixStart];
-            string suffix = suffixStart < 0 ? string.Empty : value[suffixStart..];
 
             if (!ContainsDotSegment(path))
             {
@@ -206,7 +205,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
                 {
                     // Only http(s) URLs are resolved; any other absolute URI with dot segments is not a reference we can trust.
                     return SupportedSchemes.Contains(absolute.Scheme, StringComparer.OrdinalIgnoreCase)
-                        ? $"{absolute.GetLeftPart(UriPartial.Authority)}{absolute.AbsolutePath}{suffix}"
+                        ? $"{absolute.GetLeftPart(UriPartial.Authority)}{absolute.AbsolutePath}"
                         : null;
                 }
 
@@ -246,7 +245,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
                 string resolvedPath = resolved.AbsolutePath;
                 bool rooted = path[0] == '/';
 
-                return $"{(rooted ? resolvedPath : resolvedPath[1..])}{suffix}";
+                return rooted ? resolvedPath : resolvedPath[1..];
             }
             catch (UriFormatException)
             {
