@@ -89,6 +89,23 @@ references stay, because they mean the same thing on both servers. To exercise o
 server alone, set `-ServerBaseUrl` to its public base URL (on both scripts). The routing rows `verify` expects then
 treat those references as local too.
 
+After `postload`, verify again with what postload recorded. `postload --results <file>` saves each request's status,
+entry locations, `x-ms-sharding-transaction-*` headers and full error bodies. Then:
+
+```bash
+verify --data <routing> --postload-data <enrich output> \
+    --postload-results sharded.json --baseline-postload-results baseline.json \
+    --shard-connection "<template>" --baseline-connection "<cs>"
+```
+
+The expected routing is adjusted:
+- Updated resources keep their locator bucket and get pointers for the patients they now reference.
+- Deleted Patients lose their `Patient.link` pointers.
+- Transaction-created resources are read back and placed by the contract.
+
+It also checks `urn:uuid` and conditional-reference resolution against the baseline, and that a failed transaction
+committed nothing. It lists every orphan: a locator or pointer whose resource is on no shard.
+
 ## Placement contract
 
 These rules are implemented in `Placement/` and covered by `PatientShardingSpike.UnitTests`, including the golden
