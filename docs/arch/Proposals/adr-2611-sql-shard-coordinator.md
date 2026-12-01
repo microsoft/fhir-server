@@ -68,7 +68,7 @@ graph TD
 | **Patient** | Bucket = `hash(Patient.id) mod B` | Anchor of the patient compartment |
 | **Patient-compartment resources** (Observation, Encounter, Condition, …) | **On first write**, the bucket of the resource's *primary* patient. Fixed for the resource's lifetime | Keeps `$everything`, compartment search, SMART patient scope, `_revinclude` from Patient, and patient-chained search on one shard |
 | **Types with a configured placement rule** (default: `Linkage` placed by its `source` item) | Bucket of the patient referenced by the rule's path, on first write | Linkage has no Patient compartment parameter in R4, so without a rule every Linkage lookup would query every shard. In some large datasets Linkage is a large share of all storage |
-| **Reference types** (configurable; default: Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Device, Substance, plus conformance resources) | **Replicated to every shard**; authoritative copy on a designated home shard | Chains and includes such as `Encounter?location.name=X` or `Observation?performer.name=Y` run as local joins on each shard |
+| **Reference types** (configurable; default: Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance, plus conformance resources) | **Replicated to every shard**; authoritative copy on a designated home shard | Chains and includes such as `Encounter?location.name=X` or `Observation?performer.name=Y` run as local joins on each shard. Only types whose volume does not grow with the number of patients are replicated, so `Device` is patient-placed |
 | **Everything else** (no patient reference on first write, not a reference type) | Bucket = `hash(ResourceType, id)` | Even distribution |
 
 - **Buckets.** Use B virtual buckets (for example 16,384) mapped to N shards in the catalog. This lets us rebalance by moving
@@ -421,6 +421,42 @@ read-only while it moves, which pauses writes for the patients in that bucket on
 - **HorizonDB as a single store.** It has the same 128 TB single-writer ceiling, so it does not remove the need to shard.
   It remains a candidate shard engine.
 
+## Validating patient-centric placement
+
+Patient-centric sharding has been set aside before, for these reasons:
+
+- customers would have to load data already grouped by patient;
+- not every resource has a clear reference to a patient;
+- shared resources would have to be loaded into every shard;
+- references can be chained;
+- one resource can reference more than one patient.
+
+The spike must show that each of these is handled. Reasoning alone is not enough. For each concern, the table below gives the design's answer and the evidence the spike must produce.
+
+| Concern | Design answer | Evidence the spike must produce |
+|---|---|---|
+| Data must be pre-grouped by patient | The server places each resource on its own, from that resource's own references (section 1). It never looks up the Patient or other resources, so load order and file layout do not matter | Load customer-shaped NDJSON through the sharded server's `$import`: Synthea and bulk-export layout, shuffled, with children before their Patients, and nothing partitioned by the client. Report the share of resources that are patient-placed vs hashed, and load throughput against the single-database baseline. Pre-partitioned input is measured only as an optional optimization |
+| No clear patient reference (encounter-only, Specimen-only, contained, absolute or foreign URL, a Patient that arrives later) | Hashed by `(type, id)`. Compartment membership in FHIR is defined only by direct references, so these resources are in no patient compartment and compartment search stays correct. Cross-patient search reaches them by broadcast | Every such resource in the test dataset is found by every query that the single database returns it for |
+| Shared resources must be in every shard | Only reference types whose volume does not grow with patient count are replicated. They are written synchronously to every shard; a failed replica write is queued for repair and never fails the client write. Backlog and lag are reported as metrics | Replica lag and repair backlog stay near zero under the write mix. Reference-type chains return the same results as the single database |
+| Chained references and `_has` | Chains stay local when the target is co-located or replicated. Otherwise the coordinator resolves the inner query across shards and then filters (section 4) | Chains and reverse chains whose hops cross shards return the same results as the single database |
+| A resource references several patients | A compartment pointer goes on each secondary patient's shard (section 1). The invariant is that pointers are a superset of actual memberships | The test dataset is deliberately cross-patient: at least 15% of compartment resources reference two or more patients, at least 30% of patients have inbound pointers, and Groups have up to 10,000 or more members. Updates add and remove secondary patients. Queries for secondary patients return the same results as the single database. Report pointer fan-out (p50, p99, max) and the latency of pointer-path searches |
+| Conditional and `urn:uuid` references in transactions | Placement uses the resolved Patient id | Transaction bundles that use these reference forms place resources correctly, and reading them back returns the same results as the single database |
+
+**Differential correctness is the acceptance gate.** The same dataset is loaded into the sharded deployment and into a single-database baseline. A query corpus then runs against both and the full result sets are compared: ids, versions, totals, includes, and order when the query sorts. The corpus covers:
+
+- compartment search and `$everything` for primary and secondary patients
+- resources with no clear patient
+- cross-shard chains and `_has`
+- `_include` and `_revinclude`
+- `Group?member`
+- sort and paging
+- counts
+- history
+- conditional writes
+- transaction bundles
+
+The full R4 end-to-end search, CRUD, and bundle suites must also pass against the sharded server. A difference is either a bug or an explicitly documented `NotSupported` behavior.
+
 ## Performance trade-offs vs. a single SQL database
 
 | Workload | Effect |
@@ -446,7 +482,7 @@ Proposed
 
 ### Negative / risks
 - Every cross-patient search fans out, which multiplies DTU/vCore cost by about N for selective queries and amplifies tail latency.
-- Reference-type replication is eventually consistent, and joins against a stale replica can return stale results.
+- Reference-type replicas are written synchronously, but a failed replica write is repaired in the background. Until it is repaired, a join against that replica can return stale results.
 - Cross-shard transactions depend on elastic transactions working from .NET on Linux and on Hyperscale. Both are inferred from
   the code and not documented. If either fails, the fallback is a custom commit protocol, which is much more complex and
   lets searches briefly see a transaction partly applied.
