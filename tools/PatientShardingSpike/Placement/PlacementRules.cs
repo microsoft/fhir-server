@@ -48,8 +48,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
 
         /// <summary>
         /// R4 Patient CompartmentDefinition parameters and their element paths, in definition order.
-        /// Only Patient references reached through these paths count. Device is added as a patient-placed type
-        /// (via <c>Device.patient</c>) even though it is not an R4 Patient compartment member.
+        /// Only Patient references reached through these paths count. Device is not listed: R4 gives it no Patient
+        /// compartment parameters, so it is placed by <see cref="RulePlacement"/> instead.
         /// </summary>
         private static readonly (string Type, (string Param, string[] Paths)[] Params)[] Definition =
         [
@@ -76,7 +76,6 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
             ("CoverageEligibilityRequest", [("patient", ["patient"])]),
             ("CoverageEligibilityResponse", [("patient", ["patient"])]),
             ("DetectedIssue", [("patient", ["patient"])]),
-            ("Device", [("patient", ["patient"])]),
             ("DeviceRequest", [("subject", ["subject"]), ("performer", ["performer"])]),
             ("DeviceUseStatement", [("subject", ["subject"])]),
             ("DiagnosticReport", [("subject", ["subject"])]),
@@ -143,8 +142,26 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
                     .ToArray(),
                 StringComparer.Ordinal);
 
+        /// <summary>
+        /// Types placed by a placement rule rather than the Patient compartment, mapped to the rule's search parameter and its
+        /// element path (the server's R4 expression). The first local Patient the parameter references places the resource;
+        /// with none, it is hashed by type and id. Either way it has a locator, and every other Patient the parameter references
+        /// (local or external) gets a pointer. Rule-placed types are not members of the <c>Patient/{id}/*</c> compartment.
+        /// </summary>
+        public static readonly FrozenDictionary<string, (string Param, string[] Path)> RulePlacement =
+            new Dictionary<string, (string Param, string[] Path)>(StringComparer.Ordinal)
+            {
+                ["Device"] = ("patient", ["patient"]),
+
+                // R4 Linkage-source is Linkage.item.resource, so every item counts, not only items of type "source".
+                ["Linkage"] = ("source", ["item", "resource"]),
+            }.ToFrozenDictionary(StringComparer.Ordinal);
+
         /// <summary>Returns true if resources of this type are placed by their primary patient.</summary>
         public static bool IsPatientPlacedType(string resourceType) => PatientPaths.ContainsKey(resourceType);
+
+        /// <summary>Returns true if resources of this type are placed by a placement rule (<see cref="RulePlacement"/>).</summary>
+        public static bool IsRulePlacedType(string resourceType) => RulePlacement.ContainsKey(resourceType);
 
         private static FrozenDictionary<string, string[][]> BuildPatientPaths()
         {

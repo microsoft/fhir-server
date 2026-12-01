@@ -13,7 +13,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
     /// <summary>
     /// Applies the ADR 2611 placement rules to a single resource. Placement uses only the resource's own local references
     /// (<c>Patient/{id}</c>, or an absolute URL of this server when <see cref="ServerBaseUrl"/> is set).
-    /// Precedence: Patient, replicated reference type, Linkage rule, primary patient, hash by type and id.
+    /// Precedence: Patient, replicated reference type, placement rule (Device, Linkage), primary patient, hash by type and id.
     /// </summary>
     internal sealed class ResourcePlacer
     {
@@ -36,11 +36,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
         public static bool NeedsLocator(string resourceType) =>
             !string.Equals(resourceType, "Patient", StringComparison.Ordinal)
             && !PlacementRules.ReplicatedTypes.Contains(resourceType)
-            && (PlacementRules.IsPatientPlacedType(resourceType) || string.Equals(resourceType, "Linkage", StringComparison.Ordinal));
+            && (PlacementRules.IsPatientPlacedType(resourceType) || PlacementRules.IsRulePlacedType(resourceType));
 
-        /// <summary>Returns true for types that get <c>CompartmentPointer</c> rows: located Patient compartment members.</summary>
-        public static bool HasCompartmentPointers(string resourceType) =>
-            NeedsLocator(resourceType) && PlacementRules.IsPatientPlacedType(resourceType);
+        /// <summary>
+        /// Returns true for types that get <c>CompartmentPointer</c> rows: located Patient compartment members and rule-placed types.
+        /// </summary>
+        public static bool HasCompartmentPointers(string resourceType) => NeedsLocator(resourceType);
 
         /// <summary>Normalizes a base URL to end in a single <c>/</c>; null or empty means none.</summary>
         public static string NormalizeBaseUrl(string baseUrl) =>
@@ -142,12 +143,17 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
                     : Hashed(resourceType, id, needsLocator, null);
             }
 
-            if (string.Equals(resourceType, "Linkage", StringComparison.Ordinal))
+            if (PlacementRules.RulePlacement.TryGetValue(resourceType, out (string Param, string[] Path) rule))
             {
-                string sourcePatient = GetLinkageSourcePatient(resource);
-                return sourcePatient != null
-                    ? new ResourcePlacement(resourceType, id, PlacementHash.BucketForPatient(sourcePatient), PlacementReason.Linkage, sourcePatient, [sourcePatient], needsLocator)
-                    : Hashed(resourceType, id, needsLocator, null);
+                var references = new PatientReferences();
+                WalkReferences(resource, rule.Path, 0, reference => references.Add(Classify(reference, out string patientId), patientId));
+                return references.Local.Count > 0
+                    ? new ResourcePlacement(resourceType, id, PlacementHash.BucketForPatient(references.Local[0]), PlacementReason.Rule, references.Local[0], references.Local, needsLocator)
+                    {
+                        ExternalPatientIds = references.External,
+                        Unresolved = references.Unresolved,
+                    }
+                    : Hashed(resourceType, id, needsLocator, references) with { ExternalPatientIds = references.External };
             }
 
             if (PlacementRules.PatientPaths.TryGetValue(resourceType, out string[][] paths))
@@ -216,42 +222,24 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
             return value.GetString();
         }
 
-        private string GetLinkageSourcePatient(JsonElement resource)
-        {
-            if (!resource.TryGetProperty("item", out JsonElement items) || items.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
-            foreach (JsonElement item in items.EnumerateArray())
-            {
-                if (item.TryGetProperty("type", out JsonElement type)
-                    && type.ValueKind == JsonValueKind.String
-                    && type.ValueEquals("source"))
-                {
-                    // Only the first source item is the placement key; a non-Patient source means "hash it".
-                    return item.TryGetProperty("resource", out JsonElement reference)
-                        && reference.TryGetProperty("reference", out JsonElement value)
-                        && value.ValueKind == JsonValueKind.String
-                        && Classify(value.GetString(), out string patientId) is PatientReferenceKind.Local or PatientReferenceKind.ServerBaseUrl
-                        ? patientId
-                        : null;
-                }
-            }
-
-            return null;
-        }
-
         /// <summary>
-        /// Lists every Patient-like reference in the resource's compartment parameters, in priority order, with the
-        /// parameter that carries it. Non-Patient references are omitted.
+        /// Lists every Patient-like reference in the resource's compartment parameters (or its placement rule's parameter), in
+        /// priority order, with the parameter that carries it. Non-Patient references are omitted.
         /// </summary>
         public List<(string Param, PatientReferenceKind Kind, string PatientId)> GetCompartmentReferences(JsonElement resource)
         {
             var result = new List<(string Param, PatientReferenceKind Kind, string PatientId)>();
-            if (!resource.TryGetProperty("resourceType", out JsonElement type)
-                || type.ValueKind != JsonValueKind.String
-                || !PlacementRules.ParamPaths.TryGetValue(type.GetString(), out (string Param, string[][] Paths)[] parameters))
+            if (!resource.TryGetProperty("resourceType", out JsonElement type) || type.ValueKind != JsonValueKind.String)
+            {
+                return result;
+            }
+
+            (string Param, string[][] Paths)[] parameters;
+            if (PlacementRules.RulePlacement.TryGetValue(type.GetString(), out (string Param, string[] Path) rule))
+            {
+                parameters = [(rule.Param, [rule.Path])];
+            }
+            else if (!PlacementRules.ParamPaths.TryGetValue(type.GetString(), out parameters))
             {
                 return result;
             }

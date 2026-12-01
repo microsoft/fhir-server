@@ -138,23 +138,42 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
-        public void GivenALinkageWithAPatientSource_WhenPlaced_ThenItGoesToTheSourcePatient()
+        public void GivenALinkage_WhenPlaced_ThenTheFirstLocalPatientInAnyItemPlacesItAndTheOthersGetPointers()
         {
-            ResourcePlacement p = Place("""{"resourceType":"Linkage","id":"l","item":[{"type":"alternate","resource":{"reference":"Patient/z"}},{"type":"source","resource":{"reference":"Patient/a"}}]}""");
+            // R4 Linkage-source is Linkage.item.resource, so item type does not matter; external ids also get pointers.
+            ResourcePlacement p = Place("""
+                {"resourceType":"Linkage","id":"l","item":[
+                  {"type":"source","resource":{"reference":"Practitioner/x"}},
+                  {"type":"alternate","resource":{"reference":"https://other.example.org/fhir/Patient/e"}},
+                  {"type":"alternate","resource":{"reference":"Patient/z"}},
+                  {"type":"source","resource":{"reference":"Patient/a"}},
+                  {"type":"historical","resource":{"reference":"Patient/z"}}]}
+                """);
 
-            Assert.Equal(PlacementReason.Linkage, p.Reason);
-            Assert.Equal(PlacementHash.BucketForPatient("a"), p.HomeBucket);
+            Assert.Equal(PlacementReason.Rule, p.Reason);
+            Assert.Equal("z", p.PrimaryPatientId);
+            Assert.Equal(PlacementHash.BucketForPatient("z"), p.HomeBucket);
             Assert.True(p.NeedsLocator);
+            Assert.Equal(["a", "e"], p.PointerPatientIds());
+        }
+
+        [Fact]
+        public void GivenALinkageWithASingleLocalPatient_WhenPlaced_ThenItHasNoPointers()
+        {
+            ResourcePlacement p = Place("""{"resourceType":"Linkage","id":"l","item":[{"type":"source","resource":{"reference":"Patient/a"}},{"type":"alternate","resource":{"reference":"Practitioner/b"}}]}""");
+
+            Assert.Equal(PlacementHash.BucketForPatient("a"), p.HomeBucket);
             Assert.Empty(p.PointerPatientIds());
         }
 
         [Fact]
-        public void GivenALinkageWithANonPatientSource_WhenPlaced_ThenItIsHashed()
+        public void GivenALinkageWithNoLocalPatient_WhenPlaced_ThenItIsHashedWithALocator()
         {
-            ResourcePlacement p = Place("""{"resourceType":"Linkage","id":"l","item":[{"type":"source","resource":{"reference":"Practitioner/a"}},{"type":"alternate","resource":{"reference":"Patient/z"}}]}""");
+            ResourcePlacement p = Place("""{"resourceType":"Linkage","id":"l","item":[{"type":"source","resource":{"reference":"Practitioner/a"}}]}""");
 
             Assert.Equal(PlacementReason.Hashed, p.Reason);
             Assert.Equal(PlacementHash.BucketForResource("Linkage", "l"), p.HomeBucket);
+            Assert.True(p.NeedsLocator);
         }
 
         [Theory]
@@ -175,12 +194,26 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
         }
 
         [Fact]
-        public void GivenADeviceWithAPatient_WhenPlaced_ThenItIsPatientPlaced()
+        public void GivenADeviceWithAPatient_WhenPlaced_ThenItIsRulePlacedWithALocatorAndNoPointers()
         {
-            ResourcePlacement p = Place("""{"resourceType":"Device","id":"d","patient":{"reference":"Patient/p1"}}""");
+            ResourcePlacement p = Place("""{"resourceType":"Device","id":"d-1","patient":{"reference":"Patient/p-1"}}""");
 
-            Assert.Equal(PlacementReason.PrimaryPatient, p.Reason);
-            Assert.Equal("p1", p.PrimaryPatientId);
+            Assert.Equal(PlacementReason.Rule, p.Reason);
+            Assert.Equal("p-1", p.PrimaryPatientId);
+            Assert.Equal((short)3794, p.HomeBucket);
+            Assert.True(p.NeedsLocator);
+            Assert.Empty(p.PointerPatientIds());
+        }
+
+        [Fact]
+        public void GivenADeviceWithOnlyAnExternalPatient_WhenPlaced_ThenItIsHashedWithALocatorAndAPointer()
+        {
+            ResourcePlacement p = Place("""{"resourceType":"Device","id":"d-1","patient":{"reference":"https://other.example.org/fhir/Patient/p-ext"}}""");
+
+            Assert.Equal(PlacementReason.Hashed, p.Reason);
+            Assert.Equal((short)9634, p.HomeBucket);
+            Assert.True(p.NeedsLocator);
+            Assert.Equal(["p-ext"], p.PointerPatientIds());
         }
 
         [Fact]

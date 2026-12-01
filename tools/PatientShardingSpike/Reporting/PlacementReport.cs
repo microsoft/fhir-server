@@ -419,12 +419,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
             ResourcePlacement placement = _placer.Place(resource);
             TypeStats stats = Stats(type);
             stats.Resources++;
-            bool compartment = PlacementRules.IsPatientPlacedType(type) && type != "Patient";
+            bool compartment = (PlacementRules.IsPatientPlacedType(type) || PlacementRules.IsRulePlacedType(type)) && type != "Patient";
             switch (placement.Reason)
             {
                 case PlacementReason.Patient:
                 case PlacementReason.PrimaryPatient:
-                case PlacementReason.Linkage:
+                case PlacementReason.Rule:
                     stats.PatientPlaced++;
                     break;
                 case PlacementReason.Replicated:
@@ -559,6 +559,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Reporting
                         ["homePatientId"] = placement.PrimaryPatientId,
                         ["external"] = kind == PatientReferenceKind.External,
                         ["pointer"] = true,
+                        ["compartmentMember"] = !PlacementRules.IsRulePlacedType(type),
                     });
                 }
             }

@@ -100,11 +100,10 @@ vectors. They must match the canonical implementation in `Microsoft.Health.Fhir.
 | Key | the Patient id for Patient and for patient-placed resources; `"{ResourceType}/{id}"` for hashed types. Ids are hashed case-sensitively, exactly as stored. |
 | Default map | `shard = bucket * N / 16384` (integer division) |
 | Primary patient | Uses the R4 Patient CompartmentDefinition params, in the order `subject`, `patient`, `beneficiary`, then the remaining params in definition order. Within a param, the first local `Patient/{id}` reference in document order wins. A reference to the server's own base URL counts as local. Foreign absolute URLs and contained references never place a resource. A compartment resource without a local Patient reference is hashed. |
-| Linkage | Placed by its `source` item when that item is a Patient reference; otherwise hashed. |
+| Rule-placed types (Device, Linkage) | Placed by a rule's search parameter: Device by `patient`, Linkage by `source`. R4 defines `source` as `Linkage.item.resource`, so every item counts, whatever its type. The first local Patient the parameter references places the resource. Without one, the resource is hashed by `"{Type}/{id}"`. Either way it gets a locator, and every other Patient the parameter references, local or foreign, gets a pointer. Rule-placed types are not members of the `Patient/{id}/*` compartment. Server images built before the `Device` → `patient` rule hash Device and write no locator. |
 | Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is loaded on every shard. Replication takes precedence over compartment membership. |
-| Device | Placed with its `patient` reference by a placement rule. It gets a locator but no pointers, because R4 `compartment.json` gives Device no Patient compartment params. Server images built before the `Device` → `patient` placement rule hash Device by `Device/{id}` and write no locator. |
-| ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no local patient reference, and for Linkage. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
-| CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)` differs from the resource's home bucket. The row is written to the shard that owns `hash(PatientId)`. A Patient's `link.other` targets (local or foreign) get a pointer to that Patient, which keeps its own placement. Linkage creates no pointers. |
+| ResourceLocator | One row for every resource of a Patient-compartment member type or rule-placed type, including resources hashed because they had no local patient reference. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
+| CompartmentPointer | One row for each additional patient referenced in a compartment param (or a rule-placed type's rule parameter), including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)` differs from the resource's home bucket. The row is written to the shard that owns `hash(PatientId)`. A Patient's `link.other` targets (local or foreign) get a pointer to that Patient, which keeps its own placement. |
 
 `verify` expects exactly this set, with bucket granularity. `report` also prints how many pointers cross shards, as a
 statistic only.
@@ -176,7 +175,8 @@ targets. Use `stress` for the multi-patient share.
   - `unanchored`, `indirect` (with the `via` resource and the patient it leads to) and `referenceTypes` samples for the
     load harness.
 - `_report/cross-patient-samples.json`, listing the following for targeted pointer-path searches and updates:
-  - secondary patients and their inbound resources, with param, home patient and the `external` flag;
+  - secondary patients and their inbound resources, with param, home patient, the `external` flag and `compartmentMember`
+    (false for rule-placed types such as Device, which `Patient/{id}/*` doesn't return);
   - households;
   - groups;
   - appointments;

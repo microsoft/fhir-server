@@ -14,8 +14,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
         /// <summary>Patient resource, keyed by its own id.</summary>
         Patient,
 
-        /// <summary>Linkage placed by the Patient in its <c>source</c> item.</summary>
-        Linkage,
+        /// <summary>Placed by a placement rule's parameter (Device by <c>patient</c>, Linkage by <c>source</c>).</summary>
+        Rule,
 
         /// <summary>Reference type replicated to every shard; home bucket is hashed by type and id.</summary>
         Replicated,
@@ -58,12 +58,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement
 
         /// <summary>
         /// Patients that need a <c>CompartmentPointer</c> candidate: non-primary local compartment patients plus external
-        /// ids, distinct, for located compartment types and for a Patient's <c>link.other</c> targets (never Linkage).
+        /// ids, distinct, for located compartment and rule-placed types and for a Patient's <c>link.other</c> targets.
         /// The partitioner keeps those whose bucket differs from the home bucket.
         /// </summary>
         public IEnumerable<string> PointerPatientIds()
         {
-            if (Reason != PlacementReason.Patient && (!NeedsLocator || Reason == PlacementReason.Linkage))
+            if (Reason != PlacementReason.Patient && !NeedsLocator)
             {
                 yield break;
             }
