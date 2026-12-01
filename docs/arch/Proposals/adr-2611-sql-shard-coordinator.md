@@ -215,6 +215,32 @@ routed like any other search. The intermediate id set is capped (configurable, d
 returns `400` with an `OperationOutcome` instead of partial results. This cap is a behavior difference from a single
 database and is listed as a `NotSupported` candidate; the spike reports how often real query corpora hit it.
 
+**Cross-shard include completion.** After the page is assembled, the coordinator completes includes whose targets live on
+other shards:
+- **Forward includes** read each match's reference keys on its own shard, then fetch the targets from their home shards.
+- **Reverse includes** run a routed search for resources that reference the matches, through patient shards plus pointer
+  shards.
+
+Completion stops when the include count is reached and the response carries the standard truncated-include warning. The
+following are not completed across shards and are listed as `NotSupported` candidates:
+- `:iterate`;
+- pages fetched through the `$includes` continuation token;
+- reverse completion beyond the remaining include capacity.
+
+**Fine-grained access control fails closed.** Under fine-grained access control, the coordinator neither completes
+includes across shards nor rewrites chains inner-first. Fine-grained access control here means a SMART compartment
+restriction, granular scopes, or scopes with search-parameter restrictions.
+- **Why.** Both mechanisms read other shards outside the shard's own SQL. In a single database, that SQL applies the SMART
+  filters, so going around it could return resources the token may not see.
+- **What happens instead.**
+  - Each shard evaluates chains and `_has` over its own data, with its normal SMART filtering.
+  - The bundle carries a warning that cross-shard includes or chain matches may be missing.
+  - Results can be fewer than a single database would return, but never unauthorized.
+- **Metrics.** `Sharding.Search.CrossShardIncludesWithheld` and `Sharding.Search.ChainsEvaluatedPerShard` track how often
+  this happens.
+- **Status.** Listed as a `NotSupported` candidate. Lifting it means applying the SMART filters inside the coordinator's
+  cross-shard reads.
+
 A local join is exact only when both ends are on the same shard. A reference to a secondary patient, or to a patient
 whose resources have not yet been re-homed, crosses shards. For those, the coordinator runs a second pass driven by
 `CompartmentPointer` rows, so the extra cost is proportional to the number of pointers, not to N.
