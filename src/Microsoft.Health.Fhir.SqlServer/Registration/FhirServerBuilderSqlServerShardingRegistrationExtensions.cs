@@ -93,6 +93,9 @@ namespace Microsoft.Extensions.DependencyInjection
 
             services.Add<ReplicaRepairWorker>().Singleton().AsSelf().AsService<IHostedService>();
 
+            // The per-database watchdogs also run on every shard (ADR 2611 section 2).
+            services.Add<ShardWatchdogs>().Singleton().AsSelf();
+
             // $import loads each batch into its home shards.
             services.RemoveAll<IImporter>();
             services.Add<ShardedImporter>().Transient().AsSelf().AsService<IImporter>();
