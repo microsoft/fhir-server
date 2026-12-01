@@ -54,6 +54,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private int _retryMillisecondsDelay;
         private int _commandTimeout;
         private readonly int? _maxPoolSize;
+        private readonly int _shardId;
         private static ReplicaHandler _replicaHandler;
         private static object _initLocker = new object();
         private static EventLogHandler _eventLogHandler;
@@ -122,6 +123,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             InitEventLogHandler();
         }
 
+        private SqlRetryService(SqlRetryService source, int shardId)
+        {
+            _sqlConnectionBuilder = source._sqlConnectionBuilder;
+            _shardId = shardId;
+            _commandTimeout = source._commandTimeout;
+            _maxRetries = source._maxRetries;
+            _retryMillisecondsDelay = source._retryMillisecondsDelay;
+            _maxPoolSize = source._maxPoolSize;
+            _transientErrors = source._transientErrors;
+            _defaultIsExceptionRetriableOff = source._defaultIsExceptionRetriableOff;
+            _customIsExceptionRetriable = source._customIsExceptionRetriable;
+            _coreFeatureConfiguration = source._coreFeatureConfiguration;
+        }
+
         /// <summary>
         /// Defines a custom delegate that can be used instead of or in addition to IsExceptionRetriable method to examine if thrown
         /// exception <paramref name="ex"/> represent a retriable error.
@@ -130,6 +145,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <returns>Returns true if the exception <paramref name="ex"/> represent an retriable error.</returns>
         /// <see cref="SqlRetryServiceDelegateOptions"/>
         public delegate bool IsExceptionRetriable(Exception ex);
+
+        internal SqlRetryService ForShard(int shardId)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(shardId);
+            return new SqlRetryService(this, shardId);
+        }
 
         /// <summary>
         /// Simplified class generator.
@@ -226,7 +247,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    using SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, null, _maxPoolSize, logger, cancellationToken);
+                    using SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, null, _maxPoolSize, logger, _shardId, cancellationToken);
                     await action(sqlConnection, cancellationToken, sqlException);
                     return;
                 }
@@ -283,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    using (SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, applicationName, _maxPoolSize, logger, cancellationToken))
+                    using (SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, applicationName, _maxPoolSize, logger, _shardId, cancellationToken))
                     {
                         //// only change if not default 30 seconds. This should allow to handle any explicitly set timeouts correctly.
                         sqlCommand.CommandTimeout = sqlCommand.CommandTimeout == 30 ? _commandTimeout : sqlCommand.CommandTimeout;
@@ -535,14 +556,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 _coreFeatureConfiguration = coreFeatureConfiguration;
             }
 
-            public async Task<SqlConnection> GetConnection(ISqlConnectionBuilder sqlConnectionBuilder, bool isReadOnly, string applicationName, int? maxPoolSize, ILogger logger, CancellationToken cancel)
+            public async Task<SqlConnection> GetConnection(ISqlConnectionBuilder sqlConnectionBuilder, bool isReadOnly, string applicationName, int? maxPoolSize, ILogger logger, int shardId, CancellationToken cancel)
             {
                 SqlConnection conn;
                 var sw = Stopwatch.StartNew();
                 var logSB = new StringBuilder("Long running retrieve SQL connection. ");
                 string isReadOnlyConnection;
 
-                if (!isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas)
+                if (shardId != 0 || !isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas)
                 {
                     logSB.AppendLine("Not read only. ");
                     isReadOnlyConnection = string.Empty;
@@ -570,6 +591,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         isReadOnlyConnection = useWriteConnection ? string.Empty : "read-only ";
                         conn = await sqlConnectionBuilder.GetSqlConnectionAsync(!useWriteConnection, applicationName);
                     }
+                }
+
+                if (shardId != 0)
+                {
+                    var builder = new SqlConnectionStringBuilder(conn.ConnectionString);
+                    if (string.IsNullOrEmpty(builder.InitialCatalog))
+                    {
+                        conn.Dispose();
+                        throw new InvalidOperationException("A central database name is required for shard routing.");
+                    }
+
+                    builder.InitialCatalog = $"{builder.InitialCatalog}_{shardId}";
+                    conn.ConnectionString = builder.ConnectionString;
                 }
 
                 ApplyMaxPoolSize(conn, maxPoolSize);
