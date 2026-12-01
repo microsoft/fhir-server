@@ -9,5 +9,11 @@ namespace Microsoft.Health.Fhir.Core.Messages.CapabilityStatement
     {
         SearchParameter,
         Profiles,
+
+        /// <summary>
+        /// Profiles and the implementation guides the server instantiates (e.g. US Core), which are read from stored StructureDefinitions.
+        /// Used when a statement may have been built before storage could be searched.
+        /// </summary>
+        Instantiates,
     }
 }

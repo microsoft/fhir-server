@@ -68,6 +68,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public bool Enabled { get; set; }
 
         /// <summary>
+        /// Gets or sets the operations that were configured on but are turned off because sharded mode doesn't support them yet.
+        /// Set at registration and logged at startup; not bound from configuration.
+        /// </summary>
+        internal IReadOnlyList<string> DisabledOperations { get; set; } = Array.Empty<string>();
+
+        /// <summary>
         /// Gets or sets the number of placement buckets. It can't change once data is written.
         /// </summary>
         public int BucketCount { get; set; } = ShardPlacementHash.DefaultBucketCount;

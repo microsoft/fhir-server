@@ -8,9 +8,14 @@ using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Medino;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Abstractions.Exceptions;
+using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Messages.CapabilityStatement;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Registration;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
@@ -69,6 +74,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             using ServiceProvider provider = services.BuildServiceProvider();
             Assert.Equal("Server=catalog", provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<SqlServerDataStoreConfiguration>>().Value.ConnectionString);
             Assert.Single(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ShardingConfiguration>>().Value.Shards);
+        }
+
+        [Fact]
+        public void GivenShardingIsEnabled_WhenRegistering_ThenOperationsThatNeedSurrogateIdRangesAreTurnedOff()
+        {
+            var operations = new OperationsConfiguration();
+            operations.Export.Enabled = true;
+            operations.Reindex.Enabled = true;
+            operations.BulkUpdate.Enabled = true;
+            operations.BulkDelete.Enabled = true;
+            operations.Import.Enabled = true;
+
+            var services = new ServiceCollection();
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(operations));
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(operations.Export));
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(operations.Reindex));
+            IFhirServerBuilder builder = Substitute.For<IFhirServerBuilder>();
+            builder.Services.Returns(services);
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["SqlServer:Sharding:Enabled"] = "true",
+                    ["SqlServer:Sharding:Shards:0:Id"] = "0",
+                    ["SqlServer:Sharding:Shards:0:ConnectionString"] = "Server=shard0",
+                })
+                .Build();
+
+            builder.AddSqlServerSharding(configuration);
+
+            using ServiceProvider provider = services.BuildServiceProvider();
+            OperationsConfiguration registered = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<OperationsConfiguration>>().Value;
+            Assert.False(registered.Export.Enabled);
+            Assert.False(registered.Reindex.Enabled);
+            Assert.False(registered.BulkUpdate.Enabled);
+            Assert.False(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ExportJobConfiguration>>().Value.Enabled);
+            Assert.False(provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ReindexJobConfiguration>>().Value.Enabled);
+            Assert.True(registered.BulkDelete.Enabled);
+            Assert.True(registered.Import.Enabled);
+            Assert.Equal(
+                new[] { "export", "reindex", "bulk-update" },
+                provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ShardingConfiguration>>().Value.DisabledOperations);
         }
 
         [Fact]
@@ -136,6 +182,39 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
             Assert.True(readiness.CatalogInitialized.IsCompletedSuccessfully);
             Assert.False(readiness.IsReady);
+        }
+
+        [Fact]
+        public async Task GivenShardingBecameReady_WhenRefreshingTheCapabilityStatement_ThenInstantiatesIsRebuiltUnderABackgroundContext()
+        {
+            var mediator = Substitute.For<IMediator>();
+            var contextAccessor = new FhirRequestContextAccessor();
+            IFhirRequestContext contextAtPublish = null;
+            mediator.PublishAsync(Arg.Any<RebuildCapabilityStatement>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    contextAtPublish = contextAccessor.RequestContext;
+                    return Task.CompletedTask;
+                });
+
+            await ShardStartupService.RefreshCapabilityStatementAsync(mediator, contextAccessor, NullLogger.Instance, CancellationToken.None);
+
+            await mediator.Received(1).PublishAsync(Arg.Is<RebuildCapabilityStatement>(n => n.Part == RebuildPart.Instantiates), Arg.Any<CancellationToken>());
+            Assert.NotNull(contextAtPublish);
+            Assert.True(contextAtPublish.IsBackgroundTask);
+        }
+
+        [Fact]
+        public async Task GivenTheRebuildFails_WhenRefreshingTheCapabilityStatement_ThenStartupIsNotFailed()
+        {
+            var mediator = Substitute.For<IMediator>();
+            mediator.PublishAsync(Arg.Any<RebuildCapabilityStatement>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException(new InvalidOperationException("search failed")));
+
+            Exception ex = await Record.ExceptionAsync(() => ShardStartupService.RefreshCapabilityStatementAsync(
+                mediator, new FhirRequestContextAccessor(), NullLogger.Instance, CancellationToken.None));
+
+            Assert.Null(ex);
         }
     }
 }
