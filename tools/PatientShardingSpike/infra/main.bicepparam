@@ -19,6 +19,8 @@ param bucketCount = 16384
 param deployApps = bool(readEnvironmentVariable('SPIKE_DEPLOY_APPS', 'false'))
 param imageTag = readEnvironmentVariable('SPIKE_IMAGE_TAG', 'latest')
 param appReplicas = 8
+// 2 tasks per replica bottlenecked $import well before SQL saturated; 8 x 8 = 64 concurrent tasks.
+param taskHostingMaxRunningTaskCount = 8
 param appCpu = '4.0'
 param appMemory = '8Gi'
 
