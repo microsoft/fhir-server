@@ -102,7 +102,7 @@ vectors. They must match the canonical implementation in `Microsoft.Health.Fhir.
 | Primary patient | Uses the R4 Patient CompartmentDefinition params, in the order `subject`, `patient`, `beneficiary`, then the remaining params in definition order. Within a param, the first local `Patient/{id}` reference in document order wins. A reference to the server's own base URL counts as local. Foreign absolute URLs and contained references never place a resource. A compartment resource without a local Patient reference is hashed. |
 | Linkage | Placed by its `source` item when that item is a Patient reference; otherwise hashed. |
 | Replicated types | Practitioner, PractitionerRole, Organization, Location, HealthcareService, Medication, Substance and the conformance types. Each has a home bucket of `hash("{Type}/{id}")` and is loaded on every shard. Replication takes precedence over compartment membership. |
-| Device | Placed with its patient (not replicated). |
+| Device | Placed with its patient (not replicated). Open issue: the server's R4 `compartment.json` lists Device with no params and has no Device placement rule, so the server currently hashes Device by `Device/{id}` without a locator. |
 | ResourceLocator | One row for every resource of a Patient-compartment member type, including resources hashed because they had no local patient reference, and for Linkage. None for Patient, replicated types or other hashed types. The row is written to the shard that owns `hash("{Type}/{id}")`. |
 | CompartmentPointer | One row for each additional patient referenced in a compartment param, including external (absolute-URL) references keyed by the Patient id, when `hash(PatientId)` differs from the resource's home bucket. The row is written to the shard that owns `hash(PatientId)`. A Patient's `link.other` targets (local or foreign) get a pointer to that Patient, which keeps its own placement. Linkage creates no pointers. |
 
@@ -157,8 +157,8 @@ field).
 of cross-patient resource, at lower rates, and draws secondary patients and Group members only from a pool
 (`secondaryPoolFraction`, 25%) plus household members. On the 1,151-patient seed at 10 shards:
 
-- 37.1% of patients have an inbound pointer;
-- pointers per patient are p50 0, p99 33 and max 100 (5,519 shard-level pointers, 580 from Groups);
+- 40.0% of patients have an inbound pointer;
+- pointers per patient are p50 0, p99 40 and max 100 (6,201 pointers, 656 from Groups; 5,573 cross shards);
 - 0.3% of compartment resources reference 2 or more patients.
 
 The 15% multi-patient share and pointers in the tens cannot both hold. The seed has about 1,330 compartment resources per
@@ -192,20 +192,22 @@ targets. Use `stress` for the multi-patient share.
 
 | | messy | stress |
 |---|---:|---:|
-| Resources | 1,557,244 | 1,547,605 |
+| Resources | 1,557,264 | 1,547,605 |
 | Patient-placed | 96.8% | 99.8% |
 | Hashed, no clear patient | 2.95% | 0.0% |
 | Replicated | 0.22% | 0.22% |
-| Compartment resources referencing 2 or more patients (target 15% or more) | 16.2% | 16.6% |
-| CompartmentPointer rows, shard rule (from Groups) | 255,820 (9,926) | 248,072 |
-| CompartmentPointer rows, bucket granularity | 280,554 | 272,093 |
+| Compartment resources referencing 2 or more patients (target 15% or more) | 16.3% | 16.6% |
+| CompartmentPointer rows (from Groups) | 282,637 (11,041) | 272,209 (11,041) |
+| CompartmentPointer rows that cross shards (statistic only) | 257,581 | 248,174 |
 | Patients with an inbound pointer (target 30% or more) | 100% | 100% |
-| Pointers per patient, p50 / p99 / max | 98 / 2,552 / 5,250 | 94 / 2,586 / 5,323 |
-| Unanchored compartment resources (reachable through a chain) | 45,935 (45,705) | none |
-| External Patient references (colliding with a local id) | 18,457 (12,356) | none |
-| References to Patients never loaded | 3,095 | none |
+| Pointers per patient, p50 / p99 / max | 115 / 2,666 / 5,266 | 109 / 2,684 / 5,335 |
+| Unanchored compartment resources (reachable through a chain) | 45,939 (45,709) | none |
+| External Patient references (colliding with a local id) | 18,570 (12,370) | none |
+| References to Patients never loaded | 3,103 | none |
 
-The table covers copy 0. At 2 shards, messy gives 140,915 shard-level pointers (5,545 from Groups).
+The table covers copy 0. Pointer rows don't depend on the shard count, because the skip rule is bucket-level. At 2 shards,
+messy gives 282,647 pointers, 193,575 of them cross shards. 148 come from Patient.link, and 55 link targets are
+foreign URLs.
 
 How to read it:
 
@@ -305,6 +307,19 @@ $env:PATH = "$env:LOCALAPPDATA\Microsoft\dotnet;$env:PATH"
 | Shard `$import`, both in parallel | shard-00: 748,151 resources in 14.9 min; shard-01: 786,265 in 14.9 min; 0 errors; about 1.72K resources/s combined. The counts equal the partition output, including `shared/` on each shard. |
 | Backfill | Catalog: 16,384 buckets, map version 1. Locator rows: 761,957 in 5.6 s and 764,556 in 4.5 s, about 150K rows/s per shard. |
 | Validation | All 1,526,513 locator rows resolve to a stored resource. |
+
+### Ungrouped load, Azure dev environment (2 shards)
+
+The messy dataset was shuffled with Patients last (1,557,369 resources), imported with IncrementalLoad `$import` into the
+sharded server (catalog plus 2 shards) and into an unsharded baseline, then checked with `verify`.
+
+| Step | Sharded | Baseline |
+|------|---------|----------|
+| `mixed-` files, 1,556,218 resources | 31m32s, about 823 resources/s, 0 errors | 31m07s, about 834 resources/s, 0 errors |
+| `late-patients-` files, 1,151 Patients | 30 s, 0 errors | 30 s, 0 errors |
+| Rows per type compared with the source | All 35 types match, replicated types are identical on both shards | All 35 types match |
+| `verify` | Every resource is on the shard its `BucketId` maps to. All expected locators and pointers are present, except where this server image predates the Patient.link pointer change, plus the Device placement mismatch above. | OK |
+| `postload` | Updates and deletes succeed; transactions with conditional references need search (M4) | All succeed |
 
 ### Measured SQL size (baseline database, schema 122)
 
