@@ -767,6 +767,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                             matchedResourceSurrogateIdStart = resourceSurrogateId;
                                         }
 
+                                        // The reader uses SequentialAccess, so the sort column can be read only once per row.
+                                        object rowSortValue = null;
+                                        bool needsRowSortValue = isSortValueNeeded
+                                            && (clonedSearchOptions.SortValueCollector != null
+                                                || (matchCount == clonedSearchOptions.MaxItemCount - 1 && !(IsScoreSort(clonedSearchOptions) && semanticDistance.HasValue)));
+                                        if (needsRowSortValue)
+                                        {
+                                            rowSortValue = reader.GetValue(SortValueColumnName);
+                                        }
+
                                         // If sort value needed, that means we have an extra column tracking sort value.
                                         // Keep track of sort value if this is the last row.
                                         if (matchCount == clonedSearchOptions.MaxItemCount - 1 && IsScoreSort(clonedSearchOptions) && semanticDistance.HasValue)
@@ -775,13 +785,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                         }
                                         else if (matchCount == clonedSearchOptions.MaxItemCount - 1 && isSortValueNeeded)
                                         {
-                                            var tempSortValue = reader.GetValue(SortValueColumnName);
-                                            sortValue = (tempSortValue as DateTime?) != null ? (tempSortValue as DateTime?).Value.ToString("o") : tempSortValue.ToString();
+                                            sortValue = (rowSortValue as DateTime?) != null ? (rowSortValue as DateTime?).Value.ToString("o") : rowSortValue.ToString();
                                         }
 
                                         if (isSortValueNeeded && clonedSearchOptions.SortValueCollector != null)
                                         {
-                                            clonedSearchOptions.SortValueCollector.Add(resourceTypeId, resourceSurrogateId, reader.GetValue(SortValueColumnName));
+                                            clonedSearchOptions.SortValueCollector.Add(resourceTypeId, resourceSurrogateId, rowSortValue);
                                         }
 
                                         matchCount++;

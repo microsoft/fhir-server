@@ -82,6 +82,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenAnAgedPointerLeftByARolledBackSubjectChange_WhenSwept_ThenItIsDeletedAndTheOriginalPatientsPointerIsKept()
+        {
+            // A rolled-back update that moved o1's subject from p1 to p2 left p2's pointer; the committed version still references p1.
+            var spare = new CompartmentPointerEntry("p2", Observation, "o1", BucketOn(1));
+            var current = new CompartmentPointerEntry("p1", Observation, "o1", BucketOn(1));
+            _shards[0].Pointers.UnionWith(new[] { spare, current });
+            _shards[1].PatientReferences.Add(new PatientReferenceEntry(new ShardResourceKey(Observation, "o1"), "p1"));
+
+            OrphanSweepResult result = await Sweeper(0).SweepAsync(CancellationToken.None);
+
+            Assert.Equal(new OrphanSweepResult(0, 0, 2, 1), result);
+            Assert.Equal(current, Assert.Single(_shards[0].Pointers));
+        }
+
+        [Fact]
         public async Task GivenMoreOrphansThanABatch_WhenSwept_ThenEveryBatchIsChecked()
         {
             for (int i = 0; i < 5; i++)

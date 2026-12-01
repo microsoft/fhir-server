@@ -27,12 +27,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             int mapVersion,
             IReadOnlyList<ShardedContinuationToken.ShardToken> shards,
             IReadOnlyList<MatchPage> matches,
-            CompletionCursor completion)
+            CompletionCursor completion,
+            bool full = false)
         {
             MapVersion = mapVersion;
             Shards = shards ?? Array.Empty<ShardedContinuationToken.ShardToken>();
             Matches = matches ?? Array.Empty<MatchPage>();
             Completion = completion;
+            Full = full && completion != null;
         }
 
         /// <summary>
@@ -55,6 +57,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         public CompletionCursor Completion { get; }
 
+        /// <summary>
+        /// Gets a value indicating whether the shards searched without their own includes, so the enumeration holds every included
+        /// resource of the page, including those on the shards of the matches that include them.
+        /// </summary>
+        public bool Full { get; }
+
         public string ToJson()
             => JsonSerializer.Serialize(
                 new Payload
@@ -63,6 +71,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     C = Shards.Select(s => new ShardPayload { I = s.ShardId, T = s.Token }).ToList(),
                     R = Completion == null ? null : Matches.Select(m => new MatchPayload { I = m.ShardId, T = m.Token, N = m.Count }).ToList(),
                     P = Completion == null ? null : new CursorPayload { K = Completion.Include, S = Completion.Step, T = Completion.Token },
+                    F = Full ? true : null,
                 },
                 SerializerOptions);
 
@@ -112,7 +121,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 payload.V,
                 shards.Select(c => new ShardedContinuationToken.ShardToken(c.I, c.T)).ToList(),
                 matches.Select(m => new MatchPage(m.I, m.T, m.N)).ToList(),
-                payload.P == null ? null : new CompletionCursor(payload.P.K, payload.P.S, payload.P.T));
+                payload.P == null ? null : new CompletionCursor(payload.P.K, payload.P.S, payload.P.T),
+                payload.F == true);
             return true;
         }
 
@@ -145,6 +155,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             [JsonPropertyName("p")]
             public CursorPayload P { get; set; }
+
+            [JsonPropertyName("f")]
+            public bool? F { get; set; }
         }
 
         private sealed class ShardPayload

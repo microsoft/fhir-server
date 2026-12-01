@@ -422,6 +422,75 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenASubjectChangeInASequentialTransactionThatRollsBack_WhenMerged_ThenThePointerItAddedIsReleased()
+        {
+            string original = PatientOnShard(1);
+            string moved = PatientOnShard(2);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: original)) }, CancellationToken.None);
+            _shards[1].PatientReferences.Add(new PatientReferenceEntry(new ShardResourceKey(KnownResourceTypes.Observation, observationId), original));
+            var transaction = new FakeCrossShardTransaction();
+            _transactionContext.Current.Returns(transaction);
+
+            await _store.MergeAsync(
+                new[] { Operation(Observation(observationId, subject: moved, version: "2")) },
+                new MergeOptions(enlistTransaction: true, isBundleTransaction: true),
+                CancellationToken.None);
+            Assert.Single(_shards[2].Pointers);
+
+            transaction.Rollback();
+            await transaction.RunRolledBackActionsAsync(CancellationToken.None);
+
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Pointers));
+            Assert.Single(_shards[0].Locators);
+        }
+
+        [Fact]
+        public async Task GivenASubjectChangeInACrossShardTransactionWithAFailedEntry_WhenMerged_ThenThePointerItAddedIsReleased()
+        {
+            string original = PatientOnShard(1);
+            string moved = PatientOnShard(2);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: original)) }, CancellationToken.None);
+            _shards[1].PatientReferences.Add(new PatientReferenceEntry(new ShardResourceKey(KnownResourceTypes.Observation, observationId), original));
+            _shards[0].FailTransactionMerge = true;
+            ResourceWrapperOperation[] operations =
+            {
+                Operation(Observation(observationId, subject: moved, version: "2")),
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
+            };
+
+            MergeOutcome outcome = await _store.MergeAsync(operations, ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Pointers));
+            Assert.Single(_shards[0].Locators);
+        }
+
+        [Fact]
+        public async Task GivenAFailedSubjectChangeWhoseNewPatientIsReferencedByTheCommittedVersion_WhenMerged_ThenThePointerIsKept()
+        {
+            string original = PatientOnShard(1);
+            string moved = PatientOnShard(2);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var key = new ShardResourceKey(KnownResourceTypes.Observation, observationId);
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: original)) }, CancellationToken.None);
+            _shards[1].PatientReferences.Add(new PatientReferenceEntry(key, original));
+            _shards[0].FailTransactionMerge = true;
+            ResourceWrapperOperation[] operations =
+            {
+                Operation(Observation(observationId, subject: moved, version: "2")),
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
+            };
+
+            // A concurrent update committed the same subject change after this write read the current references.
+            _shards[1].OnGetPatientReferences = () => _shards[1].PatientReferences.Add(new PatientReferenceEntry(key, moved));
+            await _store.MergeAsync(operations, ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(new CompartmentPointerEntry(moved, KnownResourceTypes.Observation, observationId, ShardPlacementHash.GetPatientBucket(original)), Assert.Single(_shards[2].Pointers));
+        }
+
+        [Fact]
         public async Task GivenAReplicatedResource_WhenMerged_ThenItIsCopiedToEveryOtherShard()
         {
             string practitionerId = IdWithLocatorOnShard(KnownResourceTypes.Practitioner, 1);
