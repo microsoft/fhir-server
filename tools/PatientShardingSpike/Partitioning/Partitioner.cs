@@ -158,17 +158,23 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Partitioning
             using var progressCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             Task progress = ReportProgressAsync(stopwatch, inputBytes * copies, progressCts.Token);
 
-            await Parallel.ForEachAsync(
-                work,
-                new ParallelOptions { MaxDegreeOfParallelism = _options.Parallelism, CancellationToken = cancellationToken },
-                async (item, ct) => await ProcessFileAsync(item.File, item.Copy, ct));
-
-            await progressCts.CancelAsync();
-            await progress;
-
-            foreach (RollingFileWriter writer in _writers.Values)
+            try
             {
-                await writer.DisposeAsync();
+                await Parallel.ForEachAsync(
+                    work,
+                    new ParallelOptions { MaxDegreeOfParallelism = _options.Parallelism, CancellationToken = cancellationToken },
+                    async (item, ct) => await ProcessFileAsync(item.File, item.Copy, ct));
+            }
+            finally
+            {
+                // Parallel.ForEachAsync has drained its workers by now, so the writers can be closed even when a file failed.
+                await progressCts.CancelAsync();
+                await progress;
+
+                foreach (RollingFileWriter writer in _writers.Values)
+                {
+                    await writer.DisposeAsync();
+                }
             }
 
             stopwatch.Stop();
