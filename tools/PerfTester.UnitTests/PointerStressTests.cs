@@ -110,6 +110,21 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         }
 
         [Theory]
+        [InlineData("realistic")]
+        [InlineData("pointer-stress")]
+        public void GivenTheShippedWorkload_WhenAProfileIsApplied_ThenItValidatesAndEnablesThePointerPath(string profile)
+        {
+            var config = WorkloadConfig.Load(Path.Combine(AppContext.BaseDirectory, "ShardLoad", "workload.json"));
+            config.Profile = profile;
+
+            config.ApplyProfile();
+            config.Validate();
+
+            Assert.Contains(config.Mix, m => m.Category.StartsWith("Pointer", StringComparison.Ordinal) && m.Weight > 0);
+            Assert.Contains(config.Mix, m => m.Category == "SinglePatient" && m.Weight > 0);
+        }
+
+        [Theory]
         [InlineData("missing", null)]
         [InlineData("pointer-stress", "Unknown")]
         public void GivenAnUnknownProfileOrEntry_WhenApplied_ThenItThrows(string profile, string extraWeight)

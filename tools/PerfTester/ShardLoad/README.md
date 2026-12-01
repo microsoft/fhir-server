@@ -124,7 +124,7 @@ The same `shardCount` is used for both targets, so the baseline receives the sam
 
 ### Pointer stress
 
-Resources that reference several patients are stored on the shard of their *home* patient. Every other patient they reference gets a compartment pointer on its own shard. The pointer-path entries (categories `PointerSearch`, `PointerWrite`, and `PointerBundle`) have weight 0 in the default mix; the `pointer-stress` profile turns them on and the rest off. They report as their own rows in the comparison.
+Resources that reference several patients are stored on the shard of their *home* patient. Every other patient they reference gets a compartment pointer on its own shard. The pointer-path entries (categories `PointerSearch`, `PointerWrite`, and `PointerBundle`) have weight 0 in the default mix; the `pointer-stress` profile turns them on and the rest off, and the `realistic` profile keeps the default mix and adds them at about 15% of traffic. They report as their own rows in the comparison.
 
 The home patient follows the placement contract: the compartment params in the order `subject`, `patient`, `beneficiary`, then the R4 Patient compartment definition order, taking the first local `Patient/{id}` in document order. Absolute and contained references are never home; absolute `.../Patient/{id}` references are recorded as `external` inbound references, keyed by id.
 
@@ -231,7 +231,7 @@ Each sweep writes to `<out>/<yyyyMMdd-HHmmss>/`:
 | File | Content |
 |------|---------|
 | `workload.json` | Effective config, with the token redacted |
-| `<label>-xsNN.json` / `.csv` | One target at cross-shard fraction NN%. One row per step and call type, plus an `ALL` row. Rewritten after every step. |
+| `<label>-xsNN.json` / `.csv` | One target at cross-shard fraction NN%. One row per step and call type, plus an `ALL` row. Rewritten after every step. The JSON records each step's measured window (`measureStartedUtc`, `measureEndedUtc`). |
 | `comparison-xsNN.md` / `.csv` | Sharded vs baseline per step and call type: throughput, p50/p95/p99 ratios, error rates, transaction aborts |
 | `all-results.csv` | Every sweep in one file |
 
@@ -248,6 +248,35 @@ Per step and call type, the outputs record:
   A target that doesn't send a header, such as the baseline, shows `n/r` (not reported) rather than 0.
 
 Latency includes client retries; a retried call is counted once.
+
+## Server-side metrics
+
+[`capture-metrics.py`](capture-metrics.py) is read-only. After a sweep, it pulls server metrics for each step's measured window, using only 1-minute points that lie wholly inside the window. It needs the Azure CLI, signed in with Monitoring Reader on the databases and apps, and Reader on App Insights.
+
+```bash
+python3 tools/PerfTester/ShardLoad/capture-metrics.py ~/shard-load/results/<run> --resources server-resources.json
+```
+
+`server-resources.json` maps each sweep label to its resource ids:
+
+```json
+{ "sharded": { "sql": ["<shard00 database id>", "..."], "containerApp": "<id>", "appInsights": "<component id>" },
+  "baseline": { "sql": ["<database id>"], "containerApp": "<id>", "appInsights": "<component id>" } }
+```
+
+If both targets share one App Insights component, add `"appInsightsRole": "<cloud_RoleName>"` to each target.
+
+It writes to `<run>/server-metrics/`:
+- `sql-metrics.csv`: per step and database, Azure Monitor `cpu_percent`, `log_write_percent`, `physical_data_read_percent`, `workers_percent`, `sessions_count`, `sql_instance_cpu_percent`, `deadlock` and `connection_failed` (average and max).
+- `sql-summary.csv`: per step and metric across a target's databases, the mean, the hottest database, and the skew (hottest / mean).
+- `app-metrics.csv`: the same for the Container App (CPU, memory, replicas, requests, restarts).
+- `ai-*.csv`, from App Insights:
+  - server-side request percentiles and failures by operation and result code;
+  - SQL calls and SQL time per request by operation, which gives the fan-out factor;
+  - SQL calls by target database;
+  - top exceptions.
+
+A metric that a database does not support is logged to `warnings.txt` and skipped. `run-on-vm.sh` also records load-VM `vmstat` every 15 s in `logs/`.
 
 ## Notes
 

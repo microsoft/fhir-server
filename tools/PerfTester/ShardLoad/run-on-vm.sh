@@ -132,5 +132,13 @@ sweep_args=(--samples "$SAMPLES" --out "$WORK_DIR/results" "${cross_args[@]}")
 [[ -n "${SEED:-}" ]] && sweep_args+=(--seed "$SEED")
 
 log "Running shard-sweep ${sweep_args[*]} $*"
+# Load-VM CPU and memory every 15 s, to show the harness itself is not the bottleneck.
+VMSTAT_PID=""
+if command -v vmstat >/dev/null 2>&1; then
+  vmstat -t -w 15 > "$WORK_DIR/logs/vmstat-$(date -u +%Y%m%d-%H%M%S).log" &
+  VMSTAT_PID=$!
+  trap '[[ -n "$VMSTAT_PID" ]] && kill "$VMSTAT_PID" 2>/dev/null || true' EXIT
+fi
 "$HARNESS" shard-sweep "${sweep_args[@]}" "${auth_args[@]}" "$@"
 log "Done. Results under $WORK_DIR/results; log at $LOG"
+log "Server metrics: python3 $SCRIPT_DIR/capture-metrics.py <run-dir> --resources server-resources.json"
