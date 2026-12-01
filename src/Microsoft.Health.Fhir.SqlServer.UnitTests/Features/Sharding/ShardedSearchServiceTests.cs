@@ -51,6 +51,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         private readonly Dictionary<short, FakeShardStore> _shards;
         private readonly FakeShardStore _catalog;
         private readonly TestMeterFactory _meterFactory = new();
+        private readonly IFhirRequestContext _requestContext = Substitute.For<IFhirRequestContext>();
+        private readonly AccessControlContext _accessControl = new();
         private readonly ShardedSearchService _service;
 
         public ShardedSearchServiceTests()
@@ -113,6 +115,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType).Returns(TypeParameter);
             definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id).Returns(IdParameter);
 
+            _requestContext.AccessControlContext.Returns(_accessControl);
+            _requestContext.BundleIssues.Returns(new List<OperationOutcomeIssue>());
+            var requestContextAccessor = new FhirRequestContextAccessor { RequestContext = _requestContext };
+
             _service = new ShardedSearchService(
                 Substitute.For<ISearchOptionsFactory>(),
                 dataStore,
@@ -123,7 +129,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 resolver,
                 model,
                 () => definitions,
-                Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
+                requestContextAccessor,
                 metrics,
                 NullLogger<ShardedSearchService>.Instance);
         }
@@ -360,6 +366,67 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(new short[] { 1, 2 }, _shards.Where(s => s.Value.Searches.Any(o => SearchedType(o) == KnownResourceTypes.Observation)).Select(s => s.Key));
             SearchOptions search = _shards[2].Searches.Single(o => SearchedType(o) == KnownResourceTypes.Observation);
             Assert.Equal(new[] { patientId }, Assert.Single(Descendants(search.Expression).OfType<InExpression<string>>()).Values);
+        }
+
+        [Fact]
+        public async Task GivenAPatientScopedToken_WhenAnIncludeTargetsAnotherPatientOnAnotherShard_ThenItIsWithheldAndTheBundleIsMarkedPartial()
+        {
+            string remote = PatientOnShard(2);
+            _accessControl.CompartmentResourceType = KnownResourceTypes.Patient;
+            _accessControl.CompartmentId = "p1";
+            _accessControl.ApplyFineGrainedAccessControl = true;
+            Serve(0, Rows(KnownResourceTypes.Observation, 1), includePatient: true);
+            Serve(1, Rows(KnownResourceTypes.Observation, 2));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, "p1")));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 1, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, remote)));
+            _shards[2].Resources[new ShardResourceKey(KnownResourceTypes.Patient, remote)] = Wrapper(KnownResourceTypes.Patient, remote, 50);
+            Expression include = Expression.Include(new[] { KnownResourceTypes.Observation }, SubjectParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: false, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), include)), CancellationToken.None);
+
+            Assert.Equal(new[] { "Patient/p1" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
+            Assert.DoesNotContain(_log, l => l.StartsWith("get:", StringComparison.Ordinal));
+            OperationOutcomeIssue issue = Assert.Single(_requestContext.BundleIssues);
+            Assert.Equal(Core.Resources.TruncatedIncludeMessage, issue.Diagnostics);
+        }
+
+        [Fact]
+        public async Task GivenAGranularScope_WhenARevIncludeMatchesResourcesOnAnotherShard_ThenTheyAreWithheldAndTheBundleIsMarkedPartial()
+        {
+            string patientId = PatientOnShard(1);
+            _accessControl.ApplyFineGrainedAccessControlWithSearchParameters = true;
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "performed", BucketOnShard(2)));
+            ServeChain((shardId, options) => (SearchedType(options), shardId) switch
+            {
+                (KnownResourceTypes.Patient, 1) => new[] { Wrapper(KnownResourceTypes.Patient, patientId, 3) },
+                (KnownResourceTypes.Observation, 2) => new[] { Wrapper(KnownResourceTypes.Observation, "performed", 9) },
+                _ => Array.Empty<ResourceWrapper>(),
+            });
+            Expression revInclude = Expression.Include(new[] { KnownResourceTypes.Patient }, PerformerParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: true, iterate: false);
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient), Id(patientId), revInclude)), CancellationToken.None);
+
+            Assert.Equal(new[] { $"Patient/{patientId}" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).Select(Key));
+            Assert.DoesNotContain(result.Results, e => e.SearchEntryMode == SearchEntryMode.Include);
+            OperationOutcomeIssue issue = Assert.Single(_requestContext.BundleIssues);
+            Assert.Equal(Core.Resources.TruncatedIncludeMessage, issue.Diagnostics);
+        }
+
+        [Fact]
+        public async Task GivenAPatientScopedToken_WhenAChainCrossesShards_ThenEachShardEvaluatesTheChainAndTheBundleIsMarkedPartial()
+        {
+            _accessControl.CompartmentResourceType = KnownResourceTypes.Patient;
+            _accessControl.CompartmentId = "p1";
+            ServeChain((shardId, options) => Array.Empty<ResourceWrapper>());
+            Expression chain = Expression.Chained(new[] { KnownResourceTypes.Observation }, SubjectParameter, new[] { KnownResourceTypes.Patient }, false, Name("smith"));
+
+            await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), chain)), CancellationToken.None);
+
+            Assert.Equal(_shards.Keys.OrderBy(k => k), OuterSearchedShards());
+            Assert.All(_shards.Values, s => Assert.DoesNotContain(s.Searches, o => o.OnlyIds));
+            Assert.All(_shards.Values, s => Assert.Contains(Descendants(Assert.Single(s.Searches).Expression), e => e is ChainedExpression));
+            OperationOutcomeIssue issue = Assert.Single(_requestContext.BundleIssues);
+            Assert.Equal(Resources.ShardingChainEvaluatedPerShard, issue.Diagnostics);
         }
 
         [Fact]

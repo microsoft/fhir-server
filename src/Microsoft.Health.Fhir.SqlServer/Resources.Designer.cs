@@ -169,6 +169,15 @@ namespace Microsoft.Health.Fhir.SqlServer {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Chained and _has search parameters were evaluated within each shard because fine-grained access control applies. Matches whose chained resources are stored on other shards may be missing..
+        /// </summary>
+        internal static string ShardingChainEvaluatedPerShard {
+            get {
+                return ResourceManager.GetString("ShardingChainEvaluatedPerShard", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to A chained or _has search parameter matched more than {0} resources across shards. Add criteria to narrow the search..
         /// </summary>
         internal static string ShardingChainLimitExceeded {
