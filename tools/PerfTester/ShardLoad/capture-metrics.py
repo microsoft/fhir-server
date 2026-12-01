@@ -51,15 +51,15 @@ GRAIN = dt.timedelta(minutes=1)
 AI_QUERIES = {
     "ai-requests": """
 requests
-| where timestamp between (datetime({start}) .. datetime({end}))
+| where timestamp between (datetime({start}) .. datetime({end})){role}
 | summarize count=sum(itemCount), failed=sumif(itemCount, success == false),
     p50=percentile(duration, 50), p95=percentile(duration, 95), p99=percentile(duration, 99), max=max(duration)
     by name, resultCode
 | order by ['count'] desc""",
     "ai-sql-fanout": """
-let r = requests | where timestamp between (datetime({start}) .. datetime({end})) | project operation_Id, name;
+let r = requests | where timestamp between (datetime({start}) .. datetime({end})){role} | project operation_Id, name;
 dependencies
-| where timestamp between (datetime({start}) .. datetime({end})) and type == "SQL"
+| where timestamp between (datetime({start}) .. datetime({end})) and type == "SQL"{role}
 | summarize sqlCalls=count(), sqlMs=sum(duration) by operation_Id
 | join kind=rightouter r on operation_Id
 | extend sqlCalls=coalesce(sqlCalls, 0), sqlMs=coalesce(sqlMs, 0.0)
@@ -68,13 +68,13 @@ dependencies
 | order by requests desc""",
     "ai-sql-targets": """
 dependencies
-| where timestamp between (datetime({start}) .. datetime({end})) and type == "SQL"
+| where timestamp between (datetime({start}) .. datetime({end})) and type == "SQL"{role}
 | summarize calls=sum(itemCount), failed=sumif(itemCount, success == false), avgMs=avg(duration),
     p95Ms=percentile(duration, 95), p99Ms=percentile(duration, 99) by target
 | order by target asc""",
     "ai-exceptions": """
 exceptions
-| where timestamp between (datetime({start}) .. datetime({end}))
+| where timestamp between (datetime({start}) .. datetime({end})){role}
 | summarize count=sum(itemCount) by type, message=substring(outerMessage, 0, 160)
 | top 25 by ['count'] desc""",
 }
@@ -207,8 +207,11 @@ def capture_app_insights(az, steps, resources, out_dir, warn):
         app = resources.get(label, {}).get("appInsights")
         if not app:
             continue
+        # When both targets share one component, appInsightsRole selects this target's cloud_RoleName.
+        role_name = resources.get(label, {}).get("appInsightsRole")
+        role = ' and cloud_RoleName == "{}"'.format(role_name.replace('"', "")) if role_name else ""
         for name, template in AI_QUERIES.items():
-            query = template.format(start=iso(start), end=iso(end))
+            query = template.format(start=iso(start), end=iso(end), role=role)
             try:
                 columns, rows = az.kql(app, query, start, end)
             except RuntimeError as e:
