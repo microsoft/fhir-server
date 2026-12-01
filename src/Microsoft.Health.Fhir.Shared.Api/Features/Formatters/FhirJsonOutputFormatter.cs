@@ -88,9 +88,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
                 resource = bundle;
                 if (hasElements ||
                     summarySearchParameter != Hl7.Fhir.Rest.SummaryType.False ||
-                    !bundle.Entry.All(x => x is RawBundleEntryComponent))
+                    (bundle.Entry.Count > 0 && !bundle.Entry.Any(x => x is RawBundleEntryComponent)))
                 {
-                    // The raw serializer does not support filtered resources or mixed raw/POCO entries.
+                    // The raw serializer does not support filtered resources, and bundles without raw entries use the SDK. Mixed bundles,
+                    // such as search results with an OperationOutcome entry, keep the raw entries' stored bytes, because reserializing them
+                    // would change their content, for example decimal precision.
                     foreach (var rawBundleEntryComponent in bundle.Entry)
                     {
                         if (rawBundleEntryComponent is RawBundleEntryComponent)

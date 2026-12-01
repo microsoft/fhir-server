@@ -28,6 +28,7 @@ CREATE PROCEDURE dbo.MergeResources
    ,@TokenStringCompositeSearchParams dbo.TokenStringCompositeSearchParamList READONLY
    ,@TokenNumberNumberCompositeSearchParams dbo.TokenNumberNumberCompositeSearchParamList READONLY
    ,@ResourceBuckets dbo.ResourceBucketList READONLY -- sharded deployments only (ADR 2611); empty otherwise
+   ,@CommitTransaction bit = 1 -- 0 when the caller completes @TransactionId itself, after an elastic transaction ends (ADR 2611)
 AS
 set nocount on
 DECLARE @st datetime = getUTCdate()
@@ -416,7 +417,7 @@ BEGIN TRY
   IF @IsResourceChangeCaptureEnabled = 1 --If the resource change capture feature is enabled, to execute a stored procedure called CaptureResourceChanges to insert resource change data.
     EXECUTE dbo.CaptureResourceIdsForChanges @Resources
 
-  IF @TransactionId IS NOT NULL
+  IF @TransactionId IS NOT NULL AND @CommitTransaction = 1
     EXECUTE dbo.MergeResourcesCommitTransaction @TransactionId
 
   IF @InitialTranCount = 0 AND @@trancount > 0 COMMIT TRANSACTION

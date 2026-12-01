@@ -216,6 +216,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     return ResourceSurrogateIdParameterQueryGenerator.Instance;
                 case SqlSearchParameters.PrimaryKeyParameterName:
                     return PrimaryKeyRangeParameterQueryGenerator.Instance;
+                case SqlSearchParameters.ResourceKeyParameterName:
+                    return ResourceKeyParameterQueryGenerator.Instance;
 #if DEBUG
                 case SearchParameterNames.LastUpdated:
                     throw new InvalidOperationException($"Expression with {SearchParameterNames.LastUpdated} parameter should have been rewritten to use {SqlSearchParameters.ResourceSurrogateIdParameterName}.");

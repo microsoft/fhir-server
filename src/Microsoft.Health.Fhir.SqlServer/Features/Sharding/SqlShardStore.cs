@@ -58,7 +58,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(transaction, nameof(transaction));
-            return _dataStore.MergeInTransactionAsync(resources, mergeOptions, ct => transaction.GetConnectionAsync(ShardId, ct), cancellationToken);
+            return _dataStore.MergeInTransactionAsync(
+                resources,
+                mergeOptions,
+                ct => transaction.GetConnectionAsync(ShardId, ct),
+                (transactionId, stopHeartbeat) => CompleteAfter(transaction, transactionId, stopHeartbeat),
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Completes the merge's dbo.Transactions row outside the cross-shard transaction, once that transaction ends (ADR 2611
+        /// section 5 step 3), and keeps its heartbeat running until then. If the outcome is in doubt, neither runs; the shard's
+        /// transaction watchdog times the row out and rolls it forward from whatever committed.
+        /// </summary>
+        private void CompleteAfter(ICrossShardTransaction transaction, long transactionId, Action stopHeartbeat)
+        {
+            transaction.OnCommitted(ct => _dataStore.StoreClient.MergeResourcesCommitTransactionAsync(transactionId, null, ct));
+            transaction.OnRolledBack(ct => _dataStore.StoreClient.MergeResourcesCommitTransactionAsync(transactionId, "The cross-shard transaction rolled back.", ct));
+            transaction.OnEnded(stopHeartbeat);
         }
 
         public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)
@@ -105,6 +122,51 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
         }
 
+        public async Task<ResourceLocatorReservation> ReserveResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, IReadOnlyList<ResourceLocatorEntry> placements, CancellationToken cancellationToken)
+        {
+            if (placements.Count == 0)
+            {
+                IReadOnlyList<ResourceLocatorEntry> found = await GetResourceLocatorsAsync(keys, cancellationToken);
+                return new ResourceLocatorReservation(found, Array.Empty<ResourceLocatorEntry>());
+            }
+
+            // One round trip: the locators that existed before this batch, then the effective locators of the placements. A rerun
+            // after a lost response reports the reserved locators as existing, which only makes the write skip its first-write paths.
+            using var cmd = new SqlCommand("EXEC dbo.GetResourceLocators @ResourceKeys = @ResourceKeys\r\nEXEC dbo.PutResourceLocators @Locators = @Locators");
+            AddResourceKeys(cmd, keys.Concat(placements.Select(p => new ShardResourceKey(p.ResourceType, p.ResourceId))).ToList());
+            new ResourceLocatorListTableValuedParameterDefinition("@Locators").AddParameter(
+                cmd.Parameters,
+                placements.DistinctBy(l => (l.ResourceType, l.ResourceId)).Select(l => new ResourceLocatorListRow(_model.GetResourceTypeId(l.ResourceType), l.ResourceId, l.Bucket)));
+
+            ResourceLocatorReservation result = default;
+            await _sqlRetryService.ExecuteSql(
+                cmd,
+                async (sql, ct) =>
+                {
+                    var existing = new List<ResourceLocatorEntry>();
+                    var effective = new List<ResourceLocatorEntry>();
+                    using SqlDataReader reader = await sql.ExecuteReaderAsync(ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        existing.Add(ReadLocator(reader));
+                    }
+
+                    await reader.NextResultAsync(ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        effective.Add(ReadLocator(reader));
+                    }
+
+                    result = new ResourceLocatorReservation(existing, effective);
+                },
+                _logger,
+                null,
+                cancellationToken,
+                isReadOnly: false);
+
+            return result;
+        }
+
         public async Task DeleteResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
         {
             if (keys.Count == 0)
@@ -115,6 +177,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             using var cmd = new SqlCommand("dbo.DeleteResourceLocators") { CommandType = CommandType.StoredProcedure };
             AddResourceKeys(cmd, keys);
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<ResourceLocatorEntry>> ReplaceResourceLocatorsAsync(IReadOnlyList<ResourceLocatorReplacement> replacements, CancellationToken cancellationToken)
+        {
+            if (replacements.Count == 0)
+            {
+                return Array.Empty<ResourceLocatorEntry>();
+            }
+
+            // The batch is idempotent, so the retry service can rerun it. ResourceId takes the table's case-sensitive collation.
+            using var cmd = new SqlCommand(
+                @"SET XACT_ABORT ON
+DECLARE @R TABLE (ResourceTypeId smallint NOT NULL, ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL, ExpectedBucket smallint NOT NULL, NewBucket smallint NOT NULL, PRIMARY KEY (ResourceTypeId, ResourceId))
+INSERT INTO @R SELECT ResourceTypeId, ResourceId, ExpectedBucket, NewBucket
+FROM OPENJSON(@Replacements) WITH (ResourceTypeId smallint '$.t', ResourceId varchar(128) '$.i', ExpectedBucket smallint '$.e', NewBucket smallint '$.n')
+BEGIN TRANSACTION
+UPDATE L SET Bucket = R.NewBucket, LastWriteDate = getUTCdate()
+FROM dbo.ResourceLocator L
+JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId AND R.ExpectedBucket = L.Bucket
+INSERT INTO dbo.ResourceLocator (ResourceTypeId, ResourceId, Bucket)
+SELECT ResourceTypeId, ResourceId, NewBucket
+FROM @R R
+WHERE NOT EXISTS (SELECT * FROM dbo.ResourceLocator L WITH (UPDLOCK, HOLDLOCK) WHERE L.ResourceTypeId = R.ResourceTypeId AND L.ResourceId = R.ResourceId)
+COMMIT TRANSACTION
+SELECT L.ResourceTypeId, L.ResourceId, L.Bucket
+FROM dbo.ResourceLocator L
+JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId");
+            cmd.Parameters.AddWithValue(
+                "@Replacements",
+                JsonSerializer.Serialize(replacements
+                    .DistinctBy(r => (r.ResourceType, r.ResourceId))
+                    .Select(r => new { t = _model.GetResourceTypeId(r.ResourceType), i = r.ResourceId, e = r.ExpectedBucket, n = r.NewBucket })));
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
         }
 
         public async Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
@@ -156,6 +251,125 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 isReadOnly: true);
         }
 
+        public async Task<IReadOnlyList<ScannedRow<ResourceLocatorEntry>>> ScanResourceLocatorsAsync(ResourceLocatorEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            // Each branch seeks the clustered key past the cursor; an OR of the two would scan. Age is not filtered, so the work
+            // of a page is bounded by its row count, not by how many young rows lie between aged ones.
+            using var cmd = new SqlCommand(
+                @"DECLARE @Cutoff datetime = dateadd(second, -@MinAgeSec, getUTCdate())
+SELECT TOP (@Count) ResourceTypeId, ResourceId, Bucket, CASE WHEN LastWriteDate < @Cutoff THEN 1 ELSE 0 END
+FROM (SELECT TOP (@Count) ResourceTypeId, ResourceId, Bucket, LastWriteDate FROM dbo.ResourceLocator WHERE ResourceTypeId = @TypeId AND ResourceId > @Id ORDER BY ResourceTypeId, ResourceId
+      UNION ALL
+      SELECT TOP (@Count) ResourceTypeId, ResourceId, Bucket, LastWriteDate FROM dbo.ResourceLocator WHERE ResourceTypeId > @TypeId ORDER BY ResourceTypeId, ResourceId
+     ) A
+ORDER BY ResourceTypeId, ResourceId");
+            cmd.Parameters.AddWithValue("@Count", count);
+            cmd.Parameters.AddWithValue("@MinAgeSec", minAgeSeconds);
+            cmd.Parameters.Add("@TypeId", SqlDbType.SmallInt).Value = after == null ? (short)-1 : _model.GetResourceTypeId(after.Value.ResourceType);
+            cmd.Parameters.Add("@Id", SqlDbType.VarChar, 128).Value = after?.ResourceId ?? string.Empty;
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ScannedRow<ResourceLocatorEntry>(ReadLocator(reader), reader.GetInt32(3) == 1),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
+        public async Task DeleteAgedResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            if (keys.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = new SqlCommand("dbo.DeleteResourceLocators") { CommandType = CommandType.StoredProcedure };
+            AddResourceKeys(cmd, keys);
+            cmd.Parameters.AddWithValue("@GracePeriodSec", minAgeSeconds);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<ScannedRow<CompartmentPointerEntry>>> ScanCompartmentPointersAsync(CompartmentPointerEntry? after, int count, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            using var cmd = new SqlCommand(
+                @"DECLARE @Cutoff datetime = dateadd(second, -@MinAgeSec, getUTCdate())
+SELECT TOP (@Count) PatientId, ResourceTypeId, ResourceId, HomeBucket, CASE WHEN LastWriteDate < @Cutoff THEN 1 ELSE 0 END
+FROM (SELECT TOP (@Count) PatientId, ResourceTypeId, ResourceId, HomeBucket, LastWriteDate FROM dbo.CompartmentPointer WHERE PatientId = @PatientId AND ResourceTypeId = @TypeId AND ResourceId > @Id ORDER BY PatientId, ResourceTypeId, ResourceId
+      UNION ALL
+      SELECT TOP (@Count) PatientId, ResourceTypeId, ResourceId, HomeBucket, LastWriteDate FROM dbo.CompartmentPointer WHERE PatientId = @PatientId AND ResourceTypeId > @TypeId ORDER BY PatientId, ResourceTypeId, ResourceId
+      UNION ALL
+      SELECT TOP (@Count) PatientId, ResourceTypeId, ResourceId, HomeBucket, LastWriteDate FROM dbo.CompartmentPointer WHERE PatientId > @PatientId ORDER BY PatientId, ResourceTypeId, ResourceId
+     ) A
+ORDER BY PatientId, ResourceTypeId, ResourceId");
+            cmd.Parameters.AddWithValue("@Count", count);
+            cmd.Parameters.AddWithValue("@MinAgeSec", minAgeSeconds);
+            cmd.Parameters.Add("@PatientId", SqlDbType.VarChar, 128).Value = after?.PatientId ?? string.Empty;
+            cmd.Parameters.Add("@TypeId", SqlDbType.SmallInt).Value = after == null ? (short)-1 : _model.GetResourceTypeId(after.Value.ResourceType);
+            cmd.Parameters.Add("@Id", SqlDbType.VarChar, 128).Value = after?.ResourceId ?? string.Empty;
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ScannedRow<CompartmentPointerEntry>(
+                    new CompartmentPointerEntry(reader.GetString(0), _model.GetResourceTypeName(reader.GetInt16(1)), reader.GetString(2), reader.GetInt16(3)),
+                    reader.GetInt32(4) == 1),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
+        public async Task DeleteAgedCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, int minAgeSeconds, CancellationToken cancellationToken)
+        {
+            if (pointers.Count == 0)
+            {
+                return;
+            }
+
+            using var cmd = new SqlCommand("dbo.DeleteCompartmentPointers") { CommandType = CommandType.StoredProcedure };
+            AddPointers(cmd, pointers);
+            cmd.Parameters.AddWithValue("@GracePeriodSec", minAgeSeconds);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task<string> GetParameterTextAsync(string id, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNullOrEmpty(id, nameof(id));
+
+            using var cmd = new SqlCommand("SELECT Char FROM dbo.Parameters WHERE Id = @Id");
+            cmd.Parameters.Add("@Id", SqlDbType.VarChar, 100).Value = id;
+            IReadOnlyList<string> values = await cmd.ExecuteReaderAsync(_sqlRetryService, reader => reader.IsDBNull(0) ? null : reader.GetString(0), _logger, cancellationToken);
+            return values.Count == 0 ? null : values[0];
+        }
+
+        public async Task SetParameterTextAsync(string id, string text, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNullOrEmpty(id, nameof(id));
+
+            using var cmd = new SqlCommand(
+                @"UPDATE dbo.Parameters SET Char = @Text, UpdatedDate = getUTCdate() WHERE Id = @Id
+IF @@rowcount = 0 INSERT INTO dbo.Parameters (Id, Char, UpdatedDate) SELECT @Id, @Text, getUTCdate()");
+            cmd.Parameters.Add("@Id", SqlDbType.VarChar, 100).Value = id;
+            cmd.Parameters.Add("@Text", SqlDbType.VarChar, 4000).Value = (object)text ?? DBNull.Value;
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task<IReadOnlyList<ShardResourceKey>> GetExistingResourceKeysAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
+        {
+            if (keys.Count == 0)
+            {
+                return Array.Empty<ShardResourceKey>();
+            }
+
+            using var cmd = new SqlCommand(
+                @"SELECT K.ResourceTypeId, K.ResourceId
+FROM @ResourceKeys K
+WHERE EXISTS (SELECT * FROM dbo.Resource R WHERE R.ResourceTypeId = K.ResourceTypeId AND R.ResourceId = K.ResourceId)");
+            AddResourceKeys(cmd, keys);
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
         public async Task<IReadOnlyList<PatientReferenceEntry>> GetPatientReferencesAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
         {
             if (keys.Count == 0)
@@ -190,6 +404,62 @@ WHERE ResourceTypeId = @ResourceTypeId
             cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
             cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
             cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
+        public async Task<IReadOnlyList<(long SurrogateId, ShardResourceKey Target)>> GetReferencesAsync(string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls, CancellationToken cancellationToken)
+        {
+            if (surrogateIds.Count == 0 || searchParameterUrls.Count == 0)
+            {
+                return Array.Empty<(long, ShardResourceKey)>();
+            }
+
+            using var cmd = new SqlCommand(
+                @"SELECT DISTINCT ResourceSurrogateId, ReferenceResourceTypeId, ReferenceResourceId
+FROM dbo.ReferenceSearchParam
+WHERE ResourceTypeId = @ResourceTypeId
+  AND ResourceSurrogateId IN (SELECT value FROM OPENJSON(@SurrogateIds) WITH (value bigint '$'))
+  AND SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
+  AND ReferenceResourceTypeId IS NOT NULL");
+            cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
+            cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
+            cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            return await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => (reader.GetInt64(0), new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(1)), reader.GetString(2))),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+        }
+
+        public async Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)
+        {
+            if (referencedResourceIds.Count == 0 || limit <= 0)
+            {
+                return Array.Empty<ShardResourceKey>();
+            }
+
+            // Seeks IXU_ReferenceResourceId_ReferenceResourceTypeId_SearchParamId_BaseUri_ResourceSurrogateId_ResourceTypeId by referenced id.
+            // Like the single-database wildcard revinclude, it matches any reference parameter and does not filter on BaseUri.
+            using var cmd = new SqlCommand(
+                @"SELECT DISTINCT TOP (@Limit) R.ResourceTypeId, R.ResourceId
+FROM dbo.ReferenceSearchParam RSP
+JOIN dbo.Resource R ON R.ResourceTypeId = RSP.ResourceTypeId AND R.ResourceSurrogateId = RSP.ResourceSurrogateId
+WHERE RSP.ReferenceResourceTypeId = @ReferenceResourceTypeId
+  AND RSP.ReferenceResourceId IN (SELECT value FROM OPENJSON(@ReferenceResourceIds)   WITH (value varchar(128) '$'))
+  AND (@ResourceTypeId IS NULL OR RSP.ResourceTypeId = @ResourceTypeId)
+  AND R.IsHistory = 0
+  AND R.IsDeleted = 0
+OPTION (RECOMPILE)");
+            cmd.Parameters.AddWithValue("@Limit", limit);
+            cmd.Parameters.AddWithValue("@ReferenceResourceTypeId", _model.GetResourceTypeId(referencedResourceType));
+            cmd.Parameters.AddWithValue("@ReferenceResourceIds", JsonSerializer.Serialize(referencedResourceIds.Distinct(StringComparer.Ordinal)));
+            cmd.Parameters.AddWithValue("@ResourceTypeId", resourceType == null ? DBNull.Value : _model.GetResourceTypeId(resourceType));
             return await cmd.ExecuteReaderAsync(
                 _sqlRetryService,
                 reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),

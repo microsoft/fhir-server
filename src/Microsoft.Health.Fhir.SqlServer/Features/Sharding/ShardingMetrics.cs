@@ -28,6 +28,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _importedResources;
         private readonly Counter<long> _chainResolutions;
         private readonly Counter<long> _chainLimitExceeded;
+        private readonly Counter<long> _chainsRestrictedToOuter;
         private readonly Counter<long> _crossShardIncludes;
         private readonly Counter<long> _includesWithheld;
         private readonly Counter<long> _chainsEvaluatedPerShard;
@@ -35,6 +36,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _transactionRollbacks;
         private readonly Counter<long> _transactionRetries;
         private readonly Histogram<int> _transactionShards;
+        private readonly Counter<long> _locatorsReleased;
+        private readonly Counter<long> _locatorsReplaced;
+        private readonly Counter<long> _locatorReleaseFailures;
+        private readonly Counter<long> _orphanRowsScanned;
+        private readonly Counter<long> _orphanRowsDeleted;
+        private readonly Histogram<double> _orphanPassDuration;
         private readonly TimeProvider _timeProvider;
         private ReplicaRepairStats _repairStats = ReplicaRepairStats.Empty;
 
@@ -62,6 +69,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _importedResources = meter.CreateCounter<long>("Sharding.Import.Resources", description: "Resources imported into a shard.");
             _chainResolutions = meter.CreateCounter<long>("Sharding.Search.ChainResolutions", description: "Chained or _has search parameters resolved across shards.");
             _chainLimitExceeded = meter.CreateCounter<long>("Sharding.Search.ChainLimitExceeded", description: "Cross-shard chained searches rejected because the intermediate result exceeded the limit.");
+            _chainsRestrictedToOuter = meter.CreateCounter<long>("Sharding.Search.ChainsRestrictedToOuter", description: "Cross-shard chained searches evaluated outer-first because their other conditions name few resources.");
             _crossShardIncludes = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludes", description: "Included resources read from other shards than their matches.");
             _includesWithheld = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludesWithheld", description: "Search pages whose cross-shard includes were withheld because fine-grained access control applies.");
             _chainsEvaluatedPerShard = meter.CreateCounter<long>("Sharding.Search.ChainsEvaluatedPerShard", description: "Cross-shard chained searches evaluated within each shard because fine-grained access control applies.");
@@ -69,6 +77,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _transactionRollbacks = meter.CreateCounter<long>("Sharding.Transaction.Rollbacks", description: "Cross-shard transactions rolled back.");
             _transactionRetries = meter.CreateCounter<long>("Sharding.Transaction.Retries", description: "Whole cross-shard transactions retried after a transient failure or conflict.");
             _transactionShards = meter.CreateHistogram<int>("Sharding.Transaction.Shards", description: "Shards enlisted by a transaction bundle.");
+            _locatorsReleased = meter.CreateCounter<long>("Sharding.Locators.Released", description: "Locators removed because the write that placed the resource failed.");
+            _locatorsReplaced = meter.CreateCounter<long>("Sharding.Locators.Replaced", description: "Locators of resources that don't exist, replaced by the placement of a new write.");
+            _locatorReleaseFailures = meter.CreateCounter<long>("Sharding.Locators.ReleaseFailures", description: "Locators of failed writes that could not be removed.");
+            _orphanRowsScanned = meter.CreateCounter<long>("Sharding.OrphanCleanup.RowsScanned", description: "Locator and compartment pointer rows read by the orphan cleanup.");
+            _orphanRowsDeleted = meter.CreateCounter<long>("Sharding.OrphanCleanup.RowsDeleted", description: "Orphaned locator and compartment pointer rows deleted by the orphan cleanup.");
+            _orphanPassDuration = meter.CreateHistogram<double>("Sharding.OrphanCleanup.PassDuration", unit: "s", description: "Time for the orphan cleanup to visit every row of a routing table once.");
             meter.CreateObservableGauge("Sharding.Replica.RepairBacklog", () => Volatile.Read(ref _repairStats).Backlog, description: "Replica copies waiting for repair.");
             meter.CreateObservableGauge("Sharding.Replica.RepairLag", GetRepairLagSeconds, unit: "s", description: "Age of the oldest replica copy waiting for repair.");
         }
@@ -133,6 +147,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public void ChainLimitExceeded() => _chainLimitExceeded.Add(1);
 
         /// <summary>
+        /// Records a cross-shard chained search evaluated outer-first.
+        /// </summary>
+        public void ChainRestrictedToOuter() => _chainsRestrictedToOuter.Add(1);
+
+        /// <summary>
         /// Records a search page whose cross-shard includes were withheld because fine-grained access control applies.
         /// </summary>
         public void IncludesWithheld() => _includesWithheld.Add(1);
@@ -164,6 +183,47 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Records a whole cross-shard transaction retry.
         /// </summary>
         public void TransactionRetried() => _transactionRetries.Add(1);
+
+        /// <summary>
+        /// Records locators removed because the writes that placed their resources failed.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorsReleased(int count) => _locatorsReleased.Add(count);
+
+        /// <summary>
+        /// Records locators of resources that don't exist, replaced by the placement of a new write.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorsReplaced(int count) => _locatorsReplaced.Add(count);
+
+        /// <summary>
+        /// Records locators of failed writes that could not be removed.
+        /// </summary>
+        /// <param name="count">The number of locators.</param>
+        public void LocatorReleaseFailed(int count) => _locatorReleaseFailures.Add(count);
+
+        /// <summary>
+        /// Records rows of a routing table read and deleted by one orphan cleanup cycle.
+        /// </summary>
+        /// <param name="table">The table.</param>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="scanned">The number of rows read.</param>
+        /// <param name="deleted">The number of orphaned rows deleted.</param>
+        public void OrphanCleanupCycle(string table, short shardId, int scanned, int deleted)
+        {
+            var tags = new[] { new KeyValuePair<string, object>("table", table), new KeyValuePair<string, object>("shard", shardId) };
+            _orphanRowsScanned.Add(scanned, tags);
+            _orphanRowsDeleted.Add(deleted, tags);
+        }
+
+        /// <summary>
+        /// Records the time the orphan cleanup took to visit every row of a routing table once.
+        /// </summary>
+        /// <param name="table">The table.</param>
+        /// <param name="shardId">The shard.</param>
+        /// <param name="seconds">The elapsed time.</param>
+        public void OrphanCleanupPassCompleted(string table, short shardId, double seconds)
+            => _orphanPassDuration.Record(seconds, new KeyValuePair<string, object>("table", table), new KeyValuePair<string, object>("shard", shardId));
 
         /// <summary>
         /// Records the included resources a search page read from other shards than their matches.

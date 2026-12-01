@@ -142,18 +142,15 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
         }
 
         [Theory]
-        [InlineData("?_elements=identifier,status", false)]
-        [InlineData("?_summary=text", false)]
-        [InlineData(null, true)]
-        public async Task GivenRawSearchMetadataAndFilteringOrMixedEntries_WhenWritingResponse_ThenPocoFallbackPreservesMetadata(
-            string query,
-            bool mixed)
+        [InlineData("?_elements=identifier,status")]
+        [InlineData("?_summary=text")]
+        public async Task GivenRawSearchMetadataAndFiltering_WhenWritingResponse_ThenPocoFallbackPreservesMetadata(string query)
         {
             using var body = new MemoryStream();
             var httpContext = new DefaultHttpContext();
             httpContext.Request.QueryString = new QueryString(query);
             httpContext.Response.Body = body;
-            var bundle = (Hl7.Fhir.Model.Bundle)CreateObject(bundle: true, raw: !mixed);
+            var bundle = (Hl7.Fhir.Model.Bundle)CreateObject(bundle: true, raw: true);
             var rawEntry = Assert.Single(bundle.Entry.OfType<RawBundleEntryComponent>());
             rawEntry.Search = CreateSearchMetadata(extendedMetadata: true);
             bool writerCreated = false;
@@ -180,12 +177,65 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             var serializedBundle = Parser.Parse<Hl7.Fhir.Model.Bundle>(await reader.ReadToEndAsync());
             Assert.True(writerCreated);
             Assert.NotNull(rawEntry.Resource);
-            Assert.Equal(mixed ? 2 : 1, serializedBundle.Entry.Count);
+            Assert.Single(serializedBundle.Entry);
             Assert.True(serializedBundle.Entry[0].Search.IsExactly(rawEntry.Search));
-            if (query != null)
+            Assert.NotEmpty(serializedBundle.Entry[0].Resource.Meta.Tag);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSearchBundleWithRawEntriesAndAnOperationOutcome_WhenWritingResponse_ThenStoredDecimalsArePreserved(bool pretty)
+        {
+            using var body = new MemoryStream();
+            var httpContext = new DefaultHttpContext();
+            httpContext.Request.QueryString = new QueryString(pretty ? "?_pretty=true" : null);
+            httpContext.Response.Body = body;
+            const string rawJson = "{\"resourceType\":\"Observation\",\"id\":\"decimals\",\"status\":\"final\",\"code\":{\"text\":\"t\"},\"component\":["
+                + "{\"code\":{\"text\":\"a\"},\"valueQuantity\":{\"value\":70}},"
+                + "{\"code\":{\"text\":\"b\"},\"valueQuantity\":{\"value\":70.0}},"
+                + "{\"code\":{\"text\":\"c\"},\"valueQuantity\":{\"value\":1.50}}]}";
+            var observation = new FhirJsonParser().Parse<Observation>(rawJson);
+            var wrapper = new ResourceWrapper(
+                observation.ToResourceElement(),
+                new RawResource(rawJson, FhirResourceFormat.Json, false),
+                null,
+                false,
+                null,
+                null,
+                null);
+            var rawEntry = new RawBundleEntryComponent(wrapper) { Search = new SearchComponent { Mode = SearchEntryMode.Match } };
+            var outcome = new OperationOutcome
             {
-                Assert.NotEmpty(serializedBundle.Entry[0].Resource.Meta.Tag);
-            }
+                Issue = { new OperationOutcome.IssueComponent { Severity = OperationOutcome.IssueSeverity.Warning, Code = OperationOutcome.IssueType.Incomplete, Diagnostics = "truncated" } },
+            };
+            var bundle = new Hl7.Fhir.Model.Bundle { Type = BundleType.Searchset };
+            bundle.Entry.Add(rawEntry);
+            bundle.Entry.Add(new EntryComponent { Resource = outcome, Search = new SearchComponent { Mode = SearchEntryMode.Outcome } });
+            var writeContext = new OutputFormatterWriteContext(
+                httpContext,
+                (_, _) => throw new InvalidOperationException("Raw entries must not be reserialized through the POCO writer."),
+                typeof(Hl7.Fhir.Model.Bundle),
+                bundle);
+            var formatter = new FhirJsonOutputFormatter(
+                new FhirJsonSerializer(),
+                Deserializers.ResourceDeserializer,
+                ArrayPool<char>.Shared,
+                new BundleSerializer(new FhirJsonSerializer()),
+                ModelInfoProvider.Instance);
+
+            await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
+
+            string content = Encoding.UTF8.GetString(body.ToArray());
+            string[] values = System.Text.RegularExpressions.Regex.Matches(content, "\"value\":\\s*([0-9.]+)").Select(m => m.Groups[1].Value).ToArray();
+            Assert.Equal(new[] { "70", "70.0", "1.50" }, values);
+            Assert.Null(rawEntry.Resource);
+            var serializedBundle = Parser.Parse<Hl7.Fhir.Model.Bundle>(content);
+            Assert.Equal(2, serializedBundle.Entry.Count);
+            Assert.Equal(SearchEntryMode.Match, serializedBundle.Entry[0].Search.Mode);
+            var serializedOutcome = Assert.IsType<OperationOutcome>(serializedBundle.Entry[1].Resource);
+            Assert.Equal("truncated", Assert.Single(serializedOutcome.Issue).Diagnostics);
+            Assert.Equal(SearchEntryMode.Outcome, serializedBundle.Entry[1].Search.Mode);
         }
 
         private static SearchComponent CreateSearchMetadata(bool extendedMetadata)
@@ -239,7 +289,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
 
             var content = default(string);
-            if (elements.Any() || summary != SummaryType.False || (!bundle && !raw) || (bundle && !raw))
+            if (elements.Any() || summary != SummaryType.False || (!bundle && !raw))
             {
                 content = writer.ToString();
             }

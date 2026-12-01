@@ -115,7 +115,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             (ResourceWrapper wrapper, short? bucket) = Assert.Single(_shards[2].Merged);
             Assert.Equal(patientId, wrapper.ResourceId);
             Assert.Equal(ShardPlacementHash.GetPatientBucket(patientId), bucket);
-            Assert.DoesNotContain(_log, e => e.StartsWith("putLocators", StringComparison.Ordinal) || e.StartsWith("getLocators", StringComparison.Ordinal));
+            Assert.DoesNotContain(_log, e => e.Contains("Locators", StringComparison.Ordinal));
         }
 
         [Fact]
@@ -130,7 +130,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(patientBucket, _shards[0].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observationId)]);
             (_, short? bucket) = Assert.Single(_shards[1].Merged);
             Assert.Equal(patientBucket, bucket);
-            Assert.Equal(new[] { "getLocators:0", "putLocators:0", "merge:1" }, _log);
+            Assert.Equal(new[] { "reserveLocators:0", "merge:1" }, _log);
         }
 
         [Fact]
@@ -141,13 +141,236 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
             short originalBucket = ShardPlacementHash.GetPatientBucket(originalPatient);
             _shards[0].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observationId)] = originalBucket;
+            _shards[2].Resources[new ShardResourceKey(KnownResourceTypes.Observation, observationId)] = Observation(observationId, subject: originalPatient);
 
-            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: newPatient)) }, CancellationToken.None);
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: newPatient, version: "2")) }, CancellationToken.None);
 
             (_, short? bucket) = Assert.Single(_shards[2].Merged);
             Assert.Equal(originalBucket, bucket);
             Assert.Empty(_shards[1].Merged);
-            Assert.DoesNotContain("putLocators:0", _log);
+            Assert.Equal("reserveLocators:0", Assert.Single(_log, e => e.Contains("Locators", StringComparison.Ordinal)));
+            Assert.Equal(originalBucket, _shards[0].Locators[new ShardResourceKey(KnownResourceTypes.Observation, observationId)]);
+        }
+
+        [Fact]
+        public async Task GivenAStaleLocatorWithoutAResource_WhenCreated_ThenTheLocatorIsReplacedByTheNewPlacement()
+        {
+            string stalePatient = PatientOnShard(2);
+            string newPatient = PatientOnShard(1);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var key = new ShardResourceKey(KnownResourceTypes.Observation, observationId);
+            _shards[0].Locators[key] = ShardPlacementHash.GetPatientBucket(stalePatient);
+
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: newPatient)) }, CancellationToken.None);
+
+            short newBucket = ShardPlacementHash.GetPatientBucket(newPatient);
+            Assert.Equal(newBucket, _shards[0].Locators[key]);
+            (_, short? bucket) = Assert.Single(_shards[1].Merged);
+            Assert.Equal(newBucket, bucket);
+            Assert.Empty(_shards[2].Merged);
+            Assert.Equal(new[] { "reserveLocators:0", "get:2", "replaceLocators:0", "merge:1" }, _log);
+            Assert.Equal(1, _meterFactory.GetSum("Sharding.Locators.Replaced"));
+        }
+
+        [Fact]
+        public async Task GivenNewLocatedResources_WhenMerged_ThenTheirLocatorsAreReadAndReservedInOneCallPerShard()
+        {
+            string patientId = PatientOnShard(1);
+            string first = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            string second = FindId("second", id => ShardPlacementHash.GetResourceBucket(KnownResourceTypes.Observation, id), 0);
+
+            await _store.MergeAsync(new[] { Operation(Observation(first, subject: patientId)), Operation(Observation(second, subject: patientId)) }, CancellationToken.None);
+
+            Assert.Equal(new[] { "reserveLocators:0" }, _log.Where(e => e.Contains("Locators", StringComparison.Ordinal)));
+            Assert.Equal(2, _shards[1].Merged.Count);
+        }
+
+        [Fact]
+        public async Task GivenADeleteOfALocatedResourceThatWasNeverWritten_WhenMerged_ThenItsLocatorIsOnlyRead()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var tombstone = new ResourceWrapper(
+                observationId,
+                "1",
+                KnownResourceTypes.Observation,
+                new RawResource("{}", FhirResourceFormat.Json, isMetaSet: false),
+                new ResourceRequest("DELETE"),
+                DateTimeOffset.UtcNow,
+                deleted: true,
+                new[] { Reference("subject", PatientOnShard(1)) },
+                compartmentIndices: null,
+                lastModifiedClaims: null);
+
+            await _store.MergeAsync(new[] { Operation(tombstone) }, CancellationToken.None);
+
+            Assert.Equal(new[] { "getLocators:0" }, _log.Where(e => e.Contains("Locators", StringComparison.Ordinal)));
+            Assert.Empty(_shards[0].Locators);
+        }
+
+        [Fact]
+        public async Task GivenAFoundLocatorDeletedWhileTheResourceIsCreated_WhenMerged_ThenTheLocatorIsRestored()
+        {
+            string patient = PatientOnShard(1);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var key = new ShardResourceKey(KnownResourceTypes.Observation, observationId);
+            short bucket = ShardPlacementHash.GetPatientBucket(patient);
+            _shards[0].Locators[key] = bucket;
+            _shards[1].OnMerging = () => _shards[0].Locators.Remove(key);
+
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: patient)) }, CancellationToken.None);
+
+            Assert.Single(_shards[1].Merged);
+            Assert.Equal(bucket, _shards[0].Locators[key]);
+        }
+
+        [Fact]
+        public async Task GivenAStaleLocatorReplacedConcurrently_WhenCreated_ThenTheWinningBucketIsUsed()
+        {
+            string stalePatient = PatientOnShard(2);
+            string newPatient = PatientOnShard(1);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            var key = new ShardResourceKey(KnownResourceTypes.Observation, observationId);
+            short staleBucket = ShardPlacementHash.GetPatientBucket(stalePatient);
+            short winnerBucket = ShardPlacementHash.GetPatientBucket(PatientOnShard(0));
+            _shards[0].Locators[key] = staleBucket;
+            await _store.GetAsync(new ResourceKey(KnownResourceTypes.Observation, observationId), CancellationToken.None);
+            _shards[0].Locators[key] = winnerBucket;
+
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: newPatient)) }, CancellationToken.None);
+
+            Assert.Equal(winnerBucket, _shards[0].Locators[key]);
+            Assert.Single(_shards[0].Merged);
+            Assert.Empty(_shards[1].Merged);
+            Assert.Equal(0, _meterFactory.GetSum("Sharding.Locators.Replaced"));
+        }
+
+        [Fact]
+        public async Task GivenAFailedCreate_WhenMerged_ThenItsLocatorAndPointersAreReleased()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _shards[1].FailIds.Add(observationId);
+
+            MergeOutcome outcome = await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: PatientOnShard(1), performer: PatientOnShard(2))) }, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            AssertNoPlacementLeft(observationId);
+        }
+
+        [Fact]
+        public async Task GivenAMergeThatThrows_WhenMerged_ThenTheLocatorIsReleased()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _shards[1].MergeException = new InvalidOperationException("shard down");
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _store.MergeAsync(new[] { Operation(Observation(observationId, subject: PatientOnShard(1), performer: PatientOnShard(2))) }, CancellationToken.None));
+
+            AssertNoPlacementLeft(observationId);
+        }
+
+        [Fact]
+        public async Task GivenAFailedCreateWhoseResourceWasWrittenConcurrently_WhenMerged_ThenTheLocatorIsKept()
+        {
+            string patientId = PatientOnShard(1);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _shards[1].FailIds.Add(observationId);
+            _shards[1].Resources[new ShardResourceKey(KnownResourceTypes.Observation, observationId)] = Observation(observationId, subject: patientId);
+
+            await _store.MergeAsync(new[] { Operation(Observation(observationId, subject: patientId)) }, CancellationToken.None);
+
+            Assert.Single(_shards[0].Locators);
+            Assert.Equal(0, _meterFactory.GetSum("Sharding.Locators.Released"));
+        }
+
+        [Fact]
+        public async Task GivenAFailedOneShardTransactionBundle_WhenMerged_ThenEveryLocatorItReservedIsReleased()
+        {
+            string patientId = PatientOnShard(1);
+            string failedId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            string rolledBackId = FindId("observation-b", id => ShardPlacementHash.GetResourceBucket(KnownResourceTypes.Observation, id), 2);
+            _shards[1].FailIds.Add(failedId);
+            ResourceWrapperOperation[] operations = { Operation(Observation(failedId, subject: patientId)), Operation(Observation(rolledBackId, subject: patientId)) };
+
+            MergeOutcome outcome = await _store.MergeAsync(operations, ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            Assert.Empty(_shards[0].Locators);
+            Assert.Empty(_shards[2].Locators);
+            Assert.Equal(2, _meterFactory.GetSum("Sharding.Locators.Released"));
+        }
+
+        [Fact]
+        public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenNoLocatorOrPointerIsLeft()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _shards[1].FailTransactionMerge = true;
+
+            MergeOutcome outcome = await _store.MergeAsync(CrossShardTransactionWithAnObservation(observationId), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            AssertNoPlacementLeft(observationId);
+        }
+
+        [Fact]
+        public async Task GivenANonRetriableFailureInACrossShardTransaction_WhenMerged_ThenNoLocatorOrPointerIsLeft()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _shards[1].TransactionMergeExceptions.Enqueue(new InvalidOperationException("boom"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _store.MergeAsync(CrossShardTransactionWithAnObservation(observationId), ParallelTransaction, CancellationToken.None));
+
+            AssertNoPlacementLeft(observationId);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardTransactionThatIsRejected_WhenMerged_ThenNoLocatorOrPointerIsLeft()
+        {
+            _configuration.CrossShardTransactionMode = CrossShardTransactionMode.Disabled;
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+
+            await Assert.ThrowsAsync<BadRequestException>(
+                () => _store.MergeAsync(CrossShardTransactionWithAnObservation(observationId), ParallelTransaction, CancellationToken.None));
+
+            AssertNoPlacementLeft(observationId);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardCommitInDoubt_WhenMerged_ThenTheLocatorIsKept()
+        {
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+            _transactions.OnBegin = t =>
+            {
+                t.CommitException = new TransactionFailedException(ElasticCrossShardTransaction.OutcomeUnknownMessage);
+                t.OutcomeUnknown = true;
+            };
+
+            await Assert.ThrowsAsync<TransactionFailedException>(
+                () => _store.MergeAsync(CrossShardTransactionWithAnObservation(observationId), ParallelTransaction, CancellationToken.None));
+
+            Assert.Single(_shards[0].Locators);
+            Assert.Equal(0, _meterFactory.GetSum("Sharding.Locators.Released"));
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatRollsBack_WhenMerged_ThenTheLocatorsItReservedAreReleased()
+        {
+            var transaction = new FakeCrossShardTransaction();
+            _transactionContext.Current.Returns(transaction);
+            string observationId = IdWithLocatorOnShard(KnownResourceTypes.Observation, 0);
+
+            await _store.MergeAsync(
+                new[] { Operation(Observation(observationId, subject: PatientOnShard(1), performer: PatientOnShard(2))) },
+                new MergeOptions(enlistTransaction: true, isBundleTransaction: true),
+                CancellationToken.None);
+            Assert.Single(_shards[0].Locators);
+
+            transaction.Rollback();
+            _shards[1].Resources.Clear();
+            await transaction.RunRolledBackActionsAsync(CancellationToken.None);
+
+            Assert.True(transaction.RolledBackActionsRan);
+            AssertNoPlacementLeft(observationId);
         }
 
         [Fact]
@@ -210,6 +433,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(practitionerId, Assert.Single(_shards[0].Replicas).ResourceId);
             Assert.Equal(practitionerId, Assert.Single(_shards[2].Replicas).ResourceId);
             Assert.Equal(2, _meterFactory.GetSum("Sharding.Replica.Writes"));
+        }
+
+        [Fact]
+        public async Task GivenAReplicatedResourceWriteThatWritesNothing_WhenMerged_ThenNothingIsCopied()
+        {
+            string practitionerId = IdWithLocatorOnShard(KnownResourceTypes.Practitioner, 1);
+            _shards[1].NoOpIds.Add(practitionerId);
+
+            MergeOutcome outcome = await _store.MergeAsync(new[] { Operation(Wrapper(KnownResourceTypes.Practitioner, practitionerId)) }, CancellationToken.None);
+
+            Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Replicas));
+            Assert.DoesNotContain(_log, l => l.StartsWith("replica:", StringComparison.Ordinal));
         }
 
         [Fact]
@@ -323,6 +559,54 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
             Assert.True(ex is TransactionFailedException or System.Transactions.TransactionInDoubtException);
             Assert.Single(_transactions.Started);
+        }
+
+        [Fact]
+        public async Task GivenACommittedCrossShardTransaction_WhenMerged_ThenEachShardCompletesItsMergeTransactionAfterTheCommit()
+        {
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(new[] { "committed", "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "committed", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenEachShardCompletesItsMergeTransactionAsFailed()
+        {
+            _shards[1].FailTransactionMerge = true;
+
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            Assert.Equal(new[] { "rolledBack", "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "rolledBack", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenARetriedCrossShardTransaction_WhenMerged_ThenEachAttemptCompletesItsMergeTransactions()
+        {
+            _shards[1].TransactionMergeExceptions.Enqueue(new ResourceConflictException("conflict"));
+
+            await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(new[] { "rolledBack", "ended", "committed", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardCommitInDoubt_WhenMerged_ThenTheMergeTransactionsAreLeftToTheWatchdogAndTheirHeartbeatsStop()
+        {
+            _transactions.OnBegin = t =>
+            {
+                t.CommitException = new TransactionFailedException(ElasticCrossShardTransaction.OutcomeUnknownMessage);
+                t.OutcomeUnknown = true;
+            };
+
+            await Assert.ThrowsAsync<TransactionFailedException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Equal(new[] { "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "ended" }, _shards[1].TransactionOutcomes);
         }
 
         [Fact]
@@ -451,6 +735,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Empty(_shards[0].Locators);
         }
 
+        private static ResourceWrapperOperation[] CrossShardTransactionWithAnObservation(string observationId) =>
+            new[]
+            {
+                Operation(Observation(observationId, subject: PatientOnShard(1), performer: PatientOnShard(2))),
+                Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
+            };
+
         private static ResourceWrapperOperation[] TwoShardTransaction() =>
             new[]
             {
@@ -505,6 +796,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         private static SearchIndexEntry Reference(string code, string patientId)
             => new(new SearchParameterInfo(code, code), new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, KnownResourceTypes.Patient, patientId));
+
+        private void AssertNoPlacementLeft(string observationId)
+        {
+            Assert.DoesNotContain(new ShardResourceKey(KnownResourceTypes.Observation, observationId), _shards[0].Locators.Keys);
+            Assert.All(_shards.Values, shard => Assert.Empty(shard.Pointers));
+            Assert.Equal(1, _meterFactory.GetSum("Sharding.Locators.Released"));
+        }
 
         private IHttpContextAccessor HttpContextAccessor()
         {

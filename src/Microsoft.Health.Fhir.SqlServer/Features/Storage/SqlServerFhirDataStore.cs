@@ -159,7 +159,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
         {
-            return await MergeCoreAsync(resources, mergeOptions, transactionConnection: null, cancellationToken);
+            return await MergeCoreAsync(resources, mergeOptions, transactionConnection: null, onTransactionStarted: null, cancellationToken);
         }
 
         /// <summary>
@@ -171,15 +171,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <param name="resources">The resources to merge.</param>
         /// <param name="mergeOptions">The merge options.</param>
         /// <param name="transactionConnection">Returns the open, enlisted connection to run the merge command on.</param>
+        /// <param name="onTransactionStarted">
+        /// Called with the merge's dbo.Transactions id and a function that stops its heartbeat, right after the merge transaction
+        /// begins. The merge command doesn't complete that transaction (ADR 2611 section 5 step 3: completing it inside the external
+        /// transaction would hold its row locked until the external transaction ends, blocking the heartbeat), so the caller must
+        /// complete it with <see cref="SqlStoreClient.MergeResourcesCommitTransactionAsync"/> after the external transaction ends,
+        /// and stop the heartbeat then.
+        /// </param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The merge outcome.</returns>
-        internal async Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, CancellationToken cancellationToken)
+        internal async Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, Action<long, System.Action> onTransactionStarted, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(transactionConnection, nameof(transactionConnection));
-            return await MergeCoreAsync(resources, mergeOptions, transactionConnection, cancellationToken);
+            EnsureArg.IsNotNull(onTransactionStarted, nameof(onTransactionStarted));
+            return await MergeCoreAsync(resources, mergeOptions, transactionConnection, onTransactionStarted, cancellationToken);
         }
 
-        private async Task<MergeOutcome> MergeCoreAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, CancellationToken cancellationToken)
+        private async Task<MergeOutcome> MergeCoreAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, Func<CancellationToken, Task<SqlConnection>> transactionConnection, Action<long, System.Action> onTransactionStarted, CancellationToken cancellationToken)
         {
             const int maxRetries = 30;
             const int defaultRetryDelayInMilliseconds = 1000;
@@ -203,7 +211,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         eventualConsistency: false,
                         isBundleTransaction: mergeOptions.IsBundleTransaction,
                         cancellationToken,
-                        transactionConnection: transactionConnection); // TODO: Pass correct retries value once we start supporting retries
+                        transactionConnection: transactionConnection,
+                        onTransactionStarted: onTransactionStarted); // TODO: Pass correct retries value once we start supporting retries
                     return results;
                 }
                 catch (Exception e)
@@ -287,7 +296,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             addDatabaseMilliseconds?.Invoke(stopwatch.ElapsedMilliseconds);
         }
 
-        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null)
+        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null, Action<long, System.Action> onTransactionStarted = null)
         {
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
             if (resources == null || resources.Count == 0)
@@ -305,8 +314,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
-            using var heartbeatCancellationSource = new CancellationTokenSource();
+#pragma warning disable CA2000 // Disposed when the heartbeat ends, which may be after this method returns.
+            var heartbeatCancellationSource = new CancellationTokenSource();
+#pragma warning restore CA2000
             Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
+            _ = heartbeatTask.ContinueWith(_ => heartbeatCancellationSource.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+            // An external transaction owns the end of this merge transaction, so the heartbeat runs until the caller stops it.
+            bool externallyCompleted = onTransactionStarted != null;
+            int heartbeatStopped = 0;
+            void StopHeartbeat()
+            {
+                if (Interlocked.Exchange(ref heartbeatStopped, 1) == 0)
+                {
+                    heartbeatCancellationSource.Cancel();
+                }
+            }
+
+            if (externallyCompleted)
+            {
+                try
+                {
+                    onTransactionStarted(transactionId, StopHeartbeat);
+                }
+                catch
+                {
+                    StopHeartbeat();
+                    throw;
+                }
+            }
 
             try
             {
@@ -565,7 +601,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         try
                         {
-                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken, transactionConnection), addDatabaseMilliseconds);
+                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken, transactionConnection, commitTransaction: !externallyCompleted), addDatabaseMilliseconds);
                             break;
                         }
                         catch (Exception e)
@@ -602,8 +638,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
             finally
             {
-                await heartbeatCancellationSource.CancelAsync();
-                await heartbeatTask;
+                if (!externallyCompleted)
+                {
+                    StopHeartbeat();
+                    await heartbeatTask;
+                }
             }
         }
 
@@ -988,7 +1027,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null)
+        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken, Func<CancellationToken, Task<SqlConnection>> transactionConnection = null, bool commitTransaction = true)
         {
             try
             {
@@ -1010,6 +1049,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                 cmd.Parameters.AddWithValue("@IsResourceChangeCaptureEnabled", _coreFeatures.SupportsResourceChangeCapture);
                 cmd.Parameters.AddWithValue("@TransactionId", transactionId);
+                if (!commitTransaction && _schemaInformation.Current >= SchemaVersionConstants.MergeCommitOutsideTransaction)
+                {
+                    cmd.Parameters.AddWithValue("@CommitTransaction", false);
+                }
 
                 new ResourceListTableValuedParameterDefinition("@Resources").AddParameter(cmd.Parameters, new ResourceListRowGenerator(_model, _compressedRawResourceConverter).GenerateRows(mergeWrappers));
                 if (_schemaInformation.Current >= SchemaVersionConstants.Sharding && mergeWrappers.Any(w => w.BucketId.HasValue))

@@ -251,6 +251,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenANewResourceWhoseShardFails_WhenImported_ThenItsLocatorAndPointersAreReleased()
+        {
+            string primary = PatientOnShard(1);
+            string secondary = PatientOnShard(2);
+            _shards[1].ImportException = new InvalidOperationException("shard down");
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => ImportAsync(ImportMode.IncrementalLoad, Import(Observation("obs-1", subject: primary, performer: secondary))));
+
+            Assert.All(_shards.Values, s => Assert.Empty(s.Locators));
+            Assert.All(_shards.Values, s => Assert.Empty(s.Pointers));
+        }
+
+        [Fact]
         public async Task GivenAReplicatedResource_WhenACopyFails_ThenTheImportSucceedsAndTheCopyIsQueuedForRepair()
         {
             string practitionerId = IdWithLocatorOnShard(KnownResourceTypes.Practitioner, 0);

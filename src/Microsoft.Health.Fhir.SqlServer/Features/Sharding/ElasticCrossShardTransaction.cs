@@ -38,6 +38,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     {
         internal const string OutcomeUnknownMessage = "The outcome of the transaction is unknown: its changes may or may not have been saved. Read the resources again before retrying the request.";
 
+        private const int MaxConcurrentCommittedActions = 8;
+
         private readonly Func<short, ISqlConnectionBuilder> _connectionBuilders;
         private readonly TimeSpan _timeout;
         private readonly ILogger _logger;
@@ -45,9 +47,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Dictionary<short, SqlConnection> _connections = new();
         private readonly HashSet<short> _writes = new();
         private readonly List<Func<CancellationToken, Task>> _committedActions = new();
+        private readonly List<Func<CancellationToken, Task>> _rolledBackActions = new();
+        private readonly List<Action> _endedActions = new();
         private readonly object _lock = new();
         private CommittableTransaction _transaction;
         private bool _completed;
+        private bool _committed;
+        private bool _outcomeUnknown;
         private bool _disposed;
 
         public ElasticCrossShardTransaction(Func<short, ISqlConnectionBuilder> connectionBuilders, TimeSpan timeout, ILogger logger)
@@ -67,6 +73,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 }
             }
         }
+
+        public bool OutcomeUnknown => _outcomeUnknown;
 
         public async Task<SqlConnection> GetConnectionAsync(short shardId, CancellationToken cancellationToken)
         {
@@ -132,6 +140,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
         }
 
+        public void OnRolledBack(Func<CancellationToken, Task> action)
+        {
+            EnsureArg.IsNotNull(action, nameof(action));
+            lock (_lock)
+            {
+                _rolledBackActions.Add(action);
+            }
+        }
+
+        public void OnEnded(Action action)
+        {
+            EnsureArg.IsNotNull(action, nameof(action));
+            lock (_lock)
+            {
+                _endedActions.Add(action);
+            }
+        }
+
         public async Task CommitAsync(CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -147,6 +173,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 {
                     await CommitAsync(_transaction, _logger);
                 }
+
+                _committed = true;
+                lock (_lock)
+                {
+                    _rolledBackActions.Clear();
+                }
+            }
+            catch (TransactionFailedException ex) when (ex.Message == OutcomeUnknownMessage)
+            {
+                _outcomeUnknown = true;
+                throw;
             }
             finally
             {
@@ -163,6 +200,38 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _committedActions.Clear();
             }
 
+            // Each merge registers its own completion, so a bundle has one action per entry; running them one after another would
+            // add a round trip per entry to the response.
+            await Parallel.ForEachAsync(
+                actions,
+                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentCommittedActions, CancellationToken = CancellationToken.None },
+                async (action, _) =>
+                {
+                    try
+                    {
+                        await action(cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Post-commit work of a cross-shard transaction failed.");
+                    }
+                });
+        }
+
+        public async Task RunRolledBackActionsAsync(CancellationToken cancellationToken)
+        {
+            List<Func<CancellationToken, Task>> actions;
+            lock (_lock)
+            {
+                if (!_completed || _committed || _outcomeUnknown)
+                {
+                    return;
+                }
+
+                actions = _rolledBackActions.ToList();
+                _rolledBackActions.Clear();
+            }
+
             foreach (Func<CancellationToken, Task> action in actions)
             {
                 try
@@ -171,7 +240,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Post-commit work of a cross-shard transaction failed.");
+                    _logger.LogWarning(ex, "Work after a cross-shard transaction rolled back failed.");
                 }
             }
         }
@@ -219,6 +288,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _disposed = true;
             _transaction?.Dispose();
             _enlistLock.Dispose();
+
+            List<Action> actions;
+            lock (_lock)
+            {
+                actions = _endedActions.ToList();
+                _endedActions.Clear();
+            }
+
+            foreach (Action action in actions)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Work at the end of a cross-shard transaction failed.");
+                }
+            }
         }
 
         /// <summary>

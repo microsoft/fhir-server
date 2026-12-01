@@ -119,27 +119,65 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             await _readiness.EnsureReadyAsync(cancellationToken);
             ShardMapSnapshot map = await _shardMap.GetAsync(cancellationToken);
 
+            // Locators of new resources are reserved before the merge, outside its transaction (they usually live on another
+            // shard than the resource). Every path that fails to write a resource releases the locators it reserved.
             List<WriteRoute> routes = await RouteWritesAsync(resources, map, cancellationToken);
-            await PreparePointersAsync(routes, map, cancellationToken);
-
-            List<IGrouping<short, WriteRoute>> groups = routes.GroupBy(r => r.ShardId).ToList();
 
             ICrossShardTransaction current = mergeOptions.EnlistInTransaction ? _transactionContext.Current : null;
             if (current != null)
             {
-                return await MergeInCurrentTransactionAsync(current, routes, groups, mergeOptions, map, cancellationToken);
+                current.OnRolledBack(_ => ReleaseFailedPlacementsAsync(routes, map));
+                await PreparePointersAsync(routes, map, cancellationToken);
+                return await MergeInCurrentTransactionAsync(current, routes, routes.GroupBy(r => r.ShardId).ToList(), mergeOptions, map, cancellationToken);
             }
 
-            if ((mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction) && groups.Count > 1)
+            bool released = false;
+            try
             {
-                return await MergeInOwnTransactionAsync(routes, groups, mergeOptions, map, cancellationToken);
-            }
+                await PreparePointersAsync(routes, map, cancellationToken);
 
+                // Both merge paths release their own failed placements. Only a cross-shard transaction knows whether a failed
+                // commit is in doubt, and a merge without one must keep the placements of the resources it did write.
+                released = true;
+                List<IGrouping<short, WriteRoute>> groups = routes.GroupBy(r => r.ShardId).ToList();
+                if ((mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction) && groups.Count > 1)
+                {
+                    return await MergeInOwnTransactionAsync(routes, groups, mergeOptions, map, cancellationToken);
+                }
+
+                return await MergeWithoutCrossShardTransactionAsync(resources, routes, groups, mergeOptions, map, cancellationToken);
+            }
+            catch (Exception) when (!released)
+            {
+                await ReleaseFailedPlacementsAsync(routes, map);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Writes resources without a cross-shard transaction: each shard's group commits on its own. A transaction bundle takes
+        /// this path only when all its resources live in one database.
+        /// </summary>
+        private async Task<MergeOutcome> MergeWithoutCrossShardTransactionAsync(
+            IReadOnlyList<ResourceWrapperOperation> resources,
+            List<WriteRoute> routes,
+            List<IGrouping<short, WriteRoute>> groups,
+            MergeOptions mergeOptions,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
             var outcomes = new List<MergeOutcome>(groups.Count);
             Exception failure = null;
             if (groups.Count == 1)
             {
-                outcomes.Add(await GetStore(groups[0].Key).MergeAsync(resources, mergeOptions, cancellationToken));
+                try
+                {
+                    outcomes.Add(await GetStore(groups[0].Key).MergeAsync(resources, mergeOptions, cancellationToken));
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
             }
             else
             {
@@ -171,8 +209,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _responseHeaders.SetTransaction(retries: 0, shards: 1);
             }
 
-            await CleanUpPointersAsync(routes, outcome, map, cancellationToken);
-            await ReplicateAsync(routes, outcome, map, cancellationToken);
+            await CompleteCommittedWritesAsync(routes, outcome, map, cancellationToken);
+
+            if (failure != null || outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
+            {
+                // A transaction bundle that failed wrote none of its resources; otherwise only the failed writes (including
+                // those of shards that threw) are released. Either way, a placement is released only if its resource doesn't exist.
+                bool allFailed = mergeOptions.IsBundleTransaction;
+                await ReleaseFailedPlacementsAsync(routes.Where(r => allFailed || !TryGetSuccess(outcome, r.Operation, out _)), map);
+            }
 
             if (failure != null)
             {
@@ -203,11 +248,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             MergeOutcome outcome = Combine(outcomes);
-            transaction.OnCommitted(async ct =>
-            {
-                await CleanUpPointersAsync(routes, outcome, map, ct);
-                await ReplicateAsync(routes, outcome, map, ct);
-            });
+            transaction.OnCommitted(ct => CompleteCommittedWritesAsync(routes, outcome, map, ct));
 
             return outcome;
         }
@@ -223,58 +264,75 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ShardMapSnapshot map,
             CancellationToken cancellationToken)
         {
-            if (_configuration.CrossShardTransactionMode == CrossShardTransactionMode.Disabled)
+            bool outcomeUnknown = false;
+            try
             {
-                throw new BadRequestException("A transaction can't write resources that are stored in different shards on this server.");
-            }
-
-            for (int attempt = 0; ; attempt++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                bool committed = false;
-                using ICrossShardTransaction transaction = _transactionFactory.Begin();
-                try
+                if (_configuration.CrossShardTransactionMode == CrossShardTransactionMode.Disabled)
                 {
-                    // Enlist in a fixed order, then write the shards in parallel. Each shard's merge uses only its own connection.
-                    foreach (IGrouping<short, WriteRoute> group in groups.OrderBy(g => g.Key))
-                    {
-                        await transaction.GetConnectionAsync(group.Key, cancellationToken);
-                    }
+                    throw new BadRequestException("A transaction can't write resources that are stored in different shards on this server.");
+                }
 
-                    MergeOutcome[] results = await Task.WhenAll(groups.Select(g =>
-                        GetStore(g.Key).MergeInTransactionAsync(g.Select(r => r.Operation).ToList(), mergeOptions, transaction, cancellationToken)));
-
-                    MergeOutcome outcome = Combine(results.ToList());
-                    if (outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
+                for (int attempt = 0; ; attempt++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    bool committed = false;
+                    using ICrossShardTransaction transaction = _transactionFactory.Begin();
+                    try
                     {
-                        transaction.Rollback();
-                        _metrics.TransactionCompleted(groups.Count, committed: false);
+                        // Enlist in a fixed order, then write the shards in parallel. Each shard's merge uses only its own connection.
+                        foreach (IGrouping<short, WriteRoute> group in groups.OrderBy(g => g.Key))
+                        {
+                            await transaction.GetConnectionAsync(group.Key, cancellationToken);
+                        }
+
+                        MergeOutcome[] results = await Task.WhenAll(groups.Select(g =>
+                            GetStore(g.Key).MergeInTransactionAsync(g.Select(r => r.Operation).ToList(), mergeOptions, transaction, cancellationToken)));
+
+                        MergeOutcome outcome = Combine(results.ToList());
+                        if (outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
+                        {
+                            transaction.Rollback();
+                            await transaction.RunRolledBackActionsAsync(CancellationToken.None);
+                            _metrics.TransactionCompleted(groups.Count, committed: false);
+                            _responseHeaders.SetTransaction(attempt, groups.Count);
+                            await ReleaseFailedPlacementsAsync(routes, map);
+                            return outcome;
+                        }
+
+                        await transaction.CommitAsync(cancellationToken);
+                        committed = true;
+                        _metrics.TransactionCompleted(groups.Count, committed: true);
                         _responseHeaders.SetTransaction(attempt, groups.Count);
+
+                        await Task.WhenAll(
+                            transaction.RunCommittedActionsAsync(CancellationToken.None),
+                            CompleteCommittedWritesAsync(routes, outcome, map, CancellationToken.None));
                         return outcome;
                     }
-
-                    await transaction.CommitAsync(cancellationToken);
-                    committed = true;
-                    _metrics.TransactionCompleted(groups.Count, committed: true);
-                    _responseHeaders.SetTransaction(attempt, groups.Count);
-
-                    await CleanUpPointersAsync(routes, outcome, map, CancellationToken.None);
-                    await ReplicateAsync(routes, outcome, map, CancellationToken.None);
-                    return outcome;
+                    catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
+                    {
+                        transaction.Rollback();
+                        await transaction.RunRolledBackActionsAsync(CancellationToken.None);
+                        _metrics.TransactionRetried();
+                        _logger.LogWarning(ex, "Cross-shard transaction over {Shards} shards failed on attempt {Attempt}; retrying it.", groups.Count, attempt + 1);
+                    }
+                    catch (Exception) when (!committed)
+                    {
+                        transaction.Rollback();
+                        await transaction.RunRolledBackActionsAsync(CancellationToken.None);
+                        _metrics.TransactionCompleted(groups.Count, committed: false);
+                        _responseHeaders.SetTransaction(attempt, groups.Count);
+                        outcomeUnknown = transaction.OutcomeUnknown;
+                        throw;
+                    }
                 }
-                catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
-                {
-                    transaction.Rollback();
-                    _metrics.TransactionRetried();
-                    _logger.LogWarning(ex, "Cross-shard transaction over {Shards} shards failed on attempt {Attempt}; retrying it.", groups.Count, attempt + 1);
-                }
-                catch (Exception) when (!committed)
-                {
-                    transaction.Rollback();
-                    _metrics.TransactionCompleted(groups.Count, committed: false);
-                    _responseHeaders.SetTransaction(attempt, groups.Count);
-                    throw;
-                }
+            }
+            catch (Exception) when (!outcomeUnknown)
+            {
+                // An in-doubt commit may still apply, so its placements are kept. An unused locator is harmless: the next write
+                // of the resource reuses it or, if the resource now places elsewhere, replaces it.
+                await ReleaseFailedPlacementsAsync(routes, map);
+                throw;
             }
         }
 
@@ -611,26 +669,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             var routes = resources.Select(op => new WriteRoute(op, ToShardKey(op.Wrapper))).ToList();
 
             List<WriteRoute> unresolved = routes.Where(r => !TryGetKnownBucket(r.Key, out _)).ToList();
-            IReadOnlyDictionary<ShardResourceKey, short> found = await ReadLocatorsAsync(unresolved.Select(r => r.Key).Distinct().ToList(), map, cancellationToken);
 
-            var placed = new Dictionary<ShardResourceKey, short>();
-            foreach (WriteRoute route in unresolved.Where(r => !found.ContainsKey(r.Key)))
+            // Placement is fixed on first write, so a key with a locator keeps it; the placement only matters to keys without one.
+            // Computing it up front lets one round trip per locator shard both read the existing locators and reserve the new ones.
+            var placements = new Dictionary<ShardResourceKey, short>();
+            var lookups = new HashSet<ShardResourceKey>();
+            foreach (WriteRoute route in unresolved)
             {
                 ResourceWrapper wrapper = route.Operation.Wrapper;
-                short bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
+                route.Bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
                 if (wrapper.IsDeleted)
                 {
-                    // Deleting a resource that was never written creates no locator.
-                    route.Unplaced = true;
-                    route.Bucket = bucket;
+                    lookups.Add(route.Key);
                 }
                 else
                 {
-                    placed.TryAdd(route.Key, bucket);
+                    placements.TryAdd(route.Key, route.Bucket);
                 }
             }
 
-            IReadOnlyDictionary<ShardResourceKey, short> effective = await PutLocatorsAsync(placed, map, cancellationToken);
+            (IReadOnlyDictionary<ShardResourceKey, short> found, IReadOnlyDictionary<ShardResourceKey, short> effective) = await ReserveLocatorsAsync(lookups, placements, map, cancellationToken);
+
+            var placed = placements.Where(p => !found.ContainsKey(p.Key)).ToDictionary(p => p.Key, p => p.Value);
+            foreach (WriteRoute route in unresolved.Where(r => r.Operation.Wrapper.IsDeleted && !found.ContainsKey(r.Key)))
+            {
+                // Deleting a resource that was never written creates no locator.
+                route.Unplaced = true;
+            }
+
+            IReadOnlyDictionary<ShardResourceKey, short> replaced = await ReplaceStaleLocatorsAsync(routes, placed, map, cancellationToken);
 
             foreach (WriteRoute route in routes)
             {
@@ -649,6 +716,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 else
                 {
                     route.Bucket = _homeBuckets[route.Key];
+                    route.FirstWrite = replaced.TryGetValue(route.Key, out short newBucket) && route.Bucket == newBucket;
                 }
 
                 route.ShardId = IsCatalogHomed(route.Key.ResourceType) ? ShardStoreProvider.CatalogShardId : map.GetShardId(route.Bucket);
@@ -657,26 +725,194 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return routes;
         }
 
-        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> PutLocatorsAsync(Dictionary<ShardResourceKey, short> placed, ShardMapSnapshot map, CancellationToken cancellationToken)
+        private async Task<(IReadOnlyDictionary<ShardResourceKey, short> Found, IReadOnlyDictionary<ShardResourceKey, short> Effective)> ReserveLocatorsAsync(
+            HashSet<ShardResourceKey> lookups,
+            Dictionary<ShardResourceKey, short> placements,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
         {
+            var found = new Dictionary<ShardResourceKey, short>();
             var effective = new Dictionary<ShardResourceKey, short>();
-            if (placed.Count == 0)
+            if (lookups.Count == 0 && placements.Count == 0)
             {
-                return effective;
+                return (found, effective);
             }
 
-            List<IGrouping<short, ResourceLocatorEntry>> groups = placed
-                .Select(p => new ResourceLocatorEntry(p.Key.ResourceType, p.Key.ResourceId, p.Value))
-                .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
+            List<IGrouping<short, (ShardResourceKey Key, short? Bucket)>> groups = lookups
+                .Where(k => !placements.ContainsKey(k))
+                .Select(k => (Key: k, Bucket: (short?)null))
+                .Concat(placements.Select(p => (Key: p.Key, Bucket: (short?)p.Value)))
+                .GroupBy(k => map.GetShardId(_placement.GetLocatorBucket(k.Key.ResourceType, k.Key.ResourceId)))
                 .ToList();
 
-            IReadOnlyList<ResourceLocatorEntry>[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
-            foreach (ResourceLocatorEntry locator in results.SelectMany(r => r))
+            ResourceLocatorReservation[] results = await Task.WhenAll(groups.Select(g => GetStore(g.Key).ReserveResourceLocatorsAsync(
+                g.Where(k => k.Bucket == null).Select(k => k.Key).ToList(),
+                g.Where(k => k.Bucket != null).Select(k => new ResourceLocatorEntry(k.Key.ResourceType, k.Key.ResourceId, k.Bucket.Value)).ToList(),
+                cancellationToken)));
+
+            foreach (ResourceLocatorReservation result in results)
             {
-                effective[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+                foreach (ResourceLocatorEntry locator in result.Existing)
+                {
+                    var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                    found[key] = locator.Bucket;
+                    _homeBuckets[key] = locator.Bucket;
+                }
+
+                foreach (ResourceLocatorEntry locator in result.Effective)
+                {
+                    effective[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+                }
             }
 
-            return effective;
+            return (found, effective);
+        }
+
+        /// <summary>
+        /// Moves the locators of resources that don't exist to where the new versions place them. A locator whose resource was
+        /// never written (or a stale one) must not keep routing a create to a bucket its content no longer places it in.
+        /// </summary>
+        /// <returns>The new bucket of each key whose locator was replaced; the effective bucket is in <see cref="_homeBuckets"/>.</returns>
+        private async Task<IReadOnlyDictionary<ShardResourceKey, short>> ReplaceStaleLocatorsAsync(
+            List<WriteRoute> routes,
+            Dictionary<ShardResourceKey, short> placed,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            var replacements = new Dictionary<ShardResourceKey, ResourceLocatorReplacement>();
+            foreach (WriteRoute route in routes)
+            {
+                ResourceWrapper wrapper = route.Operation.Wrapper;
+                if (route.Unplaced
+                    || wrapper.IsDeleted
+                    || placed.ContainsKey(route.Key)
+                    || replacements.ContainsKey(route.Key)
+                    || !_placement.IsLocated(route.Key.ResourceType)
+                    || !_homeBuckets.TryGetValue(route.Key, out short current))
+                {
+                    continue;
+                }
+
+                short bucket = _placement.Place(route.Key.ResourceType, route.Key.ResourceId, wrapper.SearchIndices ?? Array.Empty<Core.Features.Search.SearchIndexEntry>()).Bucket;
+                if (bucket != current)
+                {
+                    replacements[route.Key] = new ResourceLocatorReplacement(route.Key.ResourceType, route.Key.ResourceId, current, bucket);
+                }
+            }
+
+            var replaced = new Dictionary<ShardResourceKey, short>();
+            if (replacements.Count == 0)
+            {
+                return replaced;
+            }
+
+            // A resource that exists keeps its home: placement is fixed on first write.
+            HashSet<ShardResourceKey> existing;
+            try
+            {
+                existing = await GetExistingAsync(replacements.Values.Select(r => (new ShardResourceKey(r.ResourceType, r.ResourceId), map.GetShardId(r.ExpectedBucket))), cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Routing by the current locator is still consistent with reads.
+                _logger.LogWarning(ex, "Failed to check {Count} resources whose locators may be stale; keeping their locators.", replacements.Count);
+                return replaced;
+            }
+
+            List<IGrouping<short, ResourceLocatorReplacement>> groups = replacements
+                .Where(r => !existing.Contains(r.Key))
+                .Select(r => r.Value)
+                .GroupBy(r => map.GetShardId(_placement.GetLocatorBucket(r.ResourceType, r.ResourceId)))
+                .ToList();
+            if (groups.Count == 0)
+            {
+                return replaced;
+            }
+
+            var tasks = groups.Select(g => GetStore(g.Key).ReplaceResourceLocatorsAsync(g.ToList(), cancellationToken)).ToList();
+            try
+            {
+                await Task.WhenAll(tasks);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // A shard whose replacement failed rolled it back, so its resources keep routing by their current locators.
+                _logger.LogWarning(ex, "Failed to replace the locators of resources that don't exist on some shards; keeping those locators.");
+            }
+
+            foreach (ResourceLocatorEntry locator in tasks.Where(t => t.IsCompletedSuccessfully).SelectMany(t => t.Result))
+            {
+                var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                _homeBuckets[key] = locator.Bucket;
+                replaced[key] = replacements[key].NewBucket;
+            }
+
+            int count = replaced.Count(r => _homeBuckets[r.Key] == r.Value);
+            if (count > 0)
+            {
+                _metrics.LocatorsReplaced(count);
+                _logger.LogInformation("Replaced {Count} locators of resources that don't exist.", count);
+            }
+
+            return replaced;
+        }
+
+        /// <summary>
+        /// Releases the placements (locators and compartment pointers) reserved by first writes that didn't write their resource.
+        /// Never throws: it runs on failure paths, and an unreleased locator only costs a wasted lookup until the resource is written.
+        /// </summary>
+        private async Task ReleaseFailedPlacementsAsync(IEnumerable<WriteRoute> candidates, ShardMapSnapshot map)
+        {
+            List<WriteRoute> routes = candidates.Where(r => r.FirstWrite).DistinctBy(r => r.Key).ToList();
+            if (routes.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                // A concurrent write of the same resource may have committed through this placement.
+                HashSet<ShardResourceKey> existing = await GetExistingAsync(routes.Select(r => (r.Key, r.ShardId)), CancellationToken.None);
+                List<WriteRoute> unwritten = routes.Where(r => !existing.Contains(r.Key)).ToList();
+                if (unwritten.Count == 0)
+                {
+                    return;
+                }
+
+                await DeletePointersAsync(
+                    unwritten.SelectMany(r => r.NewPatients.Distinct(StringComparer.Ordinal).Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket))),
+                    map,
+                    CancellationToken.None);
+
+                await Task.WhenAll(unwritten
+                    .GroupBy(r => map.GetShardId(_placement.GetLocatorBucket(r.Key.ResourceType, r.Key.ResourceId)))
+                    .Select(g => GetStore(g.Key).DeleteResourceLocatorsAsync(g.Select(r => r.Key).ToList(), CancellationToken.None)));
+
+                foreach (WriteRoute route in unwritten)
+                {
+                    _homeBuckets.TryRemove(route.Key, out _);
+                }
+
+                _metrics.LocatorsReleased(unwritten.Count);
+                _logger.LogInformation("Released the placements of {Count} resources that weren't written.", unwritten.Count);
+            }
+            catch (Exception ex)
+            {
+                _metrics.LocatorReleaseFailed(routes.Count);
+                _logger.LogWarning(ex, "Failed to release the placements of {Count} resources that weren't written.", routes.Count);
+            }
+        }
+
+        /// <summary>
+        /// Gets the resources that exist (in any state, including deleted) on their shards.
+        /// </summary>
+        private async Task<HashSet<ShardResourceKey>> GetExistingAsync(IEnumerable<(ShardResourceKey Key, short ShardId)> keys, CancellationToken cancellationToken)
+        {
+            IReadOnlyList<ResourceWrapper>[] found = await Task.WhenAll(keys
+                .GroupBy(k => k.ShardId, k => k.Key)
+                .Select(g => GetStore(g.Key).GetAsync(g.Distinct().Select(k => new ResourceKey(k.ResourceType, k.ResourceId)).ToList(), cancellationToken)));
+
+            return found.SelectMany(f => f).Select(ToShardKey).ToHashSet();
         }
 
         /// <summary>
@@ -699,18 +935,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             List<IGrouping<short, WriteRoute>> existing = pointerRoutes.Where(r => !r.FirstWrite).GroupBy(r => r.ShardId).ToList();
-            if (existing.Count > 0)
-            {
-                IReadOnlyList<PatientReferenceEntry>[] references = await Task.WhenAll(
-                    existing.Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).Distinct().ToList(), cancellationToken)));
+            Task<IReadOnlyList<PatientReferenceEntry>[]> referencesTask = existing.Count == 0
+                ? Task.FromResult(Array.Empty<IReadOnlyList<PatientReferenceEntry>>())
+                : Task.WhenAll(existing.Select(g => GetStore(g.Key).GetPatientReferencesAsync(g.Select(r => r.Key).Distinct().ToList(), cancellationToken)));
 
-                ILookup<ShardResourceKey, string> byKey = references.SelectMany(r => r).ToLookup(r => r.Key, r => r.PatientId);
-                foreach (WriteRoute route in existing.SelectMany(g => g))
-                {
-                    route.OldPatients = byKey[route.Key].ToHashSet(StringComparer.Ordinal);
-                }
-            }
-
+            // The new pointers don't depend on the patients the current versions reference, so they're written while those are read.
             List<IGrouping<short, CompartmentPointerEntry>> puts = pointerRoutes
                 .SelectMany(r => r.NewPatients
                     .Distinct(StringComparer.Ordinal)
@@ -718,8 +947,62 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     .Select(p => new CompartmentPointerEntry(p, r.Key.ResourceType, r.Key.ResourceId, r.Bucket)))
                 .GroupBy(p => map.GetShardId(GetPatientBucket(p.PatientId)))
                 .ToList();
+            Task putsTask = Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
 
-            await Task.WhenAll(puts.Select(g => GetStore(g.Key).PutCompartmentPointersAsync(g.ToList(), cancellationToken)));
+            await Task.WhenAll(referencesTask, putsTask);
+
+            ILookup<ShardResourceKey, string> byKey = (await referencesTask).SelectMany(r => r).ToLookup(r => r.Key, r => r.PatientId);
+            foreach (WriteRoute route in existing.SelectMany(g => g))
+            {
+                route.OldPatients = byKey[route.Key].ToHashSet(StringComparer.Ordinal);
+            }
+        }
+
+        /// <summary>
+        /// Runs the work that follows a committed write. The steps touch different rows, so they run concurrently.
+        /// </summary>
+        private Task CompleteCommittedWritesAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+            => Task.WhenAll(
+                ConfirmFoundLocatorsAsync(routes, outcome, map, cancellationToken),
+                CleanUpPointersAsync(routes, outcome, map, cancellationToken),
+                ReplicateAsync(routes, outcome, map, cancellationToken));
+
+        /// <summary>
+        /// Re-writes the locators of resources that this write created through a locator it found rather than one it reserved: a
+        /// locator left by an earlier failed write. The shard's orphan cleanup watchdog may have removed it, since it had no resource,
+        /// while this write was in flight; insert-if-absent puts it back. Never throws: the next write of the resource restores it.
+        /// </summary>
+        private async Task ConfirmFoundLocatorsAsync(List<WriteRoute> routes, MergeOutcome outcome, ShardMapSnapshot map, CancellationToken cancellationToken)
+        {
+            List<IGrouping<short, ResourceLocatorEntry>> groups = routes
+                .Where(r => !r.Unplaced
+                    && !r.FirstWrite
+                    && _placement.IsLocated(r.Key.ResourceType)
+                    && TryGetSuccess(outcome, r.Operation, out DataStoreOperationOutcome result)
+                    && result.UpsertOutcome?.OutcomeType == SaveOutcomeType.Created)
+                .DistinctBy(r => r.Key)
+                .Select(r => new ResourceLocatorEntry(r.Key.ResourceType, r.Key.ResourceId, r.Bucket))
+                .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
+                .ToList();
+            if (groups.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                IReadOnlyList<ResourceLocatorEntry>[] effective = await Task.WhenAll(groups.Select(g => GetStore(g.Key).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
+                Dictionary<ShardResourceKey, short> expected = groups.SelectMany(g => g).ToDictionary(l => new ShardResourceKey(l.ResourceType, l.ResourceId), l => l.Bucket);
+                int mismatched = effective.SelectMany(e => e).Count(l => expected[new ShardResourceKey(l.ResourceType, l.ResourceId)] != l.Bucket);
+                if (mismatched > 0)
+                {
+                    _logger.LogError("{Count} created resources have locators that point to other buckets.", mismatched);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to confirm the locators of resources created through existing locators.");
+            }
         }
 
         /// <summary>
@@ -762,9 +1045,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             var committed = new List<(short HomeShardId, ResourceWrapper Wrapper)>();
             foreach (WriteRoute route in routes.Where(r => IsCopiedToShards(r.Key.ResourceType)))
             {
-                if (TryGetSuccess(outcome, route.Operation, out DataStoreOperationOutcome result))
+                // A success without an upsert outcome (deleting a missing or already deleted resource) wrote nothing to copy.
+                if (TryGetSuccess(outcome, route.Operation, out DataStoreOperationOutcome result) && result.UpsertOutcome?.Wrapper != null)
                 {
-                    committed.Add((route.ShardId, result.UpsertOutcome?.Wrapper ?? route.Operation.Wrapper));
+                    committed.Add((route.ShardId, result.UpsertOutcome.Wrapper));
                 }
             }
 

@@ -176,7 +176,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             Dictionary<ShardResourceKey, List<ImportResource>> byKey = valid
                 .GroupBy(r => ToShardKey(r.ResourceWrapper))
                 .ToDictionary(g => g.Key, g => g.ToList());
-            Dictionary<ShardResourceKey, short> buckets = await PlaceAsync(byKey, map, cancellationToken);
+            var firstPlaced = new HashSet<ShardResourceKey>();
+            Dictionary<ShardResourceKey, short> buckets = await PlaceAsync(byKey, firstPlaced, map, cancellationToken);
 
             Dictionary<ShardResourceKey, HashSet<string>> newPatients = GetNewPatients(byKey);
             Dictionary<ShardResourceKey, HashSet<string>> oldPatients = null;
@@ -188,8 +189,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             await PutPointersAsync(newPatients, buckets, map, cancellationToken);
 
             List<IGrouping<short, ImportResource>> groups = valid.GroupBy(r => GetHomeShardId(ToShardKey(r.ResourceWrapper), buckets, map)).ToList();
+
+            // The lambda is async so that a store failing synchronously still yields a faulted task, and the placements are released.
             Task<ShardImportResult>[] tasks = groups
-                .Select(g => GetStore(g.Key, buckets).ImportResourcesAsync(g.ToList(), importMode, allowNegativeVersions, eventualConsistency, cancellationToken))
+                .Select(async g => await GetStore(g.Key, buckets).ImportResourcesAsync(g.ToList(), importMode, allowNegativeVersions, eventualConsistency, cancellationToken))
                 .ToArray();
 
             Exception failure = null;
@@ -222,6 +225,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             if (failure != null)
             {
+                await ReleaseFailedPlacementsAsync(
+                    groups.Where((g, i) => !tasks[i].IsCompletedSuccessfully).Select(g => (g.Key, g.Select(r => ToShardKey(r.ResourceWrapper)).Where(firstPlaced.Contains).Distinct().ToList())).ToList(),
+                    newPatients,
+                    buckets,
+                    map);
+
                 Exception first = tasks.Where(t => t.IsFaulted).Select(t => t.Exception.InnerException).FirstOrDefault() ?? failure;
                 Debug.Assert(first != null, "A failed import has an exception.");
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
@@ -244,7 +253,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <summary>
         /// Resolves the home bucket of every resource of a batch, writing the locators of resources that aren't placed yet.
         /// </summary>
-        private async Task<Dictionary<ShardResourceKey, short>> PlaceAsync(Dictionary<ShardResourceKey, List<ImportResource>> byKey, ShardMapSnapshot map, CancellationToken cancellationToken)
+        /// <param name="byKey">The versions of each resource of the batch.</param>
+        /// <param name="firstPlaced">Receives the resources whose locators this batch wrote.</param>
+        /// <param name="map">The shard map.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The home bucket of each resource.</returns>
+        private async Task<Dictionary<ShardResourceKey, short>> PlaceAsync(Dictionary<ShardResourceKey, List<ImportResource>> byKey, HashSet<ShardResourceKey> firstPlaced, ShardMapSnapshot map, CancellationToken cancellationToken)
         {
             var buckets = new Dictionary<ShardResourceKey, short>(byKey.Count);
             var placed = new List<ResourceLocatorEntry>();
@@ -274,13 +288,66 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     .GroupBy(l => map.GetShardId(_placement.GetLocatorBucket(l.ResourceType, l.ResourceId)))
                     .ToList();
                 IReadOnlyList<ResourceLocatorEntry>[] effective = await Task.WhenAll(groups.Select(g => GetStore(g.Key, buckets).PutResourceLocatorsAsync(g.ToList(), cancellationToken)));
+                var placedBuckets = placed.ToDictionary(l => new ShardResourceKey(l.ResourceType, l.ResourceId), l => l.Bucket);
                 foreach (ResourceLocatorEntry locator in effective.SelectMany(e => e))
                 {
-                    buckets[new ShardResourceKey(locator.ResourceType, locator.ResourceId)] = locator.Bucket;
+                    var key = new ShardResourceKey(locator.ResourceType, locator.ResourceId);
+                    buckets[key] = locator.Bucket;
+                    if (placedBuckets[key] == locator.Bucket)
+                    {
+                        firstPlaced.Add(key);
+                    }
                 }
             }
 
             return buckets;
+        }
+
+        /// <summary>
+        /// Releases the locators and pointers that a batch wrote for resources that a failed shard import didn't write, so they
+        /// don't outlive an import that is abandoned. Never throws: a retried import reuses them.
+        /// </summary>
+        private async Task ReleaseFailedPlacementsAsync(
+            List<(short ShardId, List<ShardResourceKey> Keys)> failed,
+            Dictionary<ShardResourceKey, HashSet<string>> newPatients,
+            Dictionary<ShardResourceKey, short> buckets,
+            ShardMapSnapshot map)
+        {
+            failed = failed.Where(f => f.Keys.Count > 0).ToList();
+            if (failed.Count == 0)
+            {
+                return;
+            }
+
+            int count = failed.Sum(f => f.Keys.Count);
+            try
+            {
+                // The failed shard may have committed some of its resources before it failed.
+                IReadOnlyList<ResourceWrapper>[] found = await Task.WhenAll(failed.Select(f =>
+                    GetStore(f.ShardId, buckets).GetAsync(f.Keys.Select(k => new ResourceKey(k.ResourceType, k.ResourceId)).ToList(), CancellationToken.None)));
+                HashSet<ShardResourceKey> existing = found.SelectMany(f => f).Select(ToShardKey).ToHashSet();
+                List<ShardResourceKey> unwritten = failed.SelectMany(f => f.Keys).Where(k => !existing.Contains(k)).ToList();
+                if (unwritten.Count == 0)
+                {
+                    return;
+                }
+
+                await Task.WhenAll(ToPointers(unwritten.Where(newPatients.ContainsKey).Select(k => (k, (IEnumerable<string>)newPatients[k])), buckets)
+                    .GroupBy(p => map.GetShardId(GetPatientBucket(p.PatientId)))
+                    .Select(g => GetStore(g.Key, buckets).DeleteCompartmentPointersAsync(g.ToList(), CancellationToken.None)));
+
+                await Task.WhenAll(unwritten
+                    .GroupBy(k => map.GetShardId(_placement.GetLocatorBucket(k.ResourceType, k.ResourceId)))
+                    .Select(g => GetStore(g.Key, buckets).DeleteResourceLocatorsAsync(g.ToList(), CancellationToken.None)));
+
+                _metrics.LocatorsReleased(unwritten.Count);
+                _logger.LogInformation("Released the placements of {Count} imported resources that weren't written.", unwritten.Count);
+            }
+            catch (Exception ex)
+            {
+                _metrics.LocatorReleaseFailed(count);
+                _logger.LogWarning(ex, "Failed to release the placements of {Count} imported resources that weren't written.", count);
+            }
         }
 
         /// <summary>

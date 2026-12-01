@@ -21,6 +21,7 @@
     ,@TokenStringCompositeSearchParams dbo.TokenStringCompositeSearchParamList READONLY
     ,@TokenNumberNumberCompositeSearchParams dbo.TokenNumberNumberCompositeSearchParamList READONLY
     ,@ResourceBuckets dbo.ResourceBucketList READONLY
+    ,@CommitTransaction bit = 1
 AS
 set nocount on
 DECLARE @SP varchar(100) = object_name(@@procid)
@@ -59,9 +60,10 @@ BEGIN TRY
             ,@TokenQuantityCompositeSearchParams = @TokenQuantityCompositeSearchParams
             ,@TokenStringCompositeSearchParams = @TokenStringCompositeSearchParams
             ,@TokenNumberNumberCompositeSearchParams = @TokenNumberNumberCompositeSearchParams
-            ,@ResourceBuckets = @ResourceBuckets;
+            ,@ResourceBuckets = @ResourceBuckets
+            ,@CommitTransaction = @CommitTransaction;
   ELSE
-    IF @TransactionId IS NOT NULL
+    IF @TransactionId IS NOT NULL AND @CommitTransaction = 1
       EXECUTE dbo.MergeResourcesCommitTransaction @TransactionId
 
   COMMIT TRANSACTION

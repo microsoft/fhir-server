@@ -93,6 +93,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     _transaction.Rollback();
                     _metrics.TransactionCompleted(shards, committed: false);
                     _logger.LogInformation("A cross-shard transaction over {Shards} databases rolled back.", shards);
+
+                    // Dispose is synchronous too (see the TODO on Complete), so releasing locators reserved for the rolled-back writes blocks here.
+                    _transaction.RunRolledBackActionsAsync(CancellationToken.None).GetAwaiter().GetResult();
                 }
             }
             finally

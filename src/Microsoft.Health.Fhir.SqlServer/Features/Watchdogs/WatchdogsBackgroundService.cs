@@ -17,6 +17,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Scoping;
+using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Watchdogs
 {
@@ -32,6 +33,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Watchdogs
         private readonly JobMonitorWatchdog _jobMonitorWatchdog;
         private readonly CoreFeatureConfiguration _coreFeatureConfiguration;
         private readonly WatchdogConfiguration _watchdogConfiguration;
+        private readonly ShardWatchdogs _shardWatchdogs;
 
         public WatchdogsBackgroundService(
             DefragWatchdog defragWatchdog,
@@ -42,8 +44,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Watchdogs
             GeoReplicationLagWatchdog geoReplicationLagWatchdog,
             JobMonitorWatchdog jobMonitorWatchdog,
             IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
-            IOptions<WatchdogConfiguration> watchdogConfiguration)
+            IOptions<WatchdogConfiguration> watchdogConfiguration,
+            ShardWatchdogs shardWatchdogs = null)
         {
+            _shardWatchdogs = shardWatchdogs; // Null unless sharding is enabled
+
             _defragWatchdog = EnsureArg.IsNotNull(defragWatchdog, nameof(defragWatchdog));
             _cleanupEventLogWatchdog = EnsureArg.IsNotNull(cleanupEventLogWatchdog, nameof(cleanupEventLogWatchdog));
             _transactionWatchdog = EnsureArg.IsNotNull(transactionWatchdog, nameof(transactionWatchdog)).Invoke();
@@ -88,6 +93,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Watchdogs
             if (_watchdogConfiguration.ExpiredResource.Enabled)
             {
                 tasks.Add(_expiredResourceCleanupWatchdog.ExecuteAsync(continuationTokenSource.Token));
+            }
+
+            if (_shardWatchdogs != null)
+            {
+                tasks.AddRange(_shardWatchdogs.Start(continuationTokenSource.Token));
             }
 
             await Task.WhenAny(tasks);

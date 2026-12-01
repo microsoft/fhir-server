@@ -11,6 +11,13 @@ DECLARE @SP varchar(100) = object_name(@@procid)
        ,@Rows int = 0
 
 BEGIN TRY
+  -- An existing locator a write is about to use must not look old to the orphan cleanup watchdog, whose grace period exceeds the
+  -- 10 minute refresh threshold plus the longest write. The threshold keeps repeated writes from rewriting the row.
+  UPDATE B SET LastWriteDate = getUTCdate()
+    FROM @Locators A
+         JOIN dbo.ResourceLocator B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
+    WHERE B.LastWriteDate < dateadd(minute, -10, getUTCdate())
+
   INSERT INTO dbo.ResourceLocator
          ( ResourceTypeId, ResourceId, Bucket )
     SELECT ResourceTypeId, ResourceId, Bucket
