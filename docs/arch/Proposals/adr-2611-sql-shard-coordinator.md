@@ -240,7 +240,8 @@ the coordinator evaluates the innermost search first across shards (pruned by cl
 and rewrites the outer predicate as a reference `In` list (for `_has`, as an `_id` `In` list). The rewritten query is then
 routed like any other search. The intermediate id set is capped (configurable, default 10,000). Above the cap the search
 returns `400` with an `OperationOutcome` instead of partial results. This cap is a behavior difference from a single
-database and is listed as a `NotSupported` candidate; the spike reports how often real query corpora hit it.
+database and is `NotSupported` in v1 (see "Accepted `NotSupported` behaviors"); the spike reports how often real query
+corpora hit it.
 
 **Outer-first when the outer side is small.** When the outer query is already narrow, such as an `_id` list or one
 patient, the coordinator evaluates the outer candidates first and tests the inner condition only for them. For example,
@@ -259,7 +260,7 @@ Completion stops when the include count is reached and the response carries the 
 including targets reached only through pointers (for example, foreign-subject references). Otherwise a truncated include
 silently loses resources that the single database returns. Completion must return resources unchanged. It must not
 re-serialize them in a way that changes decimal precision (`70` must not become `70.0`). The following are not completed
-across shards and are listed as `NotSupported` candidates:
+across shards and are `NotSupported` in v1:
 - `:iterate`;
 - reverse completion beyond the remaining include capacity;
 - wildcard `_revinclude=*` completion, which has no continuation and returns one page with the truncated-include warning;
@@ -278,7 +279,7 @@ restriction, granular scopes, or scopes with search-parameter restrictions.
   - Results can be fewer than a single database would return, but never unauthorized.
 - **Metrics.** `Sharding.Search.CrossShardIncludesWithheld` and `Sharding.Search.ChainsEvaluatedPerShard` track how often
   this happens.
-- **Status.** Listed as a `NotSupported` candidate. Lifting it means applying the SMART filters inside the coordinator's
+- **Status.** `NotSupported` in v1. Lifting it means applying the SMART filters inside the coordinator's
   cross-shard reads.
 
 A local join is exact only when both ends are on the same shard. A reference to a secondary patient, or to a patient
@@ -599,6 +600,18 @@ include completion, the inner-first chain cap rejecting queries with a small out
 failed update bundles. Against 3 local shards, the R4 end-to-end suites had 8 failures beyond the single-database run,
 all expected: 6 `:iterate` include tests, a too-many-parameters `POST` search that returns `200`, and an export
 permission test that gets `400` because export is disabled (section 6).
+
+**Accepted `NotSupported` behaviors (v1).** These differences from a single database were reviewed and accepted for the
+first version. Each returns an error or a warning, or is documented, rather than silently returning wrong results:
+- include `:iterate`, reverse include completion beyond the remaining include capacity, the 100,000 `$includes` match cap
+  and the 100,000 wildcard `_revinclude` key cap;
+- the inner-first chain and `_has` cap: `400` above 10,000 intermediate ids when the outer side is not small;
+- multi-parameter, relevance and vector `_sort`;
+- an approximate `$includes` count, possible duplicates across `$includes` pages through two include parameters, and no
+  continuation for wildcard `_revinclude`;
+- under SMART fine-grained access control, cross-shard includes and chain matches are withheld with a warning;
+- a `POST` search with too many parameters returns `200` instead of `400`;
+- `$export`, `$bulk-update` and bulk `$reindex` are disabled (`400`) until the range-based jobs in section 6 exist.
 
 ## Performance trade-offs vs. a single SQL database
 
