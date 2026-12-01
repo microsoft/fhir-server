@@ -468,6 +468,34 @@ OPTION (RECOMPILE)");
                 isReadOnly: true);
         }
 
+        public async Task<IReadOnlyList<int>> RankStringsAsync(IReadOnlyList<string> values, CancellationToken cancellationToken)
+        {
+            if (values.Count == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            // The collation is the one of StringSearchParam.Text, the column a string sort orders by.
+            using var cmd = new SqlCommand(
+                @"SELECT CONVERT(int, [key]), CONVERT(int, DENSE_RANK() OVER (ORDER BY value COLLATE Latin1_General_100_CI_AI_SC))
+FROM OPENJSON(@Values)");
+            cmd.Parameters.Add("@Values", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(values);
+            IReadOnlyList<(int Index, int Rank)> rows = await cmd.ExecuteReaderAsync(
+                _sqlRetryService,
+                reader => (reader.GetInt32(0), reader.GetInt32(1)),
+                _logger,
+                cancellationToken,
+                isReadOnly: true);
+
+            var ranks = new int[values.Count];
+            foreach ((int index, int rank) in rows)
+            {
+                ranks[index] = rank;
+            }
+
+            return ranks;
+        }
+
         public Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
             => _searchService().SearchAsync(searchOptions, cancellationToken);
 

@@ -48,6 +48,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         private static readonly SearchParameterInfo NameParameter = new("name", "name", SearchParamType.String);
         private static readonly SearchParameterInfo CodeParameter = new("code", "code", SearchParamType.Token);
 
+        // Groups of names in the order SQL Server's Latin1_General_100_CI_AI_SC sorts them, as read from SQL Server 2025: its word
+        // sort gives apostrophes and hyphens minimal weight but still uses them to break ties, while spaces, case and accents
+        // behave as usual. Names in a group are equal under the collation.
+        private static readonly string[] WordSortOrder =
+        {
+            "co op", "coop", "co-op|Co-Op", "Cummings", "D Amore", "Dab", "D'Ab", "Dach", "Damore|DAMORE|dámore", "D'Amore", "D-Amore", "Daniel",
+            "Dávila|davila", "Davila Smith", "DavilaSmith", "Davila-Smith", "O Connell", "Oconnell|OConnell", "O'Connell", "O-Connell", "O'Keefe", "Okon", "O'Kon",
+        };
+
         private readonly ShardMapSnapshot _map = ShardMapSnapshot.CreateDefault(new short[] { 0, 1, 2 });
         private readonly List<string> _log = new();
         private readonly Dictionary<short, FakeShardStore> _shards;
@@ -364,6 +373,39 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             List<string> results = await ReadAllPagesAsync(Types(KnownResourceTypes.Observation), pageSize: 2, sort: (NameParameter, SortOrder.Ascending));
 
             Assert.Equal(new[] { 5, 3, 1, 4, 2, 6 }.Select(i => $"Observation/{i}"), results);
+        }
+
+        [Theory]
+        [InlineData(SortOrder.Ascending, 2)]
+        [InlineData(SortOrder.Descending, 3)]
+        public async Task GivenAStringSortWithPunctuationSpacesCaseAndAccentsOverSeveralShards_WhenPaged_ThenValuesFollowTheSqlCollation(SortOrder direction, int pageSize)
+        {
+            // Every shard and the ranking query share the SQL collation, which sorts D'Amore after Dach, unlike ICU.
+            IComparer<string> collation = Comparer<string>.Create((a, b) => WordSortGroup(a).CompareTo(WordSortGroup(b)));
+            foreach (FakeShardStore shard in _shards.Values)
+            {
+                shard.StringCollation = collation;
+            }
+
+            string[] names = WordSortOrder.SelectMany(g => g.Split('|')).ToArray();
+            var rows = names.Select((name, i) => (SurrogateId: (long)(i + 1), Value: (object)name)).ToArray();
+            for (short shardId = 0; shardId < 3; shardId++)
+            {
+                ServeSorted(shardId, rows.Where(r => r.SurrogateId % 3 == shardId).ToArray());
+            }
+
+            List<string> results = await ReadAllPagesAsync(Types(KnownResourceTypes.Observation), pageSize, sort: (NameParameter, direction));
+
+            int sign = direction == SortOrder.Descending ? -1 : 1;
+            IEnumerable<string> expected = rows
+                .OrderBy(r => sign * WordSortGroup((string)r.Value))
+                .ThenBy(r => r.SurrogateId)
+                .Select(r => $"Observation/{r.SurrogateId}");
+            Assert.Equal(expected, results);
+            string Position(string name) => $"Observation/{Array.IndexOf(names, name) + 1}";
+            Assert.Equal(sign, Math.Sign(results.IndexOf(Position("D'Amore")) - results.IndexOf(Position("Dach"))));
+            Assert.Equal(sign, Math.Sign(results.IndexOf(Position("O'Kon")) - results.IndexOf(Position("Okon"))));
+            Assert.NotEmpty(_shards.Values.SelectMany(s => s.RankedStrings));
         }
 
         [Fact]
@@ -1334,6 +1376,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         private static DateTime Day(int day) => new(2024, 1, day, 0, 0, 0, DateTimeKind.Unspecified);
 
+        private static int WordSortGroup(string name)
+        {
+            int group = Array.FindIndex(WordSortOrder, g => g.Split('|').Contains(name, StringComparer.Ordinal));
+            Assert.True(group >= 0, name);
+            return group;
+        }
+
         /// <summary>
         /// Makes a shard answer a search sorted by a search parameter like the database: Observations in two phases (the ones
         /// missing the value first when ascending, last when descending), a page at a time, reporting each match's sort value.
@@ -1341,8 +1390,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// </summary>
         private void ServeSorted(short shardId, params (long SurrogateId, object Value)[] rows)
         {
-            var comparer = System.Globalization.CultureInfo.InvariantCulture.CompareInfo;
-            const System.Globalization.CompareOptions compareOptions = System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.IgnoreNonSpace;
+            IComparer<string> collation = _shards[shardId].StringCollation;
             _shards[shardId].OnSearch = options =>
             {
                 bool descending = options.Sort[0].sortOrder == SortOrder.Descending;
@@ -1353,7 +1401,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                     int result = sign * (x.Value != null).CompareTo(y.Value != null);
                     if (result == 0 && x.Value != null)
                     {
-                        result = sign * (x.Value is DateTime a ? a.CompareTo((DateTime)y.Value) : comparer.Compare((string)x.Value, (string)y.Value, compareOptions));
+                        result = sign * (x.Value is DateTime a ? a.CompareTo((DateTime)y.Value) : collation.Compare((string)x.Value, (string)y.Value));
                     }
 
                     return result != 0 ? result : x.SurrogateId.CompareTo(y.SurrogateId);

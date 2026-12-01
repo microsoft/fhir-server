@@ -337,6 +337,40 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             Assert.Equal(undated.OrderBy(x => x, StringComparer.Ordinal), descending.Skip(dated.Count).OrderBy(x => x, StringComparer.Ordinal));
         }
 
+        [Theory]
+        [InlineData(2)]
+        [InlineData(5)]
+        public async Task GivenFamilyNamesWithPunctuationSpacesAndAccentsOnSeveralShards_WhenSortedByFamilyAndPaged_ThenTheOrderFollowsTheSqlCollation(int count)
+        {
+            // The order of Latin1_General_100_CI_AI_SC, the collation of string search values: its word sort gives apostrophes and
+            // hyphens minimal weight but still uses them to break ties, so D'Amore sorts after Dach and Damore.
+            string[] families =
+            {
+                "co op", "coop", "co-op", "Cummings", "D Amore", "Dab", "D'Ab", "Dach", "Damore", "D'Amore", "D-Amore", "Daniel",
+                "Dávila", "Davila Smith", "DavilaSmith", "Davila-Smith", "O Connell", "Oconnell", "O'Connell", "O-Connell", "O'Keefe", "Okon", "O'Kon",
+            };
+            string tag = NewTag();
+            var ids = new Dictionary<string, string>();
+            for (int i = 0; i < families.Length; i++)
+            {
+                // Creating out of order keeps surrogate ids from matching the sort order.
+                int index = (i * 7) % families.Length;
+                Patient patient = await UpsertAsync(new Patient
+                {
+                    Id = NewId(low: i % 2 == 0),
+                    Meta = Tagged(tag),
+                    Name = new List<HumanName> { new HumanName { Family = families[index] } },
+                });
+                ids[patient.Id] = families[index];
+            }
+
+            List<string> ascending = await SearchAllPagesAsync($"Patient?_tag={tag}&_sort=family&_count={count}");
+            List<string> descending = await SearchAllPagesAsync($"Patient?_tag={tag}&_sort=-family&_count={count}");
+
+            Assert.Equal(families, ascending.Select(id => ids[id]));
+            Assert.Equal(Enumerable.Reverse(families), descending.Select(id => ids[id]));
+        }
+
         [Fact]
         public async Task GivenAbsoluteReferencesToTheServersOwnBase_WhenWritten_ThenTheyBehaveLikeRelativeReferences()
         {
