@@ -99,6 +99,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchValues
         [InlineData("Patient/a/../refdot-b/_history/2", null, "refdot-b")]
         [InlineData("Patient/refdot-b/_history/2/../3", null, "refdot-b")]
         [InlineData("https://external-server.com/../../Patient/refdot-b", "https://external-server.com/", "refdot-b")]
+        [InlineData("https://localhost/../../stu3/Patient/refdot-b", null, "refdot-b")]
+        [InlineData("https://external-server.com/fhir//a/../Patient/refdot-b", "https://external-server.com/fhir//", "refdot-b")]
         [InlineData("https://external-server.com/Patient/service/Patient/refdot-b", "https://external-server.com/Patient/service/", "refdot-b")]
         public void GivenAReferenceWithDotSegments_WhenParsing_ThenItIsResolvedToTheReferencedResource(string reference, string baseUri, string resourceId)
         {
