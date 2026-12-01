@@ -59,6 +59,12 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             _log = log ?? TextWriter.Null;
         }
 
+        /// <summary>
+        /// Gets the orphan cleanup watchdog's grace period. Pointer adds are written before the resource and outside the
+        /// transaction (ADR 2611 §1), so a spare pointer younger than this is allowed; an older one should have been removed.
+        /// </summary>
+        public TimeSpan PointerGrace { get; init; } = TimeSpan.FromHours(1);
+
         public void Dispose() => _http.Dispose();
 
         public async Task<int> RunAsync(string shardTemplate, string baselineConnection, CancellationToken cancellationToken)
@@ -738,15 +744,46 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
                 "SELECT rt.Name AS ResourceType, l.ResourceId, CAST(l.Bucket AS varchar(8)) AS Bucket FROM dbo.ResourceLocator l JOIN dbo.ResourceType rt ON rt.ResourceTypeId = l.ResourceTypeId WHERE NOT EXISTS (SELECT 1 FROM #KnownOrphans k WHERE k.ResourceType = rt.Name AND k.ResourceId = l.ResourceId)",
                 lines,
                 cancellationToken);
-            problems += await DiffAsync(
-                connection,
-                "CompartmentPointer",
-                "SELECT PatientId, ResourceType, ResourceId, CAST(HomeBucket AS varchar(8)) AS HomeBucket FROM #ExpectedPointer",
-                "SELECT p.PatientId, rt.Name AS ResourceType, p.ResourceId, CAST(p.HomeBucket AS varchar(8)) AS HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId WHERE NOT EXISTS (SELECT 1 FROM #KnownOrphans k WHERE k.ResourceType = rt.Name AND k.ResourceId = p.ResourceId)",
-                lines,
-                cancellationToken);
+            problems += await DiffPointersAsync(connection, lines, cancellationToken);
 
             return new VerifyResult(target + " (after postload)", problems, lines);
+        }
+
+        /// <summary>
+        /// Pointers ⊇ memberships: a missing pointer is a failure, a spare one is allowed. Spare rows younger than
+        /// <see cref="PointerGrace"/> are expected (e.g. left by a rolled-back write); older ones are listed, since the
+        /// watchdog should have removed them, but are not counted as failures. Known orphans are excluded as before.
+        /// </summary>
+        private async Task<int> DiffPointersAsync(SqlConnection connection, List<string> lines, CancellationToken cancellationToken)
+        {
+            const string expectedSql = "SELECT PatientId, ResourceType, ResourceId, CAST(HomeBucket AS varchar(8)) AS HomeBucket FROM #ExpectedPointer";
+            const string actualSql = "SELECT p.PatientId, rt.Name AS ResourceType, p.ResourceId, CAST(p.HomeBucket AS varchar(8)) AS HomeBucket FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId WHERE NOT EXISTS (SELECT 1 FROM #KnownOrphans k WHERE k.ResourceType = rt.Name AND k.ResourceId = p.ResourceId)";
+            int problems = await DiffAsync(connection, "CompartmentPointer", expectedSql, actualSql, lines, cancellationToken, missingOnly: true);
+
+            bool hasLastWrite = await ScalarAsync(connection, "SELECT CAST(CASE WHEN col_length('dbo.CompartmentPointer','LastWriteDate') IS NULL THEN 0 ELSE 1 END AS bigint)", cancellationToken) == 1;
+            string lastWrite = hasLastWrite ? "p.LastWriteDate" : "CAST(NULL AS datetime)";
+            string sql = $"""
+                SELECT p.PatientId, rt.Name, p.ResourceId, p.HomeBucket, {lastWrite}, getUTCdate()
+                FROM dbo.CompartmentPointer p JOIN dbo.ResourceType rt ON rt.ResourceTypeId = p.ResourceTypeId
+                WHERE NOT EXISTS (SELECT 1 FROM #KnownOrphans k WHERE k.ResourceType = rt.Name AND k.ResourceId = p.ResourceId)
+                  AND NOT EXISTS (SELECT 1 FROM #ExpectedPointer e
+                                  WHERE e.PatientId = p.PatientId AND e.ResourceType = rt.Name AND e.ResourceId = p.ResourceId AND e.HomeBucket = p.HomeBucket)
+                """;
+            var young = new List<string>();
+            var old = new List<string>();
+            await foreach (object[] row in QueryAsync(connection, sql, cancellationToken))
+            {
+                DateTime? written = row[4] as DateTime?;
+                TimeSpan? age = written is DateTime w ? (DateTime)row[5] - w : null;
+                string text = $"{row[0]} {row[1]} {row[2]} {row[3]} written {(written is DateTime t ? t.ToString("u", CultureInfo.InvariantCulture) : "(no LastWriteDate)")}{(age is TimeSpan a ? $", age {a.TotalMinutes:F0} min" : string.Empty)}";
+                (age is TimeSpan g && g < PointerGrace ? young : old).Add(text);
+            }
+
+            lines.Add($"CompartmentPointer spare (allowed, younger than the {PointerGrace.TotalMinutes:F0} min grace): {young.Count:N0}");
+            lines.AddRange(young.Take(SampleRows).Select(r => "    " + r));
+            lines.Add($"CompartmentPointer spare past the grace (the watchdog should have removed them; not a failure): {old.Count:N0}");
+            lines.AddRange(old.Take(SampleRows).Select(r => "    " + r));
+            return problems;
         }
 
         private static async Task<VerifyResult> VerifyBaselineAsync(string connectionString, IReadOnlyList<PartitionManifest> manifests, Dictionary<string, long> delta, CancellationToken cancellationToken)
@@ -867,11 +904,16 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
             return problems;
         }
 
-        private static async Task<int> DiffAsync(SqlConnection connection, string name, string expectedSql, string actualSql, List<string> lines, CancellationToken cancellationToken)
+        private static async Task<int> DiffAsync(SqlConnection connection, string name, string expectedSql, string actualSql, List<string> lines, CancellationToken cancellationToken, bool missingOnly = false)
         {
             int problems = 0;
             foreach ((string label, string left, string right) in new[] { ("missing", expectedSql, actualSql), ("unexpected", actualSql, expectedSql) })
             {
+                if (missingOnly && label == "unexpected")
+                {
+                    continue;
+                }
+
                 string sql = $"SELECT COUNT_BIG(*) FROM ({left} EXCEPT {right}) d; SELECT TOP ({SampleRows}) * FROM ({left} EXCEPT {right}) d";
                 var rows = new List<string>();
                 long count = 0;

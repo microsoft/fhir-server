@@ -80,14 +80,15 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
               verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K]
                      [--baseline-connection <cs>]
                      [--postload-results <sharded.json,...> --postload-data <loc,...> [--baseline-postload-results <file,...>]
-                      [--known-orphans Type/id,...]]
+                      [--known-orphans Type/id,...] [--pointer-grace <seconds, default 3600>]]
                   Compare per-type counts, Resource.BucketId and an exact ResourceLocator / CompartmentPointer diff with what the
                   partitioner predicts. Run before applying _postload. With --postload-results, verify after postload instead:
                   the expected routing is adjusted for the recorded updates, deletes and transaction-created resources (read back
                   from the server), urn:uuid / conditional resolution is checked, and every locator and pointer must reach its
                   resource (orphan check). List several applied batches (comma-separated, in order) to verify them cumulatively;
                   a batch's _postload/expected.json (postload-plan) adds planned-failure checks. --known-orphans excludes already-
-                  diagnosed rows from the diffs and the orphan count, and reports whether they are still present.
+                  diagnosed rows from the diffs and the orphan count, and reports whether they are still present. After postload
+                  only missing pointers fail; spare ones are listed as within or past --pointer-grace (by LastWriteDate).
 
               backfill --data <loc> --shards N --shard-connection "<template with {0} = shard number>"
                        [--catalog-connection <cs>] [--truncate] [--only-shard K]
@@ -302,7 +303,10 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                         baselineResults.Length == 0 ? null : await PostloadResults.ReadAsync(baselineResults[i], cancellationToken)));
                 }
 
-                using var postloadVerifier = new PostloadVerifier(FileStore.Open(options.Required("data")), stages, List(options.Get("known-orphans")), Console.Out);
+                using var postloadVerifier = new PostloadVerifier(FileStore.Open(options.Required("data")), stages, List(options.Get("known-orphans")), Console.Out)
+                {
+                    PointerGrace = TimeSpan.FromSeconds(options.Int("pointer-grace", 3600)),
+                };
                 return await postloadVerifier.RunAsync(options.Get("shard-connection"), options.Get("baseline-connection"), cancellationToken) == 0 ? 0 : 3;
             }
 

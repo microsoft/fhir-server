@@ -135,7 +135,7 @@ them in the order they were applied:
 ```bash
 verify --data <routing> --postload-data <enrich output>,<batch folder> \
     --postload-results p1/sharded.json,p2/sharded.json --baseline-postload-results p1/baseline.json,p2/baseline.json \
-    --shard-connection "<template>" --baseline-connection "<cs>" [--known-orphans Observation/<id>,...]
+    --shard-connection "<template>" --baseline-connection "<cs>" [--known-orphans Observation/<id>,...] [--pointer-grace 3600]
 ```
 
 For a planned failure, verify checks:
@@ -146,6 +146,14 @@ For a planned failure, verify checks:
 
 `--known-orphans` excludes already-diagnosed locator and pointer rows from the diffs and the orphan count, and
 reports whether they are still present.
+
+After postload, only missing pointers fail. Pointer adds are written before the resource and outside the
+transaction (ADR 2611 §1), so a rolled-back write can leave a spare pointer, and search re-applies the patient
+predicate. Verify lists spare pointers by `LastWriteDate`:
+- younger than `--pointer-grace <seconds>` (default 3600, the watchdog's grace): allowed;
+- older: listed, since the orphan cleanup watchdog should have removed them, but not counted as a failure.
+
+Locators are still diffed exactly.
 
 ## Placement contract
 
