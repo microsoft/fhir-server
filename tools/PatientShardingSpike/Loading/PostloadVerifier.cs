@@ -544,6 +544,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
         {
             var server = new Uri(stage.Sharded.Server);
             JsonElement[] entries = bundle.GetProperty("entry").EnumerateArray().ToArray();
+
             // Both servers omit response.location on a 200 update, so only creates must carry one.
             Check(
                 checks,
