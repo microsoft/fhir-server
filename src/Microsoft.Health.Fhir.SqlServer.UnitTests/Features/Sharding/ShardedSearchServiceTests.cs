@@ -652,6 +652,87 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenAHasSearchWithAnIdCondition_WhenTheHasConditionAloneMatchesTooMany_ThenItIsEvaluatedForThatResourceOnly()
+        {
+            string patientId = PatientOnShard(1);
+            foreach ((short shardId, FakeShardStore shard) in _shards)
+            {
+                shard.OnSearch = options =>
+                {
+                    bool restricted = Descendants(options.Expression).Any(e => e is SearchParameterExpression { Parameter.Code: "subject" });
+                    IEnumerable<ResourceWrapper> rows = (options.OnlyIds, SearchedType(options), shardId, restricted) switch
+                    {
+                        (true, KnownResourceTypes.Patient, 1, _) => new[] { Wrapper(KnownResourceTypes.Patient, patientId, 3) },
+                        (true, KnownResourceTypes.Observation, 1, true) => new[] { Wrapper(KnownResourceTypes.Observation, "obs-a", 10) },
+                        _ => Array.Empty<ResourceWrapper>(),
+                    };
+
+                    // On its own, the _has condition matches more than the chain limit on every shard.
+                    string more = options.OnlyIds && SearchedType(options) == KnownResourceTypes.Observation && !restricted ? "more" : null;
+                    return new SearchResult(rows.Select(r => new SearchResultEntry(r)).ToList(), more, null, options.UnsupportedSearchParams);
+                };
+            }
+
+            _shards[1].ReferenceTargets.Add((KnownResourceTypes.Observation, 10, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, patientId)));
+            Expression has = Expression.Chained(new[] { KnownResourceTypes.Observation }, SubjectParameter, new[] { KnownResourceTypes.Patient }, true, Code("72514-3"));
+
+            await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient), Id(patientId), has)), CancellationToken.None);
+
+            // Only the patient's shard is searched: for the patient, for its observations matching the code, and for the results.
+            Assert.Equal(new short[] { 1 }, SearchedShards());
+            SearchOptions sources = Assert.Single(_shards[1].Searches, s => s.OnlyIds && SearchedType(s) == KnownResourceTypes.Observation);
+            Assert.Contains(Descendants(sources.Expression), e => e is SearchParameterExpression { Parameter.Code: "code" });
+            InExpression<string> subjects = Assert.Single(Descendants(sources.Expression).OfType<InExpression<string>>(), e => e.FieldName == FieldName.ReferenceResourceId);
+            Assert.Equal(new[] { patientId }, subjects.Values);
+            Expression outer = Assert.Single(_shards[1].Searches, s => !s.OnlyIds).Expression;
+            Assert.DoesNotContain(Descendants(outer), e => e is ChainedExpression);
+        }
+
+        [Fact]
+        public async Task GivenAHasSearchWithAnIdConditionMatchingNothing_WhenSearched_ThenTheHasConditionIsNotEvaluated()
+        {
+            string patientId = PatientOnShard(1);
+            ServeChain((shardId, options) => Array.Empty<ResourceWrapper>());
+            Expression has = Expression.Chained(new[] { KnownResourceTypes.Observation }, SubjectParameter, new[] { KnownResourceTypes.Patient }, true, Code("72514-3"));
+
+            SearchResult result = await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Patient), Id(patientId), has)), CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Equal(new short[] { 1 }, SearchedShards());
+            Assert.All(_shards[1].Searches, s => Assert.Equal(KnownResourceTypes.Patient, SearchedType(s)));
+            Assert.Empty(OuterSearchedShards());
+        }
+
+        [Fact]
+        public async Task GivenAForwardChainWithAPatientCondition_WhenSearched_ThenOnlyTheTargetsTheMatchesReferenceAreSearched()
+        {
+            string patientId = PatientOnShard(1);
+            string performerId = PatientOnShard(2);
+            ServeChain((shardId, options) => (options.OnlyIds, SearchedType(options), shardId) switch
+            {
+                (true, KnownResourceTypes.Observation, 1) => new[] { Wrapper(KnownResourceTypes.Observation, "obs-a", 10) },
+                (true, KnownResourceTypes.Patient, 2) => new[] { Wrapper(KnownResourceTypes.Patient, performerId, 4) },
+                _ => Array.Empty<ResourceWrapper>(),
+            });
+            _shards[1].ReferenceTargets.Add((KnownResourceTypes.Observation, 10, PerformerParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, performerId)));
+            _shards[1].ReferenceTargets.Add((KnownResourceTypes.Observation, 10, PerformerParameter.Url, new ShardResourceKey(KnownResourceTypes.Practitioner, "doctor")));
+
+            // The observation is placed with its subject, and its performer's shard has a pointer to it.
+            _shards[2].Pointers.Add(new CompartmentPointerEntry(performerId, KnownResourceTypes.Observation, "obs-a", BucketOnShard(1)));
+            Expression chain = Expression.Chained(new[] { KnownResourceTypes.Observation }, PerformerParameter, new[] { KnownResourceTypes.Patient }, false, Name("smith"));
+
+            await _service.SearchAsync(Search(Expression.And(Types(KnownResourceTypes.Observation), Subject(patientId), chain)), CancellationToken.None);
+
+            Assert.Contains("getReferenceTargets:1:Observation", _log);
+            Assert.Empty(_shards[0].Searches);
+            SearchOptions targets = Assert.Single(_shards[2].Searches, s => s.OnlyIds);
+            Assert.Equal(KnownResourceTypes.Patient, SearchedType(targets));
+            SearchParameterExpression id = Assert.Single(Descendants(targets.Expression).OfType<SearchParameterExpression>(), e => e.Parameter.Code == SearchParameterNames.Id);
+            Assert.Equal(new[] { performerId }, Assert.IsType<InExpression<string>>(id.Expression).Values);
+            Assert.Equal(new short[] { 1 }, OuterSearchedShards());
+        }
+
+        [Fact]
         public async Task GivenAChainMatchingTooManyResources_WhenSearched_ThenTheSearchIsRejected()
         {
             _shards[0].OnSearch = options => new SearchResult(

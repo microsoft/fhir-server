@@ -28,6 +28,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly Counter<long> _importedResources;
         private readonly Counter<long> _chainResolutions;
         private readonly Counter<long> _chainLimitExceeded;
+        private readonly Counter<long> _chainsRestrictedToOuter;
         private readonly Counter<long> _crossShardIncludes;
         private readonly Counter<long> _includesWithheld;
         private readonly Counter<long> _chainsEvaluatedPerShard;
@@ -65,6 +66,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _importedResources = meter.CreateCounter<long>("Sharding.Import.Resources", description: "Resources imported into a shard.");
             _chainResolutions = meter.CreateCounter<long>("Sharding.Search.ChainResolutions", description: "Chained or _has search parameters resolved across shards.");
             _chainLimitExceeded = meter.CreateCounter<long>("Sharding.Search.ChainLimitExceeded", description: "Cross-shard chained searches rejected because the intermediate result exceeded the limit.");
+            _chainsRestrictedToOuter = meter.CreateCounter<long>("Sharding.Search.ChainsRestrictedToOuter", description: "Cross-shard chained searches evaluated outer-first because their other conditions name few resources.");
             _crossShardIncludes = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludes", description: "Included resources read from other shards than their matches.");
             _includesWithheld = meter.CreateCounter<long>("Sharding.Search.CrossShardIncludesWithheld", description: "Search pages whose cross-shard includes were withheld because fine-grained access control applies.");
             _chainsEvaluatedPerShard = meter.CreateCounter<long>("Sharding.Search.ChainsEvaluatedPerShard", description: "Cross-shard chained searches evaluated within each shard because fine-grained access control applies.");
@@ -137,6 +139,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Records a cross-shard chained search rejected because its intermediate result exceeded the limit.
         /// </summary>
         public void ChainLimitExceeded() => _chainLimitExceeded.Add(1);
+
+        /// <summary>
+        /// Records a cross-shard chained search evaluated outer-first.
+        /// </summary>
+        public void ChainRestrictedToOuter() => _chainsRestrictedToOuter.Add(1);
 
         /// <summary>
         /// Records a search page whose cross-shard includes were withheld because fine-grained access control applies.

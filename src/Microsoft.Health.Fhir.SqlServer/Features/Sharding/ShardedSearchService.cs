@@ -148,11 +148,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 else
                 {
                     // Chains are resolved again on each page, so a page reflects the far-side resources that exist when it's read.
-                    Expression expression = await _chains.RewriteAsync(
-                        searchOptions.Expression,
-                        GetTypes(searchOptions.Expression),
-                        (types, condition, ct) => FindChainMatchesAsync(searchOptions, types, condition, map, ct),
-                        cancellationToken);
+                    HashSet<string> searchTypes = GetTypes(searchOptions.Expression);
+                    Expression expression = await RestrictChainsToOuterAsync(searchOptions, searchTypes, searchOptions.Expression, map, cancellationToken);
+                    if (expression != null)
+                    {
+                        expression = await _chains.RewriteAsync(
+                            expression,
+                            searchTypes,
+                            (types, condition, ct) => FindChainMatchesAsync(searchOptions, types, condition, map, ct),
+                            cancellationToken);
+                    }
 
                     if (expression == null)
                     {
@@ -281,33 +286,144 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ShardMapSnapshot map,
             CancellationToken cancellationToken)
         {
-            Expression inner = await _chains.RewriteAsync(
-                condition,
-                resourceTypes.ToArray(),
-                (types, nested, ct) => FindChainMatchesAsync(searchOptions, types, nested, map, ct),
-                cancellationToken);
+            Expression inner = await RestrictChainsToOuterAsync(searchOptions, resourceTypes, condition, map, cancellationToken);
+            if (inner != null)
+            {
+                inner = await _chains.RewriteAsync(
+                    inner,
+                    resourceTypes.ToArray(),
+                    (types, nested, ct) => FindChainMatchesAsync(searchOptions, types, nested, map, ct),
+                    cancellationToken);
+            }
 
             if (inner == null)
             {
                 return Array.Empty<ShardChainResolver.Match>();
             }
 
-            SearchParameterInfo typeParameter = _searchParameterDefinitionManagerResolver.Invoke().GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
-            var conjuncts = new List<Expression>
+            IReadOnlyList<ShardChainResolver.Match> matches = await FindMatchesAsync(searchOptions, resourceTypes, inner, map, cancellationToken);
+            if (matches == null)
             {
-                Expression.SearchParameter(
-                    typeParameter,
-                    resourceTypes.Count == 1 ? Expression.StringEquals(FieldName.TokenCode, null, resourceTypes[0], false) : Expression.In(FieldName.TokenCode, null, resourceTypes)),
-            };
+                _metrics.ChainLimitExceeded();
+                _logger.LogInformation("A chained search matched more than {Limit} intermediate resources of types {ResourceTypes}.", ShardChainResolver.MaxIntermediateResults, string.Join(",", resourceTypes));
+                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.ShardingChainLimitExceeded, ShardChainResolver.MaxIntermediateResults));
+            }
 
-            if (inner is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and)
+            return matches;
+        }
+
+        /// <summary>
+        /// Restricts the cross-shard chains of a conjunction to the resources its other conditions match, when those conditions
+        /// route the search to few resources (outer-first evaluation). Otherwise the chains are left to be evaluated inner-first.
+        /// </summary>
+        /// <returns>The restricted expression, the original expression when nothing changed, or <c>null</c> when it matches nothing.</returns>
+        private async Task<Expression> RestrictChainsToOuterAsync(
+            SearchOptions searchOptions,
+            IReadOnlyCollection<string> resourceTypes,
+            Expression expression,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            if (resourceTypes == null || resourceTypes.Count == 0 || expression is not MultiaryExpression { MultiaryOperation: MultiaryOperator.And })
             {
-                conjuncts.AddRange(and.Expressions);
+                return expression;
             }
-            else
+
+            var conjuncts = new List<Expression>();
+            Flatten(expression, conjuncts);
+
+            var chains = new List<ChainedExpression>();
+            var outer = new List<Expression>();
+            var others = new List<Expression>();
+            foreach (Expression conjunct in conjuncts)
             {
-                conjuncts.Add(inner);
+                if (conjunct is ChainedExpression chain && _chains.HasCrossShardChain(chain))
+                {
+                    chains.Add(chain);
+                }
+                else if (conjunct is IncludeExpression || _chains.HasCrossShardChain(conjunct))
+                {
+                    others.Add(conjunct);
+                }
+                else
+                {
+                    outer.Add(conjunct);
+                }
             }
+
+            if (chains.Count == 0 || outer.Count == 0)
+            {
+                return expression;
+            }
+
+            // Only a routable condition with few atoms (an _id list or a few patients) keeps the outer search small.
+            Expression outerExpression = outer.Count == 1 ? outer[0] : Expression.And(outer);
+            ShardSearchAnalysis analysis = _routing.Analyze(Expression.And(CreateTypeCondition(resourceTypes.ToArray()), outerExpression), AllResourceTypes);
+            if (!analysis.RoutableConjuncts.Any(atoms => atoms.Count <= ShardSearchRouting.MaxRoutedPatients))
+            {
+                return expression;
+            }
+
+            IReadOnlyList<ShardChainResolver.Match> candidates = await FindMatchesAsync(searchOptions, resourceTypes.ToArray(), outerExpression, map, cancellationToken);
+            if (candidates == null)
+            {
+                return expression;
+            }
+
+            _metrics.ChainRestrictedToOuter();
+            var restricted = new List<Expression>(outer);
+            restricted.AddRange(others);
+            foreach (ChainedExpression chain in chains)
+            {
+                ChainedExpression restrictedChain = await _chains.RestrictToOuterAsync(chain, candidates, cancellationToken);
+                if (restrictedChain == null)
+                {
+                    return null;
+                }
+
+                restricted.Add(restrictedChain);
+            }
+
+            return Expression.And(restricted);
+        }
+
+        private static void Flatten(Expression expression, List<Expression> conjuncts)
+        {
+            if (expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and)
+            {
+                foreach (Expression child in and.Expressions)
+                {
+                    Flatten(child, conjuncts);
+                }
+            }
+            else if (expression != null)
+            {
+                conjuncts.Add(expression);
+            }
+        }
+
+        private SearchParameterExpression CreateTypeCondition(IReadOnlyList<string> resourceTypes)
+        {
+            SearchParameterInfo typeParameter = _searchParameterDefinitionManagerResolver.Invoke().GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType);
+            return Expression.SearchParameter(
+                typeParameter,
+                resourceTypes.Count == 1 ? Expression.StringEquals(FieldName.TokenCode, null, resourceTypes[0], false) : Expression.In(FieldName.TokenCode, null, resourceTypes));
+        }
+
+        /// <summary>
+        /// Finds the latest resources of the given types that match a condition without cross-shard chains, on every shard that
+        /// can hold them.
+        /// </summary>
+        /// <returns>The matches, or <c>null</c> when there are more than <see cref="ShardChainResolver.MaxIntermediateResults"/>.</returns>
+        private async Task<IReadOnlyList<ShardChainResolver.Match>> FindMatchesAsync(
+            SearchOptions searchOptions,
+            IReadOnlyList<string> resourceTypes,
+            Expression condition,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            var conjuncts = new List<Expression> { CreateTypeCondition(resourceTypes) };
+            Flatten(condition, conjuncts);
 
             SearchOptions options = searchOptions.Clone();
             options.Expression = Expression.And(conjuncts);
@@ -333,9 +449,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             if (matches.Count > ShardChainResolver.MaxIntermediateResults || results.Any(r => r.Result.ContinuationToken != null))
             {
-                _metrics.ChainLimitExceeded();
-                _logger.LogInformation("A chained search matched more than {Limit} intermediate resources of types {ResourceTypes}.", ShardChainResolver.MaxIntermediateResults, string.Join(",", resourceTypes));
-                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.ShardingChainLimitExceeded, ShardChainResolver.MaxIntermediateResults));
+                return null;
             }
 
             return matches;
