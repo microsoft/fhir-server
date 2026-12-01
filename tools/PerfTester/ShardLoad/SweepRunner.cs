@@ -133,11 +133,15 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             {
                 faulted = await DelayUnlessWorkerFailsAsync(warmup, workers, cancellationToken);
                 long measureStart = Stopwatch.GetTimestamp();
+                var measureStartedUtc = DateTimeOffset.UtcNow;
                 Volatile.Write(ref phase, Measuring);
                 faulted ??= await ReportProgressAsync(duration, workers, concurrency, () => Interlocked.Read(ref completed), log, cancellationToken);
                 Volatile.Write(ref phase, Done);
                 double measuredSeconds = Stopwatch.GetElapsedTime(measureStart).TotalSeconds;
-                return recorder.ToResult(concurrency, measuredSeconds);
+                var step = recorder.ToResult(concurrency, measuredSeconds);
+                step.MeasureStartedUtc = measureStartedUtc;
+                step.MeasureEndedUtc = DateTimeOffset.UtcNow;
+                return step;
             }
             finally
             {

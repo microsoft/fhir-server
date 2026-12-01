@@ -105,6 +105,27 @@
   ],
 
   "profiles": {
+    "realistic": {
+      "description": "The default mix plus pointer-path calls and writes at about 15% of traffic (18 of 118 weight).",
+      "weights": {
+        "SecondaryEverything": 1,
+        "SecondaryCompartment": 2,
+        "SecondaryInboundSearch": 2,
+        "CoverageBySubscriber": 2,
+        "ObservationByPerformerPatient": 1,
+        "AppointmentByActor": 1,
+        "ExternalReferenceSearch": 1,
+        "PatientRevincludeCoverage": 1,
+        "PatientByLink": 0.5,
+        "GroupByMember": 1,
+        "LargeGroupRead": 0.5,
+        "CoverageSubscriberChange": 1,
+        "GroupMembershipChange": 1,
+        "AppointmentParticipantChange": 1,
+        "MultiPatientCareTeamCreate": 1,
+        "HouseholdTransaction": 1
+      }
+    },
     "pointer-stress": {
       "description": "Mostly pointer-path calls, with a few primary-only calls as a reference.",
       "defaultWeight": 0,

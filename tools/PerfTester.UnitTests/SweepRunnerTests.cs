@@ -33,8 +33,11 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
                 return new CallOutcome(request.CallType, request.Category, request.IsTransaction, 5, 200, null, 0, 0);
             }
 
+            var before = DateTimeOffset.UtcNow;
             var result = await SweepRunner.RunStepAsync(ExecuteAsync, factory, new WorkloadMix(Mix), 8, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(1), 7, TextWriter.Null, TestContext.Current.CancellationToken);
 
+            Assert.True(result.MeasureStartedUtc >= before.AddMilliseconds(250), "The measured window must start after warm-up.");
+            Assert.True(result.MeasureEndedUtc - result.MeasureStartedUtc >= TimeSpan.FromMilliseconds(900));
             Assert.Equal(8, result.Concurrency);
             Assert.Equal(8, maxInFlight);
             Assert.True(result.Total.Completed > 0);

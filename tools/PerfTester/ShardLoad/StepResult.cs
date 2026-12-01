@@ -15,6 +15,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
         public double MeasuredSeconds { get; set; }
 
+        /// <summary>Gets or sets when the measured window started, to line up server-side metrics (SQL, App Insights) with the step.</summary>
+        public DateTimeOffset MeasureStartedUtc { get; set; }
+
+        /// <summary>Gets or sets when the measured window ended.</summary>
+        public DateTimeOffset MeasureEndedUtc { get; set; }
+
         public List<CallTypeResult> CallTypes { get; set; } = new();
 
         public CallTypeResult Total { get; set; }
