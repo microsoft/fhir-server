@@ -138,7 +138,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     DateTimeOffset now = _timeProvider.GetUtcNow();
                     double passSeconds = Math.Max(0, (now - cursor.PassStart).TotalSeconds);
                     _metrics.OrphanCleanupPassCompleted(table, _local.ShardId, passSeconds);
-                    _logger.LogInformation("Orphan cleanup completed a pass over {Table} on shard {ShardId} in {PassSeconds} s.", table, _local.ShardId, passSeconds);
+
+                    // Warning, so the sweep's progress reaches telemetry at the deployed default level, as the shard watchdogs' startup does.
+                    _logger.LogWarning("Orphan cleanup completed a pass over {Table} on shard {ShardId} in {PassSeconds} s.", table, _local.ShardId, passSeconds);
                     cursor = new SweepCursor { PassStart = now };
                     await SaveCursorAsync(cursorId, cursor, cancellationToken);
                     break;
@@ -151,7 +153,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             _metrics.OrphanCleanupCycle(table, _local.ShardId, scanned, deleted);
-            _logger.LogInformation("Orphan cleanup read {Scanned} rows of {Table} on shard {ShardId} and deleted {Deleted}.", scanned, table, _local.ShardId, deleted);
+            _logger.LogWarning("Orphan cleanup read {Scanned} rows of {Table} on shard {ShardId} and deleted {Deleted}.", scanned, table, _local.ShardId, deleted);
             return (scanned, deleted);
         }
 
