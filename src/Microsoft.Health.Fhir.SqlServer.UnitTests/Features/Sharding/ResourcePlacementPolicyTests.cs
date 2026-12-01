@@ -35,7 +35,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 { "Observation", new[] { "performer", "subject" } },
                 { "ExplanationOfBenefit", new[] { "provider", "beneficiary", "patient", "subject" } },
                 { "Device", new[] { "patient" } },
-                { "Linkage", new[] { "author" } },
+                { "Patient", new[] { "link" } },
+
+                // R4 lists Linkage in the Patient compartment without parameters.
+                { "Linkage", Array.Empty<string>() },
             };
 
             ICompartmentDefinitionManager manager = Substitute.For<ICompartmentDefinitionManager>();
@@ -196,6 +199,26 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(ShardPlacementHash.GetPatientBucket("p-source"), placement.Bucket);
             Assert.Empty(placement.SecondaryPatientIds);
             Assert.True(policy.IsLocated("Linkage"));
+            Assert.False(policy.HasCompartmentPointers("Linkage"));
+            Assert.Empty(policy.GetCompartmentPatients("Linkage", indices));
+        }
+
+        [Fact]
+        public void GivenAPatientWithLinks_WhenGettingPointerPatients_ThenEachLinkedPatientGetsAPointerAndThePatientIsPlacedByItsId()
+        {
+            ResourcePlacementPolicy policy = CreatePolicy();
+            SearchIndexEntry[] indices =
+            {
+                Reference("link", "Patient", "p-other", new Uri("https://other.example.org/fhir/")),
+                Reference("link", "Patient", "p-linked"),
+            };
+
+            ResourcePlacement placement = policy.Place(KnownResourceTypes.Patient, "p-1", indices);
+
+            Assert.True(policy.HasCompartmentPointers(KnownResourceTypes.Patient));
+            Assert.False(policy.IsLocated(KnownResourceTypes.Patient));
+            Assert.Equal(new[] { "p-linked", "p-other" }, policy.GetCompartmentPatients(KnownResourceTypes.Patient, indices));
+            Assert.Equal(ShardPlacementHash.GetPatientBucket("p-1"), placement.Bucket);
         }
 
         [Fact]
