@@ -13,7 +13,7 @@
     ACR Tasks cannot parse 'FROM --platform=$BUILDPLATFORM', so the build uses a generated copy of
     build/docker/Dockerfile without that flag (build/docker/Dockerfile.acr, removed afterwards).
 
-    The image is tagged <tag> and latest in repository <fhirversion>_fhir-server.
+    The image is tagged <tag> and latest (unless -NoLatestTag) in repository <fhirversion>_fhir-server.
 
 .EXAMPLE
     ./Build-FhirImage.ps1 -RegistryName acrshardspikeabc123
@@ -36,7 +36,10 @@ param(
 
     [string] $Tag,
 
-    [string] $AssemblyVersion = '1.0.0'
+    [string] $AssemblyVersion = '1.0.0',
+
+    # Push only <tag> and leave latest unchanged, e.g. while running apps still use latest.
+    [switch] $NoLatestTag
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,10 +89,12 @@ try {
     # az resolves --file against the current directory, so build from inside the context.
     Push-Location $context; $pushed = $true
 
+    $imageArgs = @('--image', "${repository}:$Tag")
+    if (-not $NoLatestTag) { $imageArgs += @('--image', "${repository}:latest") }
+
     az acr build `
         --registry $RegistryName `
-        --image "${repository}:$Tag" `
-        --image "${repository}:latest" `
+        @imageArgs `
         --file build/docker/Dockerfile.acr `
         --build-arg "FHIR_VERSION=$FhirVersion" `
         --build-arg "ASSEMBLY_VER=$AssemblyVersion" `
