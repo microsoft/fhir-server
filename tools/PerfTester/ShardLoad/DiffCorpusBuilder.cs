@@ -26,7 +26,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public const string SortPaging = "SortPaging";
         public const string Totals = "Totals";
         public const string History = "History";
+        public const string RulePlaced = "RulePlaced";
         public const string Postload = "Postload";
+
+        private const string DefaultForeignBase = "https://other.example.org/fhir/";
 
         private readonly SampleSet _samples;
         private readonly int _perTemplate;
@@ -49,7 +52,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
         public static IReadOnlyList<string> Categories { get; } = new[]
         {
             PrimaryCompartment, SecondaryCompartment, ExternalReference, Unanchored, Chained, ReverseChain, Include, Revinclude,
-            GroupMember, ReferenceType, SortPaging, Totals, History, Postload,
+            GroupMember, ReferenceType, SortPaging, Totals, History, RulePlaced, Postload,
         };
 
         public List<DiffQuery> Build()
@@ -225,16 +228,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 Add(History, "Coverage", $"Coverage/{h.CoverageIds[0]}/_history", DiffKind.History);
             }
 
+            AddRulePlaced(cross.RulePlaced);
             AddPostload(cross.Postload);
             return _queries;
         }
 
         private static string Esc(string value) => Uri.EscapeDataString(value);
 
-        /// <summary>
-        /// Deleted Patients must read as 410 and leave no stale pointer behind; a resource whose subject moved must be found
-        /// under its new subject, by search and in the new subject's compartment.
-        /// </summary>
         /// <summary>
         /// Adds Patient.link queries for targets on a different shard from the linking Patient (whose compartment pointer the core
         /// writes for the target): <c>Patient?link=Patient/B</c> and <c>Patient/B/Patient</c>, for local and foreign-URL targets.
@@ -260,6 +260,53 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
         }
 
+        /// <summary>
+        /// Adds checks for resources placed by a type rule with a locator (Device by <c>patient</c>, Linkage by <c>source</c>), a few
+        /// entries per (type, case): read by id, search by <c>_id</c> (found through the locator), and, for every patient on the entry
+        /// and every search parameter in <see cref="SampleRulePlaced.SearchParams"/>, a search by the relative reference and by the
+        /// foreign reference. A relative <c>Patient/X</c> search matches internal and external references, so it must find the
+        /// resource for every patient; the foreign form must find it only when the patient's reference is external (for a local
+        ///         patient it is an agreement check). These resources are not Patient compartment members; <c>Patient/X/Device</c> is an
+                /// agreement check only (Linkage is not in the Patient compartment definition, so it has no compartment query).
+        /// </summary>
+        private void AddRulePlaced(IReadOnlyList<SampleRulePlaced> entries)
+        {
+            var valid = entries.Where(e => e?.Type != null && e.Id != null).ToList();
+            string foreignBase = valid.SelectMany(e => e.Patients ?? new())
+                .Where(p => p?.External == true && p.Reference != null && p.PatientId != null && p.Reference.EndsWith("Patient/" + p.PatientId, StringComparison.Ordinal))
+                .Select(p => p.Reference[..^("Patient/" + p.PatientId).Length])
+                .FirstOrDefault() ?? DefaultForeignBase;
+
+            foreach (var group in valid.GroupBy(e => (e.Type, Case: e.Case ?? "unknown")).OrderBy(g => g.Key.Type, StringComparer.Ordinal).ThenBy(g => g.Key.Case, StringComparer.Ordinal))
+            {
+                string prefix = $"{group.Key.Type}.{group.Key.Case}";
+                foreach (var e in Pick(group.ToList()))
+                {
+                    var key = $"{e.Type}/{e.Id}";
+                    Add(RulePlaced, $"{prefix}.Read", key, DiffKind.Read);
+                    Add(RulePlaced, $"{prefix}.ById", $"{e.Type}?_id={Esc(e.Id)}", expectMatch: key);
+                    foreach (var p in (e.Patients ?? new()).Where(p => p?.PatientId != null))
+                    {
+                        string foreign = p.External && p.Reference != null ? p.Reference : $"{foreignBase}Patient/{p.PatientId}";
+                        foreach (var param in e.SearchParams ?? new())
+                        {
+                            Add(RulePlaced, $"{prefix}.{param}.Relative", $"{e.Type}?{param}=Patient/{Esc(p.PatientId)}&_id={Esc(e.Id)}", expectMatch: key);
+                            Add(RulePlaced, $"{prefix}.{param}.Foreign", $"{e.Type}?{param}={Esc(foreign)}&_id={Esc(e.Id)}", expectMatch: p.External ? key : null);
+                        }
+
+                        if (string.Equals(e.Type, "Device", StringComparison.Ordinal))
+                        {
+                            Add(RulePlaced, $"{prefix}.Compartment", $"Patient/{Esc(p.PatientId)}/Device?_count=100");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Deleted Patients must read as 410 and leave no stale pointer behind; a resource whose subject moved must be found
+        /// under its new subject, by search and in the new subject's compartment.
+        /// </summary>
         private void AddPostload(SamplePostload postload)
         {
             if (postload == null)

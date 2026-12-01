@@ -163,6 +163,16 @@ and `placement-report.json` adds the resources without a clear patient:
   "referenceTypes": [{ "type": "Practitioner", "id": "pr1", "name": "Smith" }] }
 ```
 
+`cross-patient-samples.json` may also list resources placed by a type rule with a locator (Device by `patient`, Linkage by `source`). They are not Patient compartment members; every non-placing Patient the rule parameter references gets a pointer, including foreign references:
+
+```json
+{ "rulePlaced": [{ "type": "Linkage", "id": "lk1", "case": "foreignPlusLocal", "ruleParam": "source",
+                   "searchParams": ["source", "item"], "homeBucket": 6897, "homeShard": 0, "primaryPatientId": "p1",
+                   "locator": true, "compartmentMember": false,
+                   "patients": [{ "patientId": "x1", "reference": "https://other.example.org/fhir/Patient/x1", "external": true,
+                                  "collidingWithLocalPatient": true, "primary": false, "pointer": true }] }] }
+```
+
 The data generator's post-postload reports (`_report-postload/`, from `report --after-postload`) have the same shapes, without deleted Patients, plus a `postload` block in both files:
 
 ```json
@@ -192,6 +202,7 @@ The corpus is generated from the samples (deterministically for a `--seed`, `--p
 | SortPaging | `_sort=birthdate`, `_sort=family`, `_sort=-date` across pages, and an unsorted equivalent |
 | Totals | `_summary=count` and `_total=accurate` |
 | History | Instance history for Patient, Observation, and Coverage |
+| RulePlaced | Per (type, case) of `rulePlaced` entries: read by id and `{Type}?_id=` (via the locator); for every patient on the entry and every listed search parameter (`Linkage?source=`/`item=`, `Device?patient=`), `&_id=` searches by `Patient/X` (must find the entry on both servers) and by the foreign URL (must find it when the reference is external; an agreement check for local patients). `Patient/X/Device` must agree (Device is not a compartment member). |
 | Postload | With a `postload` block: deleted Patients must read as 410 on both servers, and their `_id`, `subject`, `beneficiary`, and `Group?member` searches must agree (no stale pointers); a resource whose subject moved must be found by `?subject=` and in the new subject's compartment on both, and its read, history, and `_include` must agree |
 | Writes | Conditional create, update (moving the subject across shards), and delete; transactions with `urn:uuid` and conditional references; transaction atomicity. Each records facts (statuses, counts, versions, resolved references) that are read back and compared. |
 
@@ -202,7 +213,7 @@ Comparison rules:
 
 | Status | Meaning |
 |--------|---------|
-| Pass | Same results, and any expected status or match (Postload) seen on both servers |
+| Pass | Same results, and any expected status or match (Postload, RulePlaced) seen on both servers |
 | Mismatch | Different results; the report shows a small diff. Fails the run. |
 | ChainCap | A chained query the baseline answered and sharded rejected with 400, the coordinator's intermediate-id cap. Reported separately; does not fail the run. |
 | Inconclusive | Only differences that cannot be judged: results truncated at `--max-pages`, or totals over harness-written data |

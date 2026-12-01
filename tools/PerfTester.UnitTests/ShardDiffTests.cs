@@ -281,6 +281,54 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         }
 
         [Fact]
+        public void GivenRulePlacedEntries_WhenDeserializedMergedAndBuilt_ThenEachPatientIsSearchedByEveryParamInBothFormsAndOnlyDevicesGetACompartmentCheck()
+        {
+            const string json = """
+                {"rulePlaced":[
+                  {"type":"Linkage","id":"lk1","case":"foreignPlusLocal","ruleParam":"source","searchParams":["source","item"],"homeBucket":6897,"homeShard":0,"primaryPatientId":"p1","locator":true,"compartmentMember":false,
+                   "patients":[{"patientId":"x1","reference":"https://other.example.org/fhir/Patient/x1","external":true,"collidingWithLocalPatient":true,"primary":false,"pointer":true},
+                               {"patientId":"p1","reference":"Patient/p1","external":false,"collidingWithLocalPatient":false,"primary":true,"pointer":false}]},
+                  {"type":"Device","id":"dv1","case":"localPatient","ruleParam":"patient","searchParams":["patient"],"homeBucket":1,"homeShard":0,"primaryPatientId":"p2","locator":true,"compartmentMember":false,
+                   "patients":[{"patientId":"p2","reference":"Patient/p2","external":false,"collidingWithLocalPatient":false,"primary":true,"pointer":false}]}]}
+                """;
+            var report = System.Text.Json.JsonSerializer.Deserialize<CrossPatientSamples>(json, SampleStore.JsonOptions);
+            var samples = TestSamples.Create(5);
+            samples.CrossPatient = new CrossPatientSamples();
+            samples.CrossPatient.Merge(report);
+            samples.CrossPatient.Merge(report);
+
+            var queries = new DiffCorpusBuilder(samples, 3, 7, 2).Build().Where(q => q.Category == DiffCorpusBuilder.RulePlaced).ToList();
+
+            var linkage = Assert.Single(samples.CrossPatient.RulePlaced, r => r.Type == "Linkage");
+            Assert.Equal((6897, true, true), (linkage.HomeBucket, linkage.Locator, linkage.Patients[0].CollidingWithLocalPatient));
+            const string foreignX1 = "https%3A%2F%2Fother.example.org%2Ffhir%2FPatient%2Fx1";
+            const string foreignP1 = "https%3A%2F%2Fother.example.org%2Ffhir%2FPatient%2Fp1";
+            const string foreignP2 = "https%3A%2F%2Fother.example.org%2Ffhir%2FPatient%2Fp2";
+            Assert.Equal(
+                new (string Query, string ExpectMatch)[]
+                {
+                    ("Device/dv1", null),
+                    ("Device?_id=dv1", "Device/dv1"),
+                    ("Device?patient=Patient/p2&_id=dv1", "Device/dv1"),
+                    ($"Device?patient={foreignP2}&_id=dv1", null),
+                    ("Patient/p2/Device?_count=100", null),
+                    ("Linkage/lk1", null),
+                    ("Linkage?_id=lk1", "Linkage/lk1"),
+                    ("Linkage?source=Patient/x1&_id=lk1", "Linkage/lk1"),
+                    ($"Linkage?source={foreignX1}&_id=lk1", "Linkage/lk1"),
+                    ("Linkage?item=Patient/x1&_id=lk1", "Linkage/lk1"),
+                    ($"Linkage?item={foreignX1}&_id=lk1", "Linkage/lk1"),
+                    ("Linkage?source=Patient/p1&_id=lk1", "Linkage/lk1"),
+                    ($"Linkage?source={foreignP1}&_id=lk1", null),
+                    ("Linkage?item=Patient/p1&_id=lk1", "Linkage/lk1"),
+                    ($"Linkage?item={foreignP1}&_id=lk1", null),
+                },
+                queries.Select(q => (q.Query, q.ExpectMatch)));
+            Assert.Equal(DiffKind.Read, queries[0].Kind);
+            Assert.Equal("Linkage.foreignPlusLocal.source.Foreign", queries[8].Name);
+        }
+
+        [Fact]
         public void GivenSampledPatients_WhenWritePatientsArePicked_ThenTheyAreOnDistinctShards()
         {
             var ids = TestSamples.Create(100).Patients.Select(p => p.Id).ToList();
@@ -329,6 +377,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
                 Unanchored = { new SampleResourceRef { Type = "Specimen", Id = "sp1" } },
                 Indirect = { new SampleIndirect { Type = "Observation", Id = "o5", Via = "Specimen/sp2", PatientId = "patient-1" } },
                 ReferenceTypes = { new SampleResourceRef { Type = "Practitioner", Id = "pr1", Name = "Smith" } },
+                RulePlaced = { new SampleRulePlaced { Type = "Device", Id = "dv1", Case = "noPatient", SearchParams = { "patient" } } },
                 Postload = new SamplePostload
                 {
                     DeletedPatientIds = { "d1" },
