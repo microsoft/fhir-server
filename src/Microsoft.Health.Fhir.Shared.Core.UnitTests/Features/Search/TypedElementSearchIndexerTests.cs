@@ -9,9 +9,11 @@ using System.Linq;
 using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.FhirPath;
@@ -19,6 +21,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -676,9 +679,85 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
             ReferenceSearchValue value = Assert.IsType<ReferenceSearchValue>(Assert.Single(searchIndexer.Extract(observation.ToResourceElement())).Value);
 
-            Assert.Equal("Patient", value.ResourceType);
+            Assert.Null(value.ResourceType);
             Assert.Equal(65, value.OverlongResourceIdLength);
             Assert.Equal(64, value.MaxResourceIdLength);
+        }
+
+        [Theory]
+        [InlineData(".")]
+        [InlineData("..")]
+        [InlineData("../Patient/b")]
+        [InlineData("http:Patient/a/../b")]
+        [InlineData("x/../https://localhost/Patient/a")]
+        [InlineData(@"Patient/a\..\b")]
+        [InlineData("Patient/a/../b/c")]
+        [InlineData("Patient/a/./b")]
+        [InlineData("https://localhost/a/../#Patient/b")]
+        public async System.Threading.Tasks.Task GivenARejectedReferenceAndASingleTarget_WhenExtract_ThenTheFallbackStaysUntyped(string reference)
+        {
+            // Arrange
+            ISearchIndexer searchIndexer = await CreateReferenceSearchIndexer("subject", "Observation.subject", "Patient");
+            var observation = new Observation { Subject = new ResourceReference(reference) };
+
+            // Act
+            ReferenceSearchValue value = Assert.IsType<ReferenceSearchValue>(Assert.Single(searchIndexer.Extract(observation.ToResourceElement())).Value);
+
+            // Assert
+            Assert.Null(value.ResourceType);
+            Assert.Null(value.BaseUri);
+            Assert.Equal(reference, value.ResourceId);
+        }
+
+        [Theory]
+        [InlineData(false, 64, true)]
+        [InlineData(false, 65, false)]
+        [InlineData(true, 65, true)]
+        [InlineData(true, 128, true)]
+        [InlineData(true, 129, false)]
+        public void GivenABareReferenceAndASingleTarget_WhenExtract_ThenPromotionUsesTheActiveIdPolicy(bool longIds, int length, bool promoted)
+        {
+            // Arrange
+            ResourceIdPolicy policy = ResourceIdPolicy.From(longIds);
+            var definitions = Substitute.For<ISupportedSearchParameterDefinitionManager>();
+            definitions.GetSearchParameters("Observation").Returns(new[]
+            {
+                new SearchParameterInfo("subject", "subject", ValueSets.SearchParamType.Reference, new Uri("http://example.org/subject"), expression: "Observation.subject", targetResourceTypes: new[] { "Patient" }),
+            });
+            var instance = Substitute.For<IFhirServerInstanceConfiguration>();
+            var parser = new ReferenceSearchValueParser(new FhirRequestContextAccessor(), instance, policy);
+            var converters = new FhirTypedElementToSearchValueConverterManager(new[] { new ResourceReferenceToReferenceSearchValueConverter(parser) });
+            using ServiceProvider services = new ServiceCollection().AddSingleton(policy).BuildServiceProvider();
+            var indexer = ActivatorUtilities.CreateInstance<TypedElementSearchIndexer>(
+                services, definitions, converters, Substitute.For<IReferenceToElementResolver>(), ModelInfoProvider.Instance, new FirelyFhirPathProvider(), Substitute.For<ILogger<TypedElementSearchIndexer>>());
+            string id = new string('a', length);
+            var observation = new Observation { Subject = new ResourceReference(id) };
+
+            // Act
+            ReferenceSearchValue value = Assert.IsType<ReferenceSearchValue>(Assert.Single(indexer.Extract(observation.ToResourceElement())).Value);
+
+            // Assert
+            Assert.Equal(promoted ? "Patient" : null, value.ResourceType);
+            Assert.Equal(id, value.ResourceId);
+            Assert.Equal(promoted ? (int?)null : length, value.OverlongResourceIdLength);
+        }
+
+        [Theory]
+        [InlineData(64)]
+        [InlineData(128)]
+        public async System.Threading.Tasks.Task GivenARejectedReferenceWithAnIdSizedPrefix_WhenExtract_ThenTruncationCannotRestoreATypedIdentity(int length)
+        {
+            // Arrange
+            ISearchIndexer searchIndexer = await CreateReferenceSearchIndexer("subject", "Observation.subject", "Patient");
+            string reference = new string('a', length) + "/../../Patient/b";
+            var observation = new Observation { Subject = new ResourceReference(reference) };
+
+            // Act
+            ReferenceSearchValue value = Assert.IsType<ReferenceSearchValue>(Assert.Single(searchIndexer.Extract(observation.ToResourceElement())).Value);
+
+            // Assert
+            Assert.Null(value.ResourceType);
+            Assert.Equal(reference, value.ResourceId);
         }
 
         [Theory]

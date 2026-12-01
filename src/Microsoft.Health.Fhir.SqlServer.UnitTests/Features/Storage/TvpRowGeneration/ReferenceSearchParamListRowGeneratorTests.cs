@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -99,6 +100,29 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
             Assert.Equal("https://external-server.com/fhir/", row.BaseUri);
             Assert.Equal((short)4, row.ReferenceResourceTypeId);
             Assert.Null(row.ReferenceResourceVersion);
+        }
+
+        [Theory]
+        [InlineData(false, 64)]
+        [InlineData(true, 128)]
+        public void GivenAnOpaqueReferenceWithAnIdSizedPrefix_WhenGeneratingARow_ThenTruncationKeepsTheTypeMissing(bool longIds, int prefixLength)
+        {
+            // Arrange
+            ResourceIdPolicy policy = ResourceIdPolicy.From(longIds);
+            var parser = new ReferenceSearchValueParser(new FhirRequestContextAccessor(), Substitute.For<IFhirServerInstanceConfiguration>(), policy);
+            string reference = new string('a', prefixLength) + "/../../Patient/b";
+            ReferenceSearchValue value = parser.Parse(reference);
+            var generator = new ReferenceSearchParamListRowGenerator(CreateModel(policy), new SearchParameterToSearchValueTypeMap());
+
+            // Act
+            bool generated = generator.TryGenerateRow(1, 2L, 3, value, results: null, out ReferenceSearchParamListRow row);
+
+            // Assert
+            Assert.True(generated);
+            Assert.Equal(reference, value.ResourceId);
+            Assert.Equal(new string('a', prefixLength), row.ReferenceResourceId);
+            Assert.Null(row.ReferenceResourceTypeId);
+            Assert.Null(row.BaseUri);
         }
 
         [Theory]

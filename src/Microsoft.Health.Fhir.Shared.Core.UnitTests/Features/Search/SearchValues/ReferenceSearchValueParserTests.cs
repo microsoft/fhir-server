@@ -92,6 +92,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchValues
         [InlineData("https://localhost/stu3/Patient/refdot-a/../refdot-b", null, "refdot-b")]
         [InlineData("https://external-server.com/fhir/Patient/refdot-a/../refdot-b", "https://external-server.com/fhir/", "refdot-b")]
         [InlineData("https://external-server.com/fhir/../Patient/refdot-b", "https://external-server.com/", "refdot-b")]
+        [InlineData("Patient/a/.%2E/refdot-b", null, "refdot-b")]
+        [InlineData("Patient/a/%2e./refdot-b", null, "refdot-b")]
+        [InlineData("Patient/%2e/refdot-b", null, "refdot-b")]
+        [InlineData("Patient/a/../refdot-b?x=Patient/c", null, "refdot-b")]
+        [InlineData("Patient/a/../refdot-b/_history/2", null, "refdot-b")]
+        [InlineData("Patient/refdot-b/_history/2/../3", null, "refdot-b")]
+        [InlineData("https://external-server.com/../../Patient/refdot-b", "https://external-server.com/", "refdot-b")]
+        [InlineData("https://external-server.com/Patient/service/Patient/refdot-b", "https://external-server.com/Patient/service/", "refdot-b")]
         public void GivenAReferenceWithDotSegments_WhenParsing_ThenItIsResolvedToTheReferencedResource(string reference, string baseUri, string resourceId)
         {
             ReferenceSearchValue value = _referenceSearchValueParser.Parse(reference);
@@ -124,6 +132,74 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchValues
             Assert.Null(value.ResourceType);
             Assert.Null(value.BaseUri);
             Assert.Equal(reference, value.ResourceId);
+        }
+
+        [Theory]
+        [InlineData("http:Patient/a/../b")]
+        [InlineData("https:Patient/a/../b")]
+        [InlineData("http:/Patient/a/../b")]
+        [InlineData("x/../https://localhost/stu3/Patient/a")]
+        [InlineData(@"Patient/a\..\b")]
+        [InlineData(@"Patient/a/..\b")]
+        [InlineData(@"Patient/a\../b")]
+        [InlineData("Patient/a/.\t./b")]
+        [InlineData("Patient/a/..\r/b")]
+        [InlineData("Patient/a/..\n/b")]
+        [InlineData("Patient/a\t")]
+        [InlineData("Patient/a/../b/c")]
+        [InlineData("Patient/a/./b")]
+        [InlineData("Patient/a/b")]
+        [InlineData("Patient/a/")]
+        [InlineData("Patient/a/.")]
+        [InlineData("Patient/a/b/..")]
+        [InlineData("Patient/a//../b")]
+        [InlineData("Patient/a/../b!tail")]
+        [InlineData("Patient/a/../b%2fc")]
+        [InlineData("Patient/a/../b%5cc")]
+        [InlineData("Patient/a/../b/_history/2/extra")]
+        [InlineData("Patient/a/../b/_history/")]
+        [InlineData("Patient/%252e%252e/Patient/b")]
+        [InlineData("Patient/.%2e./b")]
+        [InlineData("%50atient/./b")]
+        [InlineData("Patient/./ref%2Da")]
+        [InlineData("https://localhost/stu3/a/../#Patient/b")]
+        [InlineData("https://localhost/stu3/a/../?x=Patient/b")]
+        [InlineData("https://localhost/stu3/#Patient/b")]
+        [InlineData("https://localhost/stu3/?x=Patient/b")]
+        [InlineData("https://localhost/stu3/Patient/a/../b/c")]
+        [InlineData("https://localhost/stu3/Patient/a/")]
+        [InlineData("https:///stu3/Patient/b")]
+        [InlineData(" https://localhost/stu3/Patient/b")]
+        public void GivenAnAmbiguousReference_WhenParsing_ThenNoResourceIdentityIsInvented(string reference)
+        {
+            // Act
+            ReferenceSearchValue value = _referenceSearchValueParser.Parse(reference);
+
+            // Assert
+            Assert.Equal(ReferenceKind.InternalOrExternal, value.Kind);
+            Assert.Null(value.ResourceType);
+            Assert.Null(value.BaseUri);
+            Assert.Equal(reference, value.ResourceId);
+        }
+
+        [Fact]
+        public void GivenDifferentRequestAndConfiguredBases_WhenParsing_ThenOnlyTheRequestBaseIsInternal()
+        {
+            // Arrange
+            var requestBase = new Uri("https://public.example/fhir/");
+            _fhirRequestContextAccessor.RequestContext.BaseUri.Returns(requestBase);
+
+            // Act
+            ReferenceSearchValue internalValue = _referenceSearchValueParser.Parse("https://public.example/fhir/Patient/a/../b");
+            ReferenceSearchValue externalValue = _referenceSearchValueParser.Parse("https://localhost/stu3/Patient/a/../b");
+
+            // Assert
+            Assert.Equal(ReferenceKind.Internal, internalValue.Kind);
+            Assert.Null(internalValue.BaseUri);
+            Assert.Equal("b", internalValue.ResourceId);
+            Assert.Equal(ReferenceKind.External, externalValue.Kind);
+            Assert.Equal(BaseUri, externalValue.BaseUri);
+            Assert.Equal("b", externalValue.ResourceId);
         }
 
         [Theory]
