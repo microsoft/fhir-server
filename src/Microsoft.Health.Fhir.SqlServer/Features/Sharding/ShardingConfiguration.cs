@@ -102,6 +102,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public int CrossShardTransactionTimeoutSeconds { get; set; } = 60;
 
         /// <summary>
+        /// Gets or sets how transaction bundles that write to more than one database commit.
+        /// </summary>
+        public CrossShardTransactionMode CrossShardTransactionMode { get; set; } = CrossShardTransactionMode.Elastic;
+
+        /// <summary>
+        /// Gets or sets how many times a cross-shard transaction that the server runs as a whole (a parallel transaction bundle)
+        /// is retried after a conflict or a transient failure.
+        /// </summary>
+        public int MaxCrossShardTransactionRetries { get; set; } = 3;
+
+        /// <summary>
         /// Gets or sets the maximum number of shards queried in parallel by one request.
         /// </summary>
         public int MaxShardQueryParallelism { get; set; } = 16;
@@ -148,6 +159,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             if (Shards.Count > BucketCount)
             {
                 throw new InvalidOperationException($"{SectionName}: there can't be more shards than buckets.");
+            }
+
+            if (CrossShardTransactionTimeoutSeconds <= 0)
+            {
+                throw new InvalidOperationException($"{SectionName}:{nameof(CrossShardTransactionTimeoutSeconds)} must be positive.");
+            }
+
+            if (MaxCrossShardTransactionRetries < 0)
+            {
+                throw new InvalidOperationException($"{SectionName}:{nameof(MaxCrossShardTransactionRetries)} can't be negative.");
             }
 
             var ids = new HashSet<short>();

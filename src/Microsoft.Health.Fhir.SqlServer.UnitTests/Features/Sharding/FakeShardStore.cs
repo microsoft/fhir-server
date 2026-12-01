@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -78,6 +79,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public List<string> UsedResourceTypes { get; } = new();
 
+        /// <summary>
+        /// Gets exceptions thrown by the next transactional merges, one per merge.
+        /// </summary>
+        public Queue<Exception> TransactionMergeExceptions { get; } = new();
+
+        /// <summary>
+        /// Gets or sets a value indicating whether transactional merges report a failed operation.
+        /// </summary>
+        public bool FailTransactionMerge { get; set; }
+
         public Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
         {
             _log.Add($"import:{ShardId}");
@@ -113,6 +124,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             }
 
             return Task.FromResult(new MergeOutcome(MergeOutcomeFinalState.Completed, results));
+        }
+
+        public async Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken)
+        {
+            await transaction.GetConnectionAsync(ShardId, cancellationToken);
+            lock (_log)
+            {
+                _log.Add($"txMerge:{ShardId}");
+            }
+
+            if (TransactionMergeExceptions.TryDequeue(out Exception exception))
+            {
+                throw exception;
+            }
+
+            var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            foreach (ResourceWrapperOperation operation in resources)
+            {
+                if (FailTransactionMerge)
+                {
+                    results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new PreconditionFailedException("version mismatch"));
+                    continue;
+                }
+
+                lock (_log)
+                {
+                    Merged.Add((operation.Wrapper, BucketIdProvider?.Invoke(operation.Wrapper)));
+                    Resources[Key(operation.Wrapper)] = operation.Wrapper;
+                }
+
+                results[operation.GetIdentifier()] = new DataStoreOperationOutcome(new UpsertOutcome(operation.Wrapper, SaveOutcomeType.Created));
+            }
+
+            return new MergeOutcome(FailTransactionMerge ? MergeOutcomeFinalState.CompletedWithFailures : MergeOutcomeFinalState.Completed, results);
         }
 
         public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)

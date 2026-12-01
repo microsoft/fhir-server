@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -47,6 +48,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly ISqlRetryService _catalogRetryService;
         private readonly ShardingMetrics _metrics;
+        private readonly ICrossShardTransactionFactory _transactionFactory;
+        private readonly ICrossShardTransactionContext _transactionContext;
+        private readonly ShardingResponseHeaders _responseHeaders;
+        private readonly ShardingConfiguration _configuration;
         private readonly ILogger<ShardedFhirDataStore> _logger;
         private readonly ConcurrentDictionary<ShardResourceKey, short> _homeBuckets = new();
 
@@ -61,6 +66,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             ISqlRetryService catalogRetryService,
             ShardingMetrics metrics,
+            ICrossShardTransactionFactory transactionFactory,
+            ICrossShardTransactionContext transactionContext,
+            ShardingResponseHeaders responseHeaders,
+            IOptions<ShardingConfiguration> configuration,
             ILogger<ShardedFhirDataStore> logger)
         {
             _stores = EnsureArg.IsNotNull(stores, nameof(stores));
@@ -73,6 +82,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
             _catalogRetryService = EnsureArg.IsNotNull(catalogRetryService, nameof(catalogRetryService));
             _metrics = EnsureArg.IsNotNull(metrics, nameof(metrics));
+            _transactionFactory = EnsureArg.IsNotNull(transactionFactory, nameof(transactionFactory));
+            _transactionContext = EnsureArg.IsNotNull(transactionContext, nameof(transactionContext));
+            _responseHeaders = EnsureArg.IsNotNull(responseHeaders, nameof(responseHeaders));
+            _configuration = EnsureArg.IsNotNull(configuration?.Value, nameof(configuration));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -110,10 +123,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             await PreparePointersAsync(routes, map, cancellationToken);
 
             List<IGrouping<short, WriteRoute>> groups = routes.GroupBy(r => r.ShardId).ToList();
-            if (groups.Count > 1 && (mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction))
+
+            ICrossShardTransaction current = mergeOptions.EnlistInTransaction ? _transactionContext.Current : null;
+            if (current != null)
             {
-                // Atomic writes across shards need a cross-shard transaction (ADR 2611 section 5).
-                throw new BadRequestException("A transaction can't yet write resources that are stored in different shards.");
+                return await MergeInCurrentTransactionAsync(current, routes, groups, mergeOptions, map, cancellationToken);
+            }
+
+            if ((mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction) && groups.Count > 1)
+            {
+                return await MergeInOwnTransactionAsync(routes, groups, mergeOptions, map, cancellationToken);
             }
 
             var outcomes = new List<MergeOutcome>(groups.Count);
@@ -144,6 +163,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             MergeOutcome outcome = Combine(outcomes);
 
+            if (failure == null && mergeOptions.IsBundleTransaction)
+            {
+                // A parallel transaction bundle whose resources all live in one database commits in that database's own transaction.
+                bool committed = outcome.State != MergeOutcomeFinalState.CompletedWithFailures;
+                _metrics.TransactionCompleted(1, committed);
+                _responseHeaders.SetTransaction(retries: 0, shards: 1);
+            }
+
             await CleanUpPointersAsync(routes, outcome, map, cancellationToken);
             await ReplicateAsync(routes, outcome, map, cancellationToken);
 
@@ -153,6 +180,116 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             return outcome;
+        }
+
+        /// <summary>
+        /// Writes inside the request's open cross-shard transaction (a sequential transaction bundle). Shard and catalog writes
+        /// enlist in it, so they commit or roll back together. Work that must only see committed data (pointer cleanup and
+        /// replica copies) runs after the commit.
+        /// </summary>
+        private async Task<MergeOutcome> MergeInCurrentTransactionAsync(
+            ICrossShardTransaction transaction,
+            List<WriteRoute> routes,
+            List<IGrouping<short, WriteRoute>> groups,
+            MergeOptions mergeOptions,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            var outcomes = new List<MergeOutcome>(groups.Count);
+            foreach (IGrouping<short, WriteRoute> group in groups)
+            {
+                IReadOnlyList<ResourceWrapperOperation> operations = group.Select(r => r.Operation).ToList();
+                outcomes.Add(await GetStore(group.Key).MergeInTransactionAsync(operations, mergeOptions, transaction, cancellationToken));
+            }
+
+            MergeOutcome outcome = Combine(outcomes);
+            transaction.OnCommitted(async ct =>
+            {
+                await CleanUpPointersAsync(routes, outcome, map, ct);
+                await ReplicateAsync(routes, outcome, map, ct);
+            });
+
+            return outcome;
+        }
+
+        /// <summary>
+        /// Writes resources that live in more than one database atomically, in a cross-shard transaction that this call owns
+        /// (a parallel transaction bundle). A conflict or transient failure retries the whole transaction.
+        /// </summary>
+        private async Task<MergeOutcome> MergeInOwnTransactionAsync(
+            List<WriteRoute> routes,
+            List<IGrouping<short, WriteRoute>> groups,
+            MergeOptions mergeOptions,
+            ShardMapSnapshot map,
+            CancellationToken cancellationToken)
+        {
+            if (_configuration.CrossShardTransactionMode == CrossShardTransactionMode.Disabled)
+            {
+                throw new BadRequestException("A transaction can't write resources that are stored in different shards on this server.");
+            }
+
+            for (int attempt = 0; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                bool committed = false;
+                using ICrossShardTransaction transaction = _transactionFactory.Begin();
+                try
+                {
+                    // Enlist in a fixed order, then write the shards in parallel. Each shard's merge uses only its own connection.
+                    foreach (IGrouping<short, WriteRoute> group in groups.OrderBy(g => g.Key))
+                    {
+                        await transaction.GetConnectionAsync(group.Key, cancellationToken);
+                    }
+
+                    MergeOutcome[] results = await Task.WhenAll(groups.Select(g =>
+                        GetStore(g.Key).MergeInTransactionAsync(g.Select(r => r.Operation).ToList(), mergeOptions, transaction, cancellationToken)));
+
+                    MergeOutcome outcome = Combine(results.ToList());
+                    if (outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
+                    {
+                        transaction.Rollback();
+                        _metrics.TransactionCompleted(groups.Count, committed: false);
+                        _responseHeaders.SetTransaction(attempt, groups.Count);
+                        return outcome;
+                    }
+
+                    await transaction.CommitAsync(cancellationToken);
+                    committed = true;
+                    _metrics.TransactionCompleted(groups.Count, committed: true);
+                    _responseHeaders.SetTransaction(attempt, groups.Count);
+
+                    await CleanUpPointersAsync(routes, outcome, map, CancellationToken.None);
+                    await ReplicateAsync(routes, outcome, map, CancellationToken.None);
+                    return outcome;
+                }
+                catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
+                {
+                    transaction.Rollback();
+                    _metrics.TransactionRetried();
+                    _logger.LogWarning(ex, "Cross-shard transaction over {Shards} shards failed on attempt {Attempt}; retrying it.", groups.Count, attempt + 1);
+                }
+                catch (Exception) when (!committed)
+                {
+                    transaction.Rollback();
+                    _metrics.TransactionCompleted(groups.Count, committed: false);
+                    _responseHeaders.SetTransaction(attempt, groups.Count);
+                    throw;
+                }
+            }
+        }
+
+        private static bool IsRetriableTransactionFailure(Exception ex)
+        {
+            Exception inner = ex is AggregateException aggregate ? aggregate.InnerException : ex;
+
+            // An in-doubt commit may have applied, so it is never retried. A failed promotion or an unknown outcome
+            // (TransactionFailedException) isn't retried either.
+            if (inner is System.Transactions.TransactionInDoubtException or Microsoft.Health.Abstractions.Exceptions.TransactionFailedException)
+            {
+                return false;
+            }
+
+            return inner is ResourceConflictException or System.Transactions.TransactionException || inner.IsRetriable();
         }
 
         public async Task<UpsertOutcome> UpsertAsync(ResourceWrapperOperation resource, CancellationToken cancellationToken)

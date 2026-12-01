@@ -110,6 +110,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
                 Substitute.For<ISqlRetryService>(),
                 metrics,
+                new FakeCrossShardTransactionFactory(),
+                Substitute.For<ICrossShardTransactionContext>(),
+                new ShardingResponseHeaders(Substitute.For<Microsoft.AspNetCore.Http.IHttpContextAccessor>()),
+                Options.Create(new ShardingConfiguration()),
                 NullLogger<ShardedFhirDataStore>.Instance);
 
             ISearchParameterDefinitionManager definitions = Substitute.For<ISearchParameterDefinitionManager>();
