@@ -74,14 +74,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// Determines whether a resource type has secondary-patient compartment pointers.
         /// </summary>
         /// <remarks>
-        /// Patient is included because <c>Patient.link</c> puts a Patient in the compartments of the Patients it links to.
+        /// Patient is included because <c>Patient.link</c> puts a Patient in the compartments of the Patients it links to. A type
+        /// placed by a rule has pointers for the Patients its rule parameter references that don't place it, such as external
+        /// references, so a search on that parameter can be routed.
         /// </remarks>
         /// <param name="resourceType">The resource type.</param>
         /// <returns><c>true</c> if the type can have pointers.</returns>
         public bool HasCompartmentPointers(string resourceType)
             => IsLocated(resourceType)
-                ? _primaryPatientResolver.IsPatientCompartmentType(resourceType)
+                ? _placementRules.ContainsKey(resourceType) || _primaryPatientResolver.IsPatientCompartmentType(resourceType)
                 : string.Equals(resourceType, KnownResourceTypes.Patient, StringComparison.Ordinal) && _primaryPatientResolver.GetOrderedParameters(resourceType).Count > 0;
+
+        /// <summary>
+        /// Determines whether a reference parameter of a type is covered by compartment pointers: every resource of the type that
+        /// references Patient X through it is on X's shard or has a pointer on X's shard.
+        /// </summary>
+        /// <param name="resourceType">The resource type.</param>
+        /// <param name="parameterCode">The search parameter code.</param>
+        /// <returns><c>true</c> if a search on the parameter can be routed to the patient's shard and its pointers.</returns>
+        public bool IsPointerParameter(string resourceType, string parameterCode)
+            => HasCompartmentPointers(resourceType) && GetPointerParameters(resourceType).Contains(parameterCode, StringComparer.Ordinal);
 
         /// <summary>
         /// Gets the bucket of the locator row of a resource: the hash of <c>Type/id</c>.
@@ -143,7 +155,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 IReadOnlyList<string> rulePatients = PrimaryPatientResolver.GetPatientReferences(new[] { ruleParameter }, searchIndices);
                 return rulePatients.Count > 0
-                    ? new ResourcePlacement(PlacementKind.Rule, ShardPlacementHash.GetPatientBucket(rulePatients[0], BucketCount), rulePatients[0], Array.Empty<string>())
+                    ? new ResourcePlacement(PlacementKind.Rule, ShardPlacementHash.GetPatientBucket(rulePatients[0], BucketCount), rulePatients[0], rulePatients.Skip(1).ToArray())
                     : new ResourcePlacement(PlacementKind.Hashed, GetLocatorBucket(resourceType, resourceId), null, Array.Empty<string>());
             }
 
@@ -162,14 +174,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         /// <summary>
         /// Gets the ids of every Patient that needs a compartment pointer to the resource: the Patients it references through a
-        /// Patient compartment parameter, local ones first (primary first), then external ones.
+        /// Patient compartment parameter, or through its placement rule's parameter, local ones first (primary first), then external ones.
         /// </summary>
         /// <param name="resourceType">The resource type.</param>
         /// <param name="searchIndices">The resource's search indices.</param>
         /// <returns>The Patient ids.</returns>
         public IReadOnlyList<string> GetCompartmentPatients(string resourceType, IReadOnlyCollection<SearchIndexEntry> searchIndices)
             => HasCompartmentPointers(resourceType)
-                ? _primaryPatientResolver.GetReferencedPatientIds(resourceType, searchIndices)
+                ? PrimaryPatientResolver.GetReferencedPatientIds(GetPointerParameters(resourceType), searchIndices)
                 : Array.Empty<string>();
+
+        private IReadOnlyList<string> GetPointerParameters(string resourceType)
+            => _placementRules.TryGetValue(resourceType, out string ruleParameter)
+                ? new[] { ruleParameter }
+                : _primaryPatientResolver.GetOrderedParameters(resourceType);
     }
 }

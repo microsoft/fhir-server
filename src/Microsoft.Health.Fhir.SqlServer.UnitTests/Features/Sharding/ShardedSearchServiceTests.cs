@@ -34,7 +34,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
     [Collection(Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.ModelInfoProviderSerialCollection.Name)]
     public sealed class ShardedSearchServiceTests : IDisposable
     {
-        private static readonly string[] TypeNames = { "Group", KnownResourceTypes.Observation, KnownResourceTypes.Patient, KnownResourceTypes.Practitioner, KnownResourceTypes.SearchParameter };
+        private static readonly string[] TypeNames = { "Group", KnownResourceTypes.Observation, KnownResourceTypes.Patient, KnownResourceTypes.Practitioner, KnownResourceTypes.SearchParameter, "Device" };
 
         private static readonly SearchParameterInfo TypeParameter = new(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType, SearchParamType.Token);
         private static readonly SearchParameterInfo IdParameter = new(SearchParameterNames.Id, SearchParameterNames.Id, SearchParamType.Token);
@@ -43,6 +43,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         private static readonly SearchParameterInfo SubjectParameter = new("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/clinical-subject"), targetResourceTypes: new[] { "Group", KnownResourceTypes.Patient });
         private static readonly SearchParameterInfo PerformerParameter = new("performer", "performer", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-performer"), targetResourceTypes: new[] { KnownResourceTypes.Patient, KnownResourceTypes.Practitioner });
         private static readonly SearchParameterInfo MemberParameter = new("member", "member", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Group-member"), targetResourceTypes: new[] { KnownResourceTypes.Patient });
+        private static readonly SearchParameterInfo DevicePatientParameter = new("patient", "patient", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Device-patient"), targetResourceTypes: new[] { KnownResourceTypes.Patient });
         private static readonly SearchParameterInfo NameParameter = new("name", "name", SearchParamType.String);
         private static readonly SearchParameterInfo CodeParameter = new("code", "code", SearchParamType.Token);
 
@@ -57,7 +58,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public ShardedSearchServiceTests()
         {
-            ModelInfoProvider.SetProvider(MockModelInfoProviderBuilder.Create(FhirSpecification.R4).AddKnownTypes("Practitioner", "SearchParameter", "Group").Build());
+            ModelInfoProvider.SetProvider(MockModelInfoProviderBuilder.Create(FhirSpecification.R4).AddKnownTypes("Practitioner", "SearchParameter", "Group", "Device").Build());
 
             _shards = _map.ShardIds.ToDictionary(id => id, id => new FakeShardStore(id, _log));
             _catalog = new FakeShardStore(ShardStoreProvider.CatalogShardId, _log);
@@ -211,6 +212,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenADevicePatientSearch_WhenThePatientHasAPointer_ThenOnlyThePatientShardAndThePointerShardAreSearched()
+        {
+            // Device is placed by its patient rule, so Device?patient=Patient/X routes like a compartment parameter.
+            string patientId = PatientOnShard(1);
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, "Device", "external-patient-device", BucketOnShard(2)));
+
+            await _service.SearchAsync(Search(Expression.And(Types("Device"), Reference(DevicePatientParameter, patientId))), CancellationToken.None);
+
+            Assert.Equal(new short[] { 1, 2 }, SearchedShards());
+        }
+
+        [Fact]
         public async Task GivenAPatientCompartmentSearch_WhenThePatientHasNoPointers_ThenOnlyThePatientShardIsSearched()
         {
             string patientId = PatientOnShard(2);
@@ -291,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 SearchParameterExpression typeCondition = Assert.IsType<SearchParameterExpression>(Assert.Single(_shards[shardId].Searches).Expression);
                 Assert.Same(TypeParameter, typeCondition.Parameter);
                 InExpression<string> types = Assert.IsType<InExpression<string>>(typeCondition.Expression);
-                Assert.Equal(new[] { "Group", KnownResourceTypes.Observation, KnownResourceTypes.Patient }, types.Values);
+                Assert.Equal(new[] { "Device", "Group", KnownResourceTypes.Observation, KnownResourceTypes.Patient }, types.Values);
             }
         }
 
@@ -590,9 +603,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 .Select(e => (e.Expression as StringExpression)?.Value)
                 .FirstOrDefault();
 
-        private static Expression Subject(string patientId)
+        private static Expression Subject(string patientId) => Reference(SubjectParameter, patientId);
+
+        private static Expression Reference(SearchParameterInfo parameter, string patientId)
             => Expression.SearchParameter(
-                SubjectParameter,
+                parameter,
                 Expression.And(
                     Expression.StringEquals(FieldName.ReferenceResourceType, null, KnownResourceTypes.Patient, false),
                     Expression.StringEquals(FieldName.ReferenceResourceId, null, patientId, false)));
