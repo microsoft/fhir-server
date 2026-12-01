@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading;
+using Microsoft.Health.Internal.Fhir.PatientShardingSpike.Placement;
 using Xunit;
 
 namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
@@ -21,6 +22,33 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.UnitTests
 
             Assert.Equal(type, actualType);
             Assert.Equal(id, actualId);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(10)]
+        [InlineData(7)]
+        public void GivenAShardCount_WhenOrphanCheckBucketRangesAreComputed_ThenTheyPartitionTheBucketsExactlyAsTheDefaultMap(int shards)
+        {
+            int next = 0;
+            for (int shard = 0; shard < shards; shard++)
+            {
+                (short lo, short hi) = OrphanChecker.BucketRange(shard, shards);
+
+                Assert.Equal(next, lo);
+                Assert.Equal(shard, PlacementHash.ShardForBucket(lo, shards));
+                Assert.Equal(shard, PlacementHash.ShardForBucket(hi, shards));
+                if (hi + 1 < PlacementHash.BucketCount)
+                {
+                    Assert.Equal(shard + 1, PlacementHash.ShardForBucket(hi + 1, shards));
+                }
+
+                next = hi + 1;
+            }
+
+            Assert.Equal(PlacementHash.BucketCount, next);
         }
     }
 }

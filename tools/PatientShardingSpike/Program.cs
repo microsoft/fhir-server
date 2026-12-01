@@ -79,7 +79,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   the other shard). Avoids every resource, patient and identifier earlier batches touched. Writes _postload in
                   the layout postload reads, plus _postload/expected.json for verify.
 
-              verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K]
+              verify --data <partition output> [--shard-connection "<template with {0}>"] [--only-shard K] [--parallel 4] [--orphans]
                      [--baseline-connection <cs>]
                      [--postload-results <sharded.json,...> --postload-data <loc,...> [--baseline-postload-results <file,...>]
                       [--known-orphans Type/id,...] [--pointer-grace <seconds, default 3600>]]
@@ -90,7 +90,8 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   resource (orphan check). List several applied batches (comma-separated, in order) to verify them cumulatively;
                   a batch's _postload/expected.json (postload-plan) adds planned-failure checks. --known-orphans excludes already-
                   diagnosed rows from the diffs and the orphan count, and reports whether they are still present. After postload
-                  only missing pointers fail; spare ones are listed as within or past --pointer-grace (by LastWriteDate).
+                  only missing pointers fail; spare ones are listed as within or past --pointer-grace (by LastWriteDate); the
+                  same applies before postload. --orphans (all shards) adds the set-based orphan check before postload too.
 
               backfill --data <loc> --shards N --shard-connection "<template with {0} = shard number>"
                        [--catalog-connection <cs>] [--truncate] [--only-shard K]
@@ -313,20 +314,43 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                 return await postloadVerifier.RunAsync(options.Get("shard-connection"), options.Get("baseline-connection"), cancellationToken) == 0 ? 0 : 3;
             }
 
-            var verifier = new ShardVerifier(FileStore.Open(options.Required("data")), Console.Out);
+            var verifier = new ShardVerifier(FileStore.Open(options.Required("data")), Console.Out)
+            {
+                PointerGrace = TimeSpan.FromSeconds(options.Int("pointer-grace", 3600)),
+            };
             IReadOnlyList<PartitionManifest> manifests = await verifier.ReadManifestsAsync(cancellationToken);
             int problems = 0;
             string template = options.Get("shard-connection");
             int only = options.Int("only-shard", -1);
             if (template != null)
             {
-                for (int shard = 0; shard < manifests[0].ShardCount; shard++)
+                int[] shards = Enumerable.Range(0, manifests[0].ShardCount).Where(s => only < 0 || only == s).ToArray();
+                var results = new VerifyResult[shards.Length];
+                await Parallel.ForEachAsync(
+                    Enumerable.Range(0, shards.Length),
+                    new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, options.Int("parallel", 4)), CancellationToken = cancellationToken },
+                    async (i, ct) => results[i] = await verifier.VerifyShardAsync(RoutingBackfill.ShardConnectionString(template, shards[i]), shards[i], manifests, ct));
+                foreach (VerifyResult result in results)
                 {
-                    if (only < 0 || only == shard)
+                    verifier.Print(result);
+                    problems += result.Problems;
+                }
+
+                if (options.Flag("orphans") && only < 0)
+                {
+                    Console.WriteLine("Orphan check (every locator and pointer must reach a current resource on its bucket's shard):");
+                    var checker = new OrphanChecker(template, manifests[0].ShardCount, Console.Out) { Parallelism = Math.Max(1, options.Int("parallel", 4)) };
+                    foreach (OrphanTableResult table in await checker.RunAsync(cancellationToken))
                     {
-                        VerifyResult result = await verifier.VerifyShardAsync(RoutingBackfill.ShardConnectionString(template, shard), shard, manifests, cancellationToken);
-                        verifier.Print(result);
-                        problems += result.Problems;
+                        int orphans = table.Orphans.Count();
+                        int elsewhere = table.Elsewhere.Count();
+                        Console.WriteLine($"  {table.Table}: {table.Rows:N0} rows, {orphans} orphaned (resource on no shard), {elsewhere} pointing at the wrong shard, {table.DeletedTargets:N0} whose resource's current version is deleted{(table.Unreached > table.Candidates.Count ? $"; only {table.Candidates.Count:N0} of {table.Unreached:N0} unreached rows classified" : string.Empty)}.");
+                        foreach (OrphanCandidate c in table.Candidates.Take(50))
+                        {
+                            Console.WriteLine($"    {c.Type}/{c.Id} bucket {c.Bucket} (row on shard {c.RowShard}{(c.PatientId == null ? string.Empty : ", patient " + c.PatientId)}): {(c.FoundOn.Count == 0 ? "on no shard" : "found on shard(s) " + string.Join(",", c.FoundOn))}");
+                        }
+
+                        problems += table.Unreached > 0 ? 1 : 0;
                     }
                 }
             }
