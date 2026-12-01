@@ -46,6 +46,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly HashSet<short> _writes = new();
         private readonly List<Func<CancellationToken, Task>> _committedActions = new();
         private readonly List<Func<CancellationToken, Task>> _rolledBackActions = new();
+        private readonly List<Action> _endedActions = new();
         private readonly object _lock = new();
         private CommittableTransaction _transaction;
         private bool _completed;
@@ -143,6 +144,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             lock (_lock)
             {
                 _rolledBackActions.Add(action);
+            }
+        }
+
+        public void OnEnded(Action action)
+        {
+            EnsureArg.IsNotNull(action, nameof(action));
+            lock (_lock)
+            {
+                _endedActions.Add(action);
             }
         }
 
@@ -271,6 +281,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             _disposed = true;
             _transaction?.Dispose();
             _enlistLock.Dispose();
+
+            List<Action> actions;
+            lock (_lock)
+            {
+                actions = _endedActions.ToList();
+                _endedActions.Clear();
+            }
+
+            foreach (Action action in actions)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Work at the end of a cross-shard transaction failed.");
+                }
+            }
         }
 
         /// <summary>

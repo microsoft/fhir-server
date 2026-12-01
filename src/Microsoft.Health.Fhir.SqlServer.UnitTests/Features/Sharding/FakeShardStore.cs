@@ -101,6 +101,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// </summary>
         public bool FailTransactionMerge { get; set; }
 
+        /// <summary>
+        /// Gets how the merge transactions of transactional merges were completed, in order: "committed", "rolledBack" or "ended".
+        /// </summary>
+        public List<string> TransactionOutcomes { get; } = new();
+
         public Task<ShardImportResult> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
         {
             _log.Add($"import:{ShardId}");
@@ -169,6 +174,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             {
                 _log.Add($"txMerge:{ShardId}");
             }
+
+            // Like SqlShardStore, the merge's transaction row is completed outside the cross-shard transaction once it ends.
+            transaction.OnCommitted(_ => RecordTransactionOutcome("committed"));
+            transaction.OnRolledBack(_ => RecordTransactionOutcome("rolledBack"));
+            transaction.OnEnded(() => RecordTransactionOutcome("ended"));
 
             if (TransactionMergeExceptions.TryDequeue(out Exception exception))
             {
@@ -392,5 +402,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         private static ShardResourceKey Key(ResourceWrapper wrapper) => new(wrapper.ResourceTypeName, wrapper.ResourceId);
+
+        private Task RecordTransactionOutcome(string outcome)
+        {
+            lock (TransactionOutcomes)
+            {
+                TransactionOutcomes.Add(outcome);
+            }
+
+            return Task.CompletedTask;
+        }
     }
 }

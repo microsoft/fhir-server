@@ -512,6 +512,54 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenACommittedCrossShardTransaction_WhenMerged_ThenEachShardCompletesItsMergeTransactionAfterTheCommit()
+        {
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(new[] { "committed", "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "committed", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenEachShardCompletesItsMergeTransactionAsFailed()
+        {
+            _shards[1].FailTransactionMerge = true;
+
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            Assert.Equal(new[] { "rolledBack", "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "rolledBack", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenARetriedCrossShardTransaction_WhenMerged_ThenEachAttemptCompletesItsMergeTransactions()
+        {
+            _shards[1].TransactionMergeExceptions.Enqueue(new ResourceConflictException("conflict"));
+
+            await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(new[] { "rolledBack", "ended", "committed", "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardCommitInDoubt_WhenMerged_ThenTheMergeTransactionsAreLeftToTheWatchdogAndTheirHeartbeatsStop()
+        {
+            _transactions.OnBegin = t =>
+            {
+                t.CommitException = new TransactionFailedException(ElasticCrossShardTransaction.OutcomeUnknownMessage);
+                t.OutcomeUnknown = true;
+            };
+
+            await Assert.ThrowsAsync<TransactionFailedException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Equal(new[] { "ended" }, _shards[0].TransactionOutcomes);
+            Assert.Equal(new[] { "ended" }, _shards[1].TransactionOutcomes);
+        }
+
+        [Fact]
         public async Task GivenAFailedOperationInACrossShardTransaction_WhenMerged_ThenItRollsBackAndWritesNoReplicas()
         {
             _shards[1].FailTransactionMerge = true;

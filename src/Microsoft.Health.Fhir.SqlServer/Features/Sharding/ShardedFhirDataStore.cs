@@ -297,6 +297,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         if (outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
                         {
                             transaction.Rollback();
+                            await transaction.RunRolledBackActionsAsync(CancellationToken.None);
                             _metrics.TransactionCompleted(groups.Count, committed: false);
                             _responseHeaders.SetTransaction(attempt, groups.Count);
                             await ReleaseFailedPlacementsAsync(routes, map);
@@ -308,6 +309,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         _metrics.TransactionCompleted(groups.Count, committed: true);
                         _responseHeaders.SetTransaction(attempt, groups.Count);
 
+                        await transaction.RunCommittedActionsAsync(CancellationToken.None);
                         await CleanUpPointersAsync(routes, outcome, map, CancellationToken.None);
                         await ReplicateAsync(routes, outcome, map, CancellationToken.None);
                         return outcome;
@@ -315,12 +317,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
                     {
                         transaction.Rollback();
+                        await transaction.RunRolledBackActionsAsync(CancellationToken.None);
                         _metrics.TransactionRetried();
                         _logger.LogWarning(ex, "Cross-shard transaction over {Shards} shards failed on attempt {Attempt}; retrying it.", groups.Count, attempt + 1);
                     }
                     catch (Exception) when (!committed)
                     {
                         transaction.Rollback();
+                        await transaction.RunRolledBackActionsAsync(CancellationToken.None);
                         _metrics.TransactionCompleted(groups.Count, committed: false);
                         _responseHeaders.SetTransaction(attempt, groups.Count);
                         outcomeUnknown = transaction.OutcomeUnknown;

@@ -47,6 +47,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         void OnRolledBack(Func<CancellationToken, Task> action);
 
         /// <summary>
+        /// Registers work that runs once when the transaction is disposed, whatever its outcome (committed, rolled back or in
+        /// doubt), such as stopping a merge's transaction heartbeat. It must be quick and must not throw.
+        /// </summary>
+        /// <param name="action">The work.</param>
+        void OnEnded(Action action);
+
+        /// <summary>
         /// Commits the transaction. Committing a transaction that enlisted no database does nothing.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token.</param>

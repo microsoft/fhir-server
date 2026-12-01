@@ -58,7 +58,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public Task<MergeOutcome> MergeInTransactionAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ICrossShardTransaction transaction, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(transaction, nameof(transaction));
-            return _dataStore.MergeInTransactionAsync(resources, mergeOptions, ct => transaction.GetConnectionAsync(ShardId, ct), cancellationToken);
+            return _dataStore.MergeInTransactionAsync(
+                resources,
+                mergeOptions,
+                ct => transaction.GetConnectionAsync(ShardId, ct),
+                (transactionId, stopHeartbeat) => CompleteAfter(transaction, transactionId, stopHeartbeat),
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Completes the merge's dbo.Transactions row outside the cross-shard transaction, once that transaction ends (ADR 2611
+        /// section 5 step 3), and keeps its heartbeat running until then. If the outcome is in doubt, neither runs; the shard's
+        /// transaction watchdog times the row out and rolls it forward from whatever committed.
+        /// </summary>
+        private void CompleteAfter(ICrossShardTransaction transaction, long transactionId, Action stopHeartbeat)
+        {
+            transaction.OnCommitted(ct => _dataStore.StoreClient.MergeResourcesCommitTransactionAsync(transactionId, null, ct));
+            transaction.OnRolledBack(ct => _dataStore.StoreClient.MergeResourcesCommitTransactionAsync(transactionId, "The cross-shard transaction rolled back.", ct));
+            transaction.OnEnded(stopHeartbeat);
         }
 
         public Task MergeReplicaAsync(IReadOnlyList<ResourceWrapper> resources, CancellationToken cancellationToken)

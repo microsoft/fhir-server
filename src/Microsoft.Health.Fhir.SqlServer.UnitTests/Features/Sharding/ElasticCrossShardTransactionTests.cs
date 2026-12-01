@@ -40,6 +40,20 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(ElasticCrossShardTransaction.OutcomeUnknownMessage, ex.Message);
         }
 
+        [Fact]
+        public void GivenWorkRegisteredForTheEnd_WhenTheTransactionIsDisposed_ThenEachActionRunsOnceEvenIfAnotherThrows()
+        {
+            var transaction = new ElasticCrossShardTransaction(_ => throw new InvalidOperationException(), TimeSpan.FromSeconds(30), NullLogger.Instance);
+            int ran = 0;
+            transaction.OnEnded(() => throw new InvalidOperationException("boom"));
+            transaction.OnEnded(() => ran++);
+
+            transaction.Dispose();
+            transaction.Dispose();
+
+            Assert.Equal(1, ran);
+        }
+
         private sealed class InDoubtEnlistment : ISinglePhaseNotification
         {
             public void SinglePhaseCommit(SinglePhaseEnlistment singlePhaseEnlistment) => singlePhaseEnlistment.InDoubt();
