@@ -105,6 +105,9 @@ param taskHostingMaxRunningTaskCount int = 2
 @description('FhirServer:Operations:Import:InitialImportMode. When true the server rejects non-import writes.')
 param importInitialMode bool = false
 
+@description('Application Insights SDK adaptive sampling. Off by default so every request, dependency and exception is kept for diagnosis (higher ingestion volume under load).')
+param appInsightsAdaptiveSampling bool = false
+
 // ──────────────────────────────────────────────
 // Load client
 // ──────────────────────────────────────────────
@@ -190,6 +193,7 @@ module environment 'modules/environment.bicep' = {
     appMemory: appMemory
     taskHostingMaxRunningTaskCount: taskHostingMaxRunningTaskCount
     importInitialMode: importInitialMode
+    appInsightsAdaptiveSampling: appInsightsAdaptiveSampling
     deployLoadClient: deployLoadClient
     loadClientVmSize: loadClientVmSize
     loadClientAdminUsername: loadClientAdminUsername

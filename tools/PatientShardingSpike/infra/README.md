@@ -71,8 +71,9 @@ flowchart LR
   links. Shards on a single server need no links.
 - **Monitoring:** each database sends its metrics (`Basic`, `InstanceAndAppAdvanced`,
   `WorkloadManagement`) and its Query Store, wait, error, timeout, block, and deadlock logs to Log
-  Analytics. Both apps send telemetry to one Application Insights resource, distinguished by
-  `cloud_RoleName`.
+  Analytics. Both apps send telemetry to one Application Insights resource. Both report the same
+  `cloud_RoleName` ("Microsoft FHIR Server"), so tell them apart by `cloud_RoleInstance`
+  (`AppRoleInstance`), which starts with the revision name, e.g. `fhir-sharded--0000003-...`.
 
 ### App settings for the sharded app
 
@@ -265,7 +266,10 @@ Repeat the run with `FhirEndpoint` set to `$FHIR_BASELINE_URL` to get the baseli
   4. log write rate by role;
   5. top waits.
 - **Application Insights** (`appi-<prefix>-<suffix>`): request rate and latency per app
-  (`cloud_RoleName`), dependency calls to SQL, and failures.
+  (`cloud_RoleInstance` prefix), dependency calls to SQL, and failures. SDK adaptive sampling is off by default
+  (`appInsightsAdaptiveSampling=false`, which sets `ApplicationInsights__EnableAdaptiveSampling`), so
+  every failed request and exception is kept with `itemCount` = 1. Set it to `true` if ingestion
+  volume during a long load run is too high.
 - **Azure portal:** the SQL database **Metrics** blade (CPU, Data IO, Log IO, Workers), and Query
   Performance Insight for each database.
 
@@ -301,7 +305,7 @@ $0.0108 per GiB-hour.
 | Baseline data storage | ~5 TB | ~16 |
 | Container Apps | 2 apps × 8 replicas × (4 vCPU, 8 GiB) | ~166 |
 | Load client VM | D16s_v5 plus a 256 GB Premium SSD | ~19 |
-| Log Analytics and Application Insights | ~5–20 GB/day ingested | ~11–46 |
+| Log Analytics and Application Insights | ~5–20 GB/day ingested; more under load with sampling off | ~11–46+ |
 | ACR (Standard), storage, public IP, NSP | — | ~2 |
 | **Total** | | **~940–975** |
 

@@ -23,6 +23,7 @@ param appCpu string
 param appMemory string
 param taskHostingMaxRunningTaskCount int
 param importInitialMode bool
+param appInsightsAdaptiveSampling bool
 
 param deployLoadClient bool
 param loadClientVmSize string
@@ -342,6 +343,7 @@ module apps 'fhir-app.bicep' = [for (appName, i) in appNames: if (deployApps) {
     cpu: appCpu
     memory: appMemory
     appInsightsConnectionString: appInsights.properties.ConnectionString
+    appInsightsAdaptiveSampling: appInsightsAdaptiveSampling
     storageAccountName: storageAccountName
     storageBlobUri: storage.outputs.blobUri
     taskHostingMaxRunningTaskCount: taskHostingMaxRunningTaskCount

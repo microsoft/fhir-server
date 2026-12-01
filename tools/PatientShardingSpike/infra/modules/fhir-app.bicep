@@ -16,6 +16,9 @@ param cpu string
 param memory string
 param appInsightsConnectionString string
 
+@description('Application Insights SDK (2.x) adaptive sampling, read from ApplicationInsights:EnableAdaptiveSampling.')
+param appInsightsAdaptiveSampling bool
+
 @description('Import/export storage account. The app system-assigned identity gets Storage Blob Data Contributor, because the server uses its system-assigned identity for blob access.')
 param storageAccountName string
 param storageBlobUri string
@@ -47,6 +50,7 @@ var commonEnvVars = [
   { name: 'Telemetry__Provider', value: 'ApplicationInsights' }
   { name: 'Telemetry__ConnectionString', value: appInsightsConnectionString }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
+  { name: 'ApplicationInsights__EnableAdaptiveSampling', value: appInsightsAdaptiveSampling ? 'true' : 'false' }
 
   { name: 'TaskHosting__Enabled', value: 'true' }
   { name: 'TaskHosting__MaxRunningTaskCount', value: string(taskHostingMaxRunningTaskCount) }
