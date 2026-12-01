@@ -201,15 +201,24 @@ def capture_metrics(az, steps, resources, kind, metrics, warn):
     return rows
 
 
+def role_filter(target):
+    """KQL that selects one target's telemetry when targets share a component: by cloud_RoleName, by a
+    cloud_RoleInstance prefix (Container Apps replicas are named <app>--<revision>-...), or both."""
+    clauses = []
+    if target.get("appInsightsRole"):
+        clauses.append(' and cloud_RoleName == "{}"'.format(target["appInsightsRole"].replace('"', "")))
+    if target.get("appInsightsRoleInstancePrefix"):
+        clauses.append(' and cloud_RoleInstance startswith "{}"'.format(target["appInsightsRoleInstancePrefix"].replace('"', "")))
+    return "".join(clauses)
+
+
 def capture_app_insights(az, steps, resources, out_dir, warn):
     results = {name: ([], []) for name in AI_QUERIES}
     for label, fraction, concurrency, start, end in steps:
         app = resources.get(label, {}).get("appInsights")
         if not app:
             continue
-        # When both targets share one component, appInsightsRole selects this target's cloud_RoleName.
-        role_name = resources.get(label, {}).get("appInsightsRole")
-        role = ' and cloud_RoleName == "{}"'.format(role_name.replace('"', "")) if role_name else ""
+        role = role_filter(resources.get(label, {}))
         for name, template in AI_QUERIES.items():
             query = template.format(start=iso(start), end=iso(end), role=role)
             try:
@@ -256,8 +265,11 @@ def main(argv=None):
     header = ["label", "fraction", "concurrency", "resource", "metric", "avg", "max", "points"]
     summary_header = ["label", "fraction", "concurrency", "metric", "resources", "meanAvg", "hottestAvg", "hottestResource", "peakMax", "skew"]
 
-    sql = capture_metrics(az, steps, resources, "sql", [m for m in args.sql_metrics.split(",") if m], warn)
-    write_csv(os.path.join(out_dir, "sql-metrics.csv"), header, sql)
+    sql_metrics = [m for m in args.sql_metrics.split(",") if m]
+    sql = capture_metrics(az, steps, resources, "sql", sql_metrics, warn)
+    # sqlAux (e.g. a shard catalog) is reported per database but kept out of the shard mean and skew.
+    sql_aux = capture_metrics(az, steps, resources, "sqlAux", sql_metrics, warn)
+    write_csv(os.path.join(out_dir, "sql-metrics.csv"), header, sql + sql_aux)
     write_csv(os.path.join(out_dir, "sql-summary.csv"), summary_header, summarize(sql))
 
     app = capture_metrics(az, steps, resources, "containerApp", [m for m in args.app_metrics.split(",") if m], warn)

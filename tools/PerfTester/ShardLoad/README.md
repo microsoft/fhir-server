@@ -264,7 +264,7 @@ python3 tools/PerfTester/ShardLoad/capture-metrics.py ~/shard-load/results/<run>
   "baseline": { "sql": ["<database id>"], "containerApp": "<id>", "appInsights": "<component id>" } }
 ```
 
-If both targets share one App Insights component, add `"appInsightsRole": "<cloud_RoleName>"` to each target.
+If both targets share one App Insights component, add `"appInsightsRole": "<cloud_RoleName>"` to each target. If they also share the role name, add `"appInsightsRoleInstancePrefix": "<app>--"` instead, because Container Apps replicas are named `<app>--<revision>-...`. To capture a database without counting it in the shard mean and skew, such as a shard catalog, list it under `"sqlAux"`. It still appears in `sql-metrics.csv`.
 
 It writes to `<run>/server-metrics/`:
 - `sql-metrics.csv`: per step and database, Azure Monitor `cpu_percent`, `log_write_percent`, `physical_data_read_percent`, `workers_percent`, `sessions_count`, `sql_instance_cpu_percent`, `deadlock` and `connection_failed` (average and max).
