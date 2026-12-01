@@ -168,6 +168,74 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Contains(outcome.Details, d => d.StartsWith("completion ", StringComparison.Ordinal));
         }
 
+        [Theory]
+        [InlineData("same", "Pass")]
+        [InlineData("differentIdentifier", "Mismatch")]
+        [InlineData("presentOnOtherServer", "Mismatch")]
+        [InlineData("noIdentifier", "Mismatch")]
+        public async Task GivenTransactionCreatedResourcesWithServerAssignedIds_WhenReconciled_ThenOnlyIdentifierAnchoredTwinsAbsentFromTheOtherServerPair(string variant, string expected)
+        {
+            // As a postload transaction: a urn:uuid Patient (identified), an Encounter for it, and an Observation for both, POSTed to each server.
+            string Patient(string id, string value) => variant == "noIdentifier"
+                ? $$$"""{"resourceType":"Patient","id":"{{{id}}}","name":[{"family":"Transaction"}]}"""
+                : $$$"""{"resourceType":"Patient","id":"{{{id}}}","identifier":[{"system":"urn:txn","value":"{{{value}}}"}]}""";
+            string Encounter(string id, string patient) => $$$"""{"resourceType":"Encounter","id":"{{{id}}}","status":"finished","subject":{"reference":"Patient/{{{patient}}}"}}""";
+            string Observation(string id, string patient, string encounter, string value) =>
+                $$$"""{"resourceType":"Observation","id":"{{{id}}}","meta":{"versionId":"1"},"subject":{"reference":"Patient/{{{patient}}}"},"encounter":{"reference":"Encounter/{{{encounter}}}"},"performer":[{"reference":"Patient/shared"}],"valueQuantity":{"value":{{{value}}}}}""";
+            var shared = variant == "noIdentifier"
+                ? """{"resourceType":"Patient","id":"shared"}"""
+                : """{"resourceType":"Patient","id":"shared","identifier":[{"system":"urn:s","value":"1"}]}""";
+            var baselineServer = new Dictionary<string, string>
+            {
+                ["Patient/pb"] = Patient("pb", "txn-2-30"),
+                ["Encounter/eb"] = Encounter("eb", "pb"),
+                ["Observation/ob"] = Observation("ob", "pb", "eb", "170.0"),
+                ["Patient/shared"] = shared,
+            };
+            var shardedServer = new Dictionary<string, string>
+            {
+                ["Patient/ps"] = Patient("ps", variant == "differentIdentifier" ? "txn-2-31" : "txn-2-30"),
+                ["Encounter/es"] = Encounter("es", "ps"),
+                ["Observation/os"] = Observation("os", "ps", "es", "170"),
+                ["Patient/shared"] = shared,
+            };
+            if (variant == "presentOnOtherServer")
+            {
+                shardedServer["Observation/ob"] = baselineServer["Observation/ob"];
+            }
+
+            var query = new DiffQuery { Category = "C", Name = "N", Query = "Observation?performer=Patient/shared" };
+            var baseline = new DiffResultSet { Status = 200, Total = 2 };
+            baseline.Matches.Add(new DiffEntry("Observation/o1", "1", "h", null));
+            baseline.Matches.Add(new DiffEntry("Observation/ob", "1", "hb", null));
+            var sharded = new DiffResultSet { Status = 200, Total = 2 };
+            sharded.Matches.Add(new DiffEntry("Observation/o1", "1", "h", null));
+            sharded.Matches.Add(new DiffEntry("Observation/os", "1", "hs", null));
+            var mismatch = DiffComparer.Compare(query, baseline, sharded);
+            Assert.True(DiffReconciler.NeedsReconcile(query, mismatch));
+
+            var outcome = await DiffReconciler.ReconcileAsync(query, mismatch, Reader(baselineServer), Reader(shardedServer), CancellationToken.None);
+
+            Assert.Equal(Enum.Parse<DiffStatus>(expected), outcome.Status);
+            if (outcome.Status == DiffStatus.Pass)
+            {
+                Assert.Equal("paired 1 server-assigned ids by logical key (baseline = sharded): Observation/ob = sharded Observation/os", outcome.Details[0]);
+                Assert.Equal(2, outcome.Sharded.MatchCount);
+            }
+            else
+            {
+                Assert.Contains(outcome.Details, d => d.Contains("Observation/ob", StringComparison.Ordinal));
+            }
+        }
+
+        [Fact]
+        public void GivenAMismatchOfVersionsOnly_WhenCheckedForReconciliation_ThenItIsNotReconciled()
+        {
+            var outcome = DiffComparer.Compare(Unsorted, Set("o1"), Set("o1", version: "2"));
+
+            Assert.False(DiffReconciler.NeedsReconcile(Unsorted, outcome));
+        }
+
         [Fact]
         public void GivenTheSameKeysWithDifferentVersionsOrContent_WhenCompared_ThenItIsAMismatch()
         {
@@ -432,6 +500,13 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
         public void GivenATransactionLocation_WhenParsed_ThenThePatientIdIsReturned(string location, string expected)
         {
             Assert.Equal(expected, DiffWriteScenarios.IdFromLocation(location, "Patient"));
+        }
+
+        private static DiffReconciler.ResourceReader Reader(Dictionary<string, string> server)
+        {
+            return (key, _) => Task.FromResult(server.TryGetValue(key, out var json)
+                ? (200, (JsonElement?)JsonDocument.Parse(json).RootElement.Clone())
+                : (404, (JsonElement?)null));
         }
 
         private static DiffResultSet Set(string entries, bool truncated = false, string version = "1", string hash = "h", long? total = null, int status = 200)

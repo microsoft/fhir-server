@@ -64,6 +64,11 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                         outcomes[i] = DiffComparer.Complete(outcomes[i], completion, complete[0], complete[1]);
                     }
 
+                    if (DiffReconciler.NeedsReconcile(query, outcomes[i]))
+                    {
+                        outcomes[i] = await DiffReconciler.ReconcileAsync(query, outcomes[i], Reader(baseline), Reader(sharded), ct);
+                    }
+
                     int count = Interlocked.Increment(ref done);
                     if (count % 50 == 0 || count == corpus.Count)
                     {
@@ -104,6 +109,23 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
 
             report.Summary = DiffReport.Summarize(report.Outcomes);
             return report;
+        }
+
+        private static DiffReconciler.ResourceReader Reader(FhirJsonClient client)
+        {
+            return async (key, ct) =>
+            {
+                try
+                {
+                    using var response = await client.SendAsync(HttpMethod.Get, key, null, null, ct);
+                    return (response.Status, response.IsSuccess && response.Json != null ? response.Json.RootElement.Clone() : null);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
+                {
+                    // Unknown: neither absent nor readable, so the key is not paired.
+                    return (0, null);
+                }
+            };
         }
     }
 }
