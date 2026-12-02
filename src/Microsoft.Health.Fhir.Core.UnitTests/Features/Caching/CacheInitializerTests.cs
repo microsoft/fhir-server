@@ -52,18 +52,19 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Equal(0, app.Loads);
         }
 
-        [Fact]
-        public async Task GivenPartitioningIsEnabled_WhenStarted_ThenEveryCacheIsLoadedForEveryPartition()
+        [Theory]
+        [InlineData(new[] { "a", "b" }, new[] { "a", "b" })]
+        [InlineData(new string[0], new string[] { null })] // partitioning off: one load with no partition
+        public async Task GivenConfiguredPartitions_WhenStarted_ThenEveryPartitionCacheIsLoadedForEachAndGlobalCachesOnce(string[] partitionIds, string[] expectedPartitionIds)
         {
-            IPartitionInfo[] partitions = [CreatePartition("a"), CreatePartition("b")];
+            IPartitionInfo[] partitions = partitionIds.Select(CreatePartition).ToArray();
             _partitionManager.GetPartitions().Returns(partitions);
             using ServiceProvider provider = BuildProvider(out FirstCache first, out SecondCache second, out AppCache app);
 
             await StartAsync(provider);
 
-            Assert.Equal(["a", "b"], first.Loads.Select(l => l.PartitionId));
-            Assert.Equal(["a", "b"], second.Loads.Select(l => l.PartitionId));
-            Assert.All(first.Loads, load => Assert.True(load.Async));
+            Assert.Equal(expectedPartitionIds.Select(id => (id, true)), first.Loads);
+            Assert.Equal(expectedPartitionIds.Select(id => (id, true)), second.Loads);
             Assert.Equal(1, app.Loads);
         }
 
@@ -82,28 +83,31 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
         }
 
         [Fact]
-        public async Task GivenPartitioningIsDisabled_WhenStarted_ThenEveryCacheIsLoadedOnceWithoutAPartition()
+        public async Task GivenACacheFailsToLoad_WhenStarted_ThenItIsTriedForEveryPartitionAndTheOtherCachesStillLoad()
         {
-            _partitionManager.GetPartitions().Returns(Array.Empty<IPartitionInfo>());
-            using ServiceProvider provider = BuildProvider(out FirstCache first, out SecondCache second, out AppCache app);
+            IPartitionInfo[] partitions = [CreatePartition("a"), CreatePartition("b")];
+            _partitionManager.GetPartitions().Returns(partitions);
+            using ServiceProvider provider = BuildProvider(out FirstCache first, out SecondCache second, out AppCache app, firstFails: true);
 
             await StartAsync(provider);
 
-            Assert.Equal([(null, true)], first.Loads);
-            Assert.Equal([(null, true)], second.Loads);
+            Assert.Equal(["a", "b"], first.Loads.Select(l => l.PartitionId));
+            Assert.Equal(["a", "b"], second.Loads.Select(l => l.PartitionId));
             Assert.Equal(1, app.Loads);
         }
 
         [Fact]
-        public async Task GivenACacheFailsToLoad_WhenStarted_ThenStartupContinuesAndTheOtherCachesLoad()
+        public async Task GivenAPreloadIsStillRunning_WhenStopped_ThenItIsCancelledAndStopCompletes()
         {
             _partitionManager.GetPartitions().Returns(Array.Empty<IPartitionInfo>());
-            using ServiceProvider provider = BuildProvider(out FirstCache first, out SecondCache second, out _, firstFails: true);
+            using ServiceProvider provider = BuildProvider(out _, out _, out _, firstHangs: true);
+            CacheInitializer initializer = GetInitializer(provider);
+            await initializer.StartAsync(CancellationToken.None);
+            await _applicationStarted.CancelAsync();
 
-            await StartAsync(provider);
+            await initializer.StopAsync(CancellationToken.None);
 
-            Assert.Single(first.Loads);
-            Assert.Single(second.Loads);
+            Assert.True(initializer.Preloading.IsCompleted);
         }
 
         [Fact]
@@ -167,9 +171,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Contains(services, d => d.ServiceType == typeof(OtherAppCache));
         }
 
-        private ServiceProvider BuildProvider(out FirstCache first, out SecondCache second, out AppCache app, bool firstFails = false, bool appRequired = false, bool appFails = false)
+        private ServiceProvider BuildProvider(out FirstCache first, out SecondCache second, out AppCache app, bool firstFails = false, bool firstHangs = false, bool appRequired = false, bool appFails = false)
         {
-            first = new FirstCache(firstFails);
+            first = new FirstCache(firstFails, firstHangs);
             second = new SecondCache(() => _requestContextAccessor.RequestContext);
             app = new AppCache(appFails);
 
@@ -209,8 +213,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
 
         private sealed class FirstCache : TestPartitionCache<int>
         {
-            public FirstCache(bool fails)
-                : base((_, _, _) => fails ? throw new InvalidOperationException("load failed") : new ValueTask<int>(1))
+            public FirstCache(bool fails, bool hangs = false)
+                : base(async (_, _, ct) =>
+                {
+                    if (hangs)
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+
+                    return fails ? throw new InvalidOperationException("load failed") : 1;
+                })
             {
             }
         }

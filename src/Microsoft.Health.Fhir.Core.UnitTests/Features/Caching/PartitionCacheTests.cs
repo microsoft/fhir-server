@@ -47,19 +47,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
         }
 
         [Fact]
-        public async Task GivenALoaderThatAwaitsWhenAsyncIsFalse_WhenReadSynchronously_ThenItThrowsInsteadOfBlocking()
+        public async Task GivenTwoInstancesOfTheSamePartition_WhenRead_ThenTheyShareOneValue()
         {
-            var release = new TaskCompletionSource<int>();
-            var cache = new TestPartitionCache<int>(async (_, _, _) => await release.Task);
+            int loads = 0;
+            var cache = new TestPartitionCache<int>((_, _, _) => new ValueTask<int>(++loads));
 
-            Assert.Throws<InvalidOperationException>(() => cache.Get(PartitionA));
-
-            release.SetResult(1);
-            await Task.Yield();
+            Assert.Equal(1, await cache.GetAsync(CreatePartition("a")));
+            Assert.Equal(1, await cache.GetAsync(CreatePartition("a")));
+            Assert.Equal(2, await cache.GetAsync(CreatePartition("A")));
         }
 
         [Fact]
-        public async Task GivenASynchronousLoadWasRejectedAsIncomplete_WhenItCompletesAfterALaterLoad_ThenTheLaterValueIsKept()
+        public async Task GivenALoaderThatDoesNotCompleteSynchronously_WhenReadSynchronously_ThenItThrowsAndTheLateResultIsNeverCached()
         {
             var release = new TaskCompletionSource<int>();
             int calls = 0;
@@ -103,6 +102,35 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Equal(1, await cache.GetAsync(PartitionA));
             Assert.Equal(3, await cache.GetAsync(PartitionA));
             Assert.Equal(3, cache.Loads.Count);
+        }
+
+        [Fact]
+        public async Task GivenAPreviousValue_WhenARefreshIsCancelled_ThenTheCancellationPropagates()
+        {
+            var time = new FakeTimeProvider();
+            using var cancellation = new CancellationTokenSource();
+            int calls = 0;
+
+            // The second load is cancelled while it runs, so the previous value must not be returned in its place.
+            var cache = new TestPartitionCache<int>(
+                (_, _, ct) =>
+                {
+                    if (++calls == 2)
+                    {
+                        cancellation.Cancel();
+                        throw new OperationCanceledException(ct);
+                    }
+
+                    return new ValueTask<int>(calls);
+                },
+                TimeSpan.FromSeconds(60),
+                time);
+
+            Assert.Equal(1, await cache.GetAsync(PartitionA));
+            time.Advance(TimeSpan.FromSeconds(60));
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cache.GetAsync(PartitionA, cancellation.Token));
+            Assert.Equal(2, calls);
         }
 
         [Fact]

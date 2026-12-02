@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -595,7 +595,65 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             return model;
         }
 
-        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model)
+        [Fact]
+        public async Task GivenTheCustomQueryCacheFailsToLoad_WhenSearching_ThenSearchContinuesWithoutCustomQueries()
+        {
+            // Arrange
+            var failingCache = new ScopedCache<CustomQueryProcedures>(
+                new TestPartitionCache<CustomQueryProcedures>((_, _, _) => throw new InvalidOperationException("load failed")),
+                _requestContextAccessor);
+            SqlServerSearchService searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService), failingCache);
+
+            // Act
+            CustomQueryProcedures customQueries = await searchService.GetCustomQueriesAsync(CancellationToken.None);
+
+            // Assert
+            Assert.Null(customQueries);
+        }
+
+        [Fact]
+        public async Task GivenTheSearchIsCancelled_WhenLoadingCustomQueries_ThenTheCancellationPropagates()
+        {
+            // Arrange
+            using var cancellation = new CancellationTokenSource();
+            await cancellation.CancelAsync();
+            var cancellingCache = new ScopedCache<CustomQueryProcedures>(
+                new TestPartitionCache<CustomQueryProcedures>((_, _, ct) => throw new OperationCanceledException(ct)),
+                _requestContextAccessor);
+            SqlServerSearchService searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService), cancellingCache);
+
+            // Act / Assert
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => searchService.GetCustomQueriesAsync(cancellation.Token));
+        }
+
+        [Theory]
+        [InlineData(5001, null, null, true)] // defaults: threshold 5000 ms, logging enabled
+        [InlineData(5000, null, null, false)] // must exceed the threshold
+        [InlineData(1500, 1000d, null, true)] // threshold from dbo.Parameters
+        [InlineData(6000, 10000d, null, false)]
+        [InlineData(6000, null, 0d, false)] // logging turned off
+        public void GivenAQueryDuration_WhenCheckingIfLongRunning_ThenTheThresholdAndFlagFromParametersApply(long elapsedMilliseconds, double? threshold, double? enabled, bool expected)
+        {
+            // Arrange
+            var numbers = new Dictionary<string, double>();
+            if (threshold.HasValue)
+            {
+                numbers[SqlServerSearchService.LongRunningQueryDetailsThresholdId] = threshold.Value;
+            }
+
+            if (enabled.HasValue)
+            {
+                numbers[SqlServerSearchService.LongRunningQueryDetailsParameterId] = enabled.Value;
+            }
+
+            // Act
+            bool isLongRunning = SqlServerSearchService.IsLongRunning(new DatabaseParameters(numbers), elapsedMilliseconds);
+
+            // Assert
+            Assert.Equal(expected, isLongRunning);
+        }
+
+        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ScopedCache<CustomQueryProcedures> customQueries = null)
         {
             var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
             var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
@@ -632,7 +690,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
                 _queryPlanReuseChecker,
-                _customQueries,
+                customQueries ?? _customQueries,
                 _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
                 NullLogger<SqlServerSearchService>.Instance);

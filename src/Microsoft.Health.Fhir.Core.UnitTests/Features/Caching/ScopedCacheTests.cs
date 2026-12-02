@@ -11,7 +11,6 @@ using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
-using NSubstitute.ReturnsExtensions;
 using Xunit;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
@@ -23,25 +22,23 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
         private readonly TestPartitionCache<string> _cache = new((partition, _, _) => new ValueTask<string>(partition?.Id ?? "default"));
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
 
-        [Fact]
-        public async Task GivenARequestForAPartition_WhenRead_ThenThatPartitionsValueIsReturned()
+        [Theory]
+        [InlineData("b", "b")]
+        [InlineData(null, "default")] // no partition: the unpartitioned value
+        public async Task GivenARequest_WhenRead_ThenTheValueForItsPartitionIsReturned(string partitionId, string expected)
         {
-            IPartitionInfo partition = Substitute.For<IPartitionInfo>();
-            partition.Id.Returns("b");
+            IPartitionInfo partition = null;
+            if (partitionId != null)
+            {
+                partition = Substitute.For<IPartitionInfo>();
+                partition.Id.Returns(partitionId);
+            }
+
             _requestContextAccessor.RequestContext.Partition.Returns(partition);
             var scopedCache = new ScopedCache<string>(_cache, _requestContextAccessor);
 
-            Assert.Equal("b", await scopedCache.GetAsync());
-            Assert.Equal("b", scopedCache.Get());
-        }
-
-        [Fact]
-        public async Task GivenARequestWithoutAPartition_WhenRead_ThenTheUnpartitionedValueIsReturned()
-        {
-            _requestContextAccessor.RequestContext.Partition.ReturnsNull();
-            var scopedCache = new ScopedCache<string>(_cache, _requestContextAccessor);
-
-            Assert.Equal("default", await scopedCache.GetAsync());
+            Assert.Equal(expected, await scopedCache.GetAsync());
+            Assert.Equal(expected, scopedCache.Get());
         }
     }
 }

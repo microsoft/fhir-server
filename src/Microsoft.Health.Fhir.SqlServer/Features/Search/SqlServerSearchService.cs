@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -215,7 +215,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         // Custom queries only replace the generated SQL with a faster equivalent, so a failed load must not fail the search.
         // Loaded before the search opens its connection, so a reload never waits for a second pooled connection.
-        private async Task<CustomQueryProcedures> GetCustomQueriesAsync(CancellationToken cancellationToken)
+        internal async Task<CustomQueryProcedures> GetCustomQueriesAsync(CancellationToken cancellationToken)
         {
             try
             {
@@ -231,7 +231,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private static string GetCustomQuery(CustomQueryProcedures customQueries, string queryHash) =>
             customQueries != null && customQueries.TryGetProcedureName(queryHash, out string procedureName) ? procedureName : null;
 
-        private static bool IsLongRunning(DatabaseParameters parameters, long elapsedMilliseconds) =>
+        internal static bool IsLongRunning(DatabaseParameters parameters, long elapsedMilliseconds) =>
             elapsedMilliseconds > parameters.GetNumber(LongRunningQueryDetailsThresholdId, LongRunningThresholdMillisecondsDefault)
             && parameters.IsEnabled(LongRunningQueryDetailsParameterId, defaultValue: true);
 
