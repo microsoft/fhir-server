@@ -1440,10 +1440,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             EnsureArg.IsNotNull(builder, nameof(builder));
 
-            await builder.PopulateDefaultResourceInteractions()
-                .SyncSearchParameters()
-                .AddGlobalSearchParameters()
-                .SyncProfilesAsync(cancellationToken);
+            Stopwatch watch = Stopwatch.StartNew();
+            builder = builder.PopulateDefaultResourceInteractions();
+            LogCapabilityStepCompleted("Default Resource Interactions", watch);
+
+            watch.Restart();
+            builder = builder.SyncSearchParameters();
+            LogCapabilityStepCompleted("Search Parameters", watch);
+
+            watch.Restart();
+            builder = builder.AddGlobalSearchParameters();
+            LogCapabilityStepCompleted("Global Search Parameters", watch);
+
+            watch.Restart();
+            builder = await builder.SyncProfilesAsync(cancellationToken);
+            LogCapabilityStepCompleted("Sync Profiles", watch);
 
             if (_coreFeatures.SupportsBatch)
             {
@@ -1456,6 +1467,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 // Transaction supported added in listedCapability
                 builder.AddGlobalInteraction(SystemRestfulInteraction.Transaction);
             }
+        }
+
+        private void LogCapabilityStepCompleted(string stepName, Stopwatch watch)
+        {
+            _logger.LogInformation("SqlServerFhirDataStore. Capability Statement step '{CapabilityStepName}' completed. Elapsed: {ElapsedTime}.", stepName, watch.Elapsed);
         }
 
         internal async Task<IReadOnlyList<ResourceWrapper>> GetResourcesByTransactionIdAsync(long transactionId, CancellationToken cancellationToken)
