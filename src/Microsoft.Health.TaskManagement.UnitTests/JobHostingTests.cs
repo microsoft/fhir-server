@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -27,6 +28,198 @@ namespace Microsoft.Health.JobManagement.UnitTests
         public JobHostingTests()
         {
             _logger = Substitute.For<ILogger<JobHosting>>();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenPartitionedQueues_WhenJobsFinish_ThenSlotsRotatePastEmptyOrUnavailablePartitions(bool unavailable)
+        {
+            // Arrange
+            var partitions = new TestJobPartitionProvider("a", "empty", "b");
+            var executed = new List<string>();
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ =>
+                {
+                    if (partitions.Current == "empty")
+                    {
+                        if (unavailable)
+                        {
+                            throw new InvalidOperationException("Partition unavailable.");
+                        }
+
+                        return Task.FromResult<JobInfo>(null);
+                    }
+
+                    return Task.FromResult(new JobInfo { Id = executed.Count + 1 });
+                });
+            var factory = new TestJobFactory(info => new TestJob(_ =>
+            {
+                Assert.Equal(partitions.Current, info.PartitionId);
+                executed.Add(info.PartitionId);
+                if (executed.Count == 6)
+                {
+                    cancellation.Cancel();
+                }
+
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+            };
+
+            // Act
+            await host.ExecuteAsync(0, 1, "test", cancellation);
+
+            // Assert
+            Assert.Equal(new[] { "a", "b", "a", "b", "a", "b" }, executed);
+            Assert.Null(partitions.Current);
+        }
+
+        [Fact]
+        public async Task GivenConcurrentSlots_WhenOneJobFinishes_ThenItsReplacementStartsAfterItsOwnPartition()
+        {
+            // Arrange
+            var partitions = new TestJobPartitionProvider("a", "b", "c");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var startedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startedC = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replacementB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseC = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completionPartitions = new ConcurrentQueue<(string Expected, string Actual)>();
+            var heartbeatPartitions = new ConcurrentQueue<(string Expected, string Actual)>();
+            int bCount = 0;
+
+            var queue = Substitute.For<IQueueClient>();
+
+            queue.IsInitialized().Returns(true);
+
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ => Task.FromResult(new JobInfo()));
+
+            queue.CompleteJobAsync(Arg.Any<JobInfo>(), true, Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    completionPartitions.Enqueue((call.Arg<JobInfo>().PartitionId, partitions.Current));
+                    return Task.CompletedTask;
+                });
+
+            queue.PutJobHeartbeatAsync(Arg.Any<JobInfo>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    heartbeatPartitions.Enqueue((partitions.Current, call.Arg<JobInfo>().PartitionId));
+                    if (partitions.Current == "a")
+                    {
+                        heartbeatA.TrySetResult();
+                    }
+                    else if (partitions.Current == "b")
+                    {
+                        heartbeatB.TrySetResult();
+                    }
+
+                    return Task.FromResult(false);
+                });
+
+            var factory = new TestJobFactory(info => new TestJob(async _ =>
+            {
+                switch (info.PartitionId)
+                {
+                    case "a":
+                        startedA.TrySetResult();
+                        await releaseA.Task.WaitAsync(cancellation.Token);
+                        break;
+                    case "b":
+                        if (Interlocked.Increment(ref bCount) == 1)
+                        {
+                            startedB.SetResult();
+                            await releaseB.Task.WaitAsync(cancellation.Token);
+                        }
+                        else
+                        {
+                            replacementB.TrySetResult();
+                            cancellation.Cancel();
+                        }
+
+                        break;
+                    case "c":
+                        startedC.TrySetResult();
+                        await releaseC.Task.WaitAsync(cancellation.Token);
+                        break;
+                }
+
+                Assert.Equal(info.PartitionId, partitions.Current);
+                return "done";
+            }));
+
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+                JobHeartbeatIntervalInSeconds = 0.01,
+            };
+
+            // Act
+            Task running = host.ExecuteAsync(0, 2, "test", cancellation);
+            try
+            {
+                await Task.WhenAll(startedA.Task, startedB.Task, heartbeatA.Task, heartbeatB.Task).WaitAsync(cancellation.Token);
+                releaseB.SetResult();
+                await startedC.Task.WaitAsync(cancellation.Token);
+                releaseA.SetResult();
+                await replacementB.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                releaseA.TrySetResult();
+                releaseB.TrySetResult();
+                releaseC.TrySetResult();
+                cancellation.Cancel();
+                await running;
+            }
+
+            // Assert
+            Assert.Equal(2, bCount);
+            Assert.NotEmpty(completionPartitions);
+            Assert.All(completionPartitions, item => Assert.Equal(item.Expected, item.Actual));
+            Assert.NotEmpty(heartbeatPartitions);
+            Assert.All(heartbeatPartitions, item => Assert.Equal(item.Expected, item.Actual));
+        }
+
+        [Fact]
+        public async Task GivenEmptyPartitions_WhenWorkArrivesOnALaterSweep_ThenPollingWrapsUntilAJobIsFound()
+        {
+            // Arrange
+            var partitions = new TestJobPartitionProvider("a", "b", "c");
+            var attempts = new List<string>();
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ =>
+                {
+                    attempts.Add(partitions.Current);
+                    return Task.FromResult(attempts.Count > 3 && partitions.Current == "b" ? new JobInfo() : null);
+                });
+            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            {
+                cancellation.Cancel();
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions) { PollingFrequencyInSeconds = 0 };
+
+            // Act
+            await host.ExecuteAsync(0, 1, "test", cancellation);
+
+            // Assert
+            Assert.Equal(new[] { "a", "b", "c", "a", "b" }, attempts);
         }
 
         [Fact]
@@ -420,6 +613,27 @@ namespace Microsoft.Health.JobManagement.UnitTests
             Assert.True(completeErrorNumber > 5, $"completeErrorNumber={completeErrorNumber} > 5");
             Assert.True(dequeueErrorNumber > 5, $"dequeueErrorNumber={dequeueErrorNumber} > 5");
             Assert.True(heartbeatErrorNumber > 5, $"heartbeatErrorNumber={heartbeatErrorNumber} > 5");
+        }
+
+        private sealed class TestJobPartitionProvider(params string[] partitionIds) : IJobPartitionProvider
+        {
+            private readonly AsyncLocal<string> _current = new AsyncLocal<string>();
+
+            public string Current => _current.Value;
+
+            public IReadOnlyList<string> PartitionIds => partitionIds;
+
+            public IDisposable BeginScope(string partitionId)
+            {
+                string previous = _current.Value;
+                _current.Value = partitionId;
+                return new PartitionScope(() => _current.Value = previous);
+            }
+
+            private sealed class PartitionScope(Action dispose) : IDisposable
+            {
+                public void Dispose() => dispose();
+            }
         }
     }
 }

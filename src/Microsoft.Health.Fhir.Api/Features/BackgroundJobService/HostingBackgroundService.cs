@@ -57,15 +57,6 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
 
             try
             {
-                using IScoped<JobHosting> jobHosting = _jobHostingFactory.Invoke();
-                JobHosting jobHostingValue = jobHosting.Value;
-                if (_hostingConfiguration != null)
-                {
-                    jobHostingValue.PollingFrequencyInSeconds = _hostingConfiguration.PollingFrequencyInSeconds ?? jobHostingValue.PollingFrequencyInSeconds;
-                    jobHostingValue.JobHeartbeatIntervalInSeconds = _hostingConfiguration.TaskHeartbeatIntervalInSeconds ?? jobHostingValue.JobHeartbeatIntervalInSeconds;
-                    jobHostingValue.JobHeartbeatTimeoutThresholdInSeconds = _hostingConfiguration.TaskHeartbeatTimeoutThresholdInSeconds ?? jobHostingValue.JobHeartbeatTimeoutThresholdInSeconds;
-                }
-
                 using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 var jobQueues = new List<Task>();
 
@@ -79,7 +70,7 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
                 foreach (var queueConfig in enabledQueueConfigs)
                 {
                     short runningJobCount = queueConfig.MaxRunningTaskCount ?? _hostingConfiguration?.MaxRunningTaskCount ?? Constants.DefaultMaxRunningJobCount;
-                    jobQueues.Add(jobHostingValue.ExecuteAsync((byte)queueConfig.Queue, runningJobCount, Environment.MachineName, cancellationTokenSource));
+                    jobQueues.Add(RunQueueAsync(queueConfig, runningJobCount, cancellationTokenSource));
                 }
 
                 await Task.WhenAll(jobQueues);
@@ -107,6 +98,16 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
                 .Where(p => typeof(HostingBackgroundServiceQueueItem).IsAssignableFrom(p.PropertyType))
                 .Select(p => p.GetValue(_operationsConfiguration) as HostingBackgroundServiceQueueItem)
                 .Where(q => q != null && q.Enabled);
+        }
+
+        private async Task RunQueueAsync(HostingBackgroundServiceQueueItem queueConfig, short runningJobCount, CancellationTokenSource cancellationTokenSource)
+        {
+            using IScoped<JobHosting> jobHosting = _jobHostingFactory.Invoke();
+            JobHosting host = jobHosting.Value;
+            host.PollingFrequencyInSeconds = _hostingConfiguration.PollingFrequencyInSeconds ?? host.PollingFrequencyInSeconds;
+            host.JobHeartbeatIntervalInSeconds = _hostingConfiguration.TaskHeartbeatIntervalInSeconds ?? host.JobHeartbeatIntervalInSeconds;
+            host.JobHeartbeatTimeoutThresholdInSeconds = _hostingConfiguration.TaskHeartbeatTimeoutThresholdInSeconds ?? host.JobHeartbeatTimeoutThresholdInSeconds;
+            await host.ExecuteAsync((byte)queueConfig.Queue, runningJobCount, Environment.MachineName, cancellationTokenSource);
         }
     }
 }

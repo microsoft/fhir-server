@@ -18,6 +18,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Partitions
         /// <value><see langword="true"/> if enabled; otherwise, <see langword="false"/>.</value>
         bool IsEnabled { get; }
 
+        /// <summary>Gets the ordered identifiers of the configured service partitions.</summary>
+        IReadOnlyList<string> PartitionIds { get; }
+
         /// <summary>
         /// Attempts to get the partition associated with the specified identifier.
         /// </summary>

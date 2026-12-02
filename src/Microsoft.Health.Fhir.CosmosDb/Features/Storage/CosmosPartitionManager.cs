@@ -3,7 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System.Collections.Frozen;
+using System;
 using System.Collections.Generic;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 
@@ -14,6 +14,9 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Storage
     {
         /// <inheritdoc />
         public bool IsEnabled => false;
+
+        /// <inheritdoc />
+        public IReadOnlyList<string> PartitionIds => Array.Empty<string>();
 
         /// <inheritdoc />
         public bool TryGetPartition(string partitionId, out IPartitionInfo partitionInfo)
