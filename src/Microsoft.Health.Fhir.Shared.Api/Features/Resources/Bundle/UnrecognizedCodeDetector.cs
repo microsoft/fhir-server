@@ -32,11 +32,14 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 element.GetType(),
                 type => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Code<>) ? type.GenericTypeArguments[0] : null);
 
-            if (enumType != null)
+            if (enumType != null &&
+                ((PrimitiveType)element).ObjectValue is string literal &&
+                EnumUtility.ParseLiteral(literal, enumType) == null)
             {
-                return ((PrimitiveType)element).ObjectValue is string literal && EnumUtility.ParseLiteral(literal, enumType) == null;
+                return true;
             }
 
+            // Also visits extensions on coded values, which can hold their own coded values.
             foreach (Base child in element.Children)
             {
                 if (HasUnrecognizedCode(child))

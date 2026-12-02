@@ -12,6 +12,7 @@ using Hl7.Fhir.Serialization;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
+using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Compartment;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -264,7 +265,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Persistence
                 Name = { new Hl7.Fhir.Model.HumanName { Family = "Jos\u00e9 \u540d" } },
             };
 
-            ResourceWrapper wrapper = _resourceWrapperFactory.Create(Microsoft.Health.Fhir.Core.Extensions.ModelExtensions.ToResourceElement(patient), deleted: false, keepMeta: false);
+            ResourceWrapper wrapper = _resourceWrapperFactory.Create(patient.ToResourceElement(), deleted: false, keepMeta: false);
 
             long expectedBytes = System.Text.Encoding.UTF8.GetByteCount(wrapper.RawResource.Data);
             Assert.True(expectedBytes > wrapper.RawResource.Data.Length, "Non-ASCII characters must be counted as UTF-8 bytes, not characters.");

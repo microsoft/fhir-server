@@ -86,18 +86,22 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
             {
                 var bundle = context.Object as Hl7.Fhir.Model.Bundle;
                 resource = bundle;
+                bool isBatchOrTransactionResponse = bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse;
+
                 if (hasElements ||
                     summarySearchParameter != Hl7.Fhir.Rest.SummaryType.False ||
                     !BundleSerializer.CanSerialize(bundle) ||
-                    (pretty && bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse))
+                    (isBatchOrTransactionResponse && (pretty || selectedEncoding.CodePage != Encoding.UTF8.CodePage)))
                 {
-                    // The raw serializer does not support filtered resources or mixed raw/POCO entries, and does not indent raw resources.
+                    // The raw serializer does not support filtered resources or mixed raw/POCO entries, and writes UTF-8 without indenting raw resources.
                     foreach (var rawBundleEntryComponent in bundle.Entry)
                     {
                         if (rawBundleEntryComponent is RawBundleEntryComponent)
                         {
                             rawBundleEntryComponent.Resource = ((RawBundleEntryComponent)rawBundleEntryComponent).ResourceElement.ToPoco<Resource>(_deserializer);
-                            if (hasElements)
+
+                            // Batch and transaction entries were always POCOs before, so they never added required elements.
+                            if (hasElements && !isBatchOrTransactionResponse)
                             {
                                 var typeinfo = summaryProvider.Provide(rawBundleEntryComponent.Resource.TypeName);
                                 var required = typeinfo.GetElements().Where(e => e.IsRequired).ToList();

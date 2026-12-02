@@ -25,6 +25,14 @@ namespace Microsoft.Health.Fhir.Core.Models
             LastUpdated = wrapper.LastModified;
         }
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="RawResourceElement"/> class from raw JSON and its known metadata.
+        /// </summary>
+        /// <param name="rawResource">The raw resource.</param>
+        /// <param name="instanceType">The FHIR resource type.</param>
+        /// <param name="id">The resource id.</param>
+        /// <param name="versionId">The resource version.</param>
+        /// <param name="lastUpdated">The resource last updated time.</param>
         public RawResourceElement(RawResource rawResource, string instanceType, string id, string versionId, DateTimeOffset? lastUpdated)
         {
             EnsureArg.IsNotNull(rawResource, nameof(rawResource));

@@ -1009,7 +1009,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 LastModified = responseHeaders.LastModified,
             };
 
-            if (RawBundleEntryResourceReader.TryCreate(utf8Body, bodyContent, out RawResourceElement rawResourceElement))
+            // An indented sub-response would change the bundle's bytes, so it is re-serialized as before.
+            if (!httpContext.GetPrettyOrDefault() &&
+                RawBundleEntryResourceReader.TryCreate(utf8Body, bodyContent, out RawResourceElement rawResourceElement))
             {
                 return new RawBundleEntryComponent(rawResourceElement) { Response = response };
             }

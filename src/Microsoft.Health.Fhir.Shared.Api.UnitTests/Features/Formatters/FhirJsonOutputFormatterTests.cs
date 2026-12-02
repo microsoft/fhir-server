@@ -283,15 +283,20 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
         }
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("?_pretty=true")]
-        [InlineData("?_summary=true")]
-        [InlineData("?_elements=identifier")]
-        public async Task GivenABatchResponseWithRawAndRegularEntries_WhenWritingResponse_ThenOutputMatchesThePocoBundleAndOnlyFormattingOptionsParse(string query)
+        [InlineData(null, false)]
+        [InlineData("?_pretty=true", false)]
+        [InlineData("?_summary=true", false)]
+        [InlineData("?_elements=identifier", false)]
+        [InlineData(null, true)]
+        public async Task GivenABatchResponseWithRawAndRegularEntries_WhenWritingResponse_ThenOutputMatchesThePocoBundleAndOnlyFormattingOptionsParse(string query, bool utf16)
         {
             var observation = (Observation)Resources[0].DeepCopy();
             observation.VersionId = "1";
             observation.Meta.LastUpdated = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+
+            // Required elements are set so an _elements filter that adds them would change the output.
+            observation.Status = ObservationStatus.Final;
+            observation.Code = new CodeableConcept { Text = "heart rate \u2764" };
             string json = observation.ToJson();
             Assert.True(RawBundleEntryResourceReader.TryCreate(Encoding.UTF8.GetBytes(json), json, out RawResourceElement element));
 
@@ -323,16 +328,17 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
                 },
             };
 
-            bool usesPocoWriter = query != null;
+            bool usesPocoWriter = query != null || utf16;
+            Encoding encoding = utf16 ? new UnicodeEncoding(bigEndian: false, byteOrderMark: false) : new UTF8Encoding(false);
 
-            string rawOutput = await WriteBundle(rawBundle, query, allowPocoWriter: usesPocoWriter);
-            string pocoOutput = usesPocoWriter ? await WriteBundle(pocoBundle, query, allowPocoWriter: true) : new FhirJsonSerializer().SerializeToString(pocoBundle);
+            string rawOutput = await WriteBundle(rawBundle, query, allowPocoWriter: usesPocoWriter, encoding);
+            string pocoOutput = usesPocoWriter ? await WriteBundle(pocoBundle, query, allowPocoWriter: true, encoding) : new FhirJsonSerializer().SerializeToString(pocoBundle);
 
             Assert.Equal(pocoOutput, rawOutput);
             Assert.True(Parser.Parse<Hl7.Fhir.Model.Bundle>(rawOutput).IsExactly(Parser.Parse<Hl7.Fhir.Model.Bundle>(pocoOutput)));
             Assert.Equal(usesPocoWriter, rawBundle.Entry[0].Resource != null);
 
-            static async System.Threading.Tasks.Task<string> WriteBundle(Hl7.Fhir.Model.Bundle bundle, string query, bool allowPocoWriter)
+            static async System.Threading.Tasks.Task<string> WriteBundle(Hl7.Fhir.Model.Bundle bundle, string query, bool allowPocoWriter, Encoding encoding)
             {
                 using var body = new MemoryStream();
                 var httpContext = new DefaultHttpContext();
@@ -340,7 +346,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
                 httpContext.Response.Body = body;
                 var writeContext = new OutputFormatterWriteContext(
                     httpContext,
-                    allowPocoWriter ? (stream, _) => new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) : (_, _) => throw new InvalidOperationException("Batch responses must bypass the POCO writer."),
+                    allowPocoWriter ? (stream, selected) => new StreamWriter(stream, selected, leaveOpen: true) : (_, _) => throw new InvalidOperationException("Batch responses must bypass the POCO writer."),
                     typeof(Hl7.Fhir.Model.Bundle),
                     bundle);
                 var formatter = new FhirJsonOutputFormatter(
@@ -350,8 +356,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
                     new BundleSerializer(new FhirJsonSerializer()),
                     ModelInfoProvider.Instance);
 
-                await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
-                return Encoding.UTF8.GetString(body.ToArray());
+                await formatter.WriteResponseBodyAsync(writeContext, encoding);
+                return encoding.GetString(body.ToArray());
             }
         }
 

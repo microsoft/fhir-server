@@ -1631,6 +1631,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             };
 
             var boundModels = new List<Patient>();
+            var boundAsReceived = new List<Patient>();
             _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
                 .Do(info =>
                 {
@@ -1638,6 +1639,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                     {
                         var bound = (Patient)await BindBodyLikeMvc(context);
                         boundModels.Add(bound);
+                        boundAsReceived.Add((Patient)bound.DeepCopy());
 
                         // Like the create handler, assign server values to the bound resource.
                         bound.Id = "assigned-" + boundModels.Count;
@@ -1660,15 +1662,46 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(2, boundModels.Count);
             Assert.NotSame(boundModels[0], boundModels[1]);
             Assert.Equal("assigned-1", boundModels[0].Id);
-            Assert.Equal("assigned-2", boundModels[1].Id);
 
-            // The retry started from the client's resource, not from the first attempt's changes.
-            Patient retried = (Patient)boundModels[1].DeepCopy();
-            retried.Id = null;
-            retried.Meta = null;
-            Assert.True(retried.IsExactly(original));
+            // Each attempt, including the retry, received the client's resource before the handler changed it.
+            Assert.True(boundAsReceived[0].IsExactly(original));
+            Assert.True(boundAsReceived[1].IsExactly(original));
+            Assert.Null(boundAsReceived[1].Id);
+            Assert.Null(boundAsReceived[1].Meta);
             Assert.True(patient.IsExactly(original));
             Assert.Equal("201", bundleResponse.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>().Entry[0].Response.Status);
+        }
+
+        [Fact]
+        public async Task GivenASubRequestWithPretty_WhenItReturnsAPersistedResource_ThenTheEntryIsParsedInsteadOfKeptRaw()
+        {
+            const string indentedPatient = "{\n  \"resourceType\": \"Patient\",\n  \"id\": \"p1\",\n  \"meta\": { \"versionId\": \"1\", \"lastUpdated\": \"2026-12-01T00:00:00+00:00\" }\n}";
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Batch,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.GET, Url = "/Patient/p1?_pretty=true" } },
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.GET, Url = "/Patient/p1" } },
+                },
+            };
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        context.Response.StatusCode = StatusCodes.Status200OK;
+                        await context.Response.WriteAsync(indentedPatient);
+                    };
+                });
+
+            BundleResponse bundleResponse = await _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            var bundleResource = bundleResponse.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>();
+            Assert.IsNotType<RawBundleEntryComponent>(bundleResource.Entry[0]);
+            Assert.Equal("p1", Assert.IsType<Patient>(bundleResource.Entry[0].Resource).Id);
+            Assert.IsType<RawBundleEntryComponent>(bundleResource.Entry[1]);
         }
 
         [Fact]

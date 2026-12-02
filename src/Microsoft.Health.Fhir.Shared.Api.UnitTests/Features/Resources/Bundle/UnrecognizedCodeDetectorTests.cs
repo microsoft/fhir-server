@@ -33,6 +33,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         [InlineData("""{"resourceType":"Patient","contained":[{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"x"}}]}""", false)]
         [InlineData("""{"resourceType":"Patient","extension":[{"url":"http://example.org/c","valueCode":"any-code-is-fine"}]}""", false)]
         [InlineData("""{"resourceType":"Patient","maritalStatus":{"coding":[{"system":"http://example.org","code":"free-text-code"}]}}""", false)]
+        [InlineData("""{"resourceType":"Patient","gender":"female","_gender":{"extension":[{"url":"http://example.org/e","valueContactPoint":{"system":"pager2","value":"1"}}]}}""", true)]
+        [InlineData("""{"resourceType":"Patient","gender":"female","_gender":{"extension":[{"url":"http://example.org/e","valueContactPoint":{"system":"phone","value":"1"}}]}}""", false)]
+        [InlineData("""{"resourceType":"Patient","_gender":{"extension":[{"url":"http://example.org/e","valueContactPoint":{"system":"pager2","value":"1"}}]}}""", true)]
         public void GivenAnEntryParsedByTheBundleParser_WhenChecked_ThenResultMatchesWhetherTheStrictParserRejectsIt(string json, bool expected)
         {
             Resource lenient = ParseLikeBundleEntry(json);
