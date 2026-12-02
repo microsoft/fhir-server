@@ -62,9 +62,11 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                   A copy range whose _manifests entry exists is skipped (resume).
 
               import --server <url> --data <loc> --target all|<prefix->|shard-NN|baseline [--mode InitialLoad|IncrementalLoad]
-                     [--audience <aad resource>] [--no-wait] [--request-only <file>]
+                     [--audience <aad resource>] [--no-wait] [--request-only <file>] [--input-source <uri>]
                   Build and run $import. all = every root-level file (types omitted for mixed files); a prefix such as mixed- or
-                  late-patients- selects those files; shard-NN / baseline select partition output.
+                  late-patients- selects those files; shard-NN / baseline select partition output. The server deduplicates an
+                  identical request onto its existing job group, even a failed one; to re-run a failed range, pass a new
+                  --input-source (e.g. urn:retry:2), which only changes the job definition.
 
               postload --server <url> --data <enrich output> [--audience <aad resource>] [--parallelism 16] [--results <file.json>]
                   Apply _postload over REST after import: subject-changing updates (PUT), Patient deletes (DELETE), then
@@ -272,7 +274,7 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike
                 throw new InvalidOperationException($"No inputs found for {target}.");
             }
 
-            var request = ImportRunner.BuildRequest(inputs, options.Get("mode") ?? "InitialLoad");
+            var request = ImportRunner.BuildRequest(inputs, options.Get("mode") ?? "InitialLoad", options.Get("input-source"));
             Console.WriteLine($"{target}: {inputs.Count} files, {inputs.Sum(i => i.Length) / 1e9:F2} GB.");
             string requestOnly = options.Get("request-only");
             if (requestOnly != null)
