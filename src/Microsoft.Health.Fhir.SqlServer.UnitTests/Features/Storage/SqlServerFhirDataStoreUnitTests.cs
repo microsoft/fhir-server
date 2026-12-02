@@ -684,6 +684,100 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             }
         }
 
+        [Fact]
+        public async Task GivenHeartbeatBlockedByItsOwnTransaction_WhenMergeCompletes_ThenMergeDoesNotWaitForTheHeartbeat()
+        {
+            // Arrange - in a sequential transaction bundle, dbo.MergeResources leaves this transaction's dbo.Transactions row
+            // locked until the bundle commits, so an in-flight heartbeat UPDATE on that row cannot finish until then.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var logger = new RecordingLogger<SqlServerFhirDataStore>();
+            var heartbeatStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bundleLockReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(Array.Empty<ResourceWrapper>());
+            sqlRetryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(async call =>
+                {
+                    SqlCommand command = call.Arg<SqlCommand>();
+                    CancellationToken cancellationToken = call.Arg<CancellationToken>();
+                    switch (command.CommandText)
+                    {
+                        case "dbo.MergeResourcesBeginTransaction":
+                            command.Parameters["@TransactionId"].Value = 41L;
+                            command.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                            break;
+                        case "dbo.MergeResourcesCommitTransaction":
+                            cancellationToken.ThrowIfCancellationRequested();
+                            break;
+                        case "dbo.MergeResourcesPutTransactionHeartbeat":
+                            heartbeatStarted.TrySetResult();
+                            try
+                            {
+                                await bundleLockReleased.Task;
+                                cancellationToken.ThrowIfCancellationRequested();
+                            }
+                            finally
+                            {
+                                heartbeatFinished.TrySetResult();
+                            }
+
+                            break;
+                        case "dbo.MergeResources":
+                            await heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                            break;
+                        default:
+                            throw new InvalidOperationException($"Unexpected SQL command: {command.CommandText}");
+                    }
+                });
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, logger: logger);
+            typeof(SqlServerFhirModel)
+                .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(GetModel(dataStore), new Dictionary<Uri, short>
+                {
+                    { SearchParameterNames.IdUri, 1 },
+                    { SearchParameterNames.LastUpdatedUri, 2 },
+                });
+            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2023-01-01T00:00:00Z\"}}");
+            var operation = new ResourceWrapperOperation(resource, true, false, null, false, false, null);
+
+            try
+            {
+                // Act
+                Task<MergeOutcome> merge = dataStore.MergeAsync(new[] { operation }, MergeOptions.Default, CancellationToken.None);
+                await heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                MergeOutcome outcome = await merge.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Assert - the bundle must be able to continue (and later release its lock) while the heartbeat is still blocked.
+                Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+                Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+                Assert.False(heartbeatFinished.Task.IsCompleted);
+            }
+            finally
+            {
+                bundleLockReleased.TrySetResult();
+            }
+
+            // Once the lock is released, the cancelled heartbeat ends quietly.
+            await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(logger.Warnings);
+        }
+
         private static VectorSearchChunk CreateChunk(int ordinal, string text, float embedding)
         {
             return new VectorSearchChunk(

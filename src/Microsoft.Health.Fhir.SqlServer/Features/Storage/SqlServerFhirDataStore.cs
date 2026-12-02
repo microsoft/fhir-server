@@ -141,6 +141,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         internal static TimeSpan MergeResourcesTransactionHeartbeatPeriod => TimeSpan.FromSeconds(10);
 
+        internal static TimeSpan MergeResourcesTransactionHeartbeatStopTimeout => TimeSpan.FromMilliseconds(100);
+
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
@@ -570,7 +572,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             finally
             {
                 await heartbeatCancellationSource.CancelAsync();
-                await heartbeatTask;
+                await StopTransactionHeartbeatAsync(heartbeatTask, transactionId);
+            }
+        }
+
+        // A sequential transaction bundle keeps this transaction's dbo.Transactions row locked until the whole bundle commits,
+        // so an in-flight heartbeat can be blocked by its own bundle and end only when SQL acknowledges the cancellation.
+        // Waiting for that would hold every lock the bundle has taken for longer, so the wait is bounded.
+        // The heartbeat task handles all of its exceptions, so it can safely finish after the merge returns.
+        private async Task StopTransactionHeartbeatAsync(Task heartbeatTask, long transactionId)
+        {
+            try
+            {
+                await heartbeatTask.WaitAsync(MergeResourcesTransactionHeartbeatStopTimeout);
+            }
+            catch (TimeoutException)
+            {
+                _logger.LogInformation(
+                    "Transaction heartbeat did not stop within {HeartbeatStopTimeoutMilliseconds} ms; continuing without waiting. transactionId={TransactionId}",
+                    MergeResourcesTransactionHeartbeatStopTimeout.TotalMilliseconds,
+                    transactionId);
             }
         }
 
