@@ -212,11 +212,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
         internal async Task WarmUpAsync()
         {
-            _contextAccessor.RequestContext = CreateBackgroundRequestContext(nameof(WarmUpAsync));
-            Stopwatch watch = Stopwatch.StartNew();
-
             try
             {
+                _contextAccessor.RequestContext = CreateBackgroundRequestContext(nameof(WarmUpAsync));
+                Stopwatch watch = Stopwatch.StartNew();
+
                 await _defaultCapabilitySemaphore.WaitAsync(_cancellationTokenSource.Token);
                 try
                 {
@@ -370,14 +370,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             if (_warmup != null)
             {
-                try
-                {
-                    await _warmup;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Unexpected error while awaiting the Capability Statement pre-build during dispose.");
-                }
+                await _warmup;
             }
 
             _cancellationTokenSource.Dispose();
