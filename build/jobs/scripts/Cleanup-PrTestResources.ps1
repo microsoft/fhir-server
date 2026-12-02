@@ -10,8 +10,8 @@ param(
     [string] $DeploymentEnvironmentName,
 
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[0-9]+$')]
-    [string] $PrNumber,
+    [ValidatePattern('\A[a-z0-9]+(?:-[a-z0-9]+)*\z', Options = 'None')]
+    [string] $PrName,
 
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[0-9]+$')]
@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($ResourceGroupName -ne "msh-fhir-pr-$PrNumber-$BuildId") {
+if ($ResourceGroupName -ne "msh-fhir-pr-$PrName-$BuildId") {
     throw "Cleanup is restricted to the current PR build's resource group."
 }
 if ($DeploymentEnvironmentName -notmatch "^f[a-z0-9]+-$BuildId$") {
