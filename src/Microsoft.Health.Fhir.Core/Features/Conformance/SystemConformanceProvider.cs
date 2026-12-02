@@ -235,13 +235,31 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                     _logger.LogInformation("SystemConformanceProvider: Pre-building Capability Statement.");
 
                     ICapabilityStatementBuilder builder = CapabilityStatementBuilder.Create(_modelInfoProvider, _searchParameterDefinitionManager, _configuration, _supportedProfiles, new Uri("/metadata", UriKind.Relative), _searchParameterStatusManager);
-                    if (await RunProvidersAsync(builder, provider => provider is not IProvideRequestDependentCapability, _cancellationTokenSource.Token))
+
+                    // Publish before the providers run so rebuild notifications during warmup reach this builder.
+                    // Requests can't adopt it early: adoption needs the semaphore this method holds.
+                    _warmBuilder = builder;
+                    bool succeeded = false;
+                    try
                     {
-                        _warmBuilder = builder;
+                        succeeded = await RunProvidersAsync(builder, provider => provider is not IProvideRequestDependentCapability, _cancellationTokenSource.Token);
+                    }
+                    finally
+                    {
+                        if (!succeeded)
+                        {
+                            _warmBuilder = null;
+                        }
+                    }
+
+                    if (succeeded)
+                    {
                         _logger.LogInformation("SystemConformanceProvider: Pre-built Capability Statement. Elapsed time {ElapsedTime}.", watch.Elapsed);
                     }
                     else
                     {
+                        // RunProvidersAsync reports cancellation as a provider failure in background context.
+                        _cancellationTokenSource.Token.ThrowIfCancellationRequested();
                         _logger.LogWarning("SystemConformanceProvider: Discarded pre-built Capability Statement after a provider failed. The first request will build it.");
                     }
                 }

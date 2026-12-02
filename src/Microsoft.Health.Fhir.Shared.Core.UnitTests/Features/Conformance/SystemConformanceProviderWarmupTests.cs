@@ -127,6 +127,38 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
             await _provider.DisposeAsync();
         }
 
+        [Fact]
+        public async Task GivenWarmupInProgress_WhenSearchParametersRebuilt_ThenFirstRequestIncludesTheUpdate()
+        {
+            var providerStarted = new TaskCompletionSource();
+            var releaseProvider = new TaskCompletionSource();
+            _requestIndependentProvider
+                .BuildAsync(Arg.Any<ICapabilityStatementBuilder>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    providerStarted.SetResult();
+                    return releaseProvider.Task;
+                });
+
+            Task warmup = Task.Run(() => _provider.WarmUpAsync());
+            await providerStarted.Task;
+
+            _searchParameterDefinitionManager
+                .GetSearchParameters(KnownResourceTypes.Patient)
+                .Returns(new[] { new SearchParameterInfo("custom-param", "custom-param", ValueSets.SearchParamType.String, new Uri("http://example.org/SearchParameter/custom-param")) });
+            await _provider.HandleAsync(new RebuildCapabilityStatement(RebuildPart.SearchParameter), CancellationToken.None);
+
+            releaseProvider.SetResult();
+            await warmup;
+
+            _contextAccessor.RequestContext = CreateRequestContext();
+            ResourceElement statement = await _provider.GetCapabilityStatementOnStartup();
+
+            Assert.True(statement.Predicate("CapabilityStatement.rest.resource.where(type = 'Patient').searchParam.where(name = 'custom-param').exists()"));
+
+            await _provider.DisposeAsync();
+        }
+
         private static FhirRequestContext CreateRequestContext()
         {
             return new FhirRequestContext(
