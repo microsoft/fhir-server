@@ -26,13 +26,14 @@ using Microsoft.Health.Fhir.Core.Features.Routing;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Features.Validation;
 using Microsoft.Health.Fhir.Core.Messages.CapabilityStatement;
+using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Scoping;
 
 namespace Microsoft.Health.Fhir.Core.Features.Conformance
 {
     public sealed class SystemConformanceProvider
-        : ConformanceProviderBase, IConfiguredConformanceProvider, INotificationHandler<RebuildCapabilityStatement>, IAsyncDisposable
+        : ConformanceProviderBase, IConfiguredConformanceProvider, INotificationHandler<RebuildCapabilityStatement>, INotificationHandler<SearchParametersInitializedNotification>, IAsyncDisposable
     {
 #pragma warning disable CA2213 // Disposable fields should be disposed // SystemConformanceProvider is a Singleton class.
         private readonly SemaphoreSlim _defaultCapabilitySemaphore = new SemaphoreSlim(1, 1);
@@ -58,7 +59,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
         private ResourceElement _backgroundJobCapabilityStatement;
         private ResourceElement _metadata;
         private ICapabilityStatementBuilder _builder;
+        private ICapabilityStatementBuilder _warmBuilder;
         private Task _rebuilder;
+        private Task _warmup;
+        private int _warmupStarted;
         private bool _disposed;
 
         public SystemConformanceProvider(
@@ -137,41 +141,25 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                             metadataUrl = _urlResolver.ResolveMetadataUrl(false);
                         }
 
-                        _builder = CapabilityStatementBuilder.Create(_modelInfoProvider, _searchParameterDefinitionManager, _configuration, _supportedProfiles, metadataUrl, _searchParameterStatusManager);
-
-                        using (IScoped<IEnumerable<IProvideCapability>> providerFactory = _capabilityProviders.Invoke())
+                        Func<IProvideCapability, bool> includeProvider = _ => true;
+                        if (cacheResult && _warmBuilder != null)
                         {
-                            var providers = providerFactory.Value.ToList();
-                            foreach (IProvideCapability provider in providers)
-                            {
-                                Stopwatch watch = Stopwatch.StartNew();
+                            _logger.LogInformation("SystemConformanceProvider: Completing pre-built Capability Statement with request-dependent providers.");
+                            _builder = _warmBuilder;
+                            _warmBuilder = null;
+                            _builder.Apply(statement => statement.Url = metadataUrl);
+                            includeProvider = provider => provider is IProvideRequestDependentCapability;
+                        }
+                        else
+                        {
+                            _builder = CapabilityStatementBuilder.Create(_modelInfoProvider, _searchParameterDefinitionManager, _configuration, _supportedProfiles, metadataUrl, _searchParameterStatusManager);
+                        }
 
-                                try
-                                {
-                                    _logger.LogInformation("SystemConformanceProvider: Building Capability Statement. Provider '{ProviderName}'.", provider.ToString());
-                                    await provider.BuildAsync(_builder, cancellationToken);
-                                }
-                                catch (Exception e)
-                                {
-                                    if (IsBackgroundJob())
-                                    {
-                                        _logger.LogWarning(e, "Failed to make Capability Statement during background job.");
-
-                                        // Something has gone wrong, so we shouldn't save the result for general use.
-                                        // Since this is a background job it doesn't need a full capability statement though. A partial one will still be accurate for its usage.
-                                        cacheResult = false;
-                                    }
-                                    else
-                                    {
-                                        _logger.LogError(e, "SystemConformanceProvider: Failed running '{ProviderName}' when building a new CapabilityStatement.", provider.ToString());
-                                        throw;
-                                    }
-                                }
-                                finally
-                                {
-                                    _logger.LogInformation("SystemConformanceProvider: Building Capability Statement. Provider '{ProviderName}' completed. Elapsed time {ElapsedTime}.", provider.ToString(), watch.Elapsed);
-                                }
-                            }
+                        if (!await RunProvidersAsync(_builder, includeProvider, cancellationToken))
+                        {
+                            // Something has gone wrong, so we shouldn't save the result for general use.
+                            // Since this is a background job it doesn't need a full capability statement though. A partial one will still be accurate for its usage.
+                            cacheResult = false;
                         }
 
                         foreach (Action<ListedCapabilityStatement> postConfiguration in _configurationUpdates)
@@ -208,20 +196,68 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
             return _contextAccessor.RequestContext.IsBackgroundTask;
         }
 
+        /// <summary>
+        /// Starts building the request-independent part of the CapabilityStatement once search parameters are initialized,
+        /// so the first request only has to run the request-dependent providers.
+        /// </summary>
+        public Task HandleAsync(SearchParametersInitializedNotification notification, CancellationToken cancellationToken)
+        {
+            if (Interlocked.CompareExchange(ref _warmupStarted, 1, 0) == 0)
+            {
+                _warmup = Task.Run(WarmUpAsync, CancellationToken.None);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        internal async Task WarmUpAsync()
+        {
+            _contextAccessor.RequestContext = CreateBackgroundRequestContext(nameof(WarmUpAsync));
+            Stopwatch watch = Stopwatch.StartNew();
+
+            try
+            {
+                await _defaultCapabilitySemaphore.WaitAsync(_cancellationTokenSource.Token);
+                try
+                {
+                    if (_listedCapabilityStatement != null || _warmBuilder != null)
+                    {
+                        return;
+                    }
+
+                    _logger.LogInformation("SystemConformanceProvider: Pre-building Capability Statement.");
+
+                    ICapabilityStatementBuilder builder = CapabilityStatementBuilder.Create(_modelInfoProvider, _searchParameterDefinitionManager, _configuration, _supportedProfiles, new Uri("/metadata", UriKind.Relative), _searchParameterStatusManager);
+                    if (await RunProvidersAsync(builder, provider => provider is not IProvideRequestDependentCapability, _cancellationTokenSource.Token))
+                    {
+                        _warmBuilder = builder;
+                        _logger.LogInformation("SystemConformanceProvider: Pre-built Capability Statement. Elapsed time {ElapsedTime}.", watch.Elapsed);
+                    }
+                    else
+                    {
+                        _logger.LogWarning("SystemConformanceProvider: Discarded pre-built Capability Statement after a provider failed. The first request will build it.");
+                    }
+                }
+                finally
+                {
+                    _defaultCapabilitySemaphore.Release();
+                }
+            }
+            catch (OperationCanceledException) when (_cancellationTokenSource.IsCancellationRequested)
+            {
+                _logger.LogInformation("SystemConformanceProvider: Pre-building Capability Statement was canceled.");
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "SystemConformanceProvider: Failed to pre-build Capability Statement. The first request will build it.");
+            }
+        }
+
         public async Task BackgroudLoop()
         {
             // Set a dedicated request context for the background loop so that downstream services
             // (e.g., CosmosResponseProcessor) don't write to a stale HTTP request's response headers.
-            _contextAccessor.RequestContext = new FhirRequestContext(
-                method: nameof(BackgroudLoop),
-                uriString: "https://localhost/system/capability-rebuild",
-                baseUriString: "https://localhost/",
-                correlationId: Guid.NewGuid().ToString(),
-                requestHeaders: new Dictionary<string, StringValues>(),
-                responseHeaders: new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-            };
+            _contextAccessor.RequestContext = CreateBackgroundRequestContext(nameof(BackgroudLoop));
 
             Stopwatch loggingTimer = Stopwatch.StartNew();
             while (!_cancellationTokenSource.IsCancellationRequested)
@@ -332,8 +368,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                 }
             }
 
+            if (_warmup != null)
+            {
+                try
+                {
+                    await _warmup;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Unexpected error while awaiting the Capability Statement pre-build during dispose.");
+                }
+            }
+
             _cancellationTokenSource.Dispose();
             _rebuilder = null;
+            _warmup = null;
 
             // Stopped disposing '_defaultCapabilitySemaphore' to validate a null reference in prod.
             // Stopped disposing '_metadataSemaphore' to validate a null reference in prod.
@@ -354,18 +403,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             _logger.LogInformation("SystemConformanceProvider: Rebuild capability statement notification handled");
 
-            if (_builder != null)
+            ICapabilityStatementBuilder builder = _builder ?? _warmBuilder;
+            if (builder != null)
             {
                 switch (notification.Part)
                 {
                     case RebuildPart.SearchParameter:
                         // Update search params;
-                        _builder.SyncSearchParameters();
+                        builder.SyncSearchParameters();
                         break;
 
                     case RebuildPart.Profiles:
                         // Update supported profiles;
-                        await _builder.SyncProfilesAsync(cancellationToken, true);
+                        await builder.SyncProfilesAsync(cancellationToken, true);
                         break;
                 }
             }
@@ -410,6 +460,57 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
             {
                 _metadataSemaphore?.Release();
             }
+        }
+
+        private static FhirRequestContext CreateBackgroundRequestContext(string method)
+        {
+            return new FhirRequestContext(
+                method: method,
+                uriString: "https://localhost/system/capability-rebuild",
+                baseUriString: "https://localhost/",
+                correlationId: Guid.NewGuid().ToString(),
+                requestHeaders: new Dictionary<string, StringValues>(),
+                responseHeaders: new Dictionary<string, StringValues>())
+            {
+                IsBackgroundTask = true,
+            };
+        }
+
+        private async Task<bool> RunProvidersAsync(ICapabilityStatementBuilder builder, Func<IProvideCapability, bool> includeProvider, CancellationToken cancellationToken)
+        {
+            bool succeeded = true;
+            using (IScoped<IEnumerable<IProvideCapability>> providerFactory = _capabilityProviders.Invoke())
+            {
+                foreach (IProvideCapability provider in providerFactory.Value.Where(includeProvider).ToList())
+                {
+                    Stopwatch watch = Stopwatch.StartNew();
+
+                    try
+                    {
+                        _logger.LogInformation("SystemConformanceProvider: Building Capability Statement. Provider '{ProviderName}'.", provider.ToString());
+                        await provider.BuildAsync(builder, cancellationToken);
+                    }
+                    catch (Exception e)
+                    {
+                        if (IsBackgroundJob())
+                        {
+                            _logger.LogWarning(e, "Failed to make Capability Statement during background job.");
+                            succeeded = false;
+                        }
+                        else
+                        {
+                            _logger.LogError(e, "SystemConformanceProvider: Failed running '{ProviderName}' when building a new CapabilityStatement.", provider.ToString());
+                            throw;
+                        }
+                    }
+                    finally
+                    {
+                        _logger.LogInformation("SystemConformanceProvider: Building Capability Statement. Provider '{ProviderName}' completed. Elapsed time {ElapsedTime}.", provider.ToString(), watch.Elapsed);
+                    }
+                }
+            }
+
+            return succeeded;
         }
 
         private void LogVersioningPolicyConfiguration()

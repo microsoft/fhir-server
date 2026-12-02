@@ -151,6 +151,7 @@ namespace Microsoft.Health.Fhir.Api.Modules
 
             // Add conformance provider for implementation metadata.
             services.RemoveServiceTypeExact<SystemConformanceProvider, INotificationHandler<RebuildCapabilityStatement>>()
+                .RemoveServiceTypeExact<SystemConformanceProvider, INotificationHandler<SearchParametersInitializedNotification>>()
                 .Add<SystemConformanceProvider>()
                 .Singleton()
                 .AsSelf()

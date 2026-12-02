@@ -17,7 +17,7 @@ using Microsoft.Health.SqlServer.Features.Schema;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Operations
 {
-    public class PurgeOperationCapabilityProvider : IProvideCapability
+    public class PurgeOperationCapabilityProvider : IProvideRequestDependentCapability
     {
         private readonly SchemaInformation _schemaInformation;
         private readonly IUrlResolver _resolver;
