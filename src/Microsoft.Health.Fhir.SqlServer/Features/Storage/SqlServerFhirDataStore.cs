@@ -275,294 +275,273 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
-            #pragma warning disable CA2000 // Must outlive this method: disposed by the heartbeatTask continuation in the finally block, only after the heartbeat stops.
-            var heartbeatCancellationSource = new CancellationTokenSource();
-            #pragma warning restore CA2000
-            Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
-
-            try
+            var index = 0;
+            var mergeWrappersWithVersions = new List<(MergeResourceWrapper Wrapper, bool KeepVersion, int ResourceVersion, int? ExistingVersion)>();
+            ResourceKey prevResourceKey = null;
+            foreach (var resourceExt in resources) // if list contains more that one version per resource it must be sorted by id and last updated DESC.
             {
-                var index = 0;
-                var mergeWrappersWithVersions = new List<(MergeResourceWrapper Wrapper, bool KeepVersion, int ResourceVersion, int? ExistingVersion)>();
-                ResourceKey prevResourceKey = null;
-                foreach (var resourceExt in resources) // if list contains more that one version per resource it must be sorted by id and last updated DESC.
+                var metaHistory = true;
+                var resource = resourceExt.Wrapper;
+                var setAsHistory = prevResourceKey == resource.ToResourceKey(true); // this assumes that first resource version is the latest one
+                                                                                    //// negative versions are historical by definition
+                if (resourceExt.KeepVersion && int.Parse(resource.Version) < 0)
                 {
-                    var metaHistory = true;
-                    var resource = resourceExt.Wrapper;
-                    var setAsHistory = prevResourceKey == resource.ToResourceKey(true); // this assumes that first resource version is the latest one
-                                                                                        //// negative versions are historical by definition
-                    if (resourceExt.KeepVersion && int.Parse(resource.Version) < 0)
+                    setAsHistory = true;
+                }
+
+                prevResourceKey = resource.ToResourceKey(true);
+                var weakETag = resourceExt.WeakETag;
+                int? eTag = weakETag == null
+                    ? null
+                    : (int.TryParse(weakETag.VersionId, out var parsedETag) ? parsedETag : -1); // Set the etag to a sentinel value to enable expected failure paths when updating with both existing and nonexistent resources.
+
+                existingResources.TryGetValue(resource.ToResourceKey(true), out var existingResource);
+                var hasVersionToCompare = false;
+                var existingVersion = 0;
+                var isResurrection = false;
+
+                // Check for any validation errors
+                if (existingResource != null && eTag.HasValue && !string.Equals(eTag.ToString(), existingResource.Version, StringComparison.Ordinal))
+                {
+                    // The backwards compatibility behavior of Stu3 is to return 409 Conflict instead of a 412 Precondition Failed
+                    if (_modelInfoProvider.Version == FhirSpecification.Stu3)
                     {
-                        setAsHistory = true;
-                    }
-
-                    prevResourceKey = resource.ToResourceKey(true);
-                    var weakETag = resourceExt.WeakETag;
-                    int? eTag = weakETag == null
-                        ? null
-                        : (int.TryParse(weakETag.VersionId, out var parsedETag) ? parsedETag : -1); // Set the etag to a sentinel value to enable expected failure paths when updating with both existing and nonexistent resources.
-
-                    existingResources.TryGetValue(resource.ToResourceKey(true), out var existingResource);
-                    var hasVersionToCompare = false;
-                    var existingVersion = 0;
-                    var isResurrection = false;
-
-                    // Check for any validation errors
-                    if (existingResource != null && eTag.HasValue && !string.Equals(eTag.ToString(), existingResource.Version, StringComparison.Ordinal))
-                    {
-                        // The backwards compatibility behavior of Stu3 is to return 409 Conflict instead of a 412 Precondition Failed
-                        if (_modelInfoProvider.Version == FhirSpecification.Stu3)
-                        {
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(weakETag)));
-                            continue;
-                        }
-
-                        _logger.LogInformation("PreconditionFailed: ResourceVersionConflict");
-                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.ResourceVersionConflict, weakETag.VersionId))));
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(weakETag)));
                         continue;
                     }
 
-                    // There is no previous version of this resource, check validations and then simply call SP to create new version
-                    if (existingResource == null)
-                    {
-                        if (resource.IsDeleted && !keepAllDeleted)
-                        {
-                            // Don't bother marking the resource as deleted since it already does not exist and there are not any other resources in the batch that are not deleted
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(outcome: null));
-                            continue;
-                        }
-
-                        if (eTag.HasValue)
-                        {
-                            // You can't update a resource with a specified version if the resource does not exist
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceNotFoundException(string.Format(Core.Resources.ResourceNotFoundByIdAndVersion, resource.ResourceTypeName, resource.ResourceId, weakETag.VersionId))));
-                            continue;
-                        }
-
-                        if (!resourceExt.AllowCreate)
-                        {
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new MethodNotAllowedException(Core.Resources.ResourceCreationNotAllowed)));
-                            continue;
-                        }
-
-                        resource.Version = resourceExt.KeepVersion ? resource.Version : InitialVersion;
-                        if (resource.Version == InitialVersion)
-                        {
-                            hasVersionToCompare = true;
-                        }
-
-                        resource.IsHistory = setAsHistory;
-                    }
-                    else
-                    {
-                        if (resourceExt.CreateOnly && !existingResource.IsDeleted)
-                        {
-                            _logger.LogInformation("Conflict: ResourceAlreadyExists");
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(string.Format(Core.Resources.ResourceAlreadyExists, resource.ResourceTypeName, resource.ResourceId))));
-                            continue;
-                        }
-
-                        if (resourceExt.RequireETagOnUpdate && !eTag.HasValue)
-                        {
-                            // This is a versioned update and no version was specified
-                            // TODO: Add this to SQL error codes in AB#88286
-                            // The backwards compatibility behavior of Stu3 is to return 412 Precondition Failed instead of a 400 Bad Request
-                            if (_modelInfoProvider.Version == FhirSpecification.Stu3)
-                            {
-                                _logger.LogInformation("PreconditionFailed: IfMatchHeaderRequiredForResource");
-                                results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.IfMatchHeaderRequiredForResource, resource.ResourceTypeName))));
-                                continue;
-                            }
-
-                            _logger.LogInformation("BadRequest: IfMatchHeaderRequiredForResource");
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new BadRequestException(string.Format(Core.Resources.IfMatchHeaderRequiredForResource, resource.ResourceTypeName))));
-                            continue;
-                        }
-
-                        if (resource.IsDeleted && existingResource.IsDeleted && !keepAllDeleted)
-                        {
-                            // Already deleted - don't create a new version
-                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(outcome: null));
-                            continue;
-                        }
-
-                        // Replacing a deleted resource with a live one re-creates it (FHIR R4 HTTP Update: 201 Created).
-                        isResurrection = existingResource.IsDeleted && !resource.IsDeleted;
-
-                        // Check if resources are equal if its not a Delete action.
-                        // A deleted existing resource must never be short-circuited, otherwise the tombstone would remain.
-                        if (!resource.IsDeleted && !existingResource.IsDeleted)
-                        {
-                            // check if the new resource data is same as existing resource data
-                            if (ExistingRawResourceIsEqualToInput(resource.RawResource, existingResource.RawResource, resourceExt.KeepVersion))
-                            {
-                                _logger.LogInformation("Update operation resulted in no changes for resource {ResourceType}/{ResourceId}.", resource.ResourceTypeName, resource.ResourceId);
-
-                                // Send the existing resource in the response
-                                results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new UpsertOutcome(existingResource, SaveOutcomeType.Updated)));
-                                continue;
-                            }
-                            else if (!resourceExt.MetaHistory && ChangesAreOnlyInMetadata(resource, existingResource))
-                            {
-                                _logger.LogInformation("Update operation modified only meta fields for resource {ResourceType}/{ResourceId}.", resource.ResourceTypeName, resource.ResourceId);
-                                metaHistory = false;
-                            }
-                        }
-
-                        existingVersion = int.Parse(existingResource.Version);
-                        var versionPlusOne = (existingVersion + 1).ToString(CultureInfo.InvariantCulture);
-                        if (!resourceExt.KeepVersion) // version is set on input
-                        {
-                            resource.Version = versionPlusOne;
-                        }
-
-                        // This is not part of the above check to cover the case of importing data in version order.
-                        if (resource.Version == versionPlusOne)
-                        {
-                            hasVersionToCompare = true;
-                        }
-
-                        if (int.Parse(resource.Version) < existingVersion || setAsHistory) // is history
-                        {
-                            resource.IsHistory = true;
-                        }
-                    }
-
-                    long surrId;
-                    if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
-                    {
-                        surrId = transactionId + index;
-                        resource.LastModified = surrId.ToLastUpdated();
-                        SyncVersionIdAndLastUpdatedInMeta(resource);
-                    }
-                    else
-                    {
-                        var surrIdBase = resource.LastModified.ToSurrogateId();
-                        surrId = surrIdBase + minSequenceId + index;
-                        SyncVersionIdInMeta(resource);
-                        singleTransaction = true; // There is no way to rollback until TransactionId is added to Resource table
-                    }
-
-                    resource.ResourceSurrogateId = surrId;
-                    if (resource.Version != InitialVersion) // Do not begin transaction if all creates
-                    {
-                        singleTransaction = true;
-                    }
-
-                    // exclude resources for search param deletes, as they are handled by reindex
-                    if (resourceExt.PendingSearchParameterStatus == null
-                        || (resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingDelete
-                            && resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingHardDelete))
-                    {
-                        mergeWrappersWithVersions.Add((new MergeResourceWrapper(resource, resourceExt.KeepHistory && metaHistory, hasVersionToCompare), resourceExt.KeepVersion, int.Parse(resource.Version), existingVersion));
-                    }
-
-                    index++;
-                    var saveOutcomeType = resource.Version == InitialVersion || (isResurrection && !resource.IsHistory)
-                        ? SaveOutcomeType.Created
-                        : SaveOutcomeType.Updated;
-                    results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new UpsertOutcome(resource, saveOutcomeType)));
+                    _logger.LogInformation("PreconditionFailed: ResourceVersionConflict");
+                    results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.ResourceVersionConflict, weakETag.VersionId))));
+                    continue;
                 }
 
-                // In case the operation is atomic (i.e., bundle transaction) and there are validation errors, then nothing should be persisted at the database.
-                // Instead, the errors should be reported and ensure the operation is atomic.
-                if (isBundleTransaction && results.Where(r => !r.Value.IsOperationSuccessful).Any())
+                // There is no previous version of this resource, check validations and then simply call SP to create new version
+                if (existingResource == null)
                 {
-                    return new MergeOutcome(MergeOutcomeFinalState.CompletedWithFailures, results);
-                }
-
-                // Resources with input versions (keepVersion=true) might not have hasVersionToCompare set. Fix it here.
-                // Resources with keepVersion=true must be in separate call, and not mixed with keepVersion=false ones.
-                // Sort them in groups by resource id and order by version.
-                // In each group find the smallest version higher then existing
-                prevResourceKey = null;
-                var notSetInResoureGroup = false;
-                foreach (var mergeWrapper in mergeWrappersWithVersions.Where(x => x.KeepVersion && x.ExistingVersion != 0).OrderBy(x => x.Wrapper.ResourceWrapper.ToResourceKey(true)).ThenBy(x => x.ResourceVersion))
-                {
-                    if (prevResourceKey != mergeWrapper.Wrapper.ResourceWrapper.ToResourceKey(true)) // this should reset flag on each resource id group including first.
+                    if (resource.IsDeleted && !keepAllDeleted)
                     {
-                        notSetInResoureGroup = true;
+                        // Don't bother marking the resource as deleted since it already does not exist and there are not any other resources in the batch that are not deleted
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(outcome: null));
+                        continue;
                     }
 
-                    prevResourceKey = mergeWrapper.Wrapper.ResourceWrapper.ToResourceKey(true);
-
-                    if (notSetInResoureGroup && mergeWrapper.ResourceVersion > mergeWrapper.ExistingVersion)
+                    if (eTag.HasValue)
                     {
-                        mergeWrapper.Wrapper.HasVersionToCompare = true;
-                        notSetInResoureGroup = false;
-                    }
-                }
-
-                var pendingStatuses = resources
-                    .Where(resource => resource.PendingSearchParameterStatus != null
-                        && results.TryGetValue(resource.GetIdentifier(), out var outcome)
-                        && outcome.IsOperationSuccessful)
-                    .Select(resource => resource.PendingSearchParameterStatus)
-                    .ToList();
-                if (mergeWrappersWithVersions.Count > 0 || pendingStatuses.Count > 0) // Do not call DB with empty input
-                {
-                    if (mergeWrappersWithVersions.Count > 0)
-                    {
-                        await _resourceWrapperFactory.UpdateVectorSearchIndicesAsync(
-                            mergeWrappersWithVersions.Select(item => item.Wrapper.ResourceWrapper).ToList(),
-                            cancellationToken);
+                        // You can't update a resource with a specified version if the resource does not exist
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceNotFoundException(string.Format(Core.Resources.ResourceNotFoundByIdAndVersion, resource.ResourceTypeName, resource.ResourceId, weakETag.VersionId))));
+                        continue;
                     }
 
-                    var retries = 0;
-                    var timeoutRetries = 0;
-                    while (true)
+                    if (!resourceExt.AllowCreate)
                     {
-                        try
-                        {
-                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
-                            break;
-                        }
-                        catch (Exception e)
-                        {
-                            // Any exception, including one followed by a successful retry, poisons the timing for this operation.
-                            addDatabaseMilliseconds?.Invoke(null);
-
-                            retries++;
-                            if (!enlistInTransaction && (e.IsRetriable() || (e.IsExecutionTimeout() && timeoutRetries++ < 3)))
-                            {
-                                _logger.LogWarning(e, $"Error on {nameof(MergeInternalAsync)} retries={{Retries}} timeoutRetries={{TimeoutRetries}}", retries, timeoutRetries);
-                                await _sqlRetryService.TryLogEvent(nameof(MergeInternalAsync), "Warn", $"retries={retries} timeoutRetries={timeoutRetries} error={e}", null, cancellationToken);
-                                await Task.Delay(5000, cancellationToken);
-                                continue;
-                            }
-
-                            if (singleTransaction) // if not single SQL transaction, then let TransactionWatchdog to try rolling forward
-                            {
-                                await StoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
-                            }
-
-                            throw;
-                        }
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new MethodNotAllowedException(Core.Resources.ResourceCreationNotAllowed)));
+                        continue;
                     }
+
+                    resource.Version = resourceExt.KeepVersion ? resource.Version : InitialVersion;
+                    if (resource.Version == InitialVersion)
+                    {
+                        hasVersionToCompare = true;
+                    }
+
+                    resource.IsHistory = setAsHistory;
                 }
                 else
                 {
-                    await ExecTime(() => StoreClient.MergeResourcesCommitTransactionAsync(transactionId, "0 resources", cancellationToken), addDatabaseMilliseconds);
+                    if (resourceExt.CreateOnly && !existingResource.IsDeleted)
+                    {
+                        _logger.LogInformation("Conflict: ResourceAlreadyExists");
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(string.Format(Core.Resources.ResourceAlreadyExists, resource.ResourceTypeName, resource.ResourceId))));
+                        continue;
+                    }
+
+                    if (resourceExt.RequireETagOnUpdate && !eTag.HasValue)
+                    {
+                        // This is a versioned update and no version was specified
+                        // TODO: Add this to SQL error codes in AB#88286
+                        // The backwards compatibility behavior of Stu3 is to return 412 Precondition Failed instead of a 400 Bad Request
+                        if (_modelInfoProvider.Version == FhirSpecification.Stu3)
+                        {
+                            _logger.LogInformation("PreconditionFailed: IfMatchHeaderRequiredForResource");
+                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.IfMatchHeaderRequiredForResource, resource.ResourceTypeName))));
+                            continue;
+                        }
+
+                        _logger.LogInformation("BadRequest: IfMatchHeaderRequiredForResource");
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new BadRequestException(string.Format(Core.Resources.IfMatchHeaderRequiredForResource, resource.ResourceTypeName))));
+                        continue;
+                    }
+
+                    if (resource.IsDeleted && existingResource.IsDeleted && !keepAllDeleted)
+                    {
+                        // Already deleted - don't create a new version
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(outcome: null));
+                        continue;
+                    }
+
+                    // Replacing a deleted resource with a live one re-creates it (FHIR R4 HTTP Update: 201 Created).
+                    isResurrection = existingResource.IsDeleted && !resource.IsDeleted;
+
+                    // Check if resources are equal if its not a Delete action.
+                    // A deleted existing resource must never be short-circuited, otherwise the tombstone would remain.
+                    if (!resource.IsDeleted && !existingResource.IsDeleted)
+                    {
+                        // check if the new resource data is same as existing resource data
+                        if (ExistingRawResourceIsEqualToInput(resource.RawResource, existingResource.RawResource, resourceExt.KeepVersion))
+                        {
+                            _logger.LogInformation("Update operation resulted in no changes for resource {ResourceType}/{ResourceId}.", resource.ResourceTypeName, resource.ResourceId);
+
+                            // Send the existing resource in the response
+                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new UpsertOutcome(existingResource, SaveOutcomeType.Updated)));
+                            continue;
+                        }
+                        else if (!resourceExt.MetaHistory && ChangesAreOnlyInMetadata(resource, existingResource))
+                        {
+                            _logger.LogInformation("Update operation modified only meta fields for resource {ResourceType}/{ResourceId}.", resource.ResourceTypeName, resource.ResourceId);
+                            metaHistory = false;
+                        }
+                    }
+
+                    existingVersion = int.Parse(existingResource.Version);
+                    var versionPlusOne = (existingVersion + 1).ToString(CultureInfo.InvariantCulture);
+                    if (!resourceExt.KeepVersion) // version is set on input
+                    {
+                        resource.Version = versionPlusOne;
+                    }
+
+                    // This is not part of the above check to cover the case of importing data in version order.
+                    if (resource.Version == versionPlusOne)
+                    {
+                        hasVersionToCompare = true;
+                    }
+
+                    if (int.Parse(resource.Version) < existingVersion || setAsHistory) // is history
+                    {
+                        resource.IsHistory = true;
+                    }
                 }
 
-                // If this is not an atomic operations, even if there are unsuccessful results, the operation state will be set as 'Completed'.
-                // For atomic operations, reaching this level means that all results are successful.
-                return new MergeOutcome(MergeOutcomeFinalState.Completed, results);
+                long surrId;
+                if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
+                {
+                    surrId = transactionId + index;
+                    resource.LastModified = surrId.ToLastUpdated();
+                    SyncVersionIdAndLastUpdatedInMeta(resource);
+                }
+                else
+                {
+                    var surrIdBase = resource.LastModified.ToSurrogateId();
+                    surrId = surrIdBase + minSequenceId + index;
+                    SyncVersionIdInMeta(resource);
+                    singleTransaction = true; // There is no way to rollback until TransactionId is added to Resource table
+                }
+
+                resource.ResourceSurrogateId = surrId;
+                if (resource.Version != InitialVersion) // Do not begin transaction if all creates
+                {
+                    singleTransaction = true;
+                }
+
+                // exclude resources for search param deletes, as they are handled by reindex
+                if (resourceExt.PendingSearchParameterStatus == null
+                    || (resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingDelete
+                        && resourceExt.PendingSearchParameterStatus.Status != SearchParameterStatus.PendingHardDelete))
+                {
+                    mergeWrappersWithVersions.Add((new MergeResourceWrapper(resource, resourceExt.KeepHistory && metaHistory, hasVersionToCompare), resourceExt.KeepVersion, int.Parse(resource.Version), existingVersion));
+                }
+
+                index++;
+                var saveOutcomeType = resource.Version == InitialVersion || (isResurrection && !resource.IsHistory)
+                    ? SaveOutcomeType.Created
+                    : SaveOutcomeType.Updated;
+                results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new UpsertOutcome(resource, saveOutcomeType)));
             }
-            finally
+
+            // In case the operation is atomic (i.e., bundle transaction) and there are validation errors, then nothing should be persisted at the database.
+            // Instead, the errors should be reported and ensure the operation is atomic.
+            if (isBundleTransaction && results.Where(r => !r.Value.IsOperationSuccessful).Any())
             {
-                // Stop future heartbeats (as Timer dispose did), but never let the write wait for an in-flight heartbeat.
-                // In a sequential transaction bundle, the in-flight heartbeat can be blocked by this bundle's own
-                // lock on its dbo.Transactions row, which is only released after this method returns and the bundle commits.
-                _ = heartbeatCancellationSource.CancelAsync();
-                _ = heartbeatTask.ContinueWith(
-                    static (_, state) => ((CancellationTokenSource)state).Dispose(),
-                    heartbeatCancellationSource,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+                return new MergeOutcome(MergeOutcomeFinalState.CompletedWithFailures, results);
             }
-        }
+
+            // Resources with input versions (keepVersion=true) might not have hasVersionToCompare set. Fix it here.
+            // Resources with keepVersion=true must be in separate call, and not mixed with keepVersion=false ones.
+            // Sort them in groups by resource id and order by version.
+            // In each group find the smallest version higher then existing
+            prevResourceKey = null;
+            var notSetInResoureGroup = false;
+            foreach (var mergeWrapper in mergeWrappersWithVersions.Where(x => x.KeepVersion && x.ExistingVersion != 0).OrderBy(x => x.Wrapper.ResourceWrapper.ToResourceKey(true)).ThenBy(x => x.ResourceVersion))
+            {
+                if (prevResourceKey != mergeWrapper.Wrapper.ResourceWrapper.ToResourceKey(true)) // this should reset flag on each resource id group including first.
+                {
+                    notSetInResoureGroup = true;
+                }
+
+                prevResourceKey = mergeWrapper.Wrapper.ResourceWrapper.ToResourceKey(true);
+
+                if (notSetInResoureGroup && mergeWrapper.ResourceVersion > mergeWrapper.ExistingVersion)
+                {
+                    mergeWrapper.Wrapper.HasVersionToCompare = true;
+                    notSetInResoureGroup = false;
+                }
+            }
+
+            var pendingStatuses = resources
+                .Where(resource => resource.PendingSearchParameterStatus != null
+                    && results.TryGetValue(resource.GetIdentifier(), out var outcome)
+                    && outcome.IsOperationSuccessful)
+                .Select(resource => resource.PendingSearchParameterStatus)
+                .ToList();
+            if (mergeWrappersWithVersions.Count > 0 || pendingStatuses.Count > 0) // Do not call DB with empty input
+            {
+                if (mergeWrappersWithVersions.Count > 0)
+                {
+                    await _resourceWrapperFactory.UpdateVectorSearchIndicesAsync(
+                        mergeWrappersWithVersions.Select(item => item.Wrapper.ResourceWrapper).ToList(),
+                        cancellationToken);
+                }
+
+                var retries = 0;
+                var timeoutRetries = 0;
+                while (true)
+                {
+                    try
+                    {
+                        await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
+                        break;
+                    }
+                    catch (Exception e)
+                    {
+                        // Any exception, including one followed by a successful retry, poisons the timing for this operation.
+                        addDatabaseMilliseconds?.Invoke(null);
+
+                        retries++;
+                        if (!enlistInTransaction && (e.IsRetriable() || (e.IsExecutionTimeout() && timeoutRetries++ < 3)))
+                        {
+                            _logger.LogWarning(e, $"Error on {nameof(MergeInternalAsync)} retries={{Retries}} timeoutRetries={{TimeoutRetries}}", retries, timeoutRetries);
+                            await _sqlRetryService.TryLogEvent(nameof(MergeInternalAsync), "Warn", $"retries={retries} timeoutRetries={timeoutRetries} error={e}", null, cancellationToken);
+                            await Task.Delay(5000, cancellationToken);
+                            continue;
+                        }
+
+                        if (singleTransaction) // if not single SQL transaction, then let TransactionWatchdog to try rolling forward
+                        {
+                            await StoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
+                        }
+
+                        throw;
+                    }
+                }
+            }
+            else
+            {
+                await ExecTime(() => StoreClient.MergeResourcesCommitTransactionAsync(transactionId, "0 resources", cancellationToken), addDatabaseMilliseconds);
+            }
+
+            // If this is not an atomic operations, even if there are unsuccessful results, the operation state will be set as 'Completed'.
+            // For atomic operations, reaching this level means that all results are successful.
+            return new MergeOutcome(MergeOutcomeFinalState.Completed, results);
+            }
 
         // The heartbeat is best effort: the watchdog only acts after several missed periods, so one failed heartbeat
         // (for example, a timeout under SQL pressure) is logged and retried rather than failing the write.
