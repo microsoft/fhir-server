@@ -74,6 +74,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly bool _enableChainSourceDeduplication;
         private readonly HashSet<int> _chainTableExpressionIndexes = new();
+        private readonly Dictionary<int, int> _restrictingPredecessorIndexes = new();
+        private int? _concatenationPredecessorIndex;
         private readonly List<(int position, bool insideHash)> _queryShapePositions = [];
         private readonly ILogger _logger;
 
@@ -845,6 +847,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 const string referenceSourceTableAlias = "refSource";
                 const string referenceTargetResourceTableAlias = "refTarget";
 
+                _restrictingPredecessorIndexes.Remove(_tableExpressionCounter);
                 if (searchParamTableExpression.ChainLevel > 0)
                 {
                     _chainTableExpressionIndexes.Add(_tableExpressionCounter);
@@ -864,7 +867,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.Append("SELECT * FROM ").AppendLine(TableExpressionName(_tableExpressionCounter - 1));
                         StringBuilder.AppendLine("UNION ALL");
 
-                        goto case SearchParamTableExpressionKind.Normal;
+                        // The concatenated leg must restrict on the same predecessor as the leg it extends. CTE numbers drift from
+                        // table expression indexes once union or SMART scope CTEs are emitted, so reuse the recorded predecessor.
+                        if (_restrictingPredecessorIndexes.TryGetValue(_tableExpressionCounter - 1, out int firstLegPredecessor))
+                        {
+                            _concatenationPredecessorIndex = firstLegPredecessor;
+                        }
+
+                        try
+                        {
+                            HandleTableKindNormal(searchParamTableExpression, context);
+                        }
+                        finally
+                        {
+                            _concatenationPredecessorIndex = null;
+                        }
+
+                        break;
 
                     case SearchParamTableExpressionKind.All:
                         HandleTableKindAll(searchParamTableExpression, context);
@@ -2433,7 +2452,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
             }
 
-            return FindImpl(_tableExpressionCounter);
+            if (_concatenationPredecessorIndex.HasValue)
+            {
+                return _concatenationPredecessorIndex.Value;
+            }
+
+            int predecessorIndex = FindImpl(_tableExpressionCounter);
+            _restrictingPredecessorIndexes[_tableExpressionCounter] = predecessorIndex;
+            return predecessorIndex;
         }
 
         private void AppendDeletedClause(in IndentedStringBuilder.DelimitedScope delimited, ResourceVersionType resourceVersionType, string tableAlias = null)

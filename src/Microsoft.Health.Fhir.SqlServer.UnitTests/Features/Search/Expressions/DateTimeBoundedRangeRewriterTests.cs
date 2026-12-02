@@ -7,9 +7,11 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
 
@@ -153,6 +155,96 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             // Assert
             Assert.Same(sqlRoot, result);
             Assert.Single(result.SearchParamTableExpressions);
+        }
+
+        [Fact]
+        public void GivenRangeNestedWithPushedDownResourceType_WhenRewritten_ThenCreatesShortRangeOptimization()
+        {
+            // Arrange - the shape produced for Observation?date=geX&date=leY after ResourceColumnPredicatePushdownRewriter
+            var dateParameter = new SearchParameterInfo("date", "date", SearchParamType.Date, expression: "Observation.effective");
+            var typeExpression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, "Observation", false));
+            var predicate = Expression.And(
+                Expression.SearchParameter(
+                    dateParameter,
+                    Expression.And(
+                        Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate),
+                        Expression.LessThanOrEqual(FieldName.DateTimeStart, null, BaseDate.AddHours(1)))),
+                typeExpression);
+
+            // Act
+            var result = (SqlRootExpression)CreateSqlRootWithExpression(predicate).AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+
+            // Assert
+            Assert.Equal(2, result.SearchParamTableExpressions.Count);
+            Assert.Equal(SearchParamTableExpressionKind.Normal, result.SearchParamTableExpressions[0].Kind);
+            Assert.Equal(SearchParamTableExpressionKind.Concatenation, result.SearchParamTableExpressions[1].Kind);
+
+            MultiaryExpression longRange = DateRange(result.SearchParamTableExpressions[0], typeExpression);
+            Assert.Equal(3, longRange.Expressions.Count);
+            AssertIsLongerThanADay(longRange.Expressions[0], true);
+
+            MultiaryExpression shortRange = DateRange(result.SearchParamTableExpressions[1], typeExpression);
+            Assert.Equal(4, shortRange.Expressions.Count);
+            AssertIsLongerThanADay(shortRange.Expressions[0], false);
+            var boundedStart = Assert.IsType<BinaryExpression>(shortRange.Expressions[2]);
+            Assert.Equal(FieldName.DateTimeStart, boundedStart.FieldName);
+            Assert.Equal(BinaryOperator.GreaterThanOrEqual, boundedStart.BinaryOperator);
+            Assert.Equal(BaseDate.AddDays(-1), boundedStart.Value);
+
+            static MultiaryExpression DateRange(SearchParamTableExpression table, Expression expectedType)
+            {
+                var and = Assert.IsType<MultiaryExpression>(table.Predicate);
+                Assert.Equal(MultiaryOperator.And, and.MultiaryOperation);
+                Assert.Same(expectedType, and.Expressions[1]);
+                var date = Assert.IsType<SearchParameterExpression>(and.Expressions[0]);
+                return Assert.IsType<MultiaryExpression>(date.Expression);
+            }
+
+            static void AssertIsLongerThanADay(Expression expression, bool expected)
+            {
+                var binary = Assert.IsType<BinaryExpression>(expression);
+                Assert.Equal(SqlFieldName.DateTimeIsLongerThanADay, binary.FieldName);
+                Assert.Equal(expected, binary.Value);
+            }
+        }
+
+        [Fact]
+        public void GivenOrOfNestedRange_WhenRewritten_ThenNoRewriteOccurs()
+        {
+            // Arrange - only conjunctions are descended, so a range under a disjunction is left alone
+            var dateParameter = new SearchParameterInfo("date", "date", SearchParamType.Date, expression: "Observation.effective");
+            var range = Expression.SearchParameter(
+                dateParameter,
+                Expression.And(
+                    Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate),
+                    Expression.LessThanOrEqual(FieldName.DateTimeStart, null, BaseDate.AddHours(1))));
+            var sqlRoot = CreateSqlRootWithExpression(Expression.Or(range, Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate)));
+
+            // Act
+            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+
+            // Assert
+            Assert.Same(sqlRoot, result);
+        }
+
+        [Fact]
+        public void GivenUnionOfNestedRange_WhenRewritten_ThenNoRewriteOccurs()
+        {
+            // Arrange - SMART scope unions generate independent CTE sets, so ranges inside their branches are left alone
+            var dateParameter = new SearchParameterInfo("date", "date", SearchParamType.Date, expression: "Observation.effective");
+            var range = Expression.SearchParameter(
+                dateParameter,
+                Expression.And(
+                    Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate),
+                    Expression.LessThanOrEqual(FieldName.DateTimeStart, null, BaseDate.AddHours(1))));
+            var branch = Expression.And(range, Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, "Observation", false)));
+            var sqlRoot = CreateSqlRootWithExpression(Expression.Union(UnionOperator.All, new[] { branch, branch }));
+
+            // Act
+            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+
+            // Assert
+            Assert.Same(sqlRoot, result);
         }
 
         [Fact]

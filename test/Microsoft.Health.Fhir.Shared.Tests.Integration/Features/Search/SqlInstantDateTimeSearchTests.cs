@@ -220,8 +220,21 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
 
             Assert.Contains("StartDateTime", rewritten.CommandText);
             Assert.DoesNotContain("EndDateTime", rewritten.CommandText);
+
+            // The legacy End/Start range gets a bounded short-range leg with one extra helper parameter
+            // (range end minus one day); the instant rewrite has no such leg, so exclude only that helper.
+            Match boundedStart = Regex.Match(original.CommandText, @"IsLongerThanADay\s*=\s*0[^@]*EndDateTime\s*>=\s*(@\w+)\s*AND\s*StartDateTime\s*>=\s*(@\w+)");
+            string boundedStartParameter = null;
+            if (boundedStart.Success)
+            {
+                boundedStartParameter = boundedStart.Groups[2].Value;
+                Assert.Equal(
+                    ((DateTime)original.Parameters[boundedStart.Groups[1].Value].Value).AddDays(-1),
+                    (DateTime)original.Parameters[boundedStartParameter].Value);
+            }
+
             Assert.Equal(
-                original.Parameters.Cast<SqlParameter>().Select(p => p.Value).OrderBy(v => v.ToString()),
+                original.Parameters.Cast<SqlParameter>().Where(p => p.ParameterName != boundedStartParameter).Select(p => p.Value).OrderBy(v => v.ToString()),
                 rewritten.Parameters.Cast<SqlParameter>().Select(p => p.Value).OrderBy(v => v.ToString()));
 
             Expression expected = SqlServerSearchService.ApplyDateEqualitySemantics(_fixture.Parse(url), containment, scalar);
