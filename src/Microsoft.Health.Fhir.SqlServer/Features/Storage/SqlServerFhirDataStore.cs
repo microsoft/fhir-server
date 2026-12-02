@@ -275,7 +275,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
-            using var heartbeatCancellationSource = new CancellationTokenSource();
+            #pragma warning disable CA2000 // Must outlive this method: disposed by the heartbeatTask continuation in the finally block, only after the heartbeat stops.
+            var heartbeatCancellationSource = new CancellationTokenSource();
+            #pragma warning restore CA2000
             Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
 
             try
