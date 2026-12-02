@@ -295,6 +295,9 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
 
         [Theory]
         [MemberData(nameof(BadRequestXssStrings))]
+        [InlineData("<!--><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\">--><p>Summary</p>")]
+        [InlineData("<![CDATA[><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\">]]><p>Summary</p>")]
+        [InlineData("<img src=\"https://example.invalid/image.png\" src=\"https://example.invalid/duplicate.png\" onerror=\"alert(1)\">")]
         [Trait(Traits.Priority, Priority.One)]
         public async Task GivenAResource_WhenPostingToHttpWithMaliciousNarrative_TheServerShouldBlockRequest(string code)
         {

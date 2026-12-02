@@ -68,6 +68,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
         [InlineData("<div>Test<div /></div>")]
         [InlineData("<div><table><tr><td>Test</td></tr><tr><td /></tr></table></div>")]
         [InlineData("               <div><p></div>")]
+        [InlineData("<div><!-- Summary --><p>Example!</p></div>")]
+        [InlineData("<div><!----><p>Example!</p></div>")]
+        [InlineData("<div><p>&lt;!--&gt; &lt;![CDATA[&gt; Example!</p></div>")]
+        [InlineData("<div class=\"summary\" class=\"duplicate\"><p>Example!</p></div>")]
         public void GivenHtmlWithDivAndText_WhenSanitizingHtml_ThenValidationIsSuccessful(string val)
         {
             var results = _sanitizer.Validate(val);

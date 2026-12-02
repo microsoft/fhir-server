@@ -163,9 +163,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
             HtmlParseError.BogusComment,
             HtmlParseError.CharacterReferenceInvalidCode,
             HtmlParseError.ClosingSlashMisplaced,
+            HtmlParseError.CommentEndedUnexpected,
+            HtmlParseError.CommentEndedWithDash,
+            HtmlParseError.CommentEndedWithEM,
             HtmlParseError.EOF,
             HtmlParseError.TagClosingMismatch,
             HtmlParseError.TagDoesNotMatchCurrentNode,
+            HtmlParseError.UndefinedMarkupDeclaration,
         };
 
         private const string HtmlTemplate = "<!DOCTYPE html><body>{0}</body>";
@@ -181,6 +185,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
         /// <summary>
         /// Validates that the provided HTML uses only Elements and Attributes specified in the FHIR specification
+        /// and rejects malformed comments and markup declarations, including CDATA sections.
         /// </summary>
         /// <param name="html">The raw input HTML</param>
         /// <returns>An enumeration of errors</returns>
@@ -198,8 +203,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
                 var dom = parser.ParseDocument(string.Format(HtmlTemplate, html));
 
-                // Report parsing errors
-                if (errors.Any())
+                // Ignored parse errors must not bypass element and attribute validation.
+                if (errors.Any(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
                 {
                     foreach (var error in errors.Where(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
                     {
