@@ -9,6 +9,7 @@ using System.IO;
 using System.Linq;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
+using Hl7.Fhir.Introspection;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
 using Hl7.Fhir.Specification;
@@ -26,23 +27,26 @@ namespace Microsoft.Health.Fhir.Core
     /// </summary>
     public partial class VersionSpecificModelInfoProvider : IModelInfoProvider
     {
+        // ModelInfo.ModelInspector re-imports the model assembly via reflection on every access for R4 and later.
+        private static readonly ModelInspector Inspector = ModelInfo.ModelInspector;
+
         public VersionInfo SupportedVersion { get; } = new VersionInfo(ModelInfo.Version);
 
         public IStructureDefinitionSummaryProvider StructureDefinitionSummaryProvider { get; } = new PocoStructureDefinitionSummaryProvider();
 
         public string GetFhirTypeNameForType(Type type)
         {
-            return ModelInfo.GetFhirTypeNameForType(type);
+            return Inspector.GetFhirTypeNameForType(type);
         }
 
         public bool IsKnownResource(string name, bool ignoreCase = true)
         {
             if (ignoreCase)
             {
-                return ModelInfo.IsKnownResource(name);
+                return Inspector.IsKnownResource(name);
             }
 
-            var classMapping = ModelInfo.ModelInspector.FindClassMapping(name);
+            var classMapping = Inspector.FindClassMapping(name);
             return classMapping?.Name == name;
         }
 
@@ -70,7 +74,7 @@ namespace Microsoft.Health.Fhir.Core
 
         public Type GetTypeForFhirType(string resourceType)
         {
-            return ModelInfo.GetTypeForFhirType(resourceType);
+            return Inspector.GetTypeForFhirType(resourceType);
         }
 
         public EvaluationContext GetEvaluationContext(Func<string, ITypedElement> elementResolver = null)
