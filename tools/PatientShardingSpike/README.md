@@ -446,6 +446,43 @@ Run `New-SeedData.ps1 -Patients 10000`, then `New-UngroupedDataset.ps1 -Copies <
 - **Baseline import (80 vCores, 5 TB).** The log cap is the same, so the floor is about 10 h. Expect 24 h or more unless import concurrency is raised substantially.
 - **Backfill (local experiments only).** Bulk-copies about 176 M narrow rows per shard. Expect under 1 h per shard, in parallel.
 
+### Full-size run (10 Hyperscale shards, about 1 TB, moderate-messy)
+
+The full-size spike loaded about 1 TB per server instead of 5 TB.
+- **Environment.**
+  - Sharded: 10 Hyperscale 8-vCore shards on one logical server, plus a catalog database.
+  - Baseline: one Hyperscale 80-vCore database.
+  - Both apps ran 8 replicas at 4 vCPU each.
+  - Generation and loading ran on a D16s_v5 VM.
+- **Dataset.**
+  - The 1,151-patient seed, enriched with `--profile moderate-messy`: 1,543,657 resources per copy.
+  - 223 copies: about 344 M resources and 257 K patients.
+  - 28 batches of 8 copies. Each batch is 16 `mixed-cA-B-NNNN.ndjson` files (about 1.5 GB each) plus 16 `late-patients-cA-B-NNNN.ndjson` files. The output is ASCII-only.
+- **Generation.**
+  - One `shuffle` writes to Blob storage at about 1 copy per minute, single-threaded.
+  - Running 5 batches at once (6 to 7 min per batch) produced all 223 copies in 46 min.
+  - `partition --routing-only --shards 10` ran per batch alongside, at 25 to 70 s per batch.
+- **Import.** Each batch runs `import --target mixed-cA-B- --mode IncrementalLoad`, then `late-patients-cA-B-`, into both servers in parallel.
+  - First batch (12,325,617 resources) with `TaskHosting:MaxRunningTaskCount=2` per replica:
+    - Sharded: 40 min, about 5,100 resources/s. Shard CPU was 8 to 18 %, log write 3 to 6 %.
+    - Baseline: 72 min, about 2,850 resources/s. CPU 4 to 6 %, log write 22 to 33 %.
+    - Both reconciled exactly, with 0 errors.
+  - SQL was not saturated, so the FHIR server's import task concurrency was the limit.
+  - The task count was then raised to 8, rolling the apps between batches. Rolling mid-import could re-run ranges, and that also rewrites locators and pointers.
+  - At task count 8, with both servers loading at once:
+    - Sharded: about 6,500 to 6,700 resources/s, or 31 to 32 min per batch. Copies 8 to 222 took about 15.4 h, including two failed ranges.
+    - Baseline: about 3,500 to 4,500 resources/s, or 41 to 55 min per batch. CPU was about 11 %, log write 40 % on average and 65 % at most. The top wait was `LCK_M_S_XACT_MODIFY`.
+- **Failed ranges.** The sharded import failed twice on one range, at the 8-15 and 24-31 batches.
+  - In each failure, 23 to 30 processing jobs failed within 10 s, with `Execution Timeout Expired` in `SqlShardStore.PutResourceLocatorsAsync`.
+  - These timeouts are not retried, so they fail the whole `$import`.
+  - Both apps logged transport errors or "Operation cancelled" around the same time. The shards were nearly idle, and the baseline's single-database path survived the same events.
+  - Re-running the batch completed it. Records that had already been imported were skipped, so nothing was duplicated.
+- **Re-running a failed `$import`.** The server deduplicates `$import` requests by a hash of the request definition, and that includes requests whose job group failed. Submitting the same request again only re-polls the failed group. Pass a unique `--input-source <uri>` on each retry to start a new job group.
+- **Verify.** `verify --orphans --pointer-grace 3600` over all 28 batches took 22 min. All 10 shards matched exactly:
+  - 343,516,201 resource rows, including the replicated types on every shard;
+  - 343,225,768 locators and 5,516,681 pointers;
+  - 0 orphans, 0 rows on the wrong shard.
+
 ## Caveats
 
 - **Input must be valid UTF-8.**
