@@ -150,7 +150,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                             // Its request-independent providers have already run and must not run again on this builder.
                             _logger.LogInformation("SystemConformanceProvider: Completing pre-built Capability Statement with request-dependent providers.");
                             _builder = _warmBuilder;
-                            _warmBuilder = null;
+
+                            // Pairs with the read order in HandleAsync(RebuildCapabilityStatement): _builder is set before _warmBuilder is cleared.
+                            Volatile.Write(ref _warmBuilder, null);
                             _builder.Apply(statement => statement.Url = metadataUrl);
                             includeProvider = provider => provider is IProvideRequestDependentCapability;
                         }
@@ -426,7 +428,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             // A background job can create _builder while _warmBuilder is still waiting for the first request,
             // so update both; otherwise the request that adopts _warmBuilder would publish a stale statement.
-            foreach (ICapabilityStatementBuilder builder in new[] { _builder, _warmBuilder }.Where(b => b != null).Distinct())
+            // Read _warmBuilder first: adoption sets _builder before clearing _warmBuilder, so a concurrent adoption can't hide both.
+            ICapabilityStatementBuilder warmBuilder = Volatile.Read(ref _warmBuilder);
+            foreach (ICapabilityStatementBuilder builder in new[] { warmBuilder, Volatile.Read(ref _builder) }.Where(b => b != null).Distinct())
             {
                 switch (notification.Part)
                 {
