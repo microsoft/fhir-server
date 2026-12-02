@@ -303,16 +303,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 // Check for any validation errors
                 if (existingResource != null && eTag.HasValue && !string.Equals(eTag.ToString(), existingResource.Version, StringComparison.Ordinal))
                 {
-                    // The backwards compatibility behavior of Stu3 is to return 409 Conflict instead of a 412 Precondition Failed
-                    if (_modelInfoProvider.Version == FhirSpecification.Stu3)
+                    if (weakETag != null)
                     {
-                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(weakETag)));
+                        // The backwards compatibility behavior of Stu3 is to return 409 Conflict instead of a 412 Precondition Failed
+                        if (_modelInfoProvider.Version == FhirSpecification.Stu3)
+                        {
+                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceConflictException(weakETag)));
+                            continue;
+                        }
+
+                        _logger.LogInformation("PreconditionFailed: ResourceVersionConflict");
+                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.ResourceVersionConflict, weakETag.VersionId))));
                         continue;
                     }
-
-                    _logger.LogInformation("PreconditionFailed: ResourceVersionConflict");
-                    results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new PreconditionFailedException(string.Format(Core.Resources.ResourceVersionConflict, weakETag.VersionId))));
-                    continue;
                 }
 
                 // There is no previous version of this resource, check validations and then simply call SP to create new version
@@ -327,9 +330,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                     if (eTag.HasValue)
                     {
-                        // You can't update a resource with a specified version if the resource does not exist
-                        results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceNotFoundException(string.Format(Core.Resources.ResourceNotFoundByIdAndVersion, resource.ResourceTypeName, resource.ResourceId, weakETag.VersionId))));
-                        continue;
+                        if (weakETag != null)
+                        {
+                            // You can't update a resource with a specified version if the resource does not exist
+                            results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceNotFoundException(string.Format(Core.Resources.ResourceNotFoundByIdAndVersion, resource.ResourceTypeName, resource.ResourceId, weakETag.VersionId))));
+                            continue;
+                        }
                     }
 
                     if (!resourceExt.AllowCreate)
@@ -494,42 +500,45 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 .ToList();
             if (mergeWrappersWithVersions.Count > 0 || pendingStatuses.Count > 0) // Do not call DB with empty input
             {
-                if (mergeWrappersWithVersions.Count > 0)
+                await using (new Timer(async _ => await _sqlStoreClient.MergeResourcesPutTransactionHeartbeatAsync(transactionId, MergeResourcesTransactionHeartbeatPeriod, cancellationToken), null, TimeSpan.FromSeconds(RandomNumberGenerator.GetInt32(100) / 100.0 * MergeResourcesTransactionHeartbeatPeriod.TotalSeconds), MergeResourcesTransactionHeartbeatPeriod))
                 {
-                    await _resourceWrapperFactory.UpdateVectorSearchIndicesAsync(
-                        mergeWrappersWithVersions.Select(item => item.Wrapper.ResourceWrapper).ToList(),
-                        cancellationToken);
-                }
-
-                var retries = 0;
-                var timeoutRetries = 0;
-                while (true)
-                {
-                    try
+                    if (mergeWrappersWithVersions.Count > 0)
                     {
-                        await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
-                        break;
+                        await _resourceWrapperFactory.UpdateVectorSearchIndicesAsync(
+                            mergeWrappersWithVersions.Select(item => item.Wrapper.ResourceWrapper).ToList(),
+                            cancellationToken);
                     }
-                    catch (Exception e)
+
+                    var retries = 0;
+                    var timeoutRetries = 0;
+                    while (true)
                     {
-                        // Any exception, including one followed by a successful retry, poisons the timing for this operation.
-                        addDatabaseMilliseconds?.Invoke(null);
-
-                        retries++;
-                        if (!enlistInTransaction && (e.IsRetriable() || (e.IsExecutionTimeout() && timeoutRetries++ < 3)))
+                        try
                         {
-                            _logger.LogWarning(e, $"Error on {nameof(MergeInternalAsync)} retries={{Retries}} timeoutRetries={{TimeoutRetries}}", retries, timeoutRetries);
-                            await _sqlRetryService.TryLogEvent(nameof(MergeInternalAsync), "Warn", $"retries={retries} timeoutRetries={timeoutRetries} error={e}", null, cancellationToken);
-                            await Task.Delay(5000, cancellationToken);
-                            continue;
+                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
+                            break;
                         }
-
-                        if (singleTransaction) // if not single SQL transaction, then let TransactionWatchdog to try rolling forward
+                        catch (Exception e)
                         {
-                            await StoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
-                        }
+                            // Any exception, including one followed by a successful retry, poisons the timing for this operation.
+                            addDatabaseMilliseconds?.Invoke(null);
 
-                        throw;
+                            retries++;
+                            if (!enlistInTransaction && (e.IsRetriable() || (e.IsExecutionTimeout() && timeoutRetries++ < 3)))
+                            {
+                                _logger.LogWarning(e, $"Error on {nameof(MergeInternalAsync)} retries={{Retries}} timeoutRetries={{TimeoutRetries}}", retries, timeoutRetries);
+                                await _sqlRetryService.TryLogEvent(nameof(MergeInternalAsync), "Warn", $"retries={retries} timeoutRetries={timeoutRetries} error={e}", null, cancellationToken);
+                                await Task.Delay(5000, cancellationToken);
+                                continue;
+                            }
+
+                            if (singleTransaction) // if not single SQL transaction, then let TransactionWatchdog to try rolling forward
+                            {
+                                await StoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
+                            }
+
+                            throw;
+                        }
                     }
                 }
             }
@@ -541,35 +550,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // If this is not an atomic operations, even if there are unsuccessful results, the operation state will be set as 'Completed'.
             // For atomic operations, reaching this level means that all results are successful.
             return new MergeOutcome(MergeOutcomeFinalState.Completed, results);
-            }
-
-        // The heartbeat is best effort: the watchdog only acts after several missed periods, so one failed heartbeat
-        // (for example, a timeout under SQL pressure) is logged and retried rather than failing the write.
-        private async Task RunTransactionHeartbeatAsync(long transactionId, CancellationToken cancellationToken)
-        {
-            try
-            {
-                TimeSpan initialDelay = TimeSpan.FromSeconds(RandomNumberGenerator.GetInt32(100) / 100.0 * MergeResourcesTransactionHeartbeatPeriod.TotalSeconds);
-                await Task.Delay(initialDelay, cancellationToken);
-
-                while (true)
-                {
-                    try
-                    {
-                        await _sqlStoreClient.MergeResourcesPutTransactionHeartbeatAsync(transactionId, MergeResourcesTransactionHeartbeatPeriod, cancellationToken);
-                    }
-                    catch (Exception e) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        _logger.LogWarning(e, $"Error from SQL database on {nameof(SqlStoreClient.MergeResourcesPutTransactionHeartbeatAsync)}");
-                    }
-
-                    await Task.Delay(MergeResourcesTransactionHeartbeatPeriod, cancellationToken);
-                }
-            }
-            catch (Exception) when (cancellationToken.IsCancellationRequested)
-            {
-                // SqlClient can report cancellation of an in-flight heartbeat as SqlException.
-            }
         }
 
         internal async Task<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds)> ImportResourcesAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
