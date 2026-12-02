@@ -262,7 +262,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
 
         [Fact]
         [Trait(Traits.Priority, Priority.One)]
-        public async Task GivenAResource_WhenPostingToHttpWithMaliciousId_TheServerShouldThrowBadRequestOrNotFound()
+        public async Task GivenAResource_WhenPostingToHttpWithMaliciousId_TheServerShouldThrowBadRequest()
         {
             var observation = Samples.GetDefaultObservation()
                 .UpdateId("' SELECT name FROM syscolumns WHERE id = (SELECT id FROM sysobjects WHERE name = tablename')--")
