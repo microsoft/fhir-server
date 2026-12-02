@@ -20,7 +20,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// <param name="LoadAsync">Loads the cache from the given service provider.</param>
     /// <param name="IsRequired">
     /// Whether the cache is loaded during startup, so a failure stops the app, instead of in the background after startup.
-    /// Only app-wide caches can be required.
+    /// Required caches load before schema initialization and outside any partition, so only app-wide caches that don't
+    /// need the database can be required.
     /// </param>
     internal sealed record CachePreload(Type CacheType, bool IsPartitioned, Func<IServiceProvider, CancellationToken, Task> LoadAsync, bool IsRequired = false)
     {

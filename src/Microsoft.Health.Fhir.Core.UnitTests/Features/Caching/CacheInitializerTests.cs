@@ -128,6 +128,21 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
         }
 
         [Fact]
+        public void GivenARequiredPreloadIsPartitioned_WhenTheInitializerIsCreated_ThenItThrows()
+        {
+            var preload = new CachePreload(typeof(FirstCache), IsPartitioned: true, (_, _) => Task.CompletedTask, IsRequired: true);
+            using ServiceProvider provider = new ServiceCollection().BuildServiceProvider();
+
+            Assert.Throws<InvalidOperationException>(() => new CacheInitializer(
+                [preload],
+                _partitionManager,
+                provider,
+                _requestContextAccessor,
+                _lifetime,
+                NullLogger<CacheInitializer>.Instance));
+        }
+
+        [Fact]
         public void GivenACacheIsRegisteredTwice_WhenRegistered_ThenItIsPreloadedOnce()
         {
             var services = new ServiceCollection();

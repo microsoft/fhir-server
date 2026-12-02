@@ -31,7 +31,9 @@ namespace Microsoft.Extensions.DependencyInjection
         /// <param name="services">The service collection.</param>
         /// <param name="required">
         /// Whether to load the cache while the app starts, so a load failure (for example, invalid configuration) stops
-        /// the app. Otherwise it is preloaded in the background after startup, and a failure is logged.
+        /// the app. Otherwise it is preloaded in the background after startup, and a failure is logged. Required caches load
+        /// before the database schema is initialized and outside any partition, so use this only for app-wide data that
+        /// doesn't need the database (for example, <c>roles.json</c>).
         /// </param>
         /// <returns>The same service collection, for chaining.</returns>
         public static IServiceCollection AddGlobalCache<TCache, T>(this IServiceCollection services, bool required = false)

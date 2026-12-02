@@ -54,6 +54,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
             ILogger<CacheInitializer> logger)
         {
             _preloads = EnsureArg.IsNotNull(preloads, nameof(preloads)).ToArray();
+            CachePreload partitionedRequired = _preloads.FirstOrDefault(p => p.IsRequired && p.IsPartitioned);
+            if (partitionedRequired != null)
+            {
+                // Required caches load before schema initialization and outside any partition, so they can't be partitioned.
+                throw new InvalidOperationException($"Cache '{partitionedRequired.Name}' is partitioned, so it can't be required.");
+            }
+
             _partitionManager = EnsureArg.IsNotNull(partitionManager, nameof(partitionManager));
             _serviceProvider = EnsureArg.IsNotNull(serviceProvider, nameof(serviceProvider));
             _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
