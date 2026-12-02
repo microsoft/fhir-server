@@ -729,18 +729,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                             cancellationToken.ThrowIfCancellationRequested();
                             break;
                         case "dbo.MergeResourcesPutTransactionHeartbeat":
-                            heartbeatStarted.TrySetResult();
-                            using (blockCancellationCallback ? cancellationToken.Register(() => cancellationCallbackReleased.Wait()) : default)
+                            try
                             {
-                                try
+                                using (blockCancellationCallback ? cancellationToken.Register(() => cancellationCallbackReleased.Wait()) : default)
                                 {
+                                    heartbeatStarted.TrySetResult();
                                     await bundleLockReleased.Task;
                                     cancellationToken.ThrowIfCancellationRequested();
                                 }
-                                finally
-                                {
-                                    heartbeatFinished.TrySetResult();
-                                }
+                            }
+                            finally
+                            {
+                                heartbeatFinished.TrySetResult();
                             }
 
                             break;
@@ -778,9 +778,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             {
                 cancellationCallbackReleased.Set();
                 bundleLockReleased.TrySetResult();
+                await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
             }
-
-            await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
         private static VectorSearchChunk CreateChunk(int ordinal, string text, float embedding)
