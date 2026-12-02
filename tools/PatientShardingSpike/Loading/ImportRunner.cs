@@ -110,13 +110,21 @@ namespace Microsoft.Health.Internal.Fhir.PatientShardingSpike.Loading
         }
 
         /// <summary>Builds the <c>$import</c> Parameters resource.</summary>
-        public static JsonObject BuildRequest(IEnumerable<ImportInput> inputs, string mode)
+        /// <param name="inputs">The files to import.</param>
+        /// <param name="mode">InitialLoad or IncrementalLoad.</param>
+        /// <param name="inputSource">Optional inputSource URI. It is part of the job definition the server deduplicates on, so a new value re-runs a failed range.</param>
+        public static JsonObject BuildRequest(IEnumerable<ImportInput> inputs, string mode, string inputSource = null)
         {
             var parameters = new JsonArray
             {
                 new JsonObject { ["name"] = "inputFormat", ["valueString"] = "application/fhir+ndjson" },
                 new JsonObject { ["name"] = "mode", ["valueString"] = mode },
             };
+
+            if (!string.IsNullOrEmpty(inputSource))
+            {
+                parameters.Add(new JsonObject { ["name"] = "inputSource", ["valueUri"] = inputSource });
+            }
 
             foreach (ImportInput input in inputs)
             {
