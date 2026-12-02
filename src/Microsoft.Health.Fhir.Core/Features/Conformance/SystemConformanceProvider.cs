@@ -55,6 +55,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
         private readonly ILogger _logger;
         private readonly SearchParameterStatusManager _searchParameterStatusManager;
 
+        // Startup statements are snapshots; later rebuilds update _builder and invalidate only _metadata.
+        // The next metadata request serializes the updated builder rather than reusing the startup snapshot.
         private ResourceElement _listedCapabilityStatement;
         private ResourceElement _backgroundJobCapabilityStatement;
         private ResourceElement _metadata;
@@ -144,6 +146,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                         Func<IProvideCapability, bool> includeProvider = _ => true;
                         if (cacheResult && _warmBuilder != null)
                         {
+                            // Reserve the warm builder for a request with a real URL; background jobs must leave it available.
+                            // Its request-independent providers have already run and must not run again on this builder.
                             _logger.LogInformation("SystemConformanceProvider: Completing pre-built Capability Statement with request-dependent providers.");
                             _builder = _warmBuilder;
                             _warmBuilder = null;
@@ -157,11 +161,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
                         if (!await RunProvidersAsync(_builder, includeProvider, cancellationToken))
                         {
-                            // Something has gone wrong, so we shouldn't save the result for general use.
-                            // Since this is a background job it doesn't need a full capability statement though. A partial one will still be accurate for its usage.
+                            // RunProvidersAsync returns false only for background jobs; foreground requests rethrow.
+                            // Don't cache the partial statement, but it is still accurate enough for the job.
                             cacheResult = false;
                         }
 
+                        // Optional overrides must follow all providers, including those deferred until this request.
                         foreach (Action<ListedCapabilityStatement> postConfiguration in _configurationUpdates)
                         {
                             _builder.Apply(statement => postConfiguration(statement));
@@ -214,9 +219,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
         {
             try
             {
+                // The background context also makes RunProvidersAsync return false on a provider failure instead of throwing.
                 _contextAccessor.RequestContext = CreateBackgroundRequestContext(nameof(WarmUpAsync));
                 Stopwatch watch = Stopwatch.StartNew();
 
+                // The shared startup lock keeps request-time construction from racing warmup.
                 await _defaultCapabilitySemaphore.WaitAsync(_cancellationTokenSource.Token);
                 try
                 {
@@ -313,6 +320,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                     _logger.LogError(e, "SystemConformanceProvider: Unexpected error during background capability statement rebuild.");
                 }
 
+                // Invalidate the serialized response, not the startup snapshot or the populated builder.
+                // GetMetadata will serialize the builder again on the next cache miss.
                 await (_metadataSemaphore?.WaitAsync(_cancellationTokenSource.Token) ?? Task.CompletedTask);
                 try
                 {
@@ -370,6 +379,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             if (_warmup != null)
             {
+                // Warmup still uses the cancellation source, so it must finish before the source is disposed.
                 await _warmup;
             }
 
@@ -396,6 +406,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             _logger.LogInformation("SystemConformanceProvider: Rebuild capability statement notification handled");
 
+            // Warmup may have published a builder before any request has initialized _builder.
             ICapabilityStatementBuilder builder = _builder ?? _warmBuilder;
             if (builder != null)
             {
