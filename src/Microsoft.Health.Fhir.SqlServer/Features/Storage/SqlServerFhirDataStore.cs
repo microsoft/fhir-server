@@ -549,8 +549,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
             finally
             {
-                await heartbeatCancellationSource.CancelAsync();
-                await heartbeatTask;
+                // Stop future heartbeats (as Timer dispose did), but never let the write wait for an in-flight heartbeat.
+                // In a sequential transaction bundle, the in-flight heartbeat can be blocked by this bundle's own
+                // lock on its dbo.Transactions row, which is only released after this method returns and the bundle commits.
+                _ = heartbeatCancellationSource.CancelAsync();
+                _ = heartbeatTask.ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state).Dispose(),
+                    heartbeatCancellationSource,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
 
