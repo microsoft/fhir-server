@@ -406,9 +406,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
             _logger.LogInformation("SystemConformanceProvider: Rebuild capability statement notification handled");
 
-            // Warmup may have published a builder before any request has initialized _builder.
-            ICapabilityStatementBuilder builder = _builder ?? _warmBuilder;
-            if (builder != null)
+            // A background job can create _builder while _warmBuilder is still waiting for the first request,
+            // so update both; otherwise the request that adopts _warmBuilder would publish a stale statement.
+            foreach (ICapabilityStatementBuilder builder in new[] { _builder, _warmBuilder }.Where(b => b != null).Distinct())
             {
                 switch (notification.Part)
                 {

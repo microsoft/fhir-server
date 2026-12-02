@@ -20,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Features.Routing;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Features.Validation;
+using Microsoft.Health.Fhir.Core.Messages.CapabilityStatement;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Scoping;
@@ -39,6 +40,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
         private readonly IProvideCapability _requestIndependentProvider = Substitute.For<IProvideCapability>();
         private readonly IProvideRequestDependentCapability _requestDependentProvider = Substitute.For<IProvideRequestDependentCapability>();
         private readonly FieldRequestContextAccessor _contextAccessor = new FieldRequestContextAccessor();
+        private readonly ISearchParameterDefinitionManager _searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
         private readonly SystemConformanceProvider _provider;
 
         public SystemConformanceProviderWarmupTests()
@@ -49,11 +51,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
             var urlResolver = Substitute.For<IUrlResolver>();
             urlResolver.ResolveMetadataUrl(Arg.Any<bool>()).Returns(new Uri(MetadataUrl));
 
-            var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-
             _provider = new SystemConformanceProvider(
                 ModelInfoProvider.Instance,
-                () => searchParameterDefinitionManager,
+                () => _searchParameterDefinitionManager,
                 scopedProviders.CreateMockScopeProviderFromScoped(),
                 Options.Create(new CoreFeatureConfiguration()),
                 Substitute.For<ISupportedProfilesStore>(),
@@ -62,7 +62,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
                 _contextAccessor,
                 new SearchParameterStatusManager(
                     Substitute.For<ISearchParameterStatusDataStore>(),
-                    searchParameterDefinitionManager,
+                    _searchParameterDefinitionManager,
                     Substitute.For<ISearchParameterSupportResolver>(),
                     Substitute.For<IMediator>(),
                     Substitute.For<ILogger<SearchParameterStatusManager>>()));
@@ -100,6 +100,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
             await _requestIndependentProvider.Received(2).BuildAsync(Arg.Any<ICapabilityStatementBuilder>(), Arg.Any<CancellationToken>());
             await _requestDependentProvider.Received(1).BuildAsync(Arg.Any<ICapabilityStatementBuilder>(), Arg.Any<CancellationToken>());
             Assert.Equal(MetadataUrl, statement.Scalar<string>("CapabilityStatement.url"));
+
+            await _provider.DisposeAsync();
+        }
+
+        [Fact]
+        public async Task GivenBackgroundJobBuiltBeforeFirstRequest_WhenSearchParametersRebuilt_ThenFirstRequestIncludesTheUpdate()
+        {
+            await _provider.WarmUpAsync();
+
+            FhirRequestContext backgroundContext = CreateRequestContext();
+            backgroundContext.IsBackgroundTask = true;
+            _contextAccessor.RequestContext = backgroundContext;
+            await _provider.GetCapabilityStatementOnStartup();
+
+            _searchParameterDefinitionManager
+                .GetSearchParameters(KnownResourceTypes.Patient)
+                .Returns(new[] { new SearchParameterInfo("custom-param", "custom-param", ValueSets.SearchParamType.String, new Uri("http://example.org/SearchParameter/custom-param")) });
+            await _provider.HandleAsync(new RebuildCapabilityStatement(RebuildPart.SearchParameter), CancellationToken.None);
+
+            _contextAccessor.RequestContext = CreateRequestContext();
+            ResourceElement statement = await _provider.GetCapabilityStatementOnStartup();
+
+            Assert.True(statement.Predicate("CapabilityStatement.rest.resource.where(type = 'Patient').searchParam.where(name = 'custom-param').exists()"));
 
             await _provider.DisposeAsync();
         }
