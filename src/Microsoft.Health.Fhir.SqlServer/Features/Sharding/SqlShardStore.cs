@@ -27,6 +27,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     /// </summary>
     internal sealed class SqlShardStore : IShardStore
     {
+        private const int MaxTimeoutRetries = 3;
+
         private readonly SqlServerFhirDataStore _dataStore;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlServerFhirModel _model;
@@ -51,6 +53,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         }
 
         internal SqlServerFhirDataStore DataStore => _dataStore;
+
+        /// <summary>
+        /// Gets or sets the pause before a routing-row command that hit an execution timeout is rerun.
+        /// </summary>
+        internal TimeSpan TimeoutRetryDelay { get; set; } = TimeSpan.FromSeconds(5);
 
         public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
             => _dataStore.MergeAsync(resources, mergeOptions, cancellationToken);
@@ -107,7 +114,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             new ResourceLocatorListTableValuedParameterDefinition("@Locators").AddParameter(
                 cmd.Parameters,
                 locators.DistinctBy(l => (l.ResourceType, l.ResourceId)).Select(l => new ResourceLocatorListRow(_model.GetResourceTypeId(l.ResourceType), l.ResourceId, l.Bucket)));
-            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+
+            // Insert-if-absent returning the effective rows: a rerun after a committed attempt returns the same placement.
+            return await RetryTimeoutsAsync("PutResourceLocators", () => cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task<IReadOnlyList<ResourceLocatorEntry>> GetResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, CancellationToken cancellationToken)
@@ -119,7 +128,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             using var cmd = new SqlCommand("dbo.GetResourceLocators") { CommandType = CommandType.StoredProcedure };
             AddResourceKeys(cmd, keys);
-            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+            return await RetryTimeoutsAsync("GetResourceLocators", () => cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task<ResourceLocatorReservation> ReserveResourceLocatorsAsync(IReadOnlyList<ShardResourceKey> keys, IReadOnlyList<ResourceLocatorEntry> placements, CancellationToken cancellationToken)
@@ -139,30 +148,33 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 placements.DistinctBy(l => (l.ResourceType, l.ResourceId)).Select(l => new ResourceLocatorListRow(_model.GetResourceTypeId(l.ResourceType), l.ResourceId, l.Bucket)));
 
             ResourceLocatorReservation result = default;
-            await _sqlRetryService.ExecuteSql(
-                cmd,
-                async (sql, ct) =>
-                {
-                    var existing = new List<ResourceLocatorEntry>();
-                    var effective = new List<ResourceLocatorEntry>();
-                    using SqlDataReader reader = await sql.ExecuteReaderAsync(ct);
-                    while (await reader.ReadAsync(ct))
+            await RetryTimeoutsAsync(
+                "ReserveResourceLocators",
+                () => _sqlRetryService.ExecuteSql(
+                    cmd,
+                    async (sql, ct) =>
                     {
-                        existing.Add(ReadLocator(reader));
-                    }
+                        var existing = new List<ResourceLocatorEntry>();
+                        var effective = new List<ResourceLocatorEntry>();
+                        using SqlDataReader reader = await sql.ExecuteReaderAsync(ct);
+                        while (await reader.ReadAsync(ct))
+                        {
+                            existing.Add(ReadLocator(reader));
+                        }
 
-                    await reader.NextResultAsync(ct);
-                    while (await reader.ReadAsync(ct))
-                    {
-                        effective.Add(ReadLocator(reader));
-                    }
+                        await reader.NextResultAsync(ct);
+                        while (await reader.ReadAsync(ct))
+                        {
+                            effective.Add(ReadLocator(reader));
+                        }
 
-                    result = new ResourceLocatorReservation(existing, effective);
-                },
-                _logger,
-                null,
-                cancellationToken,
-                isReadOnly: false);
+                        result = new ResourceLocatorReservation(existing, effective);
+                    },
+                    _logger,
+                    null,
+                    cancellationToken,
+                    isReadOnly: false),
+                cancellationToken);
 
             return result;
         }
@@ -176,7 +188,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             using var cmd = new SqlCommand("dbo.DeleteResourceLocators") { CommandType = CommandType.StoredProcedure };
             AddResourceKeys(cmd, keys);
-            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            await RetryTimeoutsAsync("DeleteResourceLocators", () => cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task<IReadOnlyList<ResourceLocatorEntry>> ReplaceResourceLocatorsAsync(IReadOnlyList<ResourceLocatorReplacement> replacements, CancellationToken cancellationToken)
@@ -209,7 +221,7 @@ JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId
                 JsonSerializer.Serialize(replacements
                     .DistinctBy(r => (r.ResourceType, r.ResourceId))
                     .Select(r => new { t = _model.GetResourceTypeId(r.ResourceType), i = r.ResourceId, e = r.ExpectedBucket, n = r.NewBucket })));
-            return await cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken);
+            return await RetryTimeoutsAsync("ReplaceResourceLocators", () => cmd.ExecuteReaderAsync(_sqlRetryService, ReadLocator, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task PutCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
@@ -219,9 +231,10 @@ JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId
                 return;
             }
 
+            // Insert-if-absent, so a rerun after a committed attempt changes nothing.
             using var cmd = new SqlCommand("dbo.PutCompartmentPointers") { CommandType = CommandType.StoredProcedure };
             AddPointers(cmd, pointers);
-            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            await RetryTimeoutsAsync("PutCompartmentPointers", () => cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task DeleteCompartmentPointersAsync(IReadOnlyList<CompartmentPointerEntry> pointers, CancellationToken cancellationToken)
@@ -233,7 +246,7 @@ JOIN @R R ON R.ResourceTypeId = L.ResourceTypeId AND R.ResourceId = L.ResourceId
 
             using var cmd = new SqlCommand("dbo.DeleteCompartmentPointers") { CommandType = CommandType.StoredProcedure };
             AddPointers(cmd, pointers);
-            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            await RetryTimeoutsAsync("DeleteCompartmentPointers", () => cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken), cancellationToken);
         }
 
         public async Task<IReadOnlyList<CompartmentPointerEntry>> GetCompartmentPointersAsync(string patientId, string resourceType, CancellationToken cancellationToken)
@@ -380,10 +393,13 @@ WHERE EXISTS (SELECT * FROM dbo.Resource R WHERE R.ResourceTypeId = K.ResourceTy
             using var cmd = new SqlCommand("dbo.GetPatientReferences") { CommandType = CommandType.StoredProcedure };
             AddResourceKeys(cmd, keys);
             cmd.Parameters.AddWithValue("@PatientResourceTypeId", _model.GetResourceTypeId(KnownResourceTypes.Patient));
-            return await cmd.ExecuteReaderAsync(
-                _sqlRetryService,
-                reader => new PatientReferenceEntry(new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)), reader.GetString(3)),
-                _logger,
+            return await RetryTimeoutsAsync(
+                "GetPatientReferences",
+                () => cmd.ExecuteReaderAsync(
+                    _sqlRetryService,
+                    reader => new PatientReferenceEntry(new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)), reader.GetString(3)),
+                    _logger,
+                    cancellationToken),
                 cancellationToken);
         }
 
@@ -507,6 +523,53 @@ FROM OPENJSON(@Values)");
 
         private ResourceLocatorEntry ReadLocator(SqlDataReader reader)
             => new(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1), reader.GetInt16(2));
+
+        private async Task RetryTimeoutsAsync(string operation, Func<Task> action, CancellationToken cancellationToken)
+        {
+            await RetryTimeoutsAsync(
+                operation,
+                async () =>
+                {
+                    await action();
+                    return true;
+                },
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Reruns an idempotent routing-row command that hit an execution timeout. <see cref="SqlRetryService"/> does not treat
+        /// execution timeouts as transient, so without this a network blip fails a whole $import job, where the unsharded merge rides
+        /// through on its own timeout retries. As there, a command enlisted in an ambient transaction is not rerun: the transaction
+        /// is already doomed.
+        /// </summary>
+        private async Task<T> RetryTimeoutsAsync<T>(string operation, Func<Task<T>> action, CancellationToken cancellationToken)
+        {
+            DateTime start = DateTime.UtcNow;
+            int retries = 0;
+            while (true)
+            {
+                try
+                {
+                    T result = await action();
+                    if (retries > 0)
+                    {
+                        await _sqlRetryService.TryLogEvent($"Shard.{operation}", "Warn", $"Shard={ShardId} SuccessOnTimeoutRetry retries={retries}", start, CancellationToken.None);
+                    }
+
+                    return result;
+                }
+                catch (Exception e) when (retries < MaxTimeoutRetries
+                    && e.IsExecutionTimeout()
+                    && System.Transactions.Transaction.Current == null
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    retries++;
+                    _logger.LogWarning(e, "Shard {ShardId}: {Operation} timed out, retry {Retry} of {MaxRetries}.", ShardId, operation, retries, MaxTimeoutRetries);
+                    await _sqlRetryService.TryLogEvent($"Shard.{operation}", "Warn", $"Shard={ShardId} timeout retry={retries} error={e.Message}", start, CancellationToken.None);
+                    await Task.Delay(TimeoutRetryDelay, cancellationToken);
+                }
+            }
+        }
 
         private void AddResourceKeys(SqlCommand cmd, IReadOnlyList<ShardResourceKey> keys)
         {
