@@ -52,8 +52,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                     new BinaryExpression(right.BinaryOperator, FieldName.DateTimeStart, right.ComponentIndex, right.Value));
             }
 
-            return expression;
+            // The marked range is usually nested under the pushed-down resource type predicate:
+            // (And (SearchParameter date (And ...)) (SearchParameter _type ...)). Only conjunctions are descended.
+            return expression.MultiaryOperation == MultiaryOperator.And ? base.VisitMultiary(expression, context) : expression;
         }
+
+        // Union branches (e.g. SMART scope unions) are generated as independent CTE sets; concatenating a range
+        // nested in one branch would duplicate the whole union instead of extending a single range leg.
+        public override Expression VisitUnion(UnionExpression expression, object context) => expression;
 
         private class Scout : SqlExpressionRewriterWithInitialContext<object>
         {
@@ -96,8 +102,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                     }
                 }
 
-                return expression;
+                // See the comment in the outer VisitMultiary: descend through conjunctions such as the _type pushdown.
+                return expression.MultiaryOperation == MultiaryOperator.And ? base.VisitMultiary(expression, context) : expression;
             }
+
+            public override Expression VisitUnion(UnionExpression expression, object context) => expression;
         }
     }
 }

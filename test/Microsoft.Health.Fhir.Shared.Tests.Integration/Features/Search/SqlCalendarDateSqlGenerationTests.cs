@@ -71,6 +71,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
         }
 
         [Theory]
+        [InlineData("Observation?date=ge2025-05-02T16:59:18Z&date=le2025-05-02T17:59:18Z")]
+        [InlineData("Observation?code=http://loinc.org|8302-2&date=ge2025-05-02T16:59:18Z&date=le2025-05-02T17:59:18Z")]
+        public void GivenTypeScopedDateRange_WhenSqlIsGenerated_ThenBoundedStartRangeIsConcatenated(string url)
+        {
+            using var command = _fixture.Generate(url, instant: false);
+
+            Assert.Contains("IsLongerThanADay", command.CommandText, StringComparison.Ordinal);
+            Assert.Contains("UNION ALL", command.CommandText, StringComparison.OrdinalIgnoreCase);
+            Assert.Matches(@"StartDateTime\s*>=\s*@\w+", command.CommandText);
+        }
+
+        [Theory]
         [InlineData(false, false)]
         [InlineData(false, true)]
         [InlineData(true, false)]
