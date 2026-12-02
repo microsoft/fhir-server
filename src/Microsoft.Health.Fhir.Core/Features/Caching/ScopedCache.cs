@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -16,7 +16,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// </summary>
     /// <remarks>
     /// Registered as scoped so it is only used where a request context exists. Code without a request
-    /// (refresh timers, jobs) calls <see cref="PartitionCache{T}"/> with a partition ID, or sets a background
+    /// (refresh timers, jobs) calls <see cref="PartitionCache{T}"/> with a partition, or sets a background
     /// request context with the partition first.
     /// </remarks>
     /// <typeparam name="T">The cached value type.</typeparam>
@@ -40,7 +40,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// Gets the value for the current partition.
         /// </summary>
         /// <returns>The cached value.</returns>
-        public T Get() => _cache.Get(_requestContextAccessor.RequestContext?.Partition?.Id);
+        public T Get() => _cache.Get(_requestContextAccessor.RequestContext?.Partition);
 
         /// <summary>
         /// Gets the value for the current partition.
@@ -48,6 +48,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The cached value.</returns>
         public ValueTask<T> GetAsync(CancellationToken cancellationToken = default) =>
-            _cache.GetAsync(_requestContextAccessor.RequestContext?.Partition?.Id, cancellationToken);
+            _cache.GetAsync(_requestContextAccessor.RequestContext?.Partition, cancellationToken);
     }
 }

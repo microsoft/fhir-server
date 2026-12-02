@@ -25,11 +25,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// request context holds that partition.
     /// </summary>
     /// <remarks>
-    /// Preloading starts in the background on <see cref="IHostApplicationLifetime.ApplicationStarted"/>, after every
-    /// hosted service has started (including schema initialization), so it doesn't depend on registration order. This
-    /// works with both the generic host and the web host the server uses, which never calls
-    /// <c>IHostedLifecycleService.StartedAsync</c>. A cache read before its preload loads on that read. A failed preload
-    /// is logged and doesn't stop startup; that cache loads on first use.
+    /// Required caches (see <see cref="CachePreload.IsRequired"/>) load in <see cref="StartAsync"/>, while the app starts,
+    /// so a failure stops startup. Everything else preloads in the background on
+    /// <see cref="IHostApplicationLifetime.ApplicationStarted"/>, after every hosted service has started (including schema
+    /// initialization), so it doesn't depend on registration order. This works with both the generic host and the web
+    /// host the server uses, which never calls <c>IHostedLifecycleService.StartedAsync</c>. A cache read before its
+    /// preload loads on that read. A failed background preload is logged and doesn't stop the app; that cache loads on
+    /// first use.
     /// </remarks>
     internal sealed class CacheInitializer : IHostedService, IDisposable
     {
@@ -61,10 +63,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
 
         internal Task Preloading => _preloading;
 
-        public Task StartAsync(CancellationToken cancellationToken)
+        public async Task StartAsync(CancellationToken cancellationToken)
         {
+            foreach (CachePreload preload in _preloads.Where(p => p.IsRequired))
+            {
+                await preload.LoadAsync(_serviceProvider, cancellationToken);
+            }
+
             _startedRegistration = _lifetime.ApplicationStarted.Register(() => _preloading = Task.Run(() => PreloadAllAsync(_stopping.Token)));
-            return Task.CompletedTask;
         }
 
         public async Task StopAsync(CancellationToken cancellationToken)
@@ -88,7 +94,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
 
         private async Task PreloadAllAsync(CancellationToken cancellationToken)
         {
-            foreach (CachePreload preload in _preloads.Where(p => !p.IsPartitioned))
+            foreach (CachePreload preload in _preloads.Where(p => !p.IsPartitioned && !p.IsRequired))
             {
                 await PreloadAsync(preload, _serviceProvider, partitionId: null, cancellationToken);
             }

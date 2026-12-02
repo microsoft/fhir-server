@@ -1,8 +1,10 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -23,13 +25,15 @@ using Newtonsoft.Json.Serialization;
 namespace Microsoft.Health.Fhir.Core.Features.Security
 {
     /// <summary>
-    /// The RBAC roles from roles.json, validated against roles.schema.json. Loaded once; roles never change at runtime.
+    /// The RBAC roles from roles.json, validated against roles.schema.json and keyed by role name (case-insensitive).
+    /// Loaded once while the app starts; roles never change at runtime.
     /// </summary>
     /// <remarks>
-    /// We do not use ASP.NET configuration for these settings because the binder provides no error handling, and its
-    /// merging behavior when multiple config providers set array elements can lead to unexpected results.
+    /// Registered as a required cache, so an invalid roles.json stops the app from starting. We do not use ASP.NET
+    /// configuration for these settings because the binder provides no error handling, and its merging behavior when
+    /// multiple config providers set array elements can lead to unexpected results.
     /// </remarks>
-    public sealed class RoleCache : GlobalCache<RoleSet>
+    public sealed class RoleCache : GlobalCache<IReadOnlyDictionary<string, Role>>
     {
         private readonly IFileProvider _fileProvider;
 
@@ -47,9 +51,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
 
         /// <inheritdoc />
         /// <exception cref="InvalidDefinitionException">roles.json is invalid or contains duplicate role names.</exception>
-        protected override ValueTask<RoleSet> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) => new(LoadRoles());
+        protected override ValueTask<IReadOnlyDictionary<string, Role>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) => new(LoadRoles());
 
-        private RoleSet LoadRoles()
+        private FrozenDictionary<string, Role> LoadRoles()
         {
             using Stream schemaContents = typeof(RoleCache).Assembly.GetManifestResourceStream(typeof(RoleCache), "roles.schema.json");
             using Stream rolesContents = _fileProvider.GetFileInfo("roles.json").CreateReadStream();
@@ -69,8 +73,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
             RolesContract roleContract = jsonSerializer.Deserialize<RolesContract>(validatingReader);
             Role[] roles = roleContract.Roles.Select(RoleContractToRole).ToArray();
 
-            // validate that names are all unique
-            foreach (IGrouping<string, Role> grouping in roles.GroupBy(r => r.Name))
+            // Role names are matched case-insensitively, so they must be unique ignoring case.
+            foreach (IGrouping<string, Role> grouping in roles.GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
             {
                 if (grouping.Count() > 1)
                 {
@@ -79,7 +83,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
                 }
             }
 
-            return new RoleSet(roles);
+            return roles.ToFrozenDictionary(r => r.Name, StringComparer.OrdinalIgnoreCase);
         }
 
         private static Role RoleContractToRole(RoleContract roleContract)

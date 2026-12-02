@@ -23,28 +23,32 @@ namespace Microsoft.Health.Fhir.Core.Features.Security.Authorization
     internal class RoleBasedFhirAuthorizationService : IAuthorizationService<DataActions>
     {
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
-        private readonly Dictionary<string, Role> _roles;
+        private readonly RoleCache _roleCache;
         private readonly string _rolesClaimName;
 
-        public RoleBasedFhirAuthorizationService(AuthorizationConfiguration authorizationConfiguration, RequestContextAccessor<IFhirRequestContext> requestContextAccessor)
+        public RoleBasedFhirAuthorizationService(AuthorizationConfiguration authorizationConfiguration, RoleCache roleCache, RequestContextAccessor<IFhirRequestContext> requestContextAccessor)
         {
             EnsureArg.IsNotNull(authorizationConfiguration, nameof(authorizationConfiguration));
+            EnsureArg.IsNotNull(roleCache, nameof(roleCache));
             EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
 
             _requestContextAccessor = requestContextAccessor;
+            _roleCache = roleCache;
             _rolesClaimName = authorizationConfiguration.RolesClaim;
-            _roles = authorizationConfiguration.Roles.ToDictionary(r => r.Name, StringComparer.OrdinalIgnoreCase);
         }
 
-        public ValueTask<DataActions> CheckAccess(DataActions dataActions, CancellationToken cancellationToken)
+        public async ValueTask<DataActions> CheckAccess(DataActions dataActions, CancellationToken cancellationToken)
         {
             ClaimsPrincipal principal = _requestContextAccessor.RequestContext.Principal;
             bool applySMARTAccess = _requestContextAccessor.RequestContext.AccessControlContext.ApplyFineGrainedAccessControl;
 
+            // Roles are loaded while the app starts, so this completes synchronously.
+            IReadOnlyDictionary<string, Role> roles = await _roleCache.GetAsync(cancellationToken);
+
             DataActions permittedDataActions = 0;
             foreach (Claim claim in principal.FindAll(_rolesClaimName))
             {
-                if (_roles.TryGetValue(claim.Value, out Role role))
+                if (roles.TryGetValue(claim.Value, out Role role))
                 {
                     permittedDataActions |= role.AllowedDataActions;
                     if (permittedDataActions == dataActions)
@@ -56,10 +60,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Security.Authorization
 
             if (applySMARTAccess)
             {
-                return new ValueTask<DataActions>(dataActions & permittedDataActions & SmartScopeFhirAuthorizationService.CheckSMARTScopeAccess(_requestContextAccessor, dataActions));
+                return dataActions & permittedDataActions & SmartScopeFhirAuthorizationService.CheckSMARTScopeAccess(_requestContextAccessor, dataActions);
             }
 
-            return new ValueTask<DataActions>(dataActions & permittedDataActions);
+            return dataActions & permittedDataActions;
         }
     }
 }

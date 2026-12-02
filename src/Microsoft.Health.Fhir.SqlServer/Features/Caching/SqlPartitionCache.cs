@@ -30,28 +30,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
     internal abstract class SqlPartitionCache<T> : PartitionCache<T>
     {
         private readonly ISqlConnectionBuilder _connectionBuilder;
-        private readonly IPartitionManager _partitionManager;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="SqlPartitionCache{T}"/> class.
         /// </summary>
         /// <param name="connectionBuilder">Builds SQL connections.</param>
-        /// <param name="partitionManager">Resolves a partition ID to its database.</param>
         /// <param name="logger">The logger used to report failed refreshes.</param>
         /// <param name="expiry">How long a loaded value is used before it is reloaded, or <see langword="null"/> to keep it.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        protected SqlPartitionCache(ISqlConnectionBuilder connectionBuilder, IPartitionManager partitionManager, ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null)
+        protected SqlPartitionCache(ISqlConnectionBuilder connectionBuilder, ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null)
             : base(logger, expiry, timeProvider)
         {
             _connectionBuilder = EnsureArg.IsNotNull(connectionBuilder, nameof(connectionBuilder));
-            _partitionManager = EnsureArg.IsNotNull(partitionManager, nameof(partitionManager));
         }
 
         /// <summary>
         /// Runs a query against a partition's database and reads every row.
         /// </summary>
         /// <typeparam name="TRow">The row type.</typeparam>
-        /// <param name="partitionId">The partition ID, or <see langword="null"/> for the database in the connection string.</param>
+        /// <param name="partition">The partition, or <see langword="null"/> for the database in the connection string.</param>
         /// <param name="createCommand">Builds the command, taking object names from the formatter so they target the partition's database.</param>
         /// <param name="readRow">Reads one row.</param>
         /// <param name="async">Whether to use asynchronous calls.</param>
@@ -59,13 +56,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
         /// <returns>The rows.</returns>
         [SuppressMessage("Performance", "CA1849:Call async methods when in an async method", Justification = "The async: false branch must run synchronously.")]
         protected async ValueTask<IReadOnlyList<TRow>> QueryAsync<TRow>(
-            string partitionId,
+            IPartitionInfo partition,
             Func<SqlObjectNameFormatter, SqlCommand> createCommand,
             Func<SqlDataReader, TRow> readRow,
             bool async,
             CancellationToken cancellationToken)
         {
-            using SqlCommand command = createCommand(new SqlObjectNameFormatter(GetDatabase(partitionId)));
+            using SqlCommand command = createCommand(partition.GetDatabaseNameFormatter());
             using SqlConnection connection = async
                 ? await _connectionBuilder.GetSqlConnectionAsync(cancellationToken: cancellationToken)
                 : _connectionBuilder.GetSqlConnection();
@@ -89,21 +86,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
             }
 
             return rows;
-        }
-
-        private string GetDatabase(string partitionId)
-        {
-            if (partitionId == null)
-            {
-                return null;
-            }
-
-            if (!_partitionManager.TryGetPartition(partitionId, out IPartitionInfo partition))
-            {
-                throw new ArgumentException($"Partition '{partitionId}' is not configured.", nameof(partitionId));
-            }
-
-            return partition.GetDatabase();
         }
     }
 }

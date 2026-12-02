@@ -26,19 +26,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// Initializes a new instance of the <see cref="CustomQueryCache"/> class.
         /// </summary>
         /// <param name="connectionBuilder">Builds SQL connections.</param>
-        /// <param name="partitionManager">Resolves a partition ID to its database.</param>
         /// <param name="logger">The logger.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        public CustomQueryCache(ISqlConnectionBuilder connectionBuilder, IPartitionManager partitionManager, ILogger<CustomQueryCache> logger, TimeProvider timeProvider = null)
-            : base(connectionBuilder, partitionManager, logger, Expiry, timeProvider)
+        public CustomQueryCache(ISqlConnectionBuilder connectionBuilder, ILogger<CustomQueryCache> logger, TimeProvider timeProvider = null)
+            : base(connectionBuilder, logger, Expiry, timeProvider)
         {
         }
 
         /// <inheritdoc />
-        protected override async ValueTask<CustomQueryProcedures> GetRemoteDataAsync(string partitionId, bool async, CancellationToken cancellationToken)
+        protected override async ValueTask<CustomQueryProcedures> GetRemoteDataAsync(IPartitionInfo partition, bool async, CancellationToken cancellationToken)
         {
             IReadOnlyList<string> procedureNames = await QueryAsync(
-                partitionId,
+                partition,
 #pragma warning disable CA2100 // The only interpolated value is an object name quoted by SqlObjectNameFormatter.
                 names => new SqlCommand($"SELECT name FROM {names.GetObjectName("sys.objects")} WHERE type = 'p' AND name LIKE 'CustomQuery[_]%'"),
 #pragma warning restore CA2100

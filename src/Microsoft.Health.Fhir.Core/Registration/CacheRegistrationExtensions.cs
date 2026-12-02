@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -16,35 +16,41 @@ namespace Microsoft.Extensions.DependencyInjection
     /// </summary>
     /// <remarks>
     /// Each call also adds the cache to the startup preload, which runs after all hosted services have started,
-    /// so registration order doesn't matter.
+    /// so registration order doesn't matter. A required app-wide cache is instead loaded while the app starts.
     /// </remarks>
     public static class CacheRegistrationExtensions
     {
         /// <summary>
-        /// Registers <typeparamref name="TCache"/> as a singleton, available as itself and as <see cref="GlobalCache{T}"/>,
-        /// and preloads it once at startup.
+        /// Registers <typeparamref name="TCache"/> as a singleton and preloads it once at startup.
         /// </summary>
+        /// <remarks>
+        /// Callers inject <typeparamref name="TCache"/> itself, so the cached value type doesn't need to be unique.
+        /// </remarks>
         /// <typeparam name="TCache">The cache type.</typeparam>
         /// <typeparam name="T">The cached value type.</typeparam>
         /// <param name="services">The service collection.</param>
+        /// <param name="required">
+        /// Whether to load the cache while the app starts, so a load failure (for example, invalid configuration) stops
+        /// the app. Otherwise it is preloaded in the background after startup, and a failure is logged.
+        /// </param>
         /// <returns>The same service collection, for chaining.</returns>
-        public static IServiceCollection AddGlobalCache<TCache, T>(this IServiceCollection services)
+        public static IServiceCollection AddGlobalCache<TCache, T>(this IServiceCollection services, bool required = false)
             where TCache : GlobalCache<T>
         {
             EnsureArg.IsNotNull(services, nameof(services));
 
-            if (services.Any(descriptor => descriptor.ServiceType == typeof(GlobalCache<T>)))
+            if (IsRegistered<TCache>(services))
             {
                 return services;
             }
 
             services.TryAddSingleton<TCache>();
-            services.AddSingleton<GlobalCache<T>>(sp => sp.GetRequiredService<TCache>());
 
             return services.AddPreload(new CachePreload(
-                typeof(TCache).Name,
+                typeof(TCache),
                 IsPartitioned: false,
-                async (sp, cancellationToken) => await sp.GetRequiredService<GlobalCache<T>>().GetAsync(cancellationToken)));
+                async (sp, cancellationToken) => await sp.GetRequiredService<TCache>().GetAsync(cancellationToken),
+                IsRequired: required));
         }
 
         /// <summary>
@@ -60,7 +66,8 @@ namespace Microsoft.Extensions.DependencyInjection
         {
             EnsureArg.IsNotNull(services, nameof(services));
 
-            if (services.Any(descriptor => descriptor.ServiceType == typeof(PartitionCache<T>)))
+            // ScopedCache<T> finds its cache by value type, so each partition cache needs its own value type.
+            if (IsRegistered<TCache>(services) || services.Any(descriptor => descriptor.ServiceType == typeof(PartitionCache<T>)))
             {
                 return services;
             }
@@ -70,10 +77,13 @@ namespace Microsoft.Extensions.DependencyInjection
             services.TryAddScoped(typeof(ScopedCache<>));
 
             return services.AddPreload(new CachePreload(
-                typeof(TCache).Name,
+                typeof(TCache),
                 IsPartitioned: true,
                 async (scopedProvider, cancellationToken) => await scopedProvider.GetRequiredService<ScopedCache<T>>().GetAsync(cancellationToken)));
         }
+
+        private static bool IsRegistered<TCache>(IServiceCollection services) =>
+            services.Any(descriptor => descriptor.ImplementationInstance is CachePreload preload && preload.CacheType == typeof(TCache));
 
         private static IServiceCollection AddPreload(this IServiceCollection services, CachePreload preload)
         {

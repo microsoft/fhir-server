@@ -14,10 +14,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Partitions
     {
         public static string GetDatabase(this IFhirRequestContext fhirRequestContext) => fhirRequestContext?.Partition.GetDatabase();
 
-        public static SqlObjectNameFormatter GetDatabaseNameFormatter(this IFhirRequestContext fhirRequestContext)
-        {
-            string databaseName = fhirRequestContext.GetDatabase();
-            return new SqlObjectNameFormatter(databaseName);
-        }
+        public static SqlObjectNameFormatter GetDatabaseNameFormatter(this IFhirRequestContext fhirRequestContext) =>
+            (fhirRequestContext?.Partition).GetDatabaseNameFormatter();
     }
 }

@@ -107,6 +107,27 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
         }
 
         [Fact]
+        public async Task GivenARequiredCache_WhenHostedServicesStart_ThenItIsLoadedBeforeTheAppHasStarted()
+        {
+            _partitionManager.GetPartitions().Returns(Array.Empty<IPartitionInfo>());
+            using ServiceProvider provider = BuildProvider(out FirstCache first, out _, out AppCache app, appRequired: true);
+
+            await GetInitializer(provider).StartAsync(CancellationToken.None);
+
+            Assert.Equal(1, app.Loads);
+            Assert.Empty(first.Loads);
+        }
+
+        [Fact]
+        public async Task GivenARequiredCacheFailsToLoad_WhenHostedServicesStart_ThenStartupFails()
+        {
+            _partitionManager.GetPartitions().Returns(Array.Empty<IPartitionInfo>());
+            using ServiceProvider provider = BuildProvider(out _, out _, out _, appRequired: true, appFails: true);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => GetInitializer(provider).StartAsync(CancellationToken.None));
+        }
+
+        [Fact]
         public void GivenACacheIsRegisteredTwice_WhenRegistered_ThenItIsPreloadedOnce()
         {
             var services = new ServiceCollection();
@@ -119,11 +140,23 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Single(services, d => d.ServiceType == typeof(IHostedService));
         }
 
-        private ServiceProvider BuildProvider(out FirstCache first, out SecondCache second, out AppCache app, bool firstFails = false)
+        [Fact]
+        public void GivenTwoGlobalCachesWithTheSameValueType_WhenRegistered_ThenBothAreRegistered()
+        {
+            var services = new ServiceCollection();
+            services.AddGlobalCache<AppCache, Guid>();
+            services.AddGlobalCache<OtherAppCache, Guid>();
+
+            Assert.Equal(2, services.Count(d => d.ServiceType == typeof(CachePreload)));
+            Assert.Contains(services, d => d.ServiceType == typeof(AppCache));
+            Assert.Contains(services, d => d.ServiceType == typeof(OtherAppCache));
+        }
+
+        private ServiceProvider BuildProvider(out FirstCache first, out SecondCache second, out AppCache app, bool firstFails = false, bool appRequired = false, bool appFails = false)
         {
             first = new FirstCache(firstFails);
             second = new SecondCache(() => _requestContextAccessor.RequestContext);
-            app = new AppCache();
+            app = new AppCache(appFails);
 
             var services = new ServiceCollection();
             services.AddSingleton(_partitionManager);
@@ -135,7 +168,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             services.AddSingleton(app);
             services.AddPartitionCache<FirstCache, int>();
             services.AddPartitionCache<SecondCache, string>();
-            services.AddGlobalCache<AppCache, Guid>();
+            services.AddGlobalCache<AppCache, Guid>(required: appRequired);
 
             return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         }
@@ -179,18 +212,21 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
 
             public ConcurrentQueue<IFhirRequestContext> Contexts { get; } = new();
 
-            protected override ValueTask<string> GetRemoteDataAsync(string partitionId, bool async, CancellationToken cancellationToken)
+            protected override ValueTask<string> GetRemoteDataAsync(IPartitionInfo partition, bool async, CancellationToken cancellationToken)
             {
                 Contexts.Enqueue(_getContext());
-                return base.GetRemoteDataAsync(partitionId, async, cancellationToken);
+                return base.GetRemoteDataAsync(partition, async, cancellationToken);
             }
         }
 
         private sealed class AppCache : GlobalCache<Guid>
         {
-            public AppCache()
+            private readonly bool _fails;
+
+            public AppCache(bool fails = false)
                 : base(NullLogger.Instance)
             {
+                _fails = fails;
             }
 
             public int Loads { get; private set; }
@@ -198,8 +234,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             protected override ValueTask<Guid> GetRemoteDataAsync(bool async, CancellationToken cancellationToken)
             {
                 Loads++;
-                return new ValueTask<Guid>(Guid.NewGuid());
+                return _fails ? throw new InvalidOperationException("load failed") : new ValueTask<Guid>(Guid.NewGuid());
             }
+        }
+
+        private sealed class OtherAppCache : GlobalCache<Guid>
+        {
+            public OtherAppCache()
+                : base(NullLogger.Instance)
+            {
+            }
+
+            protected override ValueTask<Guid> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) => new(Guid.NewGuid());
         }
     }
 }

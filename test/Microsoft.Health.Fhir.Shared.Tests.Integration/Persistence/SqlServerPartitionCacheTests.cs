@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -36,7 +35,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         private readonly string _alphaDatabase = NewDatabaseName("alpha");
         private readonly string _betaDatabase = NewDatabaseName("beta");
         private ISqlConnectionBuilder _connectionBuilder;
-        private SqlPartitionManager _partitionManager;
+        private SqlPartitionInfo _alpha;
+        private SqlPartitionInfo _beta;
         private bool _crossDatabaseQueriesUnavailable;
 
         public async ValueTask InitializeAsync()
@@ -60,14 +60,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
                 SqlConfigurableRetryFactory.CreateNoneRetryProvider());
 
-            _partitionManager = new SqlPartitionManager(Options.Create(new DatabasePartitioningOptions
-            {
-                Partitions = new Dictionary<string, PartitionOptions>
-                {
-                    ["alpha"] = new() { Database = _alphaDatabase },
-                    ["beta"] = new() { Database = _betaDatabase },
-                },
-            }));
+            _alpha = new SqlPartitionInfo { Id = "alpha", Database = _alphaDatabase };
+            _beta = new SqlPartitionInfo { Id = "beta", Database = _betaDatabase };
         }
 
         public async ValueTask DisposeAsync()
@@ -84,10 +78,10 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         public async Task GivenProceduresInEachPartitionDatabase_WhenLoaded_ThenEachPartitionSeesOnlyItsOwnProcedures()
         {
             Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
-            var cache = new CustomQueryCache(_connectionBuilder, _partitionManager, NullLogger<CustomQueryCache>.Instance);
+            var cache = new CustomQueryCache(_connectionBuilder, NullLogger<CustomQueryCache>.Instance);
 
-            CustomQueryProcedures alpha = await cache.GetAsync("alpha");
-            CustomQueryProcedures beta = cache.Get("beta");
+            CustomQueryProcedures alpha = await cache.GetAsync(_alpha);
+            CustomQueryProcedures beta = cache.Get(_beta);
             CustomQueryProcedures application = await cache.GetAsync(null);
 
             Assert.True(alpha.TryGetProcedureName("alpha", out _));
@@ -99,18 +93,16 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
             Assert.True(application.TryGetProcedureName("app", out _));
             Assert.False(application.TryGetProcedureName("alpha", out _));
-
-            await Assert.ThrowsAsync<ArgumentException>(async () => await cache.GetAsync("not-configured"));
         }
 
         [Fact]
         public async Task GivenParametersInEachPartitionDatabase_WhenLoaded_ThenEachPartitionSeesOnlyItsOwnValues()
         {
             Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
-            var cache = new DatabaseParameterCache(_connectionBuilder, _partitionManager, NullLogger<DatabaseParameterCache>.Instance);
+            var cache = new DatabaseParameterCache(_connectionBuilder, NullLogger<DatabaseParameterCache>.Instance);
 
-            DatabaseParameters alpha = await cache.GetAsync("alpha");
-            DatabaseParameters beta = cache.Get("beta");
+            DatabaseParameters alpha = await cache.GetAsync(_alpha);
+            DatabaseParameters beta = cache.Get(_beta);
             DatabaseParameters application = await cache.GetAsync(null);
 
             Assert.Equal(1, alpha.GetNumber(ParameterId, defaultValue: -1));

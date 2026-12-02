@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 
 namespace Microsoft.Health.Fhir.Core.Features.Caching
 {
@@ -17,7 +18,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// how the value is loaded.
     /// </summary>
     /// <remarks>
-    /// A <see langword="null"/> partition ID is the unpartitioned value. Each partition loads at most once at a time;
+    /// Callers pass the partition already resolved for the request (or from the partition manager), so loaders don't
+    /// look it up again; a <see langword="null"/> partition is the unpartitioned value. Each partition loads at most once at a time;
     /// other callers wait for that load. When a refresh fails, the previous value is returned and the next read tries
     /// again. A failed first load is not cached.
     /// </remarks>
@@ -50,18 +52,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <summary>
         /// Gets the value for a partition, loading it with synchronous calls if it is missing or expired.
         /// </summary>
-        /// <param name="partitionId">The partition ID, or <see langword="null"/> for the unpartitioned value.</param>
+        /// <param name="partition">The partition, or <see langword="null"/> for the unpartitioned value.</param>
         /// <returns>The cached value.</returns>
-        public T Get(string partitionId) => GetSlot(partitionId).GetOrUpdate();
+        public T Get(IPartitionInfo partition) => GetSlot(partition).GetOrUpdate();
 
         /// <summary>
         /// Gets the value for a partition, loading it asynchronously if it is missing or expired.
         /// </summary>
-        /// <param name="partitionId">The partition ID, or <see langword="null"/> for the unpartitioned value.</param>
+        /// <param name="partition">The partition, or <see langword="null"/> for the unpartitioned value.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The cached value.</returns>
-        public ValueTask<T> GetAsync(string partitionId, CancellationToken cancellationToken = default) =>
-            GetSlot(partitionId).GetOrUpdateAsync(cancellationToken);
+        public ValueTask<T> GetAsync(IPartitionInfo partition, CancellationToken cancellationToken = default) =>
+            GetSlot(partition).GetOrUpdateAsync(cancellationToken);
 
         /// <summary>
         /// Loads the value for a partition from its source.
@@ -70,19 +72,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// When <paramref name="async"/> is <see langword="false"/>, the implementation must use only synchronous
         /// calls so the returned task is already complete; <see cref="Get"/> never blocks on an incomplete task.
         /// </remarks>
-        /// <param name="partitionId">The partition ID, or <see langword="null"/> for the unpartitioned value.</param>
+        /// <param name="partition">The partition, or <see langword="null"/> for the unpartitioned value.</param>
         /// <param name="async">Whether to use asynchronous calls.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The loaded value.</returns>
-        protected abstract ValueTask<T> GetRemoteDataAsync(string partitionId, bool async, CancellationToken cancellationToken);
+        protected abstract ValueTask<T> GetRemoteDataAsync(IPartitionInfo partition, bool async, CancellationToken cancellationToken);
 
-        private CacheSlot<T> GetSlot(string partitionId) =>
-            _slots.GetOrAdd(partitionId ?? string.Empty, static (_, state) => state.Cache.CreateSlot(state.PartitionId), (Cache: this, PartitionId: partitionId));
+        private CacheSlot<T> GetSlot(IPartitionInfo partition) =>
+            _slots.GetOrAdd(partition?.Id ?? string.Empty, static (_, state) => state.Cache.CreateSlot(state.Partition), (Cache: this, Partition: partition));
 
-        private CacheSlot<T> CreateSlot(string partitionId) =>
+        private CacheSlot<T> CreateSlot(IPartitionInfo partition) =>
             new(
-                (async, cancellationToken) => GetRemoteDataAsync(partitionId, async, cancellationToken),
-                ex => LogRefreshFailed(ex, partitionId),
+                (async, cancellationToken) => GetRemoteDataAsync(partition, async, cancellationToken),
+                ex => LogRefreshFailed(ex, partition?.Id),
                 _expiry,
                 _timeProvider);
 

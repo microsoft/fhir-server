@@ -24,19 +24,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private readonly ILogger<DatabaseParameterCache> _logger;
 
-        public DatabaseParameterCache(ISqlConnectionBuilder connectionBuilder, IPartitionManager partitionManager, ILogger<DatabaseParameterCache> logger, TimeProvider timeProvider = null)
-            : base(connectionBuilder, partitionManager, logger, Expiry, timeProvider)
+        public DatabaseParameterCache(ISqlConnectionBuilder connectionBuilder, ILogger<DatabaseParameterCache> logger, TimeProvider timeProvider = null)
+            : base(connectionBuilder, logger, Expiry, timeProvider)
         {
             _logger = logger;
         }
 
         // A failed read uses the defaults until the next reload, as before: these are optional settings, so they must not fail requests.
-        protected override async ValueTask<DatabaseParameters> GetRemoteDataAsync(string partitionId, bool async, CancellationToken cancellationToken)
+        protected override async ValueTask<DatabaseParameters> GetRemoteDataAsync(IPartitionInfo partition, bool async, CancellationToken cancellationToken)
         {
             try
             {
                 IReadOnlyList<(string Id, double Number)> rows = await QueryAsync(
-                    partitionId,
+                    partition,
                     names =>
                     {
                         string table = names.GetObjectName("dbo.Parameters");
@@ -60,7 +60,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Failed to read dbo.Parameters for partition '{PartitionId}'. Using defaults until the next reload.", partitionId);
+                _logger.LogWarning(ex, "Failed to read dbo.Parameters for partition '{PartitionId}'. Using defaults until the next reload.", partition?.Id);
                 return DatabaseParameters.Empty;
             }
         }

@@ -72,7 +72,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, claims);
@@ -87,7 +87,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -111,7 +111,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -125,7 +125,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -149,7 +149,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -161,7 +161,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             httpContext.User = expectedPrincipal;
             fhirRequestContext.Principal = expectedPrincipal;
 
-            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
             await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -178,7 +178,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -205,7 +205,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(httpContext);
@@ -222,7 +222,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -249,7 +249,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(
@@ -268,7 +268,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -295,7 +295,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(
@@ -319,7 +319,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -346,7 +346,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(
@@ -370,7 +370,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -397,7 +397,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(
@@ -420,7 +420,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -447,7 +447,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(httpContext);
@@ -472,7 +472,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -499,7 +499,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 ValidateErrorResponse(httpContext);
@@ -525,7 +525,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = securityEnabled;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, role);
@@ -535,7 +535,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             httpContext.User = expectedPrincipal;
             fhirRequestContext.Principal = expectedPrincipal;
 
-            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
             await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -562,7 +562,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             authorizationConfiguration.Enabled = true;
 
             // ErrorOnMissingFhirUserClaim is true by default — no explicit assignment needed.
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
             var claimsIdentity = new ClaimsIdentity(new List<Claim>() { rolesClaim });
@@ -571,7 +571,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             httpContext.User = expectedPrincipal;
             fhirRequestContext.Principal = expectedPrincipal;
 
-            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+            _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
             using var stream = new MemoryStream();
             httpContext.Response.Body = stream;
@@ -587,7 +587,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
 
@@ -605,7 +605,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -630,7 +630,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             fhirConfiguration.Security.Enabled = true;
             authorizationConfiguration.Enabled = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.FhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "globalAdmin");
@@ -644,7 +644,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
                 Assert.Empty(fhirRequestContext.AccessControlContext.AllowedResourceActions);
@@ -666,7 +666,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.EnableSmartWithoutAuth = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.ExtensionFhirUserClaim, "https://fhirServer/Patient/foo");
             var rolesClaim = new Claim(authorizationConfiguration.RolesClaim, "smartUser");
@@ -680,7 +680,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -703,7 +703,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             fhirConfiguration.Security.Enabled = true;
             var authorizationConfiguration = fhirConfiguration.Security.Authorization;
             authorizationConfiguration.EnableSmartWithoutAuth = true;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var fhirUserClaim = new Claim(authorizationConfiguration.ExtensionFhirUserClaim, "https://fhirServer/Patient/foo1");
             var extensionFhirUserClaim = new Claim(authorizationConfiguration.ExtensionFhirUserClaim, "https://fhirServer/Patient/foo2");
@@ -718,7 +718,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 httpContext.User = expectedPrincipal;
                 fhirRequestContext.Principal = expectedPrincipal;
 
-                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
+                _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, fhirRequestContextAccessor);
 
                 await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
 
@@ -1359,7 +1359,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             var authorizationConfiguration = securityConfiguration.Authorization;
             authorizationConfiguration.Enabled = true;
             authorizationConfiguration.ErrorOnMissingFhirUserClaim = errorOnMissingFhirUserClaim;
-            await LoadRoles(authorizationConfiguration);
+            RoleCache roleCache = LoadRoles(authorizationConfiguration);
 
             var identity = new ClaimsIdentity(claims);
             identity.AddClaim(new Claim(authorizationConfiguration.RolesClaim, "smartUser"));
@@ -1378,14 +1378,14 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 .AddSingleton(ResourceIdPolicy.From(useLongResourceIds))
                 .BuildServiceProvider();
             var middleware = ActivatorUtilities.CreateInstance<SmartClinicalScopesMiddleware>(services, next);
-            var authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, accessor);
+            var authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, roleCache, accessor);
 
             await middleware.Invoke(httpContext, accessor, Options.Create(securityConfiguration), authorizationService);
 
             return (requestContext.AccessControlContext, nextCalled);
         }
 
-        private static async Task<AuthorizationConfiguration> LoadRoles(AuthorizationConfiguration authConfig)
+        private static RoleCache LoadRoles(AuthorizationConfiguration authConfig)
         {
             var roles = new
             {
@@ -1408,18 +1408,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 },
             };
 
-            IFileProvider fileProvider = Substitute.For<IFileProvider>();
-            var hostEnvironment = Substitute.For<IHostEnvironment>();
-            hostEnvironment.ContentRootFileProvider
-                .GetFileInfo("roles.json")
-                .CreateReadStream()
-                .Returns(new MemoryStream(Encoding.UTF8.GetBytes(JObject.FromObject(roles).ToString())));
-
             authConfig.ScopesClaim = new[] { "scope", "roles" };
 
-            var roleLoader = new RoleLoader(authConfig, new RoleCache(hostEnvironment, NullLogger<RoleCache>.Instance));
-            await roleLoader.StartAsync(CancellationToken.None);
-            return authConfig;
+            return TestRoleCache.FromJson(roles);
         }
 
         private static void ValidateErrorResponse(HttpContext context, string[] errorMessages = null, bool contain = false)

@@ -12,11 +12,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// <summary>
     /// A cache that <see cref="CacheInitializer"/> loads at startup.
     /// </summary>
-    /// <param name="Name">The cache name used in logs.</param>
+    /// <param name="CacheType">The cache class, used to avoid registering it twice and as its name in logs.</param>
     /// <param name="IsPartitioned">
     /// Whether the cache is loaded once per partition, through <see cref="ScopedCache{T}"/> in a scope whose request
     /// context holds that partition, rather than once per app through <see cref="GlobalCache{T}"/>.
     /// </param>
     /// <param name="LoadAsync">Loads the cache from the given service provider.</param>
-    internal sealed record CachePreload(string Name, bool IsPartitioned, Func<IServiceProvider, CancellationToken, Task> LoadAsync);
+    /// <param name="IsRequired">
+    /// Whether the cache is loaded during startup, so a failure stops the app, instead of in the background after startup.
+    /// Only app-wide caches can be required.
+    /// </param>
+    internal sealed record CachePreload(Type CacheType, bool IsPartitioned, Func<IServiceProvider, CancellationToken, Task> LoadAsync, bool IsRequired = false)
+    {
+        public string Name => CacheType.Name;
+    }
 }
