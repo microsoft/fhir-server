@@ -201,7 +201,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
                 parser.Error += (sender, error) => errors.Add((HtmlErrorEvent)error);
 
-                using var dom = parser.ParseDocument(string.Format(HtmlTemplate, html))
+                using (var dom = parser.ParseDocument(string.Format(HtmlTemplate, html)))
                 {
 
                     // Ignored parse errors must not bypass element and attribute validation.
