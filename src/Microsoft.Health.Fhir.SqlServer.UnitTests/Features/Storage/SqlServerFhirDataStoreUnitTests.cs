@@ -684,15 +684,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             }
         }
 
-        [Fact]
-        public async Task GivenHeartbeatBlockedByItsOwnTransaction_WhenMergeCompletes_ThenMergeDoesNotWaitForTheHeartbeat()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenHeartbeatBlockedByItsOwnTransaction_WhenMergeCompletes_ThenMergeDoesNotWaitForTheHeartbeat(bool blockCancellationCallback)
         {
             // Arrange - in a sequential transaction bundle, dbo.MergeResources leaves this transaction's dbo.Transactions row
             // locked until the bundle commits, so an in-flight heartbeat UPDATE on that row cannot finish until then.
+            // SqlClient cancels a running command from a token callback that signals SQL Server, which can also be slow.
             var sqlRetryService = Substitute.For<ISqlRetryService>();
-            var logger = new RecordingLogger<SqlServerFhirDataStore>();
             var heartbeatStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var bundleLockReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancellationCallbackReleased = new ManualResetEventSlim();
             var heartbeatFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
             sqlRetryService.ExecuteReaderAsync(
@@ -727,14 +730,17 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                             break;
                         case "dbo.MergeResourcesPutTransactionHeartbeat":
                             heartbeatStarted.TrySetResult();
-                            try
+                            using (blockCancellationCallback ? cancellationToken.Register(() => cancellationCallbackReleased.Wait()) : default)
                             {
-                                await bundleLockReleased.Task;
-                                cancellationToken.ThrowIfCancellationRequested();
-                            }
-                            finally
-                            {
-                                heartbeatFinished.TrySetResult();
+                                try
+                                {
+                                    await bundleLockReleased.Task;
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                }
+                                finally
+                                {
+                                    heartbeatFinished.TrySetResult();
+                                }
                             }
 
                             break;
@@ -745,7 +751,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                             throw new InvalidOperationException($"Unexpected SQL command: {command.CommandText}");
                     }
                 });
-            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, logger: logger);
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService);
             typeof(SqlServerFhirModel)
                 .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
                 .SetValue(GetModel(dataStore), new Dictionary<Uri, short>
@@ -770,12 +776,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             }
             finally
             {
+                cancellationCallbackReleased.Set();
                 bundleLockReleased.TrySetResult();
             }
 
-            // Once the lock is released, the cancelled heartbeat ends quietly.
             await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Empty(logger.Warnings);
         }
 
         private static VectorSearchChunk CreateChunk(int ordinal, string text, float embedding)

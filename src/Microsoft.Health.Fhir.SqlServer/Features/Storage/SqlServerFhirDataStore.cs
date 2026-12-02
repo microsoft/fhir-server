@@ -278,7 +278,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
-            using var heartbeatCancellationSource = new CancellationTokenSource();
+#pragma warning disable CA2000 // Disposed by StopTransactionHeartbeatAsync once its callbacks and the heartbeat are done with the token.
+            var heartbeatCancellationSource = new CancellationTokenSource();
+#pragma warning restore CA2000
             Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
 
             try
@@ -571,20 +573,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
             finally
             {
-                await heartbeatCancellationSource.CancelAsync();
-                await StopTransactionHeartbeatAsync(heartbeatTask, transactionId);
+                await StopTransactionHeartbeatAsync(heartbeatCancellationSource, heartbeatTask, transactionId);
             }
         }
 
         // A sequential transaction bundle keeps this transaction's dbo.Transactions row locked until the whole bundle commits,
         // so an in-flight heartbeat can be blocked by its own bundle and end only when SQL acknowledges the cancellation.
-        // Waiting for that would hold every lock the bundle has taken for longer, so the wait is bounded.
-        // The heartbeat task handles all of its exceptions, so it can safely finish after the merge returns.
-        private async Task StopTransactionHeartbeatAsync(Task heartbeatTask, long transactionId)
+        // Waiting for that would hold every lock the bundle has taken for longer, so cancellation callbacks (SqlClient signals
+        // SQL Server from one) and the heartbeat share one bounded wait. The heartbeat task handles all of its exceptions,
+        // so it can safely finish after the merge returns.
+        private async Task StopTransactionHeartbeatAsync(CancellationTokenSource heartbeatCancellationSource, Task heartbeatTask, long transactionId)
         {
+            Task stopped = Task.WhenAll(heartbeatCancellationSource.CancelAsync(), heartbeatTask);
             try
             {
-                await heartbeatTask.WaitAsync(MergeResourcesTransactionHeartbeatStopTimeout);
+                await stopped.WaitAsync(MergeResourcesTransactionHeartbeatStopTimeout);
             }
             catch (TimeoutException)
             {
@@ -592,6 +595,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     "Transaction heartbeat did not stop within {HeartbeatStopTimeoutMilliseconds} ms; continuing without waiting. transactionId={TransactionId}",
                     MergeResourcesTransactionHeartbeatStopTimeout.TotalMilliseconds,
                     transactionId);
+            }
+            finally
+            {
+                // The source must outlive its callbacks and the heartbeat's use of its token.
+                _ = stopped.ContinueWith(
+                    static (task, state) =>
+                    {
+                        _ = task.Exception;
+                        ((CancellationTokenSource)state).Dispose();
+                    },
+                    heartbeatCancellationSource,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
 
