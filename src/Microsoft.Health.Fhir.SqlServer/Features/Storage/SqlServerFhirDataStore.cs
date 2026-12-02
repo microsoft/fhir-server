@@ -275,6 +275,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+
             var index = 0;
             var mergeWrappersWithVersions = new List<(MergeResourceWrapper Wrapper, bool KeepVersion, int ResourceVersion, int? ExistingVersion)>();
             ResourceKey prevResourceKey = null;
@@ -330,9 +331,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                     if (eTag.HasValue)
                     {
+                        // You can't update a resource with a specified version if the resource does not exist
                         if (weakETag != null)
                         {
-                            // You can't update a resource with a specified version if the resource does not exist
                             results.Add(resourceExt.GetIdentifier(), new DataStoreOperationOutcome(new ResourceNotFoundException(string.Format(Core.Resources.ResourceNotFoundByIdAndVersion, resource.ResourceTypeName, resource.ResourceId, weakETag.VersionId))));
                             continue;
                         }
@@ -516,6 +517,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         try
                         {
                             await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
+
                             break;
                         }
                         catch (Exception e)
