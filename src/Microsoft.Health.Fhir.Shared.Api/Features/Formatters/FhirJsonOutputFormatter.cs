@@ -88,9 +88,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
                 resource = bundle;
                 if (hasElements ||
                     summarySearchParameter != Hl7.Fhir.Rest.SummaryType.False ||
-                    !bundle.Entry.All(x => x is RawBundleEntryComponent))
+                    !BundleSerializer.CanSerialize(bundle) ||
+                    (pretty && bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse))
                 {
-                    // The raw serializer does not support filtered resources or mixed raw/POCO entries.
+                    // The raw serializer does not support filtered resources or mixed raw/POCO entries, and does not indent raw resources.
                     foreach (var rawBundleEntryComponent in bundle.Entry)
                     {
                         if (rawBundleEntryComponent is RawBundleEntryComponent)

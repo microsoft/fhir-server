@@ -25,6 +25,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search
             _isDeleted = resourceWrapper.IsDeleted;
         }
 
+        public RawBundleEntryComponent(RawResourceElement resourceElement)
+        {
+            ResourceElement = EnsureArg.IsNotNull(resourceElement, nameof(resourceElement));
+        }
+
         public RawResourceElement ResourceElement { get; set; }
 
         public override IDeepCopyable DeepCopy()

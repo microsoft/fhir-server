@@ -282,6 +282,79 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             return result;
         }
 
+        [Theory]
+        [InlineData(null)]
+        [InlineData("?_pretty=true")]
+        [InlineData("?_summary=true")]
+        [InlineData("?_elements=identifier")]
+        public async Task GivenABatchResponseWithRawAndRegularEntries_WhenWritingResponse_ThenOutputMatchesThePocoBundleAndOnlyFormattingOptionsParse(string query)
+        {
+            var observation = (Observation)Resources[0].DeepCopy();
+            observation.VersionId = "1";
+            observation.Meta.LastUpdated = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+            string json = observation.ToJson();
+            Assert.True(RawBundleEntryResourceReader.TryCreate(Encoding.UTF8.GetBytes(json), json, out RawResourceElement element));
+
+            var created = new ResponseComponent { Status = "201", Etag = "W/\"1\"" };
+            var notFound = new ResponseComponent
+            {
+                Status = "404",
+                Outcome = new OperationOutcome { Issue = { new OperationOutcome.IssueComponent { Severity = OperationOutcome.IssueSeverity.Error, Code = OperationOutcome.IssueType.NotFound } } },
+            };
+            var read = new ResponseComponent { Status = "200" };
+            var rawBundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.BatchResponse,
+                Entry =
+                {
+                    new RawBundleEntryComponent(element) { Response = created },
+                    new EntryComponent { Response = notFound },
+                    new EntryComponent { Resource = Resources[1], Response = read },
+                },
+            };
+            var pocoBundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.BatchResponse,
+                Entry =
+                {
+                    new EntryComponent { Resource = observation, Response = created },
+                    new EntryComponent { Response = notFound },
+                    new EntryComponent { Resource = Resources[1], Response = read },
+                },
+            };
+
+            bool usesPocoWriter = query != null;
+
+            string rawOutput = await WriteBundle(rawBundle, query, allowPocoWriter: usesPocoWriter);
+            string pocoOutput = usesPocoWriter ? await WriteBundle(pocoBundle, query, allowPocoWriter: true) : new FhirJsonSerializer().SerializeToString(pocoBundle);
+
+            Assert.Equal(pocoOutput, rawOutput);
+            Assert.True(Parser.Parse<Hl7.Fhir.Model.Bundle>(rawOutput).IsExactly(Parser.Parse<Hl7.Fhir.Model.Bundle>(pocoOutput)));
+            Assert.Equal(usesPocoWriter, rawBundle.Entry[0].Resource != null);
+
+            static async System.Threading.Tasks.Task<string> WriteBundle(Hl7.Fhir.Model.Bundle bundle, string query, bool allowPocoWriter)
+            {
+                using var body = new MemoryStream();
+                var httpContext = new DefaultHttpContext();
+                httpContext.Request.QueryString = new QueryString(query);
+                httpContext.Response.Body = body;
+                var writeContext = new OutputFormatterWriteContext(
+                    httpContext,
+                    allowPocoWriter ? (stream, _) => new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) : (_, _) => throw new InvalidOperationException("Batch responses must bypass the POCO writer."),
+                    typeof(Hl7.Fhir.Model.Bundle),
+                    bundle);
+                var formatter = new FhirJsonOutputFormatter(
+                    new FhirJsonSerializer(),
+                    Deserializers.ResourceDeserializer,
+                    ArrayPool<char>.Shared,
+                    new BundleSerializer(new FhirJsonSerializer()),
+                    ModelInfoProvider.Instance);
+
+                await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
+                return Encoding.UTF8.GetString(body.ToArray());
+            }
+        }
+
         private static object CreateObject(bool bundle, bool raw)
         {
             var wrapper = new ResourceWrapper(

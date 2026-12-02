@@ -33,10 +33,8 @@ using Microsoft.Health.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Api.Features.Bundle;
 using Microsoft.Health.Fhir.Api.Features.ContentTypes;
 using Microsoft.Health.Fhir.Api.Features.Exceptions;
-using Microsoft.Health.Fhir.Api.Features.Headers;
-#if !STU3
 using Microsoft.Health.Fhir.Api.Features.Formatters;
-#endif
+using Microsoft.Health.Fhir.Api.Features.Headers;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -55,6 +53,7 @@ using Microsoft.Health.Fhir.Core.Logging.Metrics;
 using Microsoft.Health.Fhir.Core.Messages.Bundle;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.Registration;
+using Microsoft.Health.Fhir.Shared.Core.Features.Search;
 using Microsoft.Health.Fhir.ValueSets;
 using static Hl7.Fhir.Model.Bundle;
 using Task = System.Threading.Tasks.Task;
@@ -630,7 +629,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     apiCallResults[status].Add(new BundleSubCallMetricData()
                     {
                         FhirOperation = "Bundle Sub Call",
-                        ResourceType = entry.Resource?.TypeName,
+                        ResourceType = (entry as RawBundleEntryComponent)?.ResourceElement?.InstanceType ?? entry.Resource?.TypeName,
                     });
                 }
             }
@@ -773,10 +772,19 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 
                 if (entry.Resource != null)
                 {
-                    var memoryStream = new MemoryStream(await _fhirJsonSerializer.SerializeToBytesAsync(entry.Resource));
-                    memoryStream.Seek(0, SeekOrigin.Begin);
-                    httpContext.Request.Body = memoryStream;
-                    resourceSizeInBytes = memoryStream.Length;
+                    if (UnrecognizedCodeDetector.HasUnrecognizedCode(entry.Resource))
+                    {
+                        // The strict parser rejects this entry with the same error as a single request.
+                        var memoryStream = new MemoryStream(await _fhirJsonSerializer.SerializeToBytesAsync(entry.Resource));
+                        memoryStream.Seek(0, SeekOrigin.Begin);
+                        httpContext.Request.Body = memoryStream;
+                        resourceSizeInBytes = memoryStream.Length;
+                    }
+                    else
+                    {
+                        // Snapshot now, as serializing here did, so later changes to the bundle cannot reach the entry.
+                        httpContext.Items[FhirJsonInputFormatter.BundleEntryResourceKey] = entry.Resource.DeepCopy();
+                    }
                 }
             }
 
@@ -903,7 +911,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                         }
                         finally
                         {
-                            RegisterEntrySearchIndexValues(statistics, resourceContext, entryRequestContext);
+                            RegisterEntryPersistenceStatistics(statistics, resourceContext, entryRequestContext);
                         }
 
                         _resourceIdProvider.Create = originalResourceIdProvider;
@@ -985,21 +993,28 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         private static EntryComponent CreateEntryComponent(FhirJsonParser fhirJsonParser, HttpContext httpContext)
         {
             httpContext.Response.Body.Seek(0, SeekOrigin.Begin);
+            ReadOnlySpan<byte> utf8Body = httpContext.Response.Body is MemoryStream bodyStream && bodyStream.TryGetBuffer(out ArraySegment<byte> bodyBuffer)
+                ? bodyBuffer.AsSpan(0, (int)bodyStream.Length)
+                : ReadOnlySpan<byte>.Empty;
             using var reader = new StreamReader(httpContext.Response.Body);
             string bodyContent = reader.ReadToEnd();
 
             ResponseHeaders responseHeaders = httpContext.Response.GetTypedHeaders();
 
-            var entryComponent = new EntryComponent
+            var response = new ResponseComponent
             {
-                Response = new ResponseComponent
-                {
-                    Status = httpContext.Response.StatusCode.ToString(),
-                    Location = responseHeaders.Location?.OriginalString,
-                    Etag = responseHeaders.ETag?.ToString(),
-                    LastModified = responseHeaders.LastModified,
-                },
+                Status = httpContext.Response.StatusCode.ToString(),
+                Location = responseHeaders.Location?.OriginalString,
+                Etag = responseHeaders.ETag?.ToString(),
+                LastModified = responseHeaders.LastModified,
             };
+
+            if (RawBundleEntryResourceReader.TryCreate(utf8Body, bodyContent, out RawResourceElement rawResourceElement))
+            {
+                return new RawBundleEntryComponent(rawResourceElement) { Response = response };
+            }
+
+            var entryComponent = new EntryComponent { Response = response };
 
             if (!string.IsNullOrWhiteSpace(bodyContent))
             {
@@ -1252,12 +1267,20 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             return statistics;
         }
 
-        private static void RegisterEntrySearchIndexValues(BundleHandlerStatistics statistics, BundleHandlerInternalOperationExecutionContext resourceContext, IFhirRequestContext entryRequestContext)
+        private static void RegisterEntryPersistenceStatistics(BundleHandlerStatistics statistics, BundleHandlerInternalOperationExecutionContext resourceContext, IFhirRequestContext entryRequestContext)
         {
             if (entryRequestContext.Properties.TryGetValue(ResourceWrapperFactory.SearchIndexValuesPropertyName, out object value) && value is int indexValues)
             {
                 // PATCH payloads are Parameters/Binary; the routed type is the resource that was indexed.
                 statistics.RegisterEntrySearchIndexValues(resourceContext.Index, entryRequestContext.ResourceType ?? resourceContext.ResourceType, indexValues);
+            }
+
+            // Entries passed to the sub-request without serializing have no request size, so use the stored size.
+            if (resourceContext.ResourceSizeInBytes == 0 &&
+                entryRequestContext.Properties.TryGetValue(ResourceWrapperFactory.ResourceSizePropertyName, out object sizeValue) &&
+                sizeValue is long resourceBytes)
+            {
+                statistics.RegisterResourceSize(resourceContext.Index, entryRequestContext.ResourceType ?? resourceContext.ResourceType, resourceBytes);
             }
         }
 

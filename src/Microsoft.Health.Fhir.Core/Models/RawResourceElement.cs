@@ -25,6 +25,19 @@ namespace Microsoft.Health.Fhir.Core.Models
             LastUpdated = wrapper.LastModified;
         }
 
+        public RawResourceElement(RawResource rawResource, string instanceType, string id, string versionId, DateTimeOffset? lastUpdated)
+        {
+            EnsureArg.IsNotNull(rawResource, nameof(rawResource));
+            EnsureArg.IsNotNullOrWhiteSpace(instanceType, nameof(instanceType));
+
+            RawResource = rawResource;
+            Format = rawResource.Format;
+            InstanceType = instanceType;
+            Id = id;
+            VersionId = versionId;
+            LastUpdated = lastUpdated;
+        }
+
         public RawResource RawResource { get; protected set; }
 
         public FhirResourceFormat Format { get; protected set; }

@@ -26,7 +26,9 @@ using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Api.Features.Audit;
 using Microsoft.Health.Fhir.Api.Features.Bundle;
+using Microsoft.Health.Fhir.Api.Features.ContentTypes;
 using Microsoft.Health.Fhir.Api.Features.Exceptions;
+using Microsoft.Health.Fhir.Api.Features.Formatters;
 using Microsoft.Health.Fhir.Api.Features.Resources.Bundle;
 using Microsoft.Health.Fhir.Api.Features.Routing;
 using Microsoft.Health.Fhir.Core.Configs;
@@ -48,6 +50,7 @@ using Microsoft.Health.Fhir.Core.Messages.Bundle;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.Registration;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Context;
+using Microsoft.Health.Fhir.Shared.Core.Features.Search;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
@@ -1454,9 +1457,289 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         [Theory]
         [InlineData(BundleProcessingLogic.Sequential)]
         [InlineData(BundleProcessingLogic.Parallel)]
+        public async Task GivenABatch_WhenEntriesReturnPersistedResources_ThenTheirResponseJsonIsKeptRawAndOtherResponsesAreParsed(BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            const string persistedPatient = """{"resourceType":"Patient","id":"created","meta":{"versionId":"1","lastUpdated":"2026-12-01T18:40:43.56+00:00"},"gender":"female"}""";
+            const string patientWithoutMeta = """{"resourceType":"Patient","id":"no-meta","gender":"male"}""";
+            string notFoundOutcome = new OperationOutcome
+            {
+                Issue = { new OperationOutcome.IssueComponent { Severity = OperationOutcome.IssueSeverity.Error, Code = OperationOutcome.IssueType.NotFound } },
+            }.ToJson();
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Batch,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" }, Resource = new Patient() },
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.GET, Url = "/Patient/missing" } },
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.PUT, Url = "/Patient/no-meta" }, Resource = new Patient { Id = "no-meta" } },
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.DELETE, Url = "/Patient/deleted" } },
+                },
+            };
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        switch (context.Request.Method)
+                        {
+                            case "POST":
+                                context.Response.StatusCode = StatusCodes.Status201Created;
+                                await context.Response.WriteAsync(persistedPatient);
+                                break;
+                            case "GET":
+                                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                                await context.Response.WriteAsync(notFoundOutcome);
+                                break;
+                            case "PUT":
+                                context.Response.StatusCode = StatusCodes.Status200OK;
+                                await context.Response.WriteAsync(patientWithoutMeta);
+                                break;
+                            default:
+                                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                                break;
+                        }
+                    };
+                });
+
+            BundleMetricsNotification notification = null;
+            await _mediator.PublishAsync(Arg.Do<BundleMetricsNotification>(note => notification = note), Arg.Any<CancellationToken>());
+
+            BundleResponse bundleResponse = await _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            var bundleResource = bundleResponse.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>();
+            Assert.Equal(processingLogic, bundleResponse.Info.ProcessingLogic);
+            Assert.Equal(4, bundleResource.Entry.Count);
+
+            RawBundleEntryComponent created = Assert.IsType<RawBundleEntryComponent>(bundleResource.Entry[0]);
+            Assert.Null(created.Resource);
+            Assert.Equal("Patient", created.ResourceElement.InstanceType);
+            Assert.Equal("created", created.ResourceElement.Id);
+            Assert.Equal("1", created.ResourceElement.VersionId);
+            Assert.Equal(persistedPatient, created.ResourceElement.RawResource.Data);
+            Assert.Equal("201", created.Response.Status);
+
+            EntryComponent notFound = bundleResource.Entry[1];
+            Assert.IsNotType<RawBundleEntryComponent>(notFound);
+            Assert.Null(notFound.Resource);
+            Assert.Equal("404", notFound.Response.Status);
+            Assert.IsType<OperationOutcome>(notFound.Response.Outcome);
+
+            EntryComponent withoutMeta = bundleResource.Entry[2];
+            Assert.IsNotType<RawBundleEntryComponent>(withoutMeta);
+            Assert.Equal("no-meta", Assert.IsType<Patient>(withoutMeta.Resource).Id);
+
+            EntryComponent deleted = bundleResource.Entry[3];
+            Assert.IsNotType<RawBundleEntryComponent>(deleted);
+            Assert.Null(deleted.Resource);
+            Assert.Null(deleted.Response.Outcome);
+            Assert.Equal("204", deleted.Response.Status);
+
+            Assert.True(BundleSerializer.CanSerialize(bundleResource));
+
+            Assert.NotNull(notification);
+            Assert.Equal("Patient", Assert.Single(notification.ApiCallResults["201"]).ResourceType);
+            Assert.Equal("Patient", Assert.Single(notification.ApiCallResults["200"]).ResourceType);
+        }
+
+        [Theory]
+        [InlineData(BundleType.Batch, BundleProcessingLogic.Sequential)]
+        [InlineData(BundleType.Batch, BundleProcessingLogic.Parallel)]
+        [InlineData(BundleType.Transaction, BundleProcessingLogic.Sequential)]
+        [InlineData(BundleType.Transaction, BundleProcessingLogic.Parallel)]
+        public async Task GivenEntriesWithAndWithoutUnrecognizedCodes_WhenProcessed_ThenOnlyEntriesWithUnrecognizedCodesAreSerialized(BundleType bundleType, BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.TransactionDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            var validPatient = new Patient { Gender = AdministrativeGender.Female, Name = { new HumanName { Family = "Valid" } } };
+            var invalidPatient = new Patient
+            {
+                GenderElement = new Code<AdministrativeGender> { ObjectValue = "notARealGender" },
+                Name = { new HumanName { Family = "Invalid" } },
+            };
+            Patient validBefore = (Patient)validPatient.DeepCopy();
+            Patient invalidBefore = (Patient)invalidPatient.DeepCopy();
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = bundleType,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" }, Resource = validPatient },
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" }, Resource = invalidPatient },
+                },
+            };
+
+            var subRequests = new ConcurrentBag<(object ItemsResource, string Body, string ContentType)>();
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        context.Items.TryGetValue(FhirJsonInputFormatter.BundleEntryResourceKey, out object itemsResource);
+                        using var reader = new System.IO.StreamReader(context.Request.Body);
+                        subRequests.Add((itemsResource, await reader.ReadToEndAsync(), context.Request.ContentType));
+                        context.Response.StatusCode = StatusCodes.Status201Created;
+                    };
+                });
+
+            BundleResponse bundleResponse = await _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            Assert.Equal(processingLogic, bundleResponse.Info.ProcessingLogic);
+            Assert.Equal(2, subRequests.Count);
+
+            var passedThrough = Assert.Single(subRequests, s => s.ItemsResource != null);
+            Patient boundValid = Assert.IsType<Patient>(passedThrough.ItemsResource);
+            Assert.NotSame(validPatient, boundValid);
+            Assert.True(boundValid.IsExactly(validBefore));
+            Assert.Empty(passedThrough.Body);
+            Assert.Equal(KnownContentTypes.JsonContentType, passedThrough.ContentType);
+
+            var serialized = Assert.Single(subRequests, s => s.ItemsResource == null);
+            Assert.Contains("\"family\":\"Invalid\"", serialized.Body, StringComparison.Ordinal);
+            Assert.Contains("\"gender\":\"notARealGender\"", serialized.Body, StringComparison.Ordinal);
+            Assert.Equal(KnownContentTypes.JsonContentType, serialized.ContentType);
+
+            Assert.True(validPatient.IsExactly(validBefore));
+            Assert.True(invalidPatient.IsExactly(invalidBefore));
+        }
+
+        [Theory]
+        [InlineData(BundleProcessingLogic.Sequential)]
+        [InlineData(BundleProcessingLogic.Parallel)]
+        public async Task GivenAnEntryRetriedAfterA429_WhenTheFirstAttemptChangedItsModel_ThenTheRetryBindsTheOriginalResource(BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            var patient = new Patient { Gender = AdministrativeGender.Female, Name = { new HumanName { Family = "Doe" } } };
+            Patient original = (Patient)patient.DeepCopy();
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Batch,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" }, Resource = patient },
+                },
+            };
+
+            var boundModels = new List<Patient>();
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        var bound = (Patient)await BindBodyLikeMvc(context);
+                        boundModels.Add(bound);
+
+                        // Like the create handler, assign server values to the bound resource.
+                        bound.Id = "assigned-" + boundModels.Count;
+                        bound.Meta = new Meta { VersionId = "1", LastUpdated = DateTimeOffset.UtcNow };
+
+                        if (boundModels.Count == 1)
+                        {
+                            context.Response.Headers["Retry-After"] = "1";
+                            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        }
+                        else
+                        {
+                            context.Response.StatusCode = StatusCodes.Status201Created;
+                        }
+                    };
+                });
+
+            BundleResponse bundleResponse = await _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            Assert.Equal(2, boundModels.Count);
+            Assert.NotSame(boundModels[0], boundModels[1]);
+            Assert.Equal("assigned-1", boundModels[0].Id);
+            Assert.Equal("assigned-2", boundModels[1].Id);
+
+            // The retry started from the client's resource, not from the first attempt's changes.
+            Patient retried = (Patient)boundModels[1].DeepCopy();
+            retried.Id = null;
+            retried.Meta = null;
+            Assert.True(retried.IsExactly(original));
+            Assert.True(patient.IsExactly(original));
+            Assert.Equal("201", bundleResponse.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>().Entry[0].Response.Status);
+        }
+
+        [Fact]
+        public async Task GivenAnEntryWithAnUnrecognizedCode_WhenProcessed_ThenItsSerializedSizeIsRecordedOnce()
+        {
+            const int narrativeSize = 6 * 1024 * 1024;
+            var invalidPatient = new Patient
+            {
+                GenderElement = new Code<AdministrativeGender> { ObjectValue = "notARealGender" },
+                Text = new Narrative { Status = Narrative.NarrativeStatus.Generated, Div = $"<div xmlns=\"http://www.w3.org/1999/xhtml\">{new string('a', narrativeSize)}</div>" },
+            };
+            long serializedBytes = new FhirJsonSerializer().SerializeToBytes(invalidPatient).LongLength;
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Batch,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" }, Resource = invalidPatient },
+                },
+            };
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(callInfo =>
+                {
+                    callInfo.Arg<RouteContext>().Handler = context =>
+                    {
+                        // A stored size must not replace or duplicate the size measured from the serialized body.
+                        _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.ResourceSizePropertyName] = 7L * 1024 * 1024;
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        return Task.CompletedTask;
+                    };
+                });
+
+            var logger = new CapturingLogger();
+            await CreateBundleHandler(logger).HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            JObject statistics = JObject.Parse(logger.Messages.Single(m => m.Contains("\"bundleStatistics\"", StringComparison.Ordinal)));
+            JToken largeEntry = Assert.Single(statistics["resourceSize"]["large"]);
+            Assert.Equal(serializedBytes, largeEntry["resourceBytes"].Value<long>());
+            Assert.Equal(1, statistics["resourceSize"]["over5MiB"].Value<int>());
+        }
+
+        private static async System.Threading.Tasks.Task<Resource> BindBodyLikeMvc(HttpContext context)
+        {
+            var formatter = new FhirJsonInputFormatter(new FhirJsonParser(), System.Buffers.ArrayPool<char>.Shared);
+            var metadata = new Microsoft.AspNetCore.Mvc.ModelBinding.Metadata.DefaultModelMetadata(
+                new Microsoft.AspNetCore.Mvc.ModelBinding.EmptyModelMetadataProvider(),
+                Substitute.For<Microsoft.AspNetCore.Mvc.ModelBinding.Metadata.ICompositeMetadataDetailsProvider>(),
+                new Microsoft.AspNetCore.Mvc.ModelBinding.Metadata.DefaultMetadataDetails(
+                    Microsoft.AspNetCore.Mvc.ModelBinding.Metadata.ModelMetadataIdentity.ForType(typeof(Resource)),
+                    Microsoft.AspNetCore.Mvc.ModelBinding.ModelAttributes.GetAttributesForType(typeof(Resource))));
+            var formatterContext = new Microsoft.AspNetCore.Mvc.Formatters.InputFormatterContext(
+                context,
+                "resource",
+                new Microsoft.AspNetCore.Mvc.ModelBinding.ModelStateDictionary(),
+                metadata,
+                (stream, encoding) => new System.IO.StreamReader(stream, encoding));
+
+            Microsoft.AspNetCore.Mvc.Formatters.InputFormatterResult result = await formatter.ReadRequestBodyAsync(formatterContext, Encoding.UTF8);
+            Assert.True(result.IsModelSet);
+            return (Resource)result.Model;
+        }
+
+        [Theory]
+        [InlineData(BundleProcessingLogic.Sequential)]
+        [InlineData(BundleProcessingLogic.Parallel)]
         public async Task GivenABatchWithALargeEntry_WhenProcessed_ThenBundleStatisticsIncludeResourceSizeAndSearchIndexValues(BundleProcessingLogic processingLogic)
         {
             const int largeEntryPayloadSize = 6 * 1024 * 1024;
+            const long storedLargeEntryBytes = largeEntryPayloadSize + 128;
             _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
             _bundleConfiguration.SupportsBundleOrchestrator = true;
 
@@ -1492,7 +1775,12 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                 {
                     callInfo.Arg<RouteContext>().Handler = context =>
                     {
-                        // Simulates the search index count recorded by ResourceWrapperFactory for the inner request.
+                        // Simulates the values recorded by ResourceWrapperFactory for the inner request.
+                        if (context.Request.Method == "POST")
+                        {
+                            _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.ResourceSizePropertyName] = storedLargeEntryBytes;
+                        }
+
                         if (context.Request.Method == "PUT")
                         {
                             _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.SearchIndexValuesPropertyName] = 150;
@@ -1513,7 +1801,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             JToken largeEntry = Assert.Single(statistics["resourceSize"]["large"]);
             Assert.Equal(0, largeEntry["index"].Value<int>());
             Assert.Equal("Patient", largeEntry["resourceType"].Value<string>());
-            Assert.True(largeEntry["resourceBytes"].Value<long>() > largeEntryPayloadSize);
+            Assert.Equal(storedLargeEntryBytes, largeEntry["resourceBytes"].Value<long>());
             Assert.Equal(1, statistics["resourceSize"]["over5MiB"].Value<int>());
 
             JToken heavyEntry = Assert.Single(statistics["searchIndex"]["heavy"]);
