@@ -1,0 +1,5 @@
+tla2tools.jar
+*.cfg
+*.log
+states/
+CapabilityWarmup.old
