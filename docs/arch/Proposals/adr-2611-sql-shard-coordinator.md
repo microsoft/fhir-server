@@ -613,6 +613,31 @@ first version. Each returns an error or a warning, or is documented, rather than
 - a `POST` search with too many parameters returns `200` instead of `400`;
 - `$export`, `$bulk-update` and bulk `$reindex` are disabled (`400`) until the range-based jobs in section 6 exist.
 
+### Design review concerns (December 2026)
+
+A team design review raised these objections to patient-centric sharding. Each is answered below. Gaps are listed with
+the work that closes them.
+
+| Concern raised | Answer | Status |
+|---|---|---|
+| Patients reference other patients (`Patient.link`, `RelatedPerson`, `Person`) | All three are in the R4 Patient compartment (`link`, `patient`, `patient`). Each extra patient gets a compartment pointer. `Patient.link` writes `(B, Patient, A, bucket(A))` on B's shard (section 1) | Addressed. `Patient.link` and secondary-patient queries are in the differential corpus |
+| `Group` and `List` hold many patients | Groups and Lists are placed once, on one home shard. One pointer row is written per member on another shard. This is the same row count as today's membership index, not a copy of the resource. The cross-patient test dataset includes large Groups | Addressed |
+| `Appointment`, `Encounter`, `Provenance`, `AuditEvent` can reference several patients | Each is placed by its primary patient. Pointers are written for the others. Provenance and AuditEvent are in the compartment through `patient` | Addressed |
+| Writing a multi-patient resource to several shards needs a cross-shard transaction, and duplicates data | Nothing is duplicated except the small reference types. A multi-patient write is one resource write on its home shard, plus pointer writes ordered so that pointers are always a superset of memberships. This is a business-level protocol with no distributed transaction (section 1). Elastic transactions are used only for transaction bundles that span shards (section 5) | Addressed. In the full-size load (343.5 million resources, 10 shards) the 5.5 million pointers verified exact, with 0 orphans |
+| Chains (resource → resource → patient) cannot be placed on load | Placement never follows chains. A resource with no direct patient reference is hashed by `(type, id)`, exactly as in generic sharding. It is in no compartment, matching single-database semantics. Cross-shard chains resolve inner-first (section 4) | Addressed. The inner-first cap of 10,000 ids is a v1 limit. A generic-sharding coordinator would move up to about a million ids per hop. Raising the cap is an open question |
+| Some customers link patients through extensions, and the links can be close to half of all data | Extension links are not compartment references, so these resources hash generically and cross-patient queries over them broadcast. Linkage and Device already use **placement rules**: a search parameter whose Patient reference sets placement. **Gap:** placement rules must accept customer-defined search parameters, so such a customer can opt their link paths in to co-location | Gap. Make placement rules configurable per account, including custom search parameters |
+| Generic sharding is simpler, and every exception defeats patient-centric sharding | The design is already the hybrid that was suggested in the review: generic `(type, id)` hashing is the default for anything without a direct patient reference. Co-location is an opt-in on known paths: the compartment definition plus configured placement rules. No resource is ever misplaced; at worst it is reached by broadcast or through a pointer. Plain hash remains the fallback (Alternatives) | Addressed by design |
+| Routing should be one shard or all shards, never "some" | Unanchored searches broadcast to all shards. Single-patient searches go to the patient's shard, plus a follow-up only to the shards that its pointers name. These follow-ups are batched per shard, so they are bounded by N. The "some shards" case exists only for patients with inbound pointers, and its correctness was verified in the differential corpus | Partly addressed. Measure pointer fan-out at full size, and fall back to broadcast above a threshold if fan-out is high |
+| Targets of 32–64 shards, each on dedicated vCores; elastic pools are not suitable | The design does not depend on pools; each shard is an independent Hyperscale database. Under independent shard latencies, broadcast median latency equals the single-database p97.8 at N = 32 and p98.9 at N = 64. Correlated latency across shards, as noted in the review, reduces this amplification | Gap. The spike measured 2 and 10 shards. Fan-out cost, catalog load and connection counts at 32–64 shards are untested |
+| Rebalancing needs shardlets | Buckets are shardlets: 16,384 virtual buckets map to shards in the catalog, and a bucket moves with all its resources. The same mechanism serves patient-placed and hashed resources (section 7) | Designed, not built. Online bucket moves are the main remaining engineering risk |
+| Loading a petabyte in about a week | Both generic and patient-centric sharding scale load with shards: each shard has its own log rate. In the full-size test the sharded deployment loaded about 6.6K resources per second against about 3.5–4.5K for a single HS80. Shard CPU stayed under about 20%, and the limit was the app tier | Partly addressed. One petabyte in a week needs about 100 times that throughput. Measure per-shard and per-app-replica import scaling |
+
+Two of the review's points change the plan (see the open questions and next steps):
+1. **Customer-configurable placement rules.** This is the opt-in co-location paths suggestion. Placement rules accept custom search parameters,
+   and changing them applies only to new writes. Existing resources move through the re-home job.
+2. **Scale validation at 32–64 shards** before committing to the design, including the tail-latency model under
+   correlated load.
+
 ## Performance trade-offs vs. a single SQL database
 
 | Workload | Effect |
@@ -660,6 +685,11 @@ Proposed
    commits and their lock contention.
 7. What fraction of resources belong to more than one patient, and how much Linkage data do large customers have? This sets
    the pointer volume and which placement rules to ship.
+8. Should accounts be able to configure placement rules, including rules on custom search parameters, so that
+   customer-specific link paths (for example, extension-based patient links) are co-located instead of hashed?
+9. Should the 10,000-id inner-first cap for chains and `_has` be raised toward the roughly one million ids that a
+   coordinator can move per hop in about a second? Raising it trades memory and latency for fewer `400` responses.
+10. Above what pointer fan-out should a patient-scoped search broadcast to all shards instead of following its pointers?
 
 ### Next steps
 1. **Spike:** run 2–4 local shards with `ShardedSearchService` and `ShardedFhirDataStore`, a static shard map, broadcast search
@@ -673,3 +703,6 @@ Proposed
    confirm with the Azure SQL team that this configuration is supported.
 3. Analyze telemetry for the single-patient vs. cross-patient search mix and for transaction bundles that span patients.
 4. Write companion ADRs: raw resource and history offload to Blob; catalog dictionary synchronization.
+5. Validate at 32–64 shards: broadcast latency against the F^N model under correlated load, catalog and connection
+   load, and import throughput per shard and per app replica.
+6. Design account-configurable placement rules, and how the re-home job applies a rule change to existing data.
