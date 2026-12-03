@@ -3,3 +3,4 @@ tla2tools.jar
 *.log
 states/
 CapabilityWarmup.old
+generated/
