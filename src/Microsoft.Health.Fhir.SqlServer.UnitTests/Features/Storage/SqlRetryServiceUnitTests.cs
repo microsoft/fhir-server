@@ -579,6 +579,45 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             Assert.Equal("test", builder.ApplicationName);
         }
 
+        [Theory]
+        [InlineData(0, "fhir")]
+        [InlineData(1, "fhir_001")]
+        [InlineData(9, "fhir_009")]
+        [InlineData(10, "fhir_010")]
+        [InlineData(99, "fhir_099")]
+        [InlineData(100, "fhir_100")]
+        [InlineData(254, "fhir_254")]
+        public async Task ExecuteSql_WithShard_ShouldSelectExpectedDatabase(int shardId, string expectedDatabase)
+        {
+            // Arrange
+            using var connection = new SqlConnection("Data Source=localhost;Encrypt=True;Initial Catalog=fhir;Application Name=test");
+            _sqlConnectionBuilder.GetSqlConnectionAsync(false, null).Returns(Task.FromResult(connection));
+            var service = new SqlRetryService(
+                _sqlConnectionBuilder,
+                Options.Create(new SqlServerDataStoreConfiguration()),
+                Options.Create(new SqlRetryServiceOptions { MaxRetries = 1 }),
+                new SqlRetryServiceDelegateOptions(),
+                _coreFeatureConfiguration);
+            if (shardId != 0)
+            {
+                service = service.ForShard(shardId);
+            }
+
+            using var cancellationTokenSource = new CancellationTokenSource();
+            await cancellationTokenSource.CancelAsync();
+
+            // Act
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ExecuteSql(
+                (_, _, _) => Task.CompletedTask,
+                NullLogger.Instance,
+                cancellationTokenSource.Token));
+
+            // Assert
+            var builder = new SqlConnectionStringBuilder(connection.ConnectionString);
+            Assert.Equal(expectedDatabase, builder.InitialCatalog);
+            Assert.Equal("test", builder.ApplicationName);
+        }
+
         [Fact]
         public void ApplyMaxPoolSize_WithValue_ShouldSetMaxPoolSizeAndPreserveOtherSettings()
         {

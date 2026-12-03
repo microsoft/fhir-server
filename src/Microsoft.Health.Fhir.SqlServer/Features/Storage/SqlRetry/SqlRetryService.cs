@@ -602,7 +602,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         throw new InvalidOperationException("A central database name is required for shard routing.");
                     }
 
-                    builder.InitialCatalog = $"{builder.InitialCatalog}_{shardId}";
+                    builder.InitialCatalog = $"{builder.InitialCatalog}_{shardId:D3}";
                     conn.ConnectionString = builder.ConnectionString;
                 }
 
