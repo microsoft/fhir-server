@@ -54,17 +54,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
         private readonly ISupportedProfilesStore _supportedProfiles;
         private readonly ILogger _logger;
         private readonly SearchParameterStatusManager _searchParameterStatusManager;
+        private readonly object _warmupLock = new object();
 
         // Startup statements are snapshots; later rebuilds update _builder and invalidate only _metadata.
         // The next metadata request serializes the updated builder rather than reusing the startup snapshot.
         private ResourceElement _listedCapabilityStatement;
         private ResourceElement _backgroundJobCapabilityStatement;
         private ResourceElement _metadata;
+
+        // Writers hold _defaultCapabilitySemaphore. Only the lock-free rebuild handler needs Volatile reads,
+        // and only the adoption write that it races (clearing _warmBuilder) needs Volatile.Write.
         private ICapabilityStatementBuilder _builder;
         private ICapabilityStatementBuilder _warmBuilder;
         private Task _rebuilder;
         private Task _warmup;
-        private int _warmupStarted;
         private bool _disposed;
 
         public SystemConformanceProvider(
@@ -207,11 +210,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
         /// Starts building the request-independent part of the CapabilityStatement once search parameters are initialized,
         /// so the first request only has to run the request-dependent providers.
         /// </summary>
+        /// <param name="notification">The notification that search parameters are initialized.</param>
+        /// <param name="cancellationToken">Not used; warmup stops when this provider is disposed.</param>
+        /// <returns>A completed task. Warmup continues in the background.</returns>
         public Task HandleAsync(SearchParametersInitializedNotification notification, CancellationToken cancellationToken)
         {
-            if (Interlocked.CompareExchange(ref _warmupStarted, 1, 0) == 0)
+            // DisposeAsync cancels before reading _warmup under this lock, so a warmup can't start after it.
+            lock (_warmupLock)
             {
-                _warmup = Task.Run(WarmUpAsync, CancellationToken.None);
+                if (_warmup == null && !_cancellationTokenSource.IsCancellationRequested)
+                {
+                    _warmup = Task.Run(WarmUpAsync, CancellationToken.None);
+                }
             }
 
             return Task.CompletedTask;
@@ -260,9 +270,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                     }
                     else
                     {
-                        // RunProvidersAsync reports cancellation as a provider failure in background context.
-                        _cancellationTokenSource.Token.ThrowIfCancellationRequested();
-                        _logger.LogWarning("SystemConformanceProvider: Discarded pre-built Capability Statement after a provider failed. The first request will build it.");
+                        _logger.LogError("SystemConformanceProvider: Discarded pre-built Capability Statement after a provider failed. The first request will build it.");
                     }
                 }
                 finally
@@ -276,7 +284,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
             }
             catch (Exception e)
             {
-                _logger.LogWarning(e, "SystemConformanceProvider: Failed to pre-build Capability Statement. The first request will build it.");
+                _logger.LogError(e, "SystemConformanceProvider: Failed to pre-build Capability Statement. The first request will build it.");
             }
         }
 
@@ -397,10 +405,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                 }
             }
 
-            if (_warmup != null)
+            Task warmup;
+            lock (_warmupLock)
+            {
+                warmup = _warmup;
+            }
+
+            if (warmup != null)
             {
                 // Warmup still uses the cancellation source, so it must finish before the source is disposed.
-                await _warmup;
+                await warmup;
             }
 
             _cancellationTokenSource.Dispose();
@@ -430,7 +444,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
             // so update both; otherwise the request that adopts _warmBuilder would publish a stale statement.
             // Read _warmBuilder first: adoption sets _builder before clearing _warmBuilder, so a concurrent adoption can't hide both.
             ICapabilityStatementBuilder warmBuilder = Volatile.Read(ref _warmBuilder);
-            foreach (ICapabilityStatementBuilder builder in new[] { warmBuilder, Volatile.Read(ref _builder) }.Where(b => b != null).Distinct())
+            ICapabilityStatementBuilder currentBuilder = Volatile.Read(ref _builder);
+            foreach (ICapabilityStatementBuilder builder in new[] { warmBuilder, currentBuilder }.Where(b => b != null).Distinct())
             {
                 switch (notification.Part)
                 {
@@ -441,7 +456,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
                     case RebuildPart.Profiles:
                         // Update supported profiles;
-                        await builder.SyncProfilesAsync(cancellationToken, true);
+                        await builder.SyncProfilesAsync(cancellationToken, disableCacheRefresh: true);
                         break;
                 }
             }
@@ -511,16 +526,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                 {
                     Stopwatch watch = Stopwatch.StartNew();
 
+                    // Cancellation isn't a provider failure: the catch filter lets it propagate so the remaining providers don't run.
                     try
                     {
                         _logger.LogInformation("SystemConformanceProvider: Building Capability Statement. Provider '{ProviderName}'.", provider.ToString());
                         await provider.BuildAsync(builder, cancellationToken);
                     }
-                    catch (Exception e)
+                    catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                     {
                         if (IsBackgroundJob())
                         {
-                            _logger.LogWarning(e, "Failed to make Capability Statement during background job.");
+                            _logger.LogWarning(e, "SystemConformanceProvider: Failed running '{ProviderName}' when building a Capability Statement in a background job.", provider.ToString());
                             succeeded = false;
                         }
                         else
