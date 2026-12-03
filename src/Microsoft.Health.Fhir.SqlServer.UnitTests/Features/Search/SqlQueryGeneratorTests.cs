@@ -1515,6 +1515,85 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     }
 
     [Fact]
+    public void GivenSmartScopeUnionAsTheOnlyPredicate_WhenSqlGenerated_ThenEachScopeIsAUnionAllBranch()
+    {
+        // Arrange - a system-level search with no _type and two filtered wildcard scopes: the union is the sole predicate.
+        var tagUrl = new Uri("http://hl7.org/fhir/SearchParameter/Resource-tag");
+        var tag = new SearchParameterInfo("_tag", "_tag", SearchParamType.Token, tagUrl, null, "Resource.meta.tag", ["Resource"]);
+
+        Expression CreateLeg(string value)
+        {
+            var parameterAnd = Expression.And(Expression.SearchParameter(tag, Expression.StringEquals(FieldName.TokenCode, null, value, false)));
+            parameterAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var scopeAnd = Expression.And(parameterAnd);
+            scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            return scopeAnd;
+        }
+
+        var smartUnion = Expression.Union(UnionOperator.All, [CreateLeg("alpha"), CreateLeg("beta")]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(TokenQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal)],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(tagUrl).Returns((short)42);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - each scope is its own CTE, and the CTEs are combined with UNION ALL.
+        string generatedSql = _strBuilder.ToString();
+        Assert.Matches(@"cte2 AS\s*\(\s*SELECT [^)]*FROM cte0\s+UNION ALL\s+SELECT [^)]*FROM cte1", generatedSql);
+    }
+
+    [Theory]
+    [InlineData(SortOrder.Ascending)]
+    [InlineData(SortOrder.Descending)]
+    public void GivenSmartScopeUnionFilteringOnTheSortParameter_WhenSortRewritten_ThenTheUnionIsUnchangedAndMissingValuesAreStillSearched(SortOrder sortOrder)
+    {
+        SearchParamTableExpressionKind expectedAddedKind = sortOrder == SortOrder.Ascending ? SearchParamTableExpressionKind.NotExists : SearchParamTableExpressionKind.Sort;
+
+        // Arrange - Observation?_sort=date with scopes system/*.rs?date=2025 and system/*.rs?date=2026.
+        var dateUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-date");
+        var date = new SearchParameterInfo("date", "date", SearchParamType.Date, dateUrl, null, "Observation.effective", ["Observation"]);
+
+        Expression CreateLeg(int year)
+        {
+            var parameterAnd = Expression.And(Expression.SearchParameter(date, Expression.GreaterThanOrEqual(FieldName.DateTimeStart, null, new DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero))));
+            parameterAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var scopeAnd = Expression.And(parameterAnd);
+            scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            return scopeAnd;
+        }
+
+        var smartUnion = Expression.Union(UnionOperator.All, [CreateLeg(2025), CreateLeg(2026)]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(DateTimeQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal)],
+            []);
+        var searchOptions = new SqlSearchOptions(new SearchOptions
+        {
+            MaxItemCount = 10,
+            Sort = [(date, sortOrder)],
+            SearchParameters = [],
+            UnsupportedSearchParams = [],
+            ResourceVersionTypes = ResourceVersionType.Latest,
+        });
+
+        // Act
+        var rewritten = (SqlRootExpression)new SortRewriter(_queryGeneratorFactory).VisitSqlRoot(sqlExpression, searchOptions);
+
+        // Assert - one scope filtering on the sort parameter does not mean every result has a value for it.
+        Assert.Equal(2, rewritten.SearchParamTableExpressions.Count);
+        Assert.Same(smartUnion, rewritten.SearchParamTableExpressions[0].Predicate);
+        Assert.Equal(expectedAddedKind, rewritten.SearchParamTableExpressions[1].Kind);
+        Assert.False(searchOptions.IsSortWithFilter);
+    }
+
+    [Fact]
     public void GivenSmartScopeUnionFollowedByChain_WhenChainTargetPredicateGenerated_ThenItJoinsOnChainTarget()
     {
         // Arrange - Observation?subject:Patient.gender=male where the Observation scope adds a SMART union.

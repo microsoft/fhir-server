@@ -1,10 +1,11 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Security.Claims;
@@ -396,6 +397,121 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                     await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Patient, id), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
                 }
             }
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData(null, 10)]
+        [InlineData("_lastUpdated", 10)]
+        [InlineData("-_lastUpdated", 10)]
+        [InlineData("date", 10)]
+        [InlineData("-date", 10)]
+        [InlineData("date", 1)]
+        [InlineData("-date", 1)]
+        public async Task GivenMultipleFilteredWildcardScopes_WhenSearching_ThenEachMatchingResourceIsReturnedOnceAndOthersAreExcluded(string sort, int pageSize)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Two filtered wildcard scopes must combine as a union: a resource matching either scope is returned exactly once,
+            // and a resource matching neither is excluded. The alpha scope also filters on date while the beta scope admits a
+            // resource without a date, so a date sort cannot assume every result has a date and must still return the
+            // undated resource in the right position across pages.
+            string tagSystem = $"http://example.org/smart-wildcard-union/{Guid.NewGuid():N}";
+            string alphaId = CreateSmartV2TestResourceId("wildcard-alpha");
+            string betaId = CreateSmartV2TestResourceId("wildcard-beta");
+            string bothId = CreateSmartV2TestResourceId("wildcard-both");
+            string alphaLateId = CreateSmartV2TestResourceId("wildcard-alpha-late");
+            string neitherId = CreateSmartV2TestResourceId("wildcard-neither");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, "2024-01-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, "2024-02-01", new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaLateId, "2024-04-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, "2024-02-01", new Coding(tagSystem, "gamma")));
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|alpha"), ("date", "lt2024-02-15"))),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                var returnedIds = new List<string>();
+                string continuationToken = null;
+                int pages = 0;
+
+                do
+                {
+                    var query = new List<Tuple<string, string>>
+                    {
+                        Tuple.Create("_id", string.Join(",", alphaId, betaId, bothId, alphaLateId, neitherId)),
+                        Tuple.Create(KnownQueryParameterNames.Count, pageSize.ToString(CultureInfo.InvariantCulture)),
+                    };
+
+                    if (sort != null)
+                    {
+                        query.Add(Tuple.Create(KnownQueryParameterNames.Sort, sort));
+                    }
+
+                    if (continuationToken != null)
+                    {
+                        query.Add(Tuple.Create(KnownQueryParameterNames.ContinuationToken, ContinuationTokenEncoder.Encode(continuationToken)));
+                    }
+
+                    SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                    Assert.True(results.Results.Count() <= pageSize);
+                    returnedIds.AddRange(results.Results.Select(r => r.Resource.ResourceId));
+                    continuationToken = results.ContinuationToken;
+                    Assert.True(++pages <= 10, "Paging did not terminate.");
+                }
+                while (continuationToken != null);
+
+                // Missing sort values sort lowest: first ascending, last descending.
+                string[] expectedOrder = sort switch
+                {
+                    "_lastUpdated" => new[] { alphaId, betaId, bothId },
+                    "-_lastUpdated" => new[] { bothId, betaId, alphaId },
+                    "date" => new[] { betaId, alphaId, bothId },
+                    "-date" => new[] { bothId, alphaId, betaId },
+                    _ => null,
+                };
+
+                if (expectedOrder != null)
+                {
+                    Assert.Equal(expectedOrder, returnedIds);
+                }
+                else
+                {
+                    Assert.Equal(new[] { alphaId, betaId, bothId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+                }
+
+                Assert.DoesNotContain(alphaLateId, returnedIds);
+                Assert.DoesNotContain(neitherId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { alphaId, betaId, bothId, alphaLateId, neitherId });
+            }
+        }
+
+        private static Observation CreateWildcardUnionObservation(string id, string effectiveDate, params Coding[] tags)
+        {
+            return new Observation
+            {
+                Id = id,
+                Status = ObservationStatus.Final,
+                Code = new CodeableConcept("http://loinc.org", "8867-4"),
+                Effective = effectiveDate == null ? null : new FhirDateTime(effectiveDate),
+                Meta = new Meta { Tag = tags.ToList() },
+            };
         }
 
         private async Task<(string LocalA, string ExternalA, string OtherServerA, string LocalB)> CreatePatientIdCollisionObservationsAsync(string patientA, string patientB)
