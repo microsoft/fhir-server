@@ -198,6 +198,90 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Contains("_tag=allowed", smartUnion.ToString(), StringComparison.Ordinal);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenSeveralFilteredWildcardScopes_WhenCreated_ThenTheirConstraintsAreUnioned(bool alphaFirst)
+        {
+            // Scopes are alternatives: a resource matching either wildcard scope is granted, regardless of scope order.
+            var alpha = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha")));
+            var beta = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "beta")));
+            SearchOptionsFactory factory = alphaFirst ? CreateFactory(alpha, beta) : CreateFactory(beta, alpha);
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create(SearchParameterNames.Id, "o1") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            var multiary = Assert.IsType<MultiaryExpression>(options.Expression);
+            UnionExpression smartUnion = Assert.Single(multiary.Expressions.OfType<UnionExpression>());
+            Assert.True(smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters);
+            Assert.Equal(2, smartUnion.Expressions.Count);
+            Assert.Contains(smartUnion.Expressions, leg => leg.ToString().Contains($"{TagParameterCode}=alpha", StringComparison.Ordinal));
+            Assert.Contains(smartUnion.Expressions, leg => leg.ToString().Contains($"{TagParameterCode}=beta", StringComparison.Ordinal));
+            Assert.DoesNotContain(multiary.Expressions.Except(new Expression[] { smartUnion }), e => e.ToString().Contains(TagParameterCode, StringComparison.Ordinal));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenAFilteredAndAnUnfilteredWildcardScope_WhenCreated_ThenNoScopeConstraintIsApplied(bool filteredFirst)
+        {
+            // The unfiltered wildcard scope already grants every resource, regardless of scope order.
+            var filtered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha")));
+            var unfiltered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system");
+            SearchOptionsFactory factory = filteredFirst ? CreateFactory(filtered, unfiltered) : CreateFactory(unfiltered, filtered);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.DoesNotContain(TagParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenIdenticalFilteredWildcardScopes_WhenCreated_ThenTheConstraintIsMergedOnce()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TagParameterCode, "alpha"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((TagParameterCode, "alpha"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Empty(options.Expression is MultiaryExpression multiary ? multiary.Expressions.OfType<UnionExpression>() : Enumerable.Empty<UnionExpression>());
+            Assert.Contains($"{TagParameterCode}=alpha", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenSeveralFilteredWildcardScopesWhereOneIsUnavailable_WhenCreated_ThenRequestIsDenied(bool unavailableFirst)
+        {
+            var unavailable = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((UnavailableParameterCode, "patient-B")));
+            var available = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TagParameterCode, "alpha")));
+            SearchOptionsFactory factory = unavailableFirst ? CreateFactory(unavailable, available) : CreateFactory(available, unavailable);
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(UnavailableParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenAFilteredWildcardScopeAndASemanticWildcardScope_WhenCreated_ThenOnlyTheFilteredConstraintApplies(bool semanticFirst)
+        {
+            var semantic = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
+            var filtered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((TagParameterCode, "alpha")));
+            SearchOptionsFactory factory = semanticFirst ? CreateFactory(semantic, filtered) : CreateFactory(filtered, semantic);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains($"{TagParameterCode}=alpha", expression, StringComparison.Ordinal);
+        }
+
         [Fact]
         public void GivenWildcardScopeWithUnavailableParameterAndRevInclude_WhenCreated_ThenRequestIsDenied()
         {

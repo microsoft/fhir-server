@@ -1000,59 +1000,39 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 bool isFineGrainedAccessControlWithSearchParameters = false;
                 var unenforceableScopeConstraints = new List<(string ResourceType, string Parameter)>();
 
+                if (!hasIncludeOrRevInclude)
+                {
+                    allowAllResourceTypes = ApplyWildcardScopesToDirectSearch(
+                        searchExpressions,
+                        searchParams,
+                        requiredResourceTypes,
+                        grantedScopes,
+                        injectedScopeParameters,
+                        unenforceableScopeConstraints);
+                }
+
                 foreach (ScopeRestriction restriction in grantedScopes)
                 {
+                    if (allowAllResourceTypes)
+                    {
+                        break;
+                    }
+
                     if (restriction.Resource == KnownResourceTypes.All)
                     {
-                        if (restriction.SearchParameters == null || !restriction.SearchParameters.Parameters.Any())
-                        {
-                            allowAllResourceTypes = true;
-                            break;
-                        }
-
-                        // Throw 400 if chained, include or revinclude in searchParameters
-                        bool containsComplexParam = restriction.SearchParameters.Parameters.Any(param => ExpressionParser.ContainsChainOrReverseParameter(param.Item1));
-                        if (containsComplexParam || restriction.SearchParameters.Include.Any() || restriction.SearchParameters.RevInclude.Any())
-                        {
-                            throw new BadRequestException(string.Format(Core.Resources.IncludeRevIncludeChainedSearchesDoNotSupportFinerGrainedResourceConstraintsUsingSearchParameters));
-                        }
-
                         if (!hasIncludeOrRevInclude)
                         {
-                            // A semantic predicate ranks and thresholds rather than authorizes, so it cannot be merged
-                            // into the query as a mandatory scope constraint. Withdraw the scope like any other
-                            // unenforceable one: scopes are alternatives, so the request is denied only when no other
-                            // scope authorizes the requested resource types.
-                            if (TryFindSemanticScopeConstraint(restriction, requiredResourceTypes, out string semanticParameter))
-                            {
-                                IEnumerable<string> withdrawnResourceTypes = requiredResourceTypes.Contains(KnownResourceTypes.DomainResource)
-                                    ? new[] { KnownResourceTypes.All }
-                                    : requiredResourceTypes.Distinct(StringComparer.Ordinal);
+                            // Already resolved by ApplyWildcardScopesToDirectSearch; only withdrawn scopes reach here.
+                            continue;
+                        }
 
-                                foreach (string withdrawnResourceType in withdrawnResourceTypes)
-                                {
-                                    unenforceableScopeConstraints.Add((withdrawnResourceType, semanticParameter));
-                                }
-
-                                continue;
-                            }
-
+                        if (!HasScopeSearchParameters(restriction))
+                        {
                             allowAllResourceTypes = true;
-
-                            // Check if SMART V2 search parameter constraint exists
-                            // If yes then we can add it to searchParams before breaking
-                            // This should get ANDed with main query and be applied as a common search parameter across all resource types
-                            foreach (var param in restriction.SearchParameters.Parameters)
-                            {
-                                searchParams.Add(param.Item1, param.Item2);
-
-                                // Remember the constraint so that, once the query has been parsed, we can verify the
-                                // predicate actually survived parsing instead of being dropped as "unsupported".
-                                injectedScopeParameters.Add(param);
-                            }
-
                             break;
                         }
+
+                        ThrowIfWildcardScopeHasComplexParameters(restriction);
 
                         // When _include or _revinclude is present, a wildcard scope with search parameters must not be
                         // treated as unconstrained ("all" only grants resources that satisfy the scope's search
@@ -1226,6 +1206,135 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             }
 
             return injectedScopeParameters;
+        }
+
+        /// <summary>
+        /// Applies the wildcard ("*") scopes of a search without _include/_revinclude. Scopes are alternatives, so an
+        /// unfiltered wildcard scope grants every resource, a single filtered wildcard scope is merged into the query,
+        /// and several distinct filtered wildcard scopes are combined as a SMART scope union (a resource matching any
+        /// of them is granted). Wildcard scopes with a semantic constraint are withdrawn into
+        /// <paramref name="unenforceableScopeConstraints"/>.
+        /// </summary>
+        /// <returns>True when the wildcard scopes authorize the request, so resource-specific scopes need not be applied.</returns>
+        private bool ApplyWildcardScopesToDirectSearch(
+            List<Expression> searchExpressions,
+            SearchParams searchParams,
+            List<string> requiredResourceTypes,
+            IReadOnlyCollection<ScopeRestriction> grantedScopes,
+            HashSet<Tuple<string, string>> injectedScopeParameters,
+            List<(string ResourceType, string Parameter)> unenforceableScopeConstraints)
+        {
+            var wildcardScopes = grantedScopes.Where(restriction => restriction.Resource == KnownResourceTypes.All).ToList();
+            if (wildcardScopes.Any(restriction => !HasScopeSearchParameters(restriction)))
+            {
+                return true;
+            }
+
+            var enforceableScopes = new List<ScopeRestriction>();
+            var seenConstraints = new HashSet<string>(StringComparer.Ordinal);
+            foreach (ScopeRestriction restriction in wildcardScopes)
+            {
+                ThrowIfWildcardScopeHasComplexParameters(restriction);
+
+                // A semantic predicate ranks and thresholds rather than authorizes, so it cannot be applied as a
+                // mandatory scope constraint. Withdraw the scope like any other unenforceable one: scopes are
+                // alternatives, so the request is denied only when no other scope authorizes the requested types.
+                if (TryFindSemanticScopeConstraint(restriction, requiredResourceTypes, out string semanticParameter))
+                {
+                    IEnumerable<string> withdrawnResourceTypes = requiredResourceTypes.Contains(KnownResourceTypes.DomainResource)
+                        ? new[] { KnownResourceTypes.All }
+                        : requiredResourceTypes.Distinct(StringComparer.Ordinal);
+
+                    foreach (string withdrawnResourceType in withdrawnResourceTypes)
+                    {
+                        unenforceableScopeConstraints.Add((withdrawnResourceType, semanticParameter));
+                    }
+
+                    continue;
+                }
+
+                // Identical constraints granted by several scopes are the same alternative.
+                string constraintKey = string.Join(
+                    "&",
+                    restriction.SearchParameters.Parameters
+                        .Select(param => $"{Uri.EscapeDataString(param.Item1)}={Uri.EscapeDataString(param.Item2)}")
+                        .OrderBy(param => param, StringComparer.Ordinal));
+                if (seenConstraints.Add(constraintKey))
+                {
+                    enforceableScopes.Add(restriction);
+                }
+            }
+
+            if (enforceableScopes.Count == 0)
+            {
+                return false;
+            }
+
+            if (enforceableScopes.Count == 1)
+            {
+                // The constraint is ANDed with the caller's query and applies across all requested resource types.
+                foreach (Tuple<string, string> param in enforceableScopes[0].SearchParameters.Parameters)
+                {
+                    searchParams.Add(param.Item1, param.Item2);
+
+                    // Remember the constraint so that, once the query has been parsed, we can verify the predicate
+                    // actually survived parsing instead of being dropped as "unsupported".
+                    injectedScopeParameters.Add(param);
+                }
+
+                return true;
+            }
+
+            // Each scope becomes one leg of the union; its own parameters remain ANDed within the leg.
+            string[] targetResourceTypes = requiredResourceTypes.Distinct(StringComparer.Ordinal).ToArray();
+            var scopeLegs = new List<Expression>();
+            foreach (ScopeRestriction restriction in enforceableScopes)
+            {
+                var andedParameters = new List<Expression>();
+                foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
+                {
+                    var normalizedParams = new SearchParams();
+                    normalizedParams.Add(param.Item1, param.Item2);
+                    foreach (Tuple<string, string> q in normalizedParams.Parameters)
+                    {
+                        Expression parsed;
+                        try
+                        {
+                            parsed = _expressionParser.Parse(targetResourceTypes, q.Item1, q.Item2)
+                                .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null);
+                        }
+                        catch (SearchParameterNotSupportedException)
+                        {
+                            // Same as a single wildcard constraint merged into the query: a wildcard scope's
+                            // constraint must hold for every requested type, so it cannot be withdrawn.
+                            throw new InvalidSearchOperationException(
+                                string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
+                        }
+
+                        var parameterExpression = Expression.And(parsed);
+                        parameterExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+                        andedParameters.Add(parameterExpression);
+                    }
+                }
+
+                var scopeLeg = Expression.And(andedParameters.ToArray());
+                scopeLeg.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+                scopeLegs.Add(scopeLeg);
+            }
+
+            var unionExpression = Expression.Union(UnionOperator.All, scopeLegs);
+            unionExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            searchExpressions.Add(unionExpression);
+            return true;
+        }
+
+        private static void ThrowIfWildcardScopeHasComplexParameters(ScopeRestriction restriction)
+        {
+            bool containsComplexParam = restriction.SearchParameters.Parameters.Any(param => ExpressionParser.ContainsChainOrReverseParameter(param.Item1));
+            if (containsComplexParam || restriction.SearchParameters.Include.Any() || restriction.SearchParameters.RevInclude.Any())
+            {
+                throw new BadRequestException(string.Format(Core.Resources.IncludeRevIncludeChainedSearchesDoNotSupportFinerGrainedResourceConstraintsUsingSearchParameters));
+            }
         }
 
         /// <summary>
