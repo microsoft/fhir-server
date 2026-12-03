@@ -675,6 +675,53 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public async Task GivenCompositeOnFirstPageAndComponentOnLaterPage_WhenLoading_ThenCompositeResolvesComponent()
+        {
+            const string componentUrl = "http://test/SearchParameter/later-page-component";
+            string definition = ModelInfoProvider.Instance.Version == FhirSpecification.Stu3 ? $"{{\"reference\":\"{componentUrl}\"}}" : $"\"{componentUrl}\"";
+
+            var entries = new List<SearchResultEntry>
+            {
+                StoredSearchParameter($"{{\"resourceType\":\"SearchParameter\",\"id\":\"early-composite\",\"url\":\"http://test/SearchParameter/early-composite\",\"name\":\"early-composite\",\"status\":\"active\",\"description\":\"d\",\"code\":\"early-composite\",\"base\":[\"Patient\"],\"type\":\"composite\",\"expression\":\"Patient\",\"component\":[{{\"definition\":{definition},\"expression\":\"identifier\"}}]}}"),
+            };
+
+            // Pad page 1 so the custom component is returned on page 2.
+            for (int i = 0; i < 100; i++)
+            {
+                entries.Add(StoredSearchParameter($"{{\"resourceType\":\"SearchParameter\",\"id\":\"filler-{i}\",\"url\":\"http://test/SearchParameter/filler-{i}\",\"name\":\"filler-{i}\",\"status\":\"active\",\"description\":\"d\",\"code\":\"filler-{i}\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}}"));
+            }
+
+            entries.Add(StoredSearchParameter($"{{\"resourceType\":\"SearchParameter\",\"id\":\"later-page-component\",\"url\":\"{componentUrl}\",\"name\":\"later-page-component\",\"status\":\"active\",\"description\":\"d\",\"code\":\"later-page-component\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}}"));
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(callInfo =>
+                {
+                    int page = int.Parse(callInfo.Arg<SearchOptions>().ContinuationToken ?? "0");
+                    string next = (page + 1) * 100 < entries.Count ? (page + 1).ToString() : null;
+                    return new SearchResult(entries.Skip(page * 100).Take(100), next, null, new List<Tuple<string, string>>());
+                });
+
+            var logger = Substitute.For<ILogger<SearchParameterDefinitionManager>>();
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.Equal(
+                componentUrl,
+                manager.GetSearchParameter("Patient", "early-composite").Component.Single().ResolvedSearchParameter.Url.OriginalString);
+            Assert.Equal(0, CountLoadFailures(logger));
+        }
+
+        [Fact]
         public async Task GivenStoredSearchParameterWithDuplicateUrl_WhenLoading_ThenCorruptEntryIsSkippedAndValidOnesLoad()
         {
             var entries = new[]

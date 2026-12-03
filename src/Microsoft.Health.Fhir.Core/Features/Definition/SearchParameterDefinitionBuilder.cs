@@ -120,9 +120,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     : new SearchParameterInfo(searchParameter));
         }
 
-        internal static List<(string ResourceType, SearchParameterInfo SearchParameter)> ValidateAndGetFlattenedList(
+        internal static ValidationResult ValidateAndGetFlattenedList(
             IReadOnlyCollection<ITypedElement> searchParamCollection,
             SearchParameterDefinitionBuildSession.UrlScope uriDictionary,
+            IReadOnlySet<SearchParameterInfo> stagedSystemDefined,
             IModelInfoProvider modelInfoProvider,
             bool isSystemDefined,
             bool enableTemporalClassification,
@@ -162,8 +163,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                     // Mark spec-defined search parameters as system-defined.
                     // Once marked, this should remain true across subsequent Build/Apply calls.
-                    // Defer in-place mutations until validation completes so a failed Apply leaves existing definitions untouched.
-                    bool wasSystemDefined = searchParameterInfo.IsSystemDefined;
+                    // Defer in-place mutations until Publish() so a failed Apply or aborted session leaves existing definitions untouched.
+                    bool wasSystemDefined = searchParameterInfo.IsSystemDefined ||
+                        (stagedSystemDefined != null && stagedSystemDefined.Contains(searchParameterInfo));
                     if (!wasSystemDefined && isSystemDefined)
                     {
                         (deferredSystemDefined ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
@@ -179,8 +181,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                     if (searchParameterInfo.Code == "_profile" && searchParameterInfo.Type == SearchParamType.Reference)
                     {
-                        // _profile can't be handled as a reference since it points to an external permalink
-                        (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
+                        // _profile can't be handled as a reference since it points to an external permalink.
+                        // Fix newly created pending instances immediately so Merge sees Uri; defer fixes on existing instances until Publish().
+                        if (uriDictionary.IsPending(searchParameter.Url))
+                        {
+                            searchParameterInfo.Type = SearchParamType.Uri;
+                        }
+                        else
+                        {
+                            (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
+                        }
                     }
                 }
                 catch (FormatException)
@@ -322,39 +332,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             EnsureNoIssues();
 
-            if (deferredSystemDefined != null)
-            {
-                foreach (SearchParameterInfo searchParameterInfo in deferredSystemDefined)
-                {
-                    if (!searchParameterInfo.IsSystemDefined)
-                    {
-                        searchParameterInfo.IsSystemDefined = true;
-                        logger.LogDebug(
-                            "SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}",
-                            searchParameterInfo.Url?.OriginalString,
-                            searchParameterInfo.Code,
-                            isSystemDefined);
-                    }
-                }
-            }
-
-            if (deferredProfileTypeFixes != null)
-            {
-                foreach (SearchParameterInfo searchParameterInfo in deferredProfileTypeFixes)
-                {
-                    searchParameterInfo.Type = SearchParamType.Uri;
-                }
-            }
-
-            if (deferredComponentResolutions != null)
-            {
-                foreach ((SearchParameterComponentInfo component, SearchParameterInfo resolved) in deferredComponentResolutions)
-                {
-                    component.ResolvedSearchParameter = resolved;
-                }
-            }
-
-            return validatedSearchParameters;
+            return new ValidationResult(
+                validatedSearchParameters,
+                deferredSystemDefined,
+                deferredProfileTypeFixes,
+                deferredComponentResolutions);
 
             void AddIssue(string format, params object[] args)
             {
@@ -373,6 +355,29 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         issues.ToArray());
                 }
             }
+        }
+
+        internal readonly struct ValidationResult
+        {
+            public ValidationResult(
+                List<(string ResourceType, SearchParameterInfo SearchParameter)> declared,
+                List<SearchParameterInfo> deferredSystemDefined,
+                List<SearchParameterInfo> deferredProfileTypeFixes,
+                List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> deferredComponentResolutions)
+            {
+                Declared = declared;
+                DeferredSystemDefined = deferredSystemDefined;
+                DeferredProfileTypeFixes = deferredProfileTypeFixes;
+                DeferredComponentResolutions = deferredComponentResolutions;
+            }
+
+            public List<(string ResourceType, SearchParameterInfo SearchParameter)> Declared { get; }
+
+            public List<SearchParameterInfo> DeferredSystemDefined { get; }
+
+            public List<SearchParameterInfo> DeferredProfileTypeFixes { get; }
+
+            public List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> DeferredComponentResolutions { get; }
         }
     }
 }

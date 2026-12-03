@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
+using Hl7.Fhir.Utility;
 using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -32,6 +33,7 @@ using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Scoping;
+using Microsoft.Health.Fhir.ValueSets;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
@@ -434,36 +436,51 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     _searchParameterComparer,
                     _logger);
 
+                // Stage non-composites before composites so composites can resolve custom components regardless of page order.
+                List<(SearchResultEntry Entry, ITypedElement SearchParam)> deferredComposites = null;
+
                 foreach (SearchResultEntry entry in entries)
                 {
                     ITypedElement searchParam = null;
                     try
                     {
                         searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
-                        session.Apply(new List<ITypedElement>() { searchParam });
+                        if (IsCompositeSearchParameter(searchParam))
+                        {
+                            (deferredComposites ??= new List<(SearchResultEntry, ITypedElement)>()).Add((entry, searchParam));
+                            continue;
+                        }
 
+                        session.Apply(new List<ITypedElement>() { searchParam });
                         totalLoaded++;
                     }
                     catch (FhirException ex)
                     {
-                        var issueDetails = new StringBuilder();
-                        foreach (OperationOutcomeIssue issue in ex.Issues)
-                        {
-                            issueDetails.Append(issue.Diagnostics).Append("; ");
-                        }
-
-                        _logger.LogWarning(
-                            ex,
-                            "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}",
-                            TryGetSearchParameterIdentifier(searchParam, entry.Resource),
-                            issueDetails.ToString());
+                        LogLoadSearchParameterFhirException(ex, searchParam, entry.Resource);
                     }
                     catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
                     {
-                        _logger.LogError(
-                            ex,
-                            "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.",
-                            TryGetSearchParameterIdentifier(searchParam, entry.Resource));
+                        LogLoadSearchParameterException(ex, searchParam, entry.Resource);
+                    }
+                }
+
+                if (deferredComposites != null)
+                {
+                    foreach ((SearchResultEntry entry, ITypedElement searchParam) in deferredComposites)
+                    {
+                        try
+                        {
+                            session.Apply(new List<ITypedElement>() { searchParam });
+                            totalLoaded++;
+                        }
+                        catch (FhirException ex)
+                        {
+                            LogLoadSearchParameterFhirException(ex, searchParam, entry.Resource);
+                        }
+                        catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                        {
+                            LogLoadSearchParameterException(ex, searchParam, entry.Resource);
+                        }
                     }
                 }
 
@@ -471,6 +488,37 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
+        }
+
+        private void LogLoadSearchParameterFhirException(FhirException ex, ITypedElement searchParam, ResourceWrapper resource)
+        {
+            var issueDetails = new StringBuilder();
+            foreach (OperationOutcomeIssue issue in ex.Issues)
+            {
+                issueDetails.Append(issue.Diagnostics).Append("; ");
+            }
+
+            _logger.LogWarning(
+                ex,
+                "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}",
+                TryGetSearchParameterIdentifier(searchParam, resource),
+                issueDetails.ToString());
+        }
+
+        private void LogLoadSearchParameterException(Exception ex, ITypedElement searchParam, ResourceWrapper resource)
+        {
+            _logger.LogError(
+                ex,
+                "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.",
+                TryGetSearchParameterIdentifier(searchParam, resource));
+        }
+
+        private static bool IsCompositeSearchParameter(ITypedElement searchParam)
+        {
+            return string.Equals(
+                SearchParameterElementReader.GetStringChild(searchParam, "type"),
+                SearchParamType.Composite.GetLiteral(),
+                StringComparison.OrdinalIgnoreCase);
         }
 
         private static string TryGetSearchParameterIdentifier(ITypedElement searchParam, ResourceWrapper resource)

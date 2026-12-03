@@ -38,6 +38,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         private readonly ModelInheritance _inheritance;
         private readonly UrlScope _urls;
         private readonly BucketScope _buckets;
+        private HashSet<SearchParameterInfo> _stagedSystemDefined;
+        private List<SearchParameterInfo> _stagedProfileTypeFixes;
+        private List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> _stagedComponentResolutions;
         private bool _staleEntriesPurged;
         private bool _published;
 
@@ -74,16 +77,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             bool staged = false;
             try
             {
-                List<(string ResourceType, SearchParameterInfo SearchParameter)> declared = SearchParameterDefinitionBuilder.ValidateAndGetFlattenedList(
+                SearchParameterDefinitionBuilder.ValidationResult validation = SearchParameterDefinitionBuilder.ValidateAndGetFlattenedList(
                     searchParameters,
                     _urls,
+                    _stagedSystemDefined,
                     _modelInfoProvider,
                     isSystemDefined,
                     enableTemporalClassification,
                     _logger);
 
-                new Propagation(this, declared).Run();
+                new Propagation(this, validation.Declared).Run();
 
+                StageDeferredMutations(validation);
                 _urls.Commit();
                 _buckets.Commit();
                 _staleEntriesPurged = true;
@@ -106,9 +111,72 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         {
             EnsureNotPublished();
 
+            CommitDeferredMutations();
             _urls.Publish();
             _buckets.Publish();
             _published = true;
+        }
+
+        private void StageDeferredMutations(SearchParameterDefinitionBuilder.ValidationResult validation)
+        {
+            if (validation.DeferredSystemDefined != null)
+            {
+                _stagedSystemDefined ??= new HashSet<SearchParameterInfo>();
+                foreach (SearchParameterInfo searchParameterInfo in validation.DeferredSystemDefined)
+                {
+                    _stagedSystemDefined.Add(searchParameterInfo);
+                }
+            }
+
+            if (validation.DeferredProfileTypeFixes != null)
+            {
+                _stagedProfileTypeFixes ??= new List<SearchParameterInfo>();
+                _stagedProfileTypeFixes.AddRange(validation.DeferredProfileTypeFixes);
+            }
+
+            if (validation.DeferredComponentResolutions != null)
+            {
+                _stagedComponentResolutions ??= new List<(SearchParameterComponentInfo, SearchParameterInfo)>();
+                _stagedComponentResolutions.AddRange(validation.DeferredComponentResolutions);
+            }
+        }
+
+        private void CommitDeferredMutations()
+        {
+            if (_stagedSystemDefined != null)
+            {
+                foreach (SearchParameterInfo searchParameterInfo in _stagedSystemDefined)
+                {
+                    if (!searchParameterInfo.IsSystemDefined)
+                    {
+                        searchParameterInfo.IsSystemDefined = true;
+                        if (_logger.IsEnabled(LogLevel.Debug))
+                        {
+                            _logger.LogDebug(
+                                "SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}",
+                                searchParameterInfo.Url?.OriginalString,
+                                searchParameterInfo.Code,
+                                true);
+                        }
+                    }
+                }
+            }
+
+            if (_stagedProfileTypeFixes != null)
+            {
+                foreach (SearchParameterInfo searchParameterInfo in _stagedProfileTypeFixes)
+                {
+                    searchParameterInfo.Type = SearchParamType.Uri;
+                }
+            }
+
+            if (_stagedComponentResolutions != null)
+            {
+                foreach ((SearchParameterComponentInfo component, SearchParameterInfo resolved) in _stagedComponentResolutions)
+                {
+                    component.ResolvedSearchParameter = resolved;
+                }
+            }
         }
 
         private void EnsureNotPublished()

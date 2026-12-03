@@ -170,6 +170,30 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenPropagationFailureTouchingExistingParameters_WhenApplyThrows_ThenExistingParametersAreNotMutated()
+        {
+            BuildSpec(_urlLookup, _typeLookup);
+            ITypedElement custom = CustomSearchParameter("custom-immutable", new[] { "Patient" }, "Patient.id");
+            Build(_urlLookup, _typeLookup, new[] { custom }, isSystemDefined: false);
+            SearchParameterInfo existingCustom = _urlLookup[Url("custom-immutable")];
+            Assert.False(existingCustom.IsSystemDefined);
+
+            // Passes validation (non-empty expression), then collides on the same code during Propagation and fails expression parsing.
+            ITypedElement collidingMalformed = CustomSearchParameterWithCode("custom-malformed", "custom-immutable", new[] { "Patient" }, "Patient.id..(");
+
+            SearchParameterDefinitionBuildSession session = CreateSession();
+            Assert.Throws<FormatException>(() => session.Apply(new[] { custom, collidingMalformed }, isSystemDefined: true));
+
+            Assert.False(existingCustom.IsSystemDefined);
+            Assert.False(_urlLookup.ContainsKey(Url("custom-malformed")));
+
+            // Publishing the session after a failed Apply must also leave existing definitions untouched.
+            session.Publish();
+            Assert.False(existingCustom.IsSystemDefined);
+            Assert.False(_urlLookup.ContainsKey(Url("custom-malformed")));
+        }
+
+        [Fact]
         public void GivenInheritedCodeCollisionAcrossHierarchy_WhenBuiltIncrementally_ThenLookupsMatchAFullRebuild()
         {
             // Declare overlapping search parameters with the same code across Resource, DomainResource, and Patient
