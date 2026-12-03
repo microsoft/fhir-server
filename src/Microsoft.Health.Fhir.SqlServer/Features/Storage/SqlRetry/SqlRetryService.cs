@@ -45,6 +45,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// </summary>
         internal const int MinimumMaxPoolSize = 10;
 
+        private const int RollbackTimeoutSeconds = 10;
+
         private ISqlConnectionBuilder _sqlConnectionBuilder;
         private readonly IsExceptionRetriable _defaultIsExceptionRetriable = DefaultIsExceptionRetriable;
         private readonly bool _defaultIsExceptionRetriableOff;
@@ -227,7 +229,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 try
                 {
                     using SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, null, _maxPoolSize, logger, cancellationToken);
-                    await action(sqlConnection, cancellationToken, sqlException);
+                    try
+                    {
+                        await action(sqlConnection, cancellationToken, sqlException);
+                    }
+                    catch
+                    {
+                        await RollbackOpenTransactionAsync(sqlConnection, logger);
+                        throw;
+                    }
+
                     return;
                 }
                 catch (Exception ex)
@@ -289,7 +300,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         sqlCommand.CommandTimeout = sqlCommand.CommandTimeout == 30 ? _commandTimeout : sqlCommand.CommandTimeout;
                         sqlCommand.Connection = sqlConnection;
 
-                        await action(sqlCommand, cancellationToken);
+                        try
+                        {
+                            await action(sqlCommand, cancellationToken);
+                        }
+                        catch
+                        {
+                            await RollbackOpenTransactionAsync(sqlConnection, logger);
+                            throw;
+                        }
                     }
 
                     // Log after the connection is returned to the pool, so the event log does not hold a second connection from it.
@@ -321,6 +340,33 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
 
                 await Task.Delay(_retryMillisecondsDelay, cancellationToken);
+            }
+        }
+
+        // An attention (request cancellation or command timeout) aborts the running batch without running its CATCH block, so a
+        // transaction the batch began in T-SQL (for example, dbo.MergeResources with @SingleTransaction = 1) stays open. SqlClient
+        // only rolls back transactions begun through its API when a connection is closed, so the connection would go back to
+        // the pool with the transaction and its locks until the pool reuses or prunes it. The rollback deliberately ignores
+        // the caller's token, which is typically already cancelled, and is bounded by the command timeout instead.
+        internal static async Task RollbackOpenTransactionAsync(SqlConnection sqlConnection, ILogger logger)
+        {
+            if (sqlConnection.State != ConnectionState.Open)
+            {
+                return;
+            }
+
+            try
+            {
+                await using var rollback = new SqlCommand("IF @@trancount > 0 ROLLBACK TRANSACTION", sqlConnection) { CommandTimeout = RollbackTimeoutSeconds };
+                await rollback.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (InvalidOperationException)
+            {
+                // The action began a transaction through the SqlClient API, which closing the connection rolls back.
+            }
+            catch (SqlException ex)
+            {
+                logger.LogWarning(ex, "Could not roll back an open transaction after a failed SQL command.");
             }
         }
 
