@@ -13,6 +13,8 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.JobManagement;
@@ -28,18 +30,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly SchemaInformation _schemaInformation;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
+        private readonly RequestContextAccessor<IFhirRequestContext> _contextAccessor;
 
-        public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
+        public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger, RequestContextAccessor<IFhirRequestContext> contextAccessor = null)
         {
             _schemaInformation = EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+            _contextAccessor = contextAccessor;
         }
 
-        public SqlQueueClient(ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
+        public SqlQueueClient(ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger, RequestContextAccessor<IFhirRequestContext> contextAccessor = null)
         {
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+            _contextAccessor = contextAccessor;
         }
 
         public async Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)
@@ -132,7 +137,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             try
             {
                 _logger.LogDebug("Dequeuing next job.");
-                var jobInfos = await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken);
+                var jobInfos = await ReadJobsAsync(sqlCommand, cancellationToken);
                 jobInfo = jobInfos.Count == 0 ? null : jobInfos[0];
                 if (jobInfo != null)
                 {
@@ -165,7 +170,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             try
             {
-                return await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken);
+                return await ReadJobsAsync(sqlCommand, cancellationToken);
             }
             catch (SqlException sqlEx) when (forceOneActiveJobGroup && sqlEx.State == 127 && sqlEx.Message.Contains("other active job", StringComparison.OrdinalIgnoreCase))
             {
@@ -200,21 +205,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 sqlCommand.Parameters.AddWithValue("@Result", result);
             }
 
-            return (await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken))[0];
+            return (await ReadJobsAsync(sqlCommand, cancellationToken))[0];
         }
 
         public async Task<IReadOnlyList<JobInfo>> GetJobByGroupIdAsync(byte queueType, long groupId, bool returnDefinition, CancellationToken cancellationToken)
         {
             using var sqlCommand = new SqlCommand();
             PopulateGetJobsCommand(sqlCommand, queueType, null, null, groupId, returnDefinition);
-            return await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken, "GetJobByGroupIdAsync failed.");
+            return await ReadJobsAsync(sqlCommand, cancellationToken, "GetJobByGroupIdAsync failed.");
         }
 
         public async Task<JobInfo> GetJobByIdAsync(byte queueType, long jobId, bool returnDefinition, CancellationToken cancellationToken)
         {
             using var sqlCommand = new SqlCommand();
             PopulateGetJobsCommand(sqlCommand, queueType, jobId, returnDefinition: returnDefinition);
-            var jobs = await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken, "GetJobByIdAsync failed.");
+            var jobs = await ReadJobsAsync(sqlCommand, cancellationToken, "GetJobByIdAsync failed.");
             return jobs.Count == 0 ? null : jobs[0];
         }
 
@@ -222,14 +227,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             using var cmd = new SqlCommand();
             PopulateGetJobsCommand(cmd, queueType, jobIds: jobIds, returnDefinition: returnDefinition);
-            return await cmd.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken, "GetJobsByIdsAsync failed.");
+            return await ReadJobsAsync(cmd, cancellationToken, "GetJobsByIdsAsync failed.");
         }
 
         public async Task<IReadOnlyList<JobInfo>> GetActiveJobsByQueueTypeAsync(byte queueType, bool returnParentOnly, CancellationToken cancellationToken)
         {
             using var sqlCommand = new SqlCommand();
             PopulateGetActiveJobsCommand(sqlCommand, queueType, returnParentOnly);
-            return await sqlCommand.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken, "GetActiveJobByQueueType failed.");
+            return await ReadJobsAsync(sqlCommand, cancellationToken, "GetActiveJobByQueueType failed.");
         }
 
         public bool IsInitialized()
@@ -303,6 +308,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             cmd.CommandText = "dbo.GetActiveJobs";
             cmd.Parameters.AddWithValue("@QueueType", queueType);
             cmd.Parameters.AddWithValue("@ReturnParentOnly", returnParentOnly);
+        }
+
+        private async Task<IReadOnlyList<JobInfo>> ReadJobsAsync(SqlCommand command, CancellationToken cancellationToken, string logMessage = null)
+        {
+            string partitionId = _contextAccessor?.RequestContext?.Partition?.Id;
+            IReadOnlyList<JobInfo> jobs = await command.ExecuteReaderAsync(_sqlRetryService, JobInfoExtensions.LoadJobInfo, _logger, cancellationToken, logMessage);
+            foreach (JobInfo job in jobs)
+            {
+                job.PartitionId = partitionId;
+            }
+
+            return jobs;
         }
     }
 }

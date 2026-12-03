@@ -4,12 +4,15 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -35,6 +38,63 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             _sqlRetryService = Substitute.For<ISqlRetryService>();
             _logger = Substitute.For<ILogger<SqlQueueClient>>();
             _schemaInformation = new SchemaInformation(1, 100);
+        }
+
+        [Theory]
+        [InlineData("enqueue")]
+        [InlineData("enqueueWithStatus")]
+        [InlineData("dequeue")]
+        [InlineData("get")]
+        [InlineData("group")]
+        [InlineData("ids")]
+        [InlineData("active")]
+        public async Task GivenPartitionContext_WhenJobsAreRead_ThenJobInfoIncludesTheQueuePartition(string operation)
+        {
+            // Arrange
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("a");
+            var context = Substitute.For<IFhirRequestContext>();
+            context.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = context };
+            var client = new SqlQueueClient(_schemaInformation, _sqlRetryService, _logger, accessor);
+            var info = CreateJobInfo(1);
+            _sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, JobInfo>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(Task.FromResult<IReadOnlyList<JobInfo>>(new[] { info }));
+
+            // Act
+            switch (operation)
+            {
+                case "enqueue":
+                    await client.EnqueueAsync(0, new[] { "{}" }, null, false, CancellationToken.None);
+                    break;
+                case "enqueueWithStatus":
+                    await client.EnqueueWithStatusAsync(0, null, "{}", JobStatus.Created, null, null, CancellationToken.None);
+                    break;
+                case "dequeue":
+                    await client.DequeueAsync(0, "test", 60, CancellationToken.None);
+                    break;
+                case "get":
+                    await client.GetJobByIdAsync(0, 1, true, CancellationToken.None);
+                    break;
+                case "group":
+                    await client.GetJobByGroupIdAsync(0, 1, true, CancellationToken.None);
+                    break;
+                case "ids":
+                    await client.GetJobsByIdsAsync(0, new long[] { 1 }, true, CancellationToken.None);
+                    break;
+                case "active":
+                    await client.GetActiveJobsByQueueTypeAsync(0, false, CancellationToken.None);
+                    break;
+            }
+
+            // Assert
+            Assert.Equal("a", info.PartitionId);
         }
 
         [Theory]

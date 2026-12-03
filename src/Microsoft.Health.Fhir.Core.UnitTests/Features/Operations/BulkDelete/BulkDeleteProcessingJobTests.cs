@@ -13,6 +13,7 @@ using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
@@ -47,6 +48,40 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             _queueClient = Substitute.For<IQueueClient>();
             _deleter = Substitute.For<IDeletionService>();
             _processingJob = new BulkDeleteProcessingJob(_deleter.CreateMockScopeFactory(), Substitute.For<RequestContextAccessor<IFhirRequestContext>>(), Substitute.For<IMediator>(), _searchService.CreateMockScopeFactory(), _queueClient);
+        }
+
+        [Fact]
+        public async Task GivenPartitionedProcessingJob_WhenDeletingAndEnqueuingFollowup_ThenPartitionIsPreserved()
+        {
+            // Arrange
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("a");
+            var original = Substitute.For<IFhirRequestContext>();
+            original.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = original };
+            var observedPartitions = new List<string>();
+            var job = new BulkDeleteProcessingJob(_deleter.CreateMockScopeFactory(), accessor, Substitute.For<IMediator>(), _searchService.CreateMockScopeFactory(), _queueClient);
+            var definition = new BulkDeleteDefinition(JobType.BulkDeleteProcessing, DeleteOperation.HardDelete, "Patient,Observation", new List<Tuple<string, string>>(), new List<string>(), "https://test.com", "https://test.com", "test");
+            var info = new JobInfo { Id = 1, PartitionId = "a", Definition = JsonConvert.SerializeObject(definition) };
+            _deleter.DeleteMultipleAsync(Arg.Any<ConditionalDeleteResourceRequest>(), Arg.Any<CancellationToken>(), Arg.Any<IList<string>>(), Arg.Any<Action<string, long>>())
+                .Returns(_ =>
+                {
+                    observedPartitions.Add(accessor.RequestContext.Partition?.Id);
+                    return new Dictionary<string, long> { ["Patient"] = 1 };
+                });
+            _queueClient.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observedPartitions.Add(accessor.RequestContext.Partition?.Id);
+                    return Task.FromResult<IReadOnlyList<JobInfo>>(new[] { new JobInfo() });
+                });
+
+            // Act
+            await job.ExecuteAsync(info, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new[] { "a", "a" }, observedPartitions);
+            Assert.Same(original, accessor.RequestContext);
         }
 
         [Fact]

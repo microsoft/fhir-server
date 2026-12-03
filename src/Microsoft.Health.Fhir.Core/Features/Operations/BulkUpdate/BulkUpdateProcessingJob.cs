@@ -82,6 +82,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
                     responseHeaders: new Dictionary<string, StringValues>())
                 {
                     IsBackgroundTask = true,
+                    Partition = existingFhirRequestContext?.Partition,
                 };
 
                 _contextAccessor.RequestContext = fhirRequestContext;

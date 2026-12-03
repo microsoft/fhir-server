@@ -95,6 +95,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     responseHeaders: new Dictionary<string, StringValues>())
             {
                 IsBackgroundTask = true,
+                Partition = _contextAccessor.RequestContext?.Partition,
             };
             _contextAccessor.RequestContext = fhirRequestContext;
 

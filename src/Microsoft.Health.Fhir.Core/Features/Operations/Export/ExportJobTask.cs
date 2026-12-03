@@ -157,6 +157,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     responseHeaders: new Dictionary<string, StringValues>())
                 {
                     IsBackgroundTask = true,
+                    Partition = existingFhirRequestContext?.Partition,
                 };
 
                 _contextAccessor.RequestContext = fhirRequestContext;
