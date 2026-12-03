@@ -485,7 +485,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         return url;
                     }
                 }
-                catch
+                catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
                 {
                     // Fall back to the stored resource id if reading url from the malformed element fails.
                 }
