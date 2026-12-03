@@ -55,38 +55,22 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 return true;
             }
 
-            if (bundle.Type is not (Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse) ||
-                bundle.Meta != null ||
-                bundle.Identifier != null ||
-                bundle.Timestamp != null ||
-                bundle.Signature != null ||
-                bundle.ImplicitRules != null ||
-                bundle.Language != null ||
-                bundle.Link.Count > 0)
+            if (bundle.Type is not (Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse))
             {
                 return false;
             }
 
-            foreach (Hl7.Fhir.Model.Bundle.EntryComponent entry in bundle.Entry)
+            if (bundle.Meta != null || bundle.Identifier != null || bundle.Timestamp != null || bundle.Signature != null)
             {
-                bool hasRawResource = entry is RawBundleEntryComponent { ResourceElement: not null };
-
-                if (entry == null ||
-                    (entry is RawBundleEntryComponent && (!hasRawResource || entry.Resource != null)) ||
-                    entry.Search != null ||
-                    entry.Request != null ||
-                    entry.Link.Count > 0 ||
-                    entry.Extension.Count > 0 ||
-                    entry.ModifierExtension.Count > 0 ||
-                    entry.ElementId != null ||
-                    (entry.Response != null &&
-                        (entry.Response.Extension.Count > 0 || entry.Response.ModifierExtension.Count > 0 || entry.Response.ElementId != null)))
-                {
-                    return false;
-                }
+                return false;
             }
 
-            return true;
+            if (bundle.ImplicitRules != null || bundle.Language != null || bundle.Link.Count > 0)
+            {
+                return false;
+            }
+
+            return bundle.Entry.All(CanWriteBatchOrTransactionEntry);
         }
 
         public async Task Serialize(Hl7.Fhir.Model.Bundle bundle, Stream outputStream, bool pretty = false)
@@ -262,6 +246,28 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     writer.WriteString(propertyName, value);
                 }
             }
+        }
+
+        private static bool CanWriteBatchOrTransactionEntry(Hl7.Fhir.Model.Bundle.EntryComponent entry)
+        {
+            if (entry == null || entry.Search != null || entry.Request != null || entry.ElementId != null)
+            {
+                return false;
+            }
+
+            if (entry.Link.Count > 0 || entry.Extension.Count > 0 || entry.ModifierExtension.Count > 0)
+            {
+                return false;
+            }
+
+            if (entry is RawBundleEntryComponent rawEntry && (rawEntry.ResourceElement == null || rawEntry.Resource != null))
+            {
+                return false;
+            }
+
+            Hl7.Fhir.Model.Bundle.ResponseComponent response = entry.Response;
+            return response == null ||
+                (response.Extension.Count == 0 && response.ModifierExtension.Count == 0 && response.ElementId == null);
         }
 
         private static bool HasOnlyPlainMode(Hl7.Fhir.Model.Bundle.SearchComponent search)

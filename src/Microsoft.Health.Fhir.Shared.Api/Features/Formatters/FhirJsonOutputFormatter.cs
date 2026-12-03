@@ -82,9 +82,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
             var summaryProvider = _modelInfoProvider.StructureDefinitionSummaryProvider;
             var additionalElements = new HashSet<string>();
 
-            if (context.Object is Hl7.Fhir.Model.Bundle)
+            if (context.Object is Hl7.Fhir.Model.Bundle bundle)
             {
-                var bundle = context.Object as Hl7.Fhir.Model.Bundle;
                 resource = bundle;
                 bool isBatchOrTransactionResponse = bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse;
 
@@ -112,7 +111,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
                 }
                 else
                 {
-                    await _bundleSerializer.Serialize(context.Object as Hl7.Fhir.Model.Bundle, context.HttpContext.Response.Body, pretty);
+                    await _bundleSerializer.Serialize(bundle, context.HttpContext.Response.Body, pretty);
                     return;
                 }
             }
