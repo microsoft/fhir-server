@@ -167,15 +167,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             var performer = new SearchParameterInfo("performer", "performer", ValueSets.SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-performer"));
             var overlong = new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Patient", new string('a', 64)) { OverlongResourceIdLength = 65, MaxResourceIdLength = 64 };
             _resourceWrapperFactory
-                .UpdateAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>())
-                .Returns(callInfo =>
+                .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
+                .Do(callInfo =>
                 {
-                    foreach (ResourceWrapper wrapper in callInfo.Arg<IReadOnlyCollection<ResourceWrapper>>())
-                    {
-                        wrapper.UpdateSearchIndices(wrapper.ResourceId == "3" ? new List<SearchIndexEntry>() : new List<SearchIndexEntry> { new SearchIndexEntry(performer, overlong) });
-                    }
-
-                    return Task.CompletedTask;
+                    ResourceWrapper wrapper = callInfo.Arg<ResourceWrapper>();
+                    wrapper.UpdateSearchIndices(wrapper.ResourceId == "3" ? new List<SearchIndexEntry>() : new List<SearchIndexEntry> { new SearchIndexEntry(performer, overlong) });
                 });
 
             string serialized = await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken);
@@ -392,8 +388,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
 
             await job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken);
 
-            await _resourceWrapperFactory.Received(1).UpdateAsync(resources, _cancellationToken);
-            _resourceWrapperFactory.DidNotReceive().Update(Arg.Any<ResourceWrapper>());
+            _resourceWrapperFactory.Received(1).Update(resources[0]);
+            _resourceWrapperFactory.Received(1).Update(resources[1]);
             await _fhirDataStore.Received(1).BulkUpdateSearchParameterIndicesAsync(
                 Arg.Is<IReadOnlyCollection<ResourceWrapper>>(r => r.Count == 2),
                 Arg.Any<CancellationToken>());
@@ -435,57 +431,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
 
             var jobResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
 
-            await _resourceWrapperFactory.Received(1).UpdateAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>());
+            _resourceWrapperFactory.Received(1).Update(Arg.Any<ResourceWrapper>());
             Assert.Equal(new[] { 1, 1 }, indicesSeenByTheDataStore);
             Assert.Equal(1, jobResult.SucceededResourceCount);
             Assert.Equal(new[] { "Resources of type Patient were not indexed." }, jobResult.Warnings);
-        }
-
-        [Fact]
-        public async Task ComputeAndWrite_WhenIndexingFails_DoesNotPersistOrRetryIndexing()
-        {
-            var resources = Array.Empty<ResourceWrapper>();
-            var failure = new InvalidOperationException("indexing failed");
-            _resourceWrapperFactory.UpdateAsync(resources, _cancellationToken).Returns(Task.FromException(failure));
-            var job = _reindexProcessingJobTaskFactory();
-
-            var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken));
-
-            Assert.Same(failure, actual);
-            await _resourceWrapperFactory.Received(1).UpdateAsync(resources, _cancellationToken);
-            await _fhirDataStore.DidNotReceive().BulkUpdateSearchParameterIndicesAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>());
-        }
-
-        [Fact]
-        public async Task ComputeAndWrite_WhenIndexingIsPending_WaitsBeforePersisting()
-        {
-            var resources = Array.Empty<ResourceWrapper>();
-            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _resourceWrapperFactory.UpdateAsync(resources, _cancellationToken).Returns(completion.Task);
-            var job = _reindexProcessingJobTaskFactory();
-
-            Task write = job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken);
-
-            Assert.False(write.IsCompleted);
-            await _fhirDataStore.DidNotReceive().BulkUpdateSearchParameterIndicesAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>());
-            completion.SetResult();
-            await write;
-            await _resourceWrapperFactory.Received(1).UpdateAsync(resources, _cancellationToken);
-            await _fhirDataStore.Received(1).BulkUpdateSearchParameterIndicesAsync(resources, _cancellationToken);
-        }
-
-        [Fact]
-        public async Task ComputeAndWrite_WhenPersistenceIsRetried_DoesNotRepeatIndexing()
-        {
-            var resources = Array.Empty<ResourceWrapper>();
-            _fhirDataStore.BulkUpdateSearchParameterIndicesAsync(resources, _cancellationToken)
-                .Returns(Task.FromException<IReadOnlyList<string>>(new RequestRateExceededException(TimeSpan.Zero)), Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>()));
-            var job = _reindexProcessingJobTaskFactory();
-
-            await job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken);
-
-            await _resourceWrapperFactory.Received(1).UpdateAsync(resources, _cancellationToken);
-            await _fhirDataStore.Received(2).BulkUpdateSearchParameterIndicesAsync(resources, _cancellationToken);
         }
 
         [Fact]
@@ -598,8 +547,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             _searchParameterOperations.GetSearchParameterHash("Patient").Returns(definition.SearchParameterHash);
             _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
                 .Returns(new SearchResult(new[] { CreateSearchResultEntry("1", "Patient") }, null, null, new List<Tuple<string, string>>()));
-            _resourceWrapperFactory.UpdateAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>())
-                .Returns(Task.FromException(evaluationException));
+            _resourceWrapperFactory
+                .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
+                .Do(_ => throw evaluationException);
 
             // Act
             var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
