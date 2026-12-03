@@ -97,6 +97,38 @@ stages:
         packageArtifacts: true
         packageIntegrationTests: true
 
+- stage: PublishHotfixNuGet
+  displayName: 'Publish hotfix NuGet packages'
+  dependsOn:
+  - BuildArtifacts
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/'))
+  jobs:
+  - job: PublishNuGet
+    pool:
+      name: '$(InternalPool)'
+      demands:
+        - ImageOverride -equals $(InternalWindowsImage)
+    steps:
+    - checkout: none
+    - task: DownloadBuildArtifacts@0
+      displayName: 'Download NuGet packages'
+      inputs:
+        buildType: 'current'
+        downloadType: 'single'
+        downloadPath: '$(System.ArtifactsDirectory)'
+        artifactName: 'nuget'
+    - task: NuGetToolInstaller@1
+      displayName: 'Use NuGet'
+    - task: NuGetCommand@2
+      displayName: 'Push hotfix NuGet packages'
+      inputs:
+        command: 'push'
+        packagesToPush: '$(System.ArtifactsDirectory)/**/*.nupkg'
+        nuGetFeedType: 'internal'
+        publishVstsFeed: '7621b231-1a7d-4364-935b-2f72b911c43d/075a6ec6-1e31-4709-8868-38e264284b1b'
+        allowPackageConflicts: true
+        publishPackageMetadata: true
+
 - stage: AnalyzeSecurity
   displayName: 'Run Security Analysis and Validate'
   dependsOn:
@@ -508,42 +540,3 @@ stages:
         - ImageOverride -equals $(InternalLinuxImage)
     steps:
     - template: ./jobs/aggregate-coverage.yml
-
-- stage: PublishHotfixNuGet
-  displayName: 'Publish hotfix NuGet packages'
-  dependsOn:
-  - ValidateDependabotDiscovery
-  - AnalyzeSecurity
-  - cleanupOldResources
-  - associateKeyVaultNsp
-  - cleanup_testStu3Sql
-  - cleanup_testR4Sql
-  - cleanup_testR5Sql
-  - aggregateCoverage
-  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/'))
-  jobs:
-  - job: PublishNuGet
-    pool:
-      name: '$(InternalPool)'
-      demands:
-        - ImageOverride -equals $(InternalWindowsImage)
-    steps:
-    - checkout: none
-    - task: DownloadBuildArtifacts@0
-      displayName: 'Download NuGet packages'
-      inputs:
-        buildType: 'current'
-        downloadType: 'single'
-        downloadPath: '$(System.ArtifactsDirectory)'
-        artifactName: 'nuget'
-    - task: NuGetToolInstaller@1
-      displayName: 'Use NuGet'
-    - task: NuGetCommand@2
-      displayName: 'Push hotfix NuGet packages'
-      inputs:
-        command: 'push'
-        packagesToPush: '$(System.ArtifactsDirectory)/**/*.nupkg'
-        nuGetFeedType: 'internal'
-        publishVstsFeed: '7621b231-1a7d-4364-935b-2f72b911c43d/075a6ec6-1e31-4709-8868-38e264284b1b'
-        allowPackageConflicts: true
-        publishPackageMetadata: true
