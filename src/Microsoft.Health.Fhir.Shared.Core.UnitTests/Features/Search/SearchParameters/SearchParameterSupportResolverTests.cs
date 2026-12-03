@@ -46,16 +46,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
-        public void GivenAVectorSearchParameterUsingToString_WhenResolvingSupport_ThenTrueIsReturned()
+        public void GivenASearchParameterUsingToString_WhenResolvingSupport_ThenTrueIsReturned()
         {
             var searchParameter = new SearchParameterInfo(
-                "DocumentReferenceSemanticText",
-                "semantic-text",
-                SearchParamType.Special,
-                new Uri("https://example.org/fhir/SearchParameter/document-reference-semantic-text"),
+                "DocumentReferenceAttachmentUrlText",
+                "attachment-url-text",
+                SearchParamType.String,
+                new Uri("https://example.org/fhir/SearchParameter/document-reference-attachment-url-text"),
                 expression: "DocumentReference.content.attachment.url.toString()",
-                baseResourceTypes: new[] { "DocumentReference" },
-                vectorConfig: new VectorSearchParameterConfig());
+                baseResourceTypes: new[] { "DocumentReference" });
 
             var supported = _resolver.IsSearchParameterSupported(searchParameter);
 
