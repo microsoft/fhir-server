@@ -20,7 +20,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         /// Replays the original inheritance walk of one <see cref="Apply"/> for the buckets it can change.
         /// </summary>
         /// <remarks>
-        /// A full rebuild visits every resource type's chain (Resource, DomainResource, then the type) in model order,
+        /// A full rebuild visits every resource type's chain (e.g., Resource, DomainResource, then the type) in model order,
         /// so a base type is revisited once per descendant and each visit re-merges what earlier visits wrote.
         /// The replay keeps that visit order but stops recomputing a bucket once a visit reproduces the previous
         /// visit's input with a settled base, because every later visit then yields the same output.
@@ -31,7 +31,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             private readonly SearchParameterDefinitionBuildSession _session;
             private readonly Dictionary<string, Dictionary<string, List<SearchParameterInfo>>> _declared = new(StringComparer.Ordinal);
-            private readonly List<(string ResourceType, SearchParameterInfo SearchParameter)> _declaredEntries;
             private readonly HashSet<string> _fullTypes = new(StringComparer.Ordinal);
             private readonly Dictionary<string, HashSet<string>> _dirtyCodes = new(StringComparer.Ordinal);
             private readonly HashSet<string> _typesWithStaleEntries = new(StringComparer.Ordinal);
@@ -44,7 +43,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             public Propagation(SearchParameterDefinitionBuildSession session, List<(string ResourceType, SearchParameterInfo SearchParameter)> declaredEntries)
             {
                 _session = session;
-                _declaredEntries = declaredEntries;
 
                 foreach ((string resourceType, SearchParameterInfo searchParameter) in declaredEntries)
                 {
@@ -97,19 +95,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 foreach (string type in Inheritance.TopologicalOrder)
                 {
-                    if (_fullTypes.Contains(type) || Buckets.TypeExists(type))
+                    if (Buckets.TypeExists(type))
                     {
                         continue;
                     }
 
-                    _fullTypes.UnionWith(Inheritance.DescendantsIncludingSelf[type]);
-                }
-
-                foreach (string type in _fullTypes)
-                {
-                    if (!Buckets.TypeExists(type))
+                    Buckets.CreateType(type);
+                    if (_fullTypes.Add(type))
                     {
-                        Buckets.CreateType(type);
+                        _fullTypes.UnionWith(Inheritance.DescendantsIncludingSelf[type]);
                     }
                 }
             }
@@ -149,11 +143,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             private void MarkDeclaredEntries()
             {
-                foreach ((string resourceType, SearchParameterInfo searchParameter) in _declaredEntries)
+                foreach (KeyValuePair<string, Dictionary<string, List<SearchParameterInfo>>> byType in _declared)
                 {
-                    if (Inheritance.DescendantsIncludingSelf.ContainsKey(resourceType) && !IsAlreadyPropagated(resourceType, searchParameter))
+                    if (!Inheritance.DescendantsIncludingSelf.ContainsKey(byType.Key))
                     {
-                        MarkDirty(resourceType, searchParameter.Code);
+                        continue;
+                    }
+
+                    foreach (KeyValuePair<string, List<SearchParameterInfo>> byCode in byType.Value)
+                    {
+                        if (byCode.Value.Any(searchParameter => !IsAlreadyPropagated(byType.Key, searchParameter)))
+                        {
+                            MarkDirty(byType.Key, byCode.Key);
+                        }
                     }
                 }
             }
@@ -211,11 +213,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     return;
                 }
 
-                IReadOnlyCollection<string> codes = _fullTypes.Contains(resourceType)
-                    ? GetFullTypeCodes(resourceType)
-                    : _dirtyCodes.TryGetValue(resourceType, out HashSet<string> dirtyCodes) ? dirtyCodes : null;
-
-                if (codes == null)
+                IReadOnlyCollection<string> codes;
+                if (_fullTypes.Contains(resourceType))
+                {
+                    codes = GetFullTypeCodes(resourceType);
+                }
+                else if (_dirtyCodes.TryGetValue(resourceType, out HashSet<string> dirtyCodes))
+                {
+                    codes = dirtyCodes;
+                }
+                else
                 {
                     _settledTypes.Add(resourceType);
                     return;
@@ -300,6 +307,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 return results;
             }
 
+            // Run() always visits ancestors before descendants, so an absent _visits entry for a recomputed
+            // base means the base is in _fullTypes without this code and will never visit it.
             private bool IsSettled(string resourceType, string code) =>
                 resourceType == null ||
                 !IsRecomputed(resourceType, code) ||

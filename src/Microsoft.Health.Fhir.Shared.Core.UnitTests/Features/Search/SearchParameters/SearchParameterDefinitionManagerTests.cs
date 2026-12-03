@@ -675,6 +675,68 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public async Task GivenStoredSearchParameterWithDuplicateUrl_WhenLoading_ThenCorruptEntryIsSkippedAndValidOnesLoad()
+        {
+            var entries = new[]
+            {
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"valid-1\",\"url\":\"http://test/SearchParameter/valid-1\",\"name\":\"valid-1\",\"status\":\"active\",\"description\":\"d\",\"code\":\"valid-1\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"dup-url\",\"url\":[\"http://test/SearchParameter/a\",\"http://test/SearchParameter/b\"],\"name\":\"dup-url\",\"status\":\"active\",\"description\":\"d\",\"code\":\"dup-url\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"valid-2\",\"url\":\"http://test/SearchParameter/valid-2\",\"name\":\"valid-2\",\"status\":\"active\",\"description\":\"d\",\"code\":\"valid-2\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.name\"}"),
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(entries, null, null, new List<Tuple<string, string>>()));
+
+            var logger = Substitute.For<ILogger<SearchParameterDefinitionManager>>();
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.True(manager.TryGetSearchParameter("http://test/SearchParameter/valid-1", out _));
+            Assert.True(manager.TryGetSearchParameter("http://test/SearchParameter/valid-2", out _));
+            Assert.Equal(1, CountLoadFailures(logger));
+        }
+
+        [Fact]
+        public async Task GivenDataStoreThrowsMidPagination_WhenLoading_ThenNoPartialStoredParametersArePublished()
+        {
+            var page1 = new[]
+            {
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"page1-param\",\"url\":\"http://test/SearchParameter/page1-param\",\"name\":\"page1-param\",\"status\":\"active\",\"description\":\"d\",\"code\":\"page1-param\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == null), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(page1, "page2", null, new List<Tuple<string, string>>()));
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == "page2"), Arg.Any<CancellationToken>())
+                .Returns<SearchResult>(_ => throw new InvalidOperationException("Simulated datastore failure"));
+
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.EnsureInitializedAsync(CancellationToken.None));
+
+            Assert.False(manager.TryGetSearchParameter("http://test/SearchParameter/page1-param", out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "page1-param", out _));
+        }
+
+        [Fact]
         public void GivenExistingSearchParameters_WhenDeletingSearchParameter_ThenSearchParameterShouldBeDeleted()
         {
             var searchParameters = new SearchParameterInfo[]

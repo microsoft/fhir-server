@@ -127,7 +127,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
-        public void GivenADeletedSearchParameter_WhenReAdded_ThenLookupsMatchTheOriginal()
+        public void GivenADeletedSearchParameterLeavingEmptyQueues_WhenReAdded_ThenLookupsMatchTheOriginal()
         {
             ITypedElement custom = CustomSearchParameter("custom-code", new[] { "DomainResource" }, "DomainResource.id");
             var expected = CreateLookups();
@@ -136,15 +136,60 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             BuildSpec(_urlLookup, _typeLookup);
             Build(_urlLookup, _typeLookup, new[] { custom });
 
+            // Mirror SearchParameterDefinitionManager.DeleteSearchParameter, which leaves an empty ConcurrentQueue in TypeLookup.
             _urlLookup.TryRemove(Url("custom-code"), out _);
             foreach (ConcurrentDictionary<string, ConcurrentQueue<string>> buckets in _typeLookup.Values)
             {
-                buckets.TryRemove("custom-code", out _);
+                if (buckets.TryGetValue("custom-code", out ConcurrentQueue<string> existing))
+                {
+                    buckets.TryUpdate("custom-code", new ConcurrentQueue<string>(), existing);
+                }
             }
 
             Build(_urlLookup, _typeLookup, new[] { custom });
 
             AssertSameLookups(expected.UrlLookup, expected.TypeLookup);
+        }
+
+        [Fact]
+        public void GivenFailedApplyTouchingExistingParameters_WhenApplyThrows_ThenExistingParametersAreNotMutated()
+        {
+            BuildSpec(_urlLookup, _typeLookup);
+            ITypedElement custom = CustomSearchParameter("custom-immutable", new[] { "Patient" }, "Patient.id");
+            Build(_urlLookup, _typeLookup, new[] { custom }, isSystemDefined: false);
+            SearchParameterInfo existingCustom = _urlLookup[Url("custom-immutable")];
+            Assert.False(existingCustom.IsSystemDefined);
+
+            ITypedElement missingExpression = CustomSearchParameter("broken-param", new[] { "Patient" }, expression: null);
+
+            SearchParameterDefinitionBuildSession session = CreateSession();
+            Assert.Throws<InvalidDefinitionException>(() => session.Apply(new[] { custom, missingExpression }, isSystemDefined: true));
+
+            Assert.False(existingCustom.IsSystemDefined);
+            Assert.False(_urlLookup.ContainsKey(Url("broken-param")));
+        }
+
+        [Fact]
+        public void GivenInheritedCodeCollisionAcrossHierarchy_WhenBuiltIncrementally_ThenLookupsMatchAFullRebuild()
+        {
+            // Declare overlapping search parameters with the same code across Resource, DomainResource, and Patient
+            // so inheritance propagation resolves collisions across multiple levels.
+            ITypedElement resourceParam = CustomSearchParameterWithCode("collision-resource", "shared-code", new[] { "Resource" }, "Resource.id");
+            ITypedElement domainParam = CustomSearchParameterWithCode("collision-domain", "shared-code", new[] { "DomainResource" }, "DomainResource.id");
+            ITypedElement patientParam = CustomSearchParameterWithCode("collision-patient", "shared-code", new[] { "Patient" }, "Patient.id");
+
+            BuildSpec(_urlLookup, _typeLookup);
+            Build(_urlLookup, _typeLookup, new[] { resourceParam });
+            Build(_urlLookup, _typeLookup, new[] { domainParam, patientParam });
+
+            var rebuilt = CreateLookups();
+            List<ITypedElement> all = SpecSearchParameters();
+            all.Add(resourceParam);
+            all.Add(domainParam);
+            all.Add(patientParam);
+            Build(rebuilt.UrlLookup, rebuilt.TypeLookup, all, isSystemDefined: true);
+
+            AssertSameLookups(rebuilt.UrlLookup, rebuilt.TypeLookup, compareSystemDefined: false);
         }
 
         [Fact]
@@ -177,11 +222,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         private static string Url(string id) => $"http://example.org/fhir/SearchParameter/{id}";
 
         private static ITypedElement CustomSearchParameter(string id, string[] baseTypes, string expression)
+            => CustomSearchParameterWithCode(id, id, baseTypes, expression);
+
+        private static ITypedElement CustomSearchParameterWithCode(string id, string code, string[] baseTypes, string expression)
         {
             string expressionJson = expression == null ? string.Empty : $",\"expression\":\"{expression}\"";
             return ToTypedElement(
                 $"{{\"resourceType\":\"SearchParameter\",\"id\":\"{id}\",\"url\":\"{Url(id)}\",\"name\":\"{id}\",\"status\":\"active\",\"description\":\"d\"," +
-                $"\"code\":\"{id}\",\"base\":[{string.Join(",", baseTypes.Select(b => $"\"{b}\""))}],\"type\":\"token\"{expressionJson}}}");
+                $"\"code\":\"{code}\",\"base\":[{string.Join(",", baseTypes.Select(b => $"\"{b}\""))}],\"type\":\"token\"{expressionJson}}}");
         }
 
         private static ITypedElement CustomCompositeSearchParameter(string id, string baseType, params string[] componentIds)

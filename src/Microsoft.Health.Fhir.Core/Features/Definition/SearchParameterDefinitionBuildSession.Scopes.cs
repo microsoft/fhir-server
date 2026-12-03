@@ -17,7 +17,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
     internal sealed partial class SearchParameterDefinitionBuildSession
     {
         /// <summary>
-        /// A read view over published urls overlaid with the urls staged by this session and by the current <see cref="Apply"/>.
+        /// A staged overlay over published urls, tracking the urls staged by this session and by the current <see cref="Apply"/>.
         /// </summary>
         internal sealed class UrlScope
         {
@@ -103,7 +103,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         }
 
         /// <summary>
-        /// A read view over published resource type buckets overlaid with the buckets staged by this session and by the current <see cref="Apply"/>.
+        /// A staged overlay over published resource type buckets, tracking the buckets staged by this session and by the current <see cref="Apply"/>.
         /// A null bucket is a removed code.
         /// </summary>
         private sealed class BucketScope
@@ -122,24 +122,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             public ConcurrentQueue<string> GetBucket(string resourceType, string code)
             {
-                foreach (Dictionary<string, StagedType> layer in new[] { _pending, _staged })
+                if (TryGetStagedBucket(_pending, resourceType, code, out ConcurrentQueue<string> bucket) ||
+                    TryGetStagedBucket(_staged, resourceType, code, out bucket))
                 {
-                    if (layer.TryGetValue(resourceType, out StagedType stagedType))
-                    {
-                        if (stagedType.Buckets.TryGetValue(code, out ConcurrentQueue<string> staged))
-                        {
-                            return staged;
-                        }
-
-                        if (stagedType.IsNew)
-                        {
-                            return null;
-                        }
-                    }
+                    return bucket;
                 }
 
                 return _published.TryGetValue(resourceType, out ConcurrentDictionary<string, ConcurrentQueue<string>> buckets) &&
-                    buckets.TryGetValue(code, out ConcurrentQueue<string> bucket)
+                    buckets.TryGetValue(code, out bucket)
                     ? bucket
                     : null;
             }
@@ -164,29 +154,29 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 var codes = new List<string>();
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (KeyValuePair<string, ConcurrentQueue<string>> bucket in GetPublishedBuckets(resourceType))
+                AddRange(GetPublishedBuckets(resourceType).Select(bucket => bucket.Key));
+                if (_staged.TryGetValue(resourceType, out StagedType stagedType))
                 {
-                    if (seen.Add(bucket.Key))
-                    {
-                        codes.Add(bucket.Key);
-                    }
+                    AddRange(stagedType.Buckets.Keys);
                 }
 
-                foreach (Dictionary<string, StagedType> layer in new[] { _staged, _pending })
+                if (_pending.TryGetValue(resourceType, out StagedType pendingType))
                 {
-                    if (layer.TryGetValue(resourceType, out StagedType stagedType))
-                    {
-                        foreach (string code in stagedType.Buckets.Keys)
-                        {
-                            if (seen.Add(code))
-                            {
-                                codes.Add(code);
-                            }
-                        }
-                    }
+                    AddRange(pendingType.Buckets.Keys);
                 }
 
                 return codes.Where(code => GetBucket(resourceType, code) != null);
+
+                void AddRange(IEnumerable<string> layerCodes)
+                {
+                    foreach (string code in layerCodes)
+                    {
+                        if (seen.Add(code))
+                        {
+                            codes.Add(code);
+                        }
+                    }
+                }
             }
 
             /// <summary>
@@ -267,6 +257,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         }
                     }
                 }
+            }
+
+            private static bool TryGetStagedBucket(
+                Dictionary<string, StagedType> layer,
+                string resourceType,
+                string code,
+                out ConcurrentQueue<string> bucket)
+            {
+                if (layer.TryGetValue(resourceType, out StagedType stagedType))
+                {
+                    if (stagedType.Buckets.TryGetValue(code, out bucket))
+                    {
+                        return true;
+                    }
+
+                    if (stagedType.IsNew)
+                    {
+                        bucket = null;
+                        return true;
+                    }
+                }
+
+                bucket = null;
+                return false;
             }
 
             private sealed class StagedType

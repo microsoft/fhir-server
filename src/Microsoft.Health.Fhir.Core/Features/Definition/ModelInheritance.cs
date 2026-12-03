@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using EnsureThat;
@@ -15,7 +16,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
     /// <summary>
     /// The resource type inheritance graph that search parameter definitions propagate along.
     /// For example, Patient inherits from DomainResource, which inherits from Resource.
-    /// Computed once per <see cref="IModelInfoProvider"/>.
+    /// Cached per <see cref="IModelInfoProvider"/>.
     /// </summary>
     internal sealed class ModelInheritance
     {
@@ -23,9 +24,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         private ModelInheritance(IModelInfoProvider modelInfoProvider)
         {
-            var resourceTypeNames = modelInfoProvider.GetResourceTypeNames().ToArray();
+            var resourceTypeNames = Array.AsReadOnly(modelInfoProvider.GetResourceTypeNames().ToArray());
             var parentByType = new Dictionary<string, string>(StringComparer.Ordinal);
-            var chainByResourceType = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            var chainByResourceType = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             var topologicalOrder = new List<string>();
 
             foreach (string resourceType in resourceTypeNames)
@@ -46,10 +47,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             ResourceTypeNames = resourceTypeNames;
-            TopologicalOrder = topologicalOrder;
+            TopologicalOrder = topologicalOrder.AsReadOnly();
             ParentByType = parentByType;
             ChainByResourceType = chainByResourceType;
-            DescendantsIncludingSelf = descendants.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal);
+            DescendantsIncludingSelf = descendants.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)Array.AsReadOnly(pair.Value.ToArray()), StringComparer.Ordinal);
         }
 
         /// <summary>
@@ -58,7 +59,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         public IReadOnlyList<string> ResourceTypeNames { get; }
 
         /// <summary>
-        /// Every type reachable from <see cref="ResourceTypeNames"/> through base types, parents strictly before children.
+        /// Every type reachable from <see cref="ResourceTypeNames"/> through base types (stopping before Base), parents strictly before children.
         /// </summary>
         public IReadOnlyList<string> TopologicalOrder { get; }
 
@@ -70,12 +71,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         /// <summary>
         /// The inheritance chain of every resource type name, root first and the resource type itself last.
         /// </summary>
-        public IReadOnlyDictionary<string, string[]> ChainByResourceType { get; }
+        public IReadOnlyDictionary<string, IReadOnlyList<string>> ChainByResourceType { get; }
 
         /// <summary>
         /// Every type in <see cref="TopologicalOrder"/> followed by its transitive descendants, in topological order.
         /// </summary>
-        public IReadOnlyDictionary<string, string[]> DescendantsIncludingSelf { get; }
+        public IReadOnlyDictionary<string, IReadOnlyList<string>> DescendantsIncludingSelf { get; }
 
         public static ModelInheritance For(IModelInfoProvider modelInfoProvider)
         {
@@ -84,7 +85,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return Cache.GetValue(modelInfoProvider, provider => new ModelInheritance(provider));
         }
 
-        private static string[] ResolveChain(
+        private static ReadOnlyCollection<string> ResolveChain(
             string resourceType,
             IModelInfoProvider modelInfoProvider,
             Dictionary<string, string> parentByType,
@@ -124,7 +125,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             chain.Reverse();
-            return chain.ToArray();
+            return Array.AsReadOnly(chain.ToArray());
         }
 
         private static string GetBaseTypeName(string type, IModelInfoProvider modelInfoProvider)

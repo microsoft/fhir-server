@@ -18,19 +18,20 @@ using Microsoft.Health.Fhir.ValueSets;
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     /// <summary>
-    /// Stages search parameter definitions into the url and resource type lookups, then publishes them in one step.
+    /// Stages search parameter definitions across one or more <see cref="Apply"/> calls, then writes all staged
+    /// changes to the lookups in <see cref="Publish"/> (urls before buckets).
     /// </summary>
     /// <remarks>
     /// Each <see cref="Apply"/> produces the same lookups a full rebuild would, but only recomputes the
     /// (resource type, code) buckets the applied definitions can change. A bucket's content depends only on
-    /// the ordered definitions with that code that flow into it: the bucket's own live urls, then everything
-    /// that flowed into its base type, then the definitions declared directly on it. An <see cref="Apply"/>
-    /// that throws leaves the session exactly as it was before the call.
+    /// the ordered definitions with that code that flow into it: the resource type's live urls with that code,
+    /// then everything that flowed into its base type, then the definitions declared directly on it.
+    /// An <see cref="Apply"/> that fails validation discards its pending url and bucket changes and leaves
+    /// existing <see cref="SearchParameterInfo"/> definitions untouched. Callers must ensure the underlying
+    /// lookups are not modified concurrently while a session is active.
     /// </remarks>
     internal sealed partial class SearchParameterDefinitionBuildSession
     {
-        private readonly ConcurrentDictionary<string, SearchParameterInfo> _uriDictionary;
-        private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> _resourceTypeDictionary;
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly ISearchParameterComparer<SearchParameterInfo> _searchParameterComparer;
         private readonly ILogger _logger;
@@ -53,8 +54,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(searchParameterComparer, nameof(searchParameterComparer));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
-            _uriDictionary = uriDictionary;
-            _resourceTypeDictionary = resourceTypeDictionary;
             _modelInfoProvider = modelInfoProvider;
             _searchParameterComparer = searchParameterComparer;
             _logger = logger;
@@ -106,10 +105,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         public void Publish()
         {
             EnsureNotPublished();
-            _published = true;
 
             _urls.Publish();
             _buckets.Publish();
+            _published = true;
         }
 
         private void EnsureNotPublished()
@@ -179,15 +178,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 }
             }
 
-            var existingUrls = existing
-                .Where(url => !string.IsNullOrWhiteSpace(url) && _urls.TryGetValue(url, out SearchParameterInfo _))
-                .ToList();
+            var list = new List<SearchParameterInfo>();
+            bool containsIncoming = false;
+            foreach (string url in existing)
+            {
+                if (!string.IsNullOrWhiteSpace(url) && _urls.TryGetValue(url, out SearchParameterInfo existingParam))
+                {
+                    list.Add(existingParam);
+                    if (string.Equals(url, searchParamUrl, StringComparison.Ordinal))
+                    {
+                        containsIncoming = true;
+                    }
+                }
+            }
 
-            var list = existingUrls
-                .Select(url => _urls[url])
-                .ToList();
-
-            if (!existingUrls.Contains(searchParamUrl, StringComparer.Ordinal))
+            if (!containsIncoming)
             {
                 list.Add(searchParam);
             }

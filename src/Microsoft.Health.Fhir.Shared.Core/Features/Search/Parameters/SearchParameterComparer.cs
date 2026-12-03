@@ -271,6 +271,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             {
                 if (_cache.TryGetValue(expression, out LinkedListNode<CacheEntry> existing))
                 {
+                    _lru.Remove(existing);
+                    _lru.AddFirst(existing);
                     return existing.Value.Parsed;
                 }
 
@@ -306,7 +308,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
         {
             if (expsX.Length <= expsY.Length)
             {
-                return ContainsAll(expsY, expsX) ? (expsX.Length == expsY.Length ? 0 : -1) : int.MinValue;
+                if (!ContainsAll(expsY, expsX))
+                {
+                    return int.MinValue;
+                }
+
+                return expsX.Length == expsY.Length ? 0 : -1;
             }
 
             return ContainsAll(expsX, expsY) ? 1 : int.MinValue;
@@ -487,20 +494,6 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 
         private readonly record struct CacheEntry(string Expression, ParsedExpression Parsed);
 
-        private sealed class ParsedExpression
-        {
-            public ParsedExpression(Expression root, Expression[] flattened, bool allNodesSupported)
-            {
-                Root = root;
-                Flattened = flattened;
-                AllNodesSupported = allNodesSupported;
-            }
-
-            public Expression Root { get; }
-
-            public Expression[] Flattened { get; }
-
-            public bool AllNodesSupported { get; }
-        }
+        private sealed record ParsedExpression(Expression Root, Expression[] Flattened, bool AllNodesSupported);
     }
 }

@@ -161,6 +161,22 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
         }
 
         [Fact]
+        public void GivenManyUniqueExpressionsAcrossThreads_WhenComparingConcurrently_ThenResultsAreConsistent()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+
+            // Exceed the 1024-entry LRU cache capacity across concurrent threads to exercise eviction and recency updates.
+            System.Threading.Tasks.Parallel.For(0, 1500, i =>
+            {
+                string exprA = $"Patient.extension('http://example.org/ext-{i}').value";
+                string exprB = $"Patient.extension('http://example.org/ext-{i}').value | Patient.name";
+                Assert.Equal(0, comparer.CompareExpression(exprA, exprA));
+                Assert.Equal(-1, comparer.CompareExpression(exprA, exprB));
+                Assert.Equal(1, comparer.CompareExpression(exprB, exprA));
+            });
+        }
+
+        [Fact]
         public void GivenInformationLogging_WhenComparingExpressions_ThenNoInformationLogIsWritten()
         {
             var logger = Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>();

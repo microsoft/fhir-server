@@ -122,31 +122,36 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         public void GivenDuplicatedScalarElement_WhenOnlyThatPropertyIsRead_ThenItThrowsLikeFhirPathScalar(string duplicated)
         {
             // Arrange
-            ElementNode searchParameter = ElementNode.Root(Provider, KnownResourceTypes.SearchParameter);
-            foreach (string scalar in new[] { "name", "code", "description", "status", "url", "expression", "type" })
+            (string Name, Func<SearchParameterWrapper, string> Read)[] fields =
             {
-                searchParameter.Add(Provider, scalar, $"{scalar}-1", "string");
+                ("name", w => w.Name),
+                ("code", w => w.Code),
+                ("description", w => w.Description),
+                ("status", w => w.Status),
+                ("url", w => w.Url),
+                ("expression", w => w.Expression),
+                ("type", w => w.Type),
+            };
+            ElementNode searchParameter = ElementNode.Root(Provider, KnownResourceTypes.SearchParameter);
+            foreach ((string name, _) in fields)
+            {
+                searchParameter.Add(Provider, name, $"{name}-1", "string");
             }
 
             searchParameter.Add(Provider, duplicated, $"{duplicated}-2", "string");
             var wrapper = new SearchParameterWrapper(searchParameter);
-            Func<string>[] readers =
-            {
-                () => wrapper.Name, () => wrapper.Code, () => wrapper.Description, () => wrapper.Status, () => wrapper.Url, () => wrapper.Expression, () => wrapper.Type,
-            };
-            string[] names = { "name", "code", "description", "status", "url", "expression", "type" };
 
             // Act & Assert
             Assert.Throws<InvalidOperationException>(() => searchParameter.Scalar(duplicated));
-            for (int i = 0; i < names.Length; i++)
+            foreach ((string name, Func<SearchParameterWrapper, string> read) in fields)
             {
-                if (names[i] == duplicated)
+                if (name == duplicated)
                 {
-                    Assert.Throws<InvalidOperationException>(readers[i]);
+                    Assert.Throws<InvalidOperationException>(() => read(wrapper));
                 }
                 else
                 {
-                    Assert.Equal($"{names[i]}-1", readers[i]());
+                    Assert.Equal($"{name}-1", read(wrapper));
                 }
             }
         }
@@ -309,6 +314,47 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             Assert.Throws<InvalidOperationException>(() => wrapper.Name);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenComponentReadThrows_WhenReadingScalars_ThenComponentFailureIsIsolatedToComponentProperty(bool useSourceNode)
+        {
+            // Arrange
+            const string json = "{\"resourceType\":\"SearchParameter\",\"url\":\"http://example.org/SearchParameter/bad-comp\"," +
+                "\"code\":\"bad-comp\",\"status\":\"active\",\"type\":\"composite\",\"component\":[{\"expression\":\"code\"}]}";
+            ITypedElement inner = useSourceNode
+                ? FhirJsonNode.Parse(json).ToTypedElement(Provider)
+                : CreateElementNodeWithComponent("http://example.org/SearchParameter/bad-comp", "bad-comp");
+            ITypedElement decorated = new DelegatingTypedElement(inner, throwOnComponent: true);
+
+            // Act
+            var wrapper = new SearchParameterWrapper(decorated);
+
+            // Assert
+            Assert.Equal("http://example.org/SearchParameter/bad-comp", wrapper.Url);
+            Assert.Equal("bad-comp", wrapper.Code);
+            Assert.Throws<InvalidOperationException>(() => wrapper.Component);
+        }
+
+        [Fact]
+        public void GivenTypedElementWithMismatchedSourceNodeAnnotation_WhenWrapped_ThenFallsBackToTypedElement()
+        {
+            // Arrange
+            ElementNode inner = ElementNode.Root(Provider, KnownResourceTypes.SearchParameter);
+            inner.Add(Provider, "url", "http://example.org/SearchParameter/from-typed", "uri");
+            inner.Add(Provider, "code", "typed-code", "code");
+            ISourceNode mismatchedSourceNode = FhirJsonNode.Parse(
+                "{\"resourceType\":\"Bundle\",\"entry\":[{\"resource\":{\"resourceType\":\"SearchParameter\",\"url\":\"http://example.org/SearchParameter/wrong\"}}]}");
+            ITypedElement decorated = new DelegatingTypedElement(inner, sourceNodeOverride: mismatchedSourceNode);
+
+            // Act
+            var wrapper = new SearchParameterWrapper(decorated);
+
+            // Assert
+            Assert.Equal("http://example.org/SearchParameter/from-typed", wrapper.Url);
+            Assert.Equal("typed-code", wrapper.Code);
+        }
+
         private static void AddSetting(ElementNode vector, string url, string elementName, object value, string instanceType)
         {
             ElementNode setting = vector.Add(Provider, "extension", instanceType: "Extension");
@@ -344,7 +390,60 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             return component;
         }
 
+        private static ElementNode CreateElementNodeWithComponent(string url, string code)
+        {
+            ElementNode searchParameter = ElementNode.Root(Provider, KnownResourceTypes.SearchParameter);
+            searchParameter.Add(Provider, "url", url, "uri");
+            searchParameter.Add(Provider, "code", code, "code");
+            searchParameter.Add(Provider, "component", instanceType: "BackboneElement").Add(Provider, "expression", "code", "string");
+            return searchParameter;
+        }
+
         private static string GetComponentDefinitionByFhirPath(ITypedElement component)
             => component.Scalar("definition.reference")?.ToString() ?? component.Scalar("definition")?.ToString();
+
+        private sealed class DelegatingTypedElement : ITypedElement, Hl7.Fhir.Utility.IAnnotated
+        {
+            private readonly ITypedElement _inner;
+            private readonly ISourceNode _sourceNodeOverride;
+            private readonly bool _throwOnComponent;
+
+            public DelegatingTypedElement(ITypedElement inner, ISourceNode sourceNodeOverride = null, bool throwOnComponent = false)
+            {
+                _inner = inner;
+                _sourceNodeOverride = sourceNodeOverride;
+                _throwOnComponent = throwOnComponent;
+            }
+
+            public string Name => _inner.Name;
+
+            public string InstanceType => _inner.InstanceType;
+
+            public object Value => _inner.Value;
+
+            public string Location => _inner.Location;
+
+            public IElementDefinitionSummary Definition => _inner.Definition;
+
+            public System.Collections.Generic.IEnumerable<ITypedElement> Children(string name = null)
+            {
+                if (_throwOnComponent && string.Equals(name, "component", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Simulated component failure.");
+                }
+
+                return _inner.Children(name);
+            }
+
+            public System.Collections.Generic.IEnumerable<object> Annotations(Type type)
+            {
+                if (_sourceNodeOverride != null && type == typeof(ISourceNode))
+                {
+                    return new object[] { _sourceNodeOverride };
+                }
+
+                return _inner is Hl7.Fhir.Utility.IAnnotated annotated ? annotated.Annotations(type) : Array.Empty<object>();
+            }
+        }
     }
 }

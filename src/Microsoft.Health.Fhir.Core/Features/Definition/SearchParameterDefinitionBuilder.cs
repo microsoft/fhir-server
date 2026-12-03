@@ -130,6 +130,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         {
             bool classifyTemporalType = isSystemDefined && enableTemporalClassification;
             var issues = new List<OperationOutcomeIssue>();
+            List<SearchParameterInfo> deferredSystemDefined = null;
+            List<SearchParameterInfo> deferredProfileTypeFixes = null;
+            List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> deferredComponentResolutions = null;
             var searchParameters = searchParamCollection.Select((x, entryIndex) =>
             {
                 try
@@ -158,17 +161,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     SearchParameterInfo searchParameterInfo = GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType);
 
                     // Mark spec-defined search parameters as system-defined.
-                    // Once marked, this should remain true across subsequent Build calls.
+                    // Once marked, this should remain true across subsequent Build/Apply calls.
+                    // Defer in-place mutations until validation completes so a failed Apply leaves existing definitions untouched.
                     bool wasSystemDefined = searchParameterInfo.IsSystemDefined;
-                    searchParameterInfo.IsSystemDefined |= isSystemDefined;
-
-                    if (!wasSystemDefined && searchParameterInfo.IsSystemDefined)
+                    if (!wasSystemDefined && isSystemDefined)
                     {
-                        logger.LogDebug(
-                            "SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}",
-                            searchParameterInfo.Url?.OriginalString,
-                            searchParameterInfo.Code,
-                            isSystemDefined);
+                        (deferredSystemDefined ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
                     }
                     else if (wasSystemDefined && !isSystemDefined)
                     {
@@ -182,7 +180,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     if (searchParameterInfo.Code == "_profile" && searchParameterInfo.Type == SearchParamType.Reference)
                     {
                         // _profile can't be handled as a reference since it points to an external permalink
-                        searchParameterInfo.Type = SearchParamType.Uri;
+                        (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
                     }
                 }
                 catch (FormatException)
@@ -199,8 +197,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             EnsureNoIssues();
 
-            SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
-
             var validatedSearchParameters = new List<(string ResourceType, SearchParameterInfo SearchParameter)>
             {
                 // _type is currently missing from the search params definition bundle, so we inject it in here.
@@ -211,10 +207,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             // It must always be marked as such so that SearchParameterStatusManager never sets
             // IsSearchable = false on it (which causes SearchParameterNotSupportedException
             // in background tasks that lack an HTTP request context).
-            // Note: Build() is called multiple times — once with isSystemDefined=true for the
+            // Note: Build()/Apply() is called multiple times — once with isSystemDefined=true for the
             // spec bundle, and again with isSystemDefined=false for custom/user SearchParameters.
             // We unconditionally set true here because _type is always system-defined regardless
-            // of which call site invokes Build().
+            // of which call site invokes Build()/Apply().
             SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
 
             // Unconditionally register the static ResourceTypeSearchParameter in uriDictionary.
@@ -285,7 +281,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                             continue;
                         }
 
-                        compositeSearchParameter.Component[componentIndex].ResolvedSearchParameter = componentSearchParameter;
+                        (deferredComponentResolutions ??= new List<(SearchParameterComponentInfo, SearchParameterInfo)>())
+                            .Add((compositeSearchParameter.Component[componentIndex], componentSearchParameter));
                     }
                 }
 
@@ -324,6 +321,38 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             EnsureNoIssues();
+
+            if (deferredSystemDefined != null)
+            {
+                foreach (SearchParameterInfo searchParameterInfo in deferredSystemDefined)
+                {
+                    if (!searchParameterInfo.IsSystemDefined)
+                    {
+                        searchParameterInfo.IsSystemDefined = true;
+                        logger.LogDebug(
+                            "SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}",
+                            searchParameterInfo.Url?.OriginalString,
+                            searchParameterInfo.Code,
+                            isSystemDefined);
+                    }
+                }
+            }
+
+            if (deferredProfileTypeFixes != null)
+            {
+                foreach (SearchParameterInfo searchParameterInfo in deferredProfileTypeFixes)
+                {
+                    searchParameterInfo.Type = SearchParamType.Uri;
+                }
+            }
+
+            if (deferredComponentResolutions != null)
+            {
+                foreach ((SearchParameterComponentInfo component, SearchParameterInfo resolved) in deferredComponentResolutions)
+                {
+                    component.ResolvedSearchParameter = resolved;
+                }
+            }
 
             return validatedSearchParameters;
 
