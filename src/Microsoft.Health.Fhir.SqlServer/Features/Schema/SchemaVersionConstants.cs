@@ -8,7 +8,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
     public static class SchemaVersionConstants
     {
         public const int Min = (int)SchemaVersion.V113;
-        public const int Max = (int)SchemaVersion.V125;
+        public const int Max = (int)SchemaVersion.V126;
         public const int MinForUpgrade = (int)SchemaVersion.V111; // this is the latest full schema snapshot, starting with which we can upgrade to the latest version.
         public const int SearchParameterStatusSchemaVersion = (int)SchemaVersion.V6;
         public const int SupportForReferencesWithMissingTypeVersion = (int)SchemaVersion.V7;
@@ -43,6 +43,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
         public const int Sharding = (int)SchemaVersion.V123;
         public const int MergeCommitOutsideTransaction = (int)SchemaVersion.V124;
         public const int ShardOrphanCleanup = (int)SchemaVersion.V125;
+        public const int ShardRoutingSeekPinning = (int)SchemaVersion.V126;
 
         // It is currently used in Azure Healthcare APIs.
         public const int ParameterizedRemovePartitionFromResourceChangesVersion = (int)SchemaVersion.V21;

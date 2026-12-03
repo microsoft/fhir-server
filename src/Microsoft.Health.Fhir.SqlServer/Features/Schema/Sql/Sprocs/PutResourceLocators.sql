@@ -11,23 +11,28 @@ DECLARE @SP varchar(100) = object_name(@@procid)
        ,@Rows int = 0
 
 BEGIN TRY
+  -- Every statement drives nested-loop seeks from the input list. A plan compiled for a large input (or after a statistics update)
+  -- can otherwise scan the whole table and then be reused for the small inputs most writes send.
   -- An existing locator a write is about to use must not look old to the orphan cleanup watchdog, whose grace period exceeds the
   -- 10 minute refresh threshold plus the longest write. The threshold keeps repeated writes from rewriting the row.
   UPDATE B SET LastWriteDate = getUTCdate()
     FROM @Locators A
-         JOIN dbo.ResourceLocator B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
+         JOIN dbo.ResourceLocator B WITH (FORCESEEK) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
     WHERE B.LastWriteDate < dateadd(minute, -10, getUTCdate())
+    OPTION (LOOP JOIN)
 
   INSERT INTO dbo.ResourceLocator
          ( ResourceTypeId, ResourceId, Bucket )
     SELECT ResourceTypeId, ResourceId, Bucket
       FROM @Locators A
-      WHERE NOT EXISTS (SELECT * FROM dbo.ResourceLocator B WITH (UPDLOCK, HOLDLOCK) WHERE B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId)
+      WHERE NOT EXISTS (SELECT * FROM dbo.ResourceLocator B WITH (UPDLOCK, HOLDLOCK, FORCESEEK) WHERE B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId)
+      OPTION (LOOP JOIN)
   SET @Rows = @@rowcount
 
   SELECT B.ResourceTypeId, B.ResourceId, B.Bucket
     FROM @Locators A
-         JOIN dbo.ResourceLocator B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
+         JOIN dbo.ResourceLocator B WITH (FORCESEEK) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
+    OPTION (LOOP JOIN)
 
   EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@Rows
 END TRY
