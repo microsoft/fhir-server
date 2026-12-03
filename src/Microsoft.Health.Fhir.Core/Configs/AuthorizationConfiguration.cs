@@ -4,8 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
-using System.Collections.Immutable;
-using Microsoft.Health.Fhir.Core.Features.Security;
 
 namespace Microsoft.Health.Fhir.Core.Configs
 {
@@ -14,8 +12,6 @@ namespace Microsoft.Health.Fhir.Core.Configs
         public string RolesClaim { get; set; } = "roles";
 
         public bool Enabled { get; set; }
-
-        public IReadOnlyList<Role> Roles { get; internal set; } = ImmutableList<Role>.Empty;
 
         public IReadOnlyList<string> ScopesClaim { get; set; } = new List<string>() { "scp" };
 

@@ -3,15 +3,20 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
+using System.Collections.Frozen;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Schema;
@@ -20,34 +25,37 @@ using Newtonsoft.Json.Serialization;
 namespace Microsoft.Health.Fhir.Core.Features.Security
 {
     /// <summary>
-    /// Reads in roles from roles.json and validates against roles.json.schema and then
-    /// sets <see cref="AuthorizationConfiguration.Roles"/>.
-    /// We do not use asp.net configuration for reading in these settings
-    /// because the binder provides no error handling (and its merging
-    /// behavior when multiple config providers set array elements can
-    /// lead to unexpected results)
+    /// The RBAC roles from roles.json, validated against roles.schema.json and keyed by role name (case-insensitive).
+    /// Loaded once while the app starts; roles never change at runtime.
     /// </summary>
-    public class RoleLoader : IHostedService
+    /// <remarks>
+    /// Registered as a required cache, so an invalid roles.json stops the app from starting. We do not use ASP.NET
+    /// configuration for these settings because the binder provides no error handling, and its merging behavior when
+    /// multiple config providers set array elements can lead to unexpected results.
+    /// </remarks>
+    public sealed class RoleCache : GlobalCache<IReadOnlyDictionary<string, Role>>
     {
-        private readonly AuthorizationConfiguration _authorizationConfiguration;
-        private readonly IHostEnvironment _hostEnvironment;
-        private readonly Microsoft.Extensions.FileProviders.IFileProvider _fileProvider;
+        private readonly IFileProvider _fileProvider;
 
-        public RoleLoader(AuthorizationConfiguration authorizationConfiguration, IHostEnvironment hostEnvironment)
+        /// <summary>
+        /// Initializes a new instance of the <see cref="RoleCache"/> class.
+        /// </summary>
+        /// <param name="hostEnvironment">The host environment whose content root contains roles.json.</param>
+        /// <param name="logger">The logger.</param>
+        public RoleCache(IHostEnvironment hostEnvironment, ILogger<RoleCache> logger)
+            : base(logger)
         {
-            EnsureArg.IsNotNull(authorizationConfiguration, nameof(authorizationConfiguration));
             EnsureArg.IsNotNull(hostEnvironment, nameof(hostEnvironment));
-            EnsureArg.IsNotNull(hostEnvironment.ContentRootFileProvider, nameof(hostEnvironment.ContentRootFileProvider));
-
-            _authorizationConfiguration = authorizationConfiguration;
-            _hostEnvironment = hostEnvironment;
-            _fileProvider = hostEnvironment.ContentRootFileProvider;
+            _fileProvider = EnsureArg.IsNotNull(hostEnvironment.ContentRootFileProvider, nameof(hostEnvironment.ContentRootFileProvider));
         }
 
-        public Task StartAsync(CancellationToken cancellationToken)
-        {
-            using Stream schemaContents = GetType().Assembly.GetManifestResourceStream(GetType(), "roles.schema.json");
+        /// <inheritdoc />
+        /// <exception cref="InvalidDefinitionException">roles.json is invalid or contains duplicate role names.</exception>
+        protected override ValueTask<IReadOnlyDictionary<string, Role>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) => new(LoadRoles());
 
+        private FrozenDictionary<string, Role> LoadRoles()
+        {
+            using Stream schemaContents = typeof(RoleCache).Assembly.GetManifestResourceStream(typeof(RoleCache), "roles.schema.json");
             using Stream rolesContents = _fileProvider.GetFileInfo("roles.json").CreateReadStream();
 
             var jsonSerializer = JsonSerializer.Create(new JsonSerializerSettings { Converters = { new StringEnumConverter(new CamelCaseNamingStrategy()) } });
@@ -63,11 +71,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
                 throw new InvalidDefinitionException(string.Format(Core.Resources.ErrorValidatingRoles, args.Message));
 
             RolesContract roleContract = jsonSerializer.Deserialize<RolesContract>(validatingReader);
+            Role[] roles = roleContract.Roles.Select(RoleContractToRole).ToArray();
 
-            _authorizationConfiguration.Roles = roleContract.Roles.Select(RoleContractToRole).ToArray();
-
-            // validate that names are all unique
-            foreach (IGrouping<string, Role> grouping in _authorizationConfiguration.Roles.GroupBy(r => r.Name))
+            // Role names are matched case-insensitively, so they must be unique ignoring case.
+            foreach (IGrouping<string, Role> grouping in roles.GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
             {
                 if (grouping.Count() > 1)
                 {
@@ -76,12 +83,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
                 }
             }
 
-            return Task.CompletedTask;
+            return roles.ToFrozenDictionary(r => r.Name, StringComparer.OrdinalIgnoreCase);
         }
 
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-        private Role RoleContractToRole(RoleContract roleContract)
+        private static Role RoleContractToRole(RoleContract roleContract)
         {
             DataActions dataActions = roleContract.DataActions.Aggregate(default(DataActions), (acc, a) => acc | a);
             DataActions notDataActions = roleContract.NotDataActions.Aggregate(default(DataActions), (acc, a) => acc | a);
@@ -89,12 +94,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
             return new Role(roleContract.Name, dataActions & ~notDataActions, roleContract.Scopes.Single());
         }
 
-        private class RolesContract
+        private sealed class RolesContract
         {
             public RoleContract[] Roles { get; set; }
         }
 
-        private class RoleContract
+        private sealed class RoleContract
         {
             public string Name { get; set; }
 

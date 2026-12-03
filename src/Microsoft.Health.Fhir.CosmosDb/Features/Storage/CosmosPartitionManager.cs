@@ -16,7 +16,7 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Storage
         public bool IsEnabled => false;
 
         /// <inheritdoc />
-        public IReadOnlyList<string> PartitionIds => Array.Empty<string>();
+        public IReadOnlyCollection<IPartitionInfo> GetPartitions() => [];
 
         /// <inheritdoc />
         public bool TryGetPartition(string partitionId, out IPartitionInfo partitionInfo)

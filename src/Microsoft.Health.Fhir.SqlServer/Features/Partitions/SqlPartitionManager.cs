@@ -16,31 +16,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Partitions
     /// <summary>Maintains an immutable startup snapshot of SQL partition settings.</summary>
     public sealed class SqlPartitionManager : IPartitionManager
     {
-        private readonly DatabasePartitioningOptions _options;
+        private readonly FrozenDictionary<string, IPartitionInfo> _partitions;
 
         /// <summary>Initializes the partition registry.</summary>
         public SqlPartitionManager(IOptions<DatabasePartitioningOptions> options)
         {
-            _options = EnsureArg.IsNotNull(options?.Value, nameof(options));
+            _partitions = EnsureArg.IsNotNull(options?.Value, nameof(options)).Partitions.ToFrozenDictionary(
+                p => p.Key,
+                p => (IPartitionInfo)new SqlPartitionInfo { Database = p.Value.Database, Id = p.Key },
+                StringComparer.Ordinal);
         }
 
         /// <inheritdoc />
-        public bool IsEnabled => _options.Partitions.Count > 0;
+        public bool IsEnabled => _partitions.Count > 0;
 
         /// <inheritdoc />
-        public IReadOnlyList<string> PartitionIds => _options.Partitions.Keys.Order(StringComparer.Ordinal).ToArray();
+        public IReadOnlyCollection<IPartitionInfo> GetPartitions() => _partitions.Values;
 
         /// <inheritdoc />
-        public bool TryGetPartition(string partitionId, out IPartitionInfo partitionInfo)
-        {
-            if (_options.Partitions.TryGetValue(partitionId, out PartitionOptions partition))
-            {
-                partitionInfo = new SqlPartitionInfo { Database = partition.Database, Id = partitionId };
-                return true;
-            }
-
-            partitionInfo = default;
-            return false;
-        }
+        public bool TryGetPartition(string partitionId, out IPartitionInfo partitionInfo) =>
+            _partitions.TryGetValue(partitionId, out partitionInfo);
     }
 }

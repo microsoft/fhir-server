@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -19,6 +19,7 @@ using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -31,6 +32,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Core.UnitTests.Features.Caching;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
@@ -71,6 +73,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly ScopedCache<CustomQueryProcedures> _customQueries;
+        private readonly ScopedCache<DatabaseParameters> _databaseParameters;
         private readonly SqlServerSearchService _searchService;
         private readonly CoreFeatureConfiguration _coreFeatureConfiguration = new CoreFeatureConfiguration();
 
@@ -86,6 +90,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             _requestContextAccessor.RequestContext.Partition.Returns(new SqlPartitionInfo { Id = "partition-a", Database = "database-a" });
             _queryHashCalculator = Substitute.For<ISqlQueryHashCalculator>();
             _queryPlanReuseChecker = Substitute.For<IQueryPlanReuseChecker>();
+            _customQueries = new ScopedCache<CustomQueryProcedures>(
+                TestPartitionCache<CustomQueryProcedures>.Returning(CustomQueryProcedures.Create([])),
+                _requestContextAccessor);
+            _databaseParameters = new ScopedCache<DatabaseParameters>(
+                TestPartitionCache<DatabaseParameters>.Returning(DatabaseParameters.Empty),
+                _requestContextAccessor);
 
             var config = new SqlServerDataStoreConfiguration
             {
@@ -130,6 +140,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
                 _queryPlanReuseChecker,
+                _customQueries,
+                _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
                 NullLogger<SqlServerSearchService>.Instance);
         }
@@ -583,7 +595,65 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             return model;
         }
 
-        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model)
+        [Fact]
+        public async Task GivenTheCustomQueryCacheFailsToLoad_WhenSearching_ThenSearchContinuesWithoutCustomQueries()
+        {
+            // Arrange
+            var failingCache = new ScopedCache<CustomQueryProcedures>(
+                new TestPartitionCache<CustomQueryProcedures>((_, _, _) => throw new InvalidOperationException("load failed")),
+                _requestContextAccessor);
+            SqlServerSearchService searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService), failingCache);
+
+            // Act
+            CustomQueryProcedures customQueries = await searchService.GetCustomQueriesAsync(CancellationToken.None);
+
+            // Assert
+            Assert.Null(customQueries);
+        }
+
+        [Fact]
+        public async Task GivenTheSearchIsCancelled_WhenLoadingCustomQueries_ThenTheCancellationPropagates()
+        {
+            // Arrange
+            using var cancellation = new CancellationTokenSource();
+            await cancellation.CancelAsync();
+            var cancellingCache = new ScopedCache<CustomQueryProcedures>(
+                new TestPartitionCache<CustomQueryProcedures>((_, _, ct) => throw new OperationCanceledException(ct)),
+                _requestContextAccessor);
+            SqlServerSearchService searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService), cancellingCache);
+
+            // Act / Assert
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => searchService.GetCustomQueriesAsync(cancellation.Token));
+        }
+
+        [Theory]
+        [InlineData(5001, null, null, true)] // defaults: threshold 5000 ms, logging enabled
+        [InlineData(5000, null, null, false)] // must exceed the threshold
+        [InlineData(1500, 1000d, null, true)] // threshold from dbo.Parameters
+        [InlineData(6000, 10000d, null, false)]
+        [InlineData(6000, null, 0d, false)] // logging turned off
+        public void GivenAQueryDuration_WhenCheckingIfLongRunning_ThenTheThresholdAndFlagFromParametersApply(long elapsedMilliseconds, double? threshold, double? enabled, bool expected)
+        {
+            // Arrange
+            var numbers = new Dictionary<string, double>();
+            if (threshold.HasValue)
+            {
+                numbers[SqlServerSearchService.LongRunningQueryDetailsThresholdId] = threshold.Value;
+            }
+
+            if (enabled.HasValue)
+            {
+                numbers[SqlServerSearchService.LongRunningQueryDetailsParameterId] = enabled.Value;
+            }
+
+            // Act
+            bool isLongRunning = SqlServerSearchService.IsLongRunning(new DatabaseParameters(numbers), elapsedMilliseconds);
+
+            // Assert
+            Assert.Equal(expected, isLongRunning);
+        }
+
+        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ScopedCache<CustomQueryProcedures> customQueries = null)
         {
             var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
             var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
@@ -620,6 +690,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
                 _queryPlanReuseChecker,
+                customQueries ?? _customQueries,
+                _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
                 NullLogger<SqlServerSearchService>.Instance);
         }
@@ -709,6 +781,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
                     _queryPlanReuseChecker,
+                    _customQueries,
+                    _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),
                     NullLogger<SqlServerSearchService>.Instance);
             });
@@ -759,6 +833,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
                     _queryPlanReuseChecker,
+                    _customQueries,
+                    _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),
                     NullLogger<SqlServerSearchService>.Instance);
             });
@@ -809,6 +885,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
                     _queryPlanReuseChecker,
+                    _customQueries,
+                    _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),
                     NullLogger<SqlServerSearchService>.Instance);
             });
