@@ -308,17 +308,87 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
-        public async Task GivenACompartmentSearchOfSeveralTypes_WhenThePatientHasPointers_ThenNoShardIsRestricted()
+        public async Task GivenACompartmentSearchOfSeveralTypes_WhenThePatientHasPointers_ThenThePointerShardIsRestrictedToThePointedResourcesAndTheirTypes()
         {
             string patientId = PatientOnShard(1);
             _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "obs-a", BucketOnShard(2)));
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, "Group", "group-a", BucketOnShard(0)));
 
             await _service.SearchAsync(
                 Search(Expression.And(Types(KnownResourceTypes.Observation, "Device"), Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId))),
                 CancellationToken.None);
 
+            // The Group pointer is of a type the search excludes, so it doesn't route the search to shard 0.
+            Assert.Equal(new short[] { 1, 2 }, SearchedShards());
+            Assert.All(_shards[1].Searches, o => Assert.Null(RestrictedIds(o)));
+            Assert.All(_shards[1].Searches, o => Assert.Empty(Compartment(o).FilteredResourceTypes));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { "obs-a" }, RestrictedIds(o)));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { KnownResourceTypes.Observation }, Compartment(o).FilteredResourceTypes));
+        }
+
+        [Fact]
+        public async Task GivenAnAllTypesPatientCompartmentSearch_WhenThePatientHasPointers_ThenEachPointerShardOnlyMatchesItsPointedResourcesAndTypes()
+        {
+            string patientId = PatientOnShard(1);
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "obs-a", BucketOnShard(2)));
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, "Group", "group-a", BucketOnShard(2)));
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "obs-b", BucketOnShard(0)));
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "obs-c", BucketOnShard(1)));
+
+            await _service.SearchAsync(Search(Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId)), CancellationToken.None);
+
+            Assert.Equal(new short[] { 0, 1, 2 }, SearchedShards());
+            Assert.All(_shards[1].Searches, o => Assert.Null(RestrictedIds(o)));
+            Assert.All(_shards[1].Searches, o => Assert.Empty(Compartment(o).FilteredResourceTypes));
+            Assert.All(_shards[0].Searches, o => Assert.Equal(new[] { "obs-b" }, RestrictedIds(o)));
+            Assert.All(_shards[0].Searches, o => Assert.Equal(new[] { KnownResourceTypes.Observation }, Compartment(o).FilteredResourceTypes));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { "group-a", "obs-a" }, RestrictedIds(o)));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { "Group", KnownResourceTypes.Observation }, Compartment(o).FilteredResourceTypes));
+        }
+
+        [Fact]
+        public async Task GivenAPatientCompartmentSearchFilteredToSeveralTypes_WhenAShardHasPointersOfOnlyOne_ThenThatShardIsNarrowedToIt()
+        {
+            string patientId = PatientOnShard(1);
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, "Group", "group-a", BucketOnShard(2)));
+
+            await _service.SearchAsync(Search(Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId, KnownResourceTypes.Observation, "Group")), CancellationToken.None);
+
+            Assert.Equal(new short[] { 1, 2 }, SearchedShards());
+            Assert.All(_shards[1].Searches, o => Assert.Equal(new[] { KnownResourceTypes.Observation, "Group" }, Compartment(o).FilteredResourceTypes));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { "Group" }, Compartment(o).FilteredResourceTypes));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { "group-a" }, RestrictedIds(o)));
+        }
+
+        [Fact]
+        public async Task GivenAnAllTypesPatientCompartmentSearch_WhenAShardHasMorePointedIdsThanTheLimit_ThenThatShardIsNarrowedToTheTypesButNotTheIds()
+        {
+            string patientId = PatientOnShard(1);
+            for (int i = 0; i <= ShardedSearchService.MaxPointerIdRestriction; i++)
+            {
+                _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, $"obs-{i}", BucketOnShard(2)));
+            }
+
+            await _service.SearchAsync(Search(Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId)), CancellationToken.None);
+
             Assert.Equal(new short[] { 1, 2 }, SearchedShards());
             Assert.All(_shards[2].Searches, o => Assert.Null(RestrictedIds(o)));
+            Assert.All(_shards[2].Searches, o => Assert.Equal(new[] { KnownResourceTypes.Observation }, Compartment(o).FilteredResourceTypes));
+        }
+
+        [Fact]
+        public async Task GivenAHistoryCompartmentSearch_WhenThePatientHasPointers_ThenThePointerShardIsNotRestricted()
+        {
+            string patientId = PatientOnShard(1);
+            _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, "obs-a", BucketOnShard(2)));
+            SearchOptions options = Search(Expression.CompartmentSearch(KnownResourceTypes.Patient, patientId));
+            options.ResourceVersionTypes = ResourceVersionType.Latest | ResourceVersionType.History;
+
+            await _service.SearchAsync(options, CancellationToken.None);
+
+            Assert.Contains((short)2, SearchedShards());
+            Assert.All(_shards[2].Searches, o => Assert.Null(RestrictedIds(o)));
+            Assert.All(_shards[2].Searches, o => Assert.Empty(Compartment(o).FilteredResourceTypes));
         }
 
         [Fact]
@@ -1272,6 +1342,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 .Where(e => ReferenceEquals(e.Parameter, IdParameter))
                 .Select(e => (e.Expression as InExpression<string>)?.Values.ToArray())
                 .FirstOrDefault(v => v != null);
+
+        private static CompartmentSearchExpression Compartment(SearchOptions options)
+            => Assert.Single(Descendants(options.Expression).OfType<CompartmentSearchExpression>());
 
         private static Expression Name(string value) => Expression.SearchParameter(NameParameter, Expression.StringEquals(FieldName.String, null, value, false));
 
