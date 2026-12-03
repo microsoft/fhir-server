@@ -1,7 +1,7 @@
 ------------------------------ MODULE CapabilityWarmup ------------------------------
 (***************************************************************************)
 (* Model of SystemConformanceProvider (Microsoft FHIR Server) concurrency: *)
-(*   PR   = perf-validation/capability-warmup @ 7e8d1a871 + Volatile fix *)
+(*   PR   = capability warmup design (this branch)                         *)
 (*   MAIN = origin/main (no warmup, rebuild handler syncs only _builder)   *)
 (*                                                                         *)
 (* Abstractions                                                            *)
@@ -28,7 +28,7 @@ CONSTANTS PR, AtomicProviders, ReadWarmFirst, NFg, NBg, NR, K
 \* ReadWarmFirst = TRUE (default PR model) matches the current code: the rebuild handler does
 \*   Volatile.Read(ref _warmBuilder) and THEN Volatile.Read(ref _builder); adoption still writes
 \*   _builder first, then Volatile.Write(ref _warmBuilder, null).
-\* ReadWarmFirst = FALSE is the old-order variant at 7e8d1a871 (new[] { _builder, _warmBuilder }).
+\* ReadWarmFirst = FALSE is the earlier order that read new[] { _builder, _warmBuilder }.
 
 FG   == 1..NFg
 BG   == 11..(10 + NBg)
@@ -178,7 +178,7 @@ fair process warm = WARM
 variables lb = 0, succ = FALSE, wrv = 0;
 begin
 w0: if ~PR then goto Done; end if;
-w0a: warmupStarted := TRUE;      \* Interlocked guard won; _warmup = Task.Run(...)
+w0a: if cancelled then goto Done; else warmupStarted := TRUE; end if; \* lock (_warmupLock): start only if not cancelled
 w1: if ctsDisposed then
         warmAfterDispose := TRUE; \* ObjectDisposedException on Token, caught and logged
         goto Done;
@@ -630,8 +630,11 @@ w0 == /\ pc[WARM] = "w0"
                       grv, lb, succ, wrv, myv, rb1, rb2, it, ls, dr, dw >>
 
 w0a == /\ pc[WARM] = "w0a"
-       /\ warmupStarted' = TRUE
-       /\ pc' = [pc EXCEPT ![WARM] = "w1"]
+       /\ IF cancelled
+             THEN /\ pc' = [pc EXCEPT ![WARM] = "Done"]
+                  /\ UNCHANGED warmupStarted
+             ELSE /\ warmupStarted' = TRUE
+                  /\ pc' = [pc EXCEPT ![WARM] = "w1"]
        /\ UNCHANGED << W, nextB, bver, bIndep, bDep, builder, warmBuilder, sem, 
                        listedV, bgStmt, metadata, cancelled, ctsDisposed, 
                        rebuilderStarted, completed, healedV, warmOK, 
