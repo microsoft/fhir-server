@@ -163,9 +163,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
             HtmlParseError.BogusComment,
             HtmlParseError.CharacterReferenceInvalidCode,
             HtmlParseError.ClosingSlashMisplaced,
+            HtmlParseError.CommentEndedUnexpected,
+            HtmlParseError.CommentEndedWithDash,
+            HtmlParseError.CommentEndedWithEM,
             HtmlParseError.EOF,
             HtmlParseError.TagClosingMismatch,
             HtmlParseError.TagDoesNotMatchCurrentNode,
+            HtmlParseError.UndefinedMarkupDeclaration,
         };
 
         private const string HtmlTemplate = "<!DOCTYPE html><body>{0}</body>";
@@ -181,6 +185,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
         /// <summary>
         /// Validates that the provided HTML uses only Elements and Attributes specified in the FHIR specification
+        /// and rejects malformed comments and markup declarations, including CDATA sections.
+        /// Image sources may use relative references or an allowed absolute URL scheme.
         /// </summary>
         /// <param name="html">The raw input HTML</param>
         /// <returns>An enumeration of errors</returns>
@@ -196,68 +202,64 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
                 parser.Error += (sender, error) => errors.Add((HtmlErrorEvent)error);
 
-                var dom = parser.ParseDocument(string.Format(HtmlTemplate, html));
-
-                // Report parsing errors
-                if (errors.Any())
+                using (var dom = parser.ParseDocument(string.Format(HtmlTemplate, html)))
                 {
-                    foreach (var error in errors.Where(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
+                    // Ignored parse errors must not bypass element and attribute validation.
+                    if (errors.Any(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
                     {
-                        yield return string.Format(Core.Resources.IllegalHtmlParsingError, error.Message, error.Position.Line, error.Position.Column);
+                        foreach (var error in errors.Where(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
+                        {
+                            yield return string.Format(Core.Resources.IllegalHtmlParsingError, error.Message, error.Position.Line, error.Position.Column);
+                        }
+
+                        yield break;
                     }
 
-                    yield break;
-                }
+                    var htmlBodyElement = dom.Children.OfType<IHtmlHtmlElement>().FirstOrDefault()
+                        ?.Children.OfType<IHtmlBodyElement>().FirstOrDefault();
 
-                var htmlBodyElement = dom.Children.OfType<IHtmlHtmlElement>().FirstOrDefault()
-                    ?.Children.OfType<IHtmlBodyElement>().FirstOrDefault();
+                    // According to https://www.hl7.org/fhir/narrative.html
+                    // the provided html must be contained within a <div> element.
+                    // Here we check the Body element has exactly 1 child that is a Div
 
-                // According to https://www.hl7.org/fhir/narrative.html
-                // the provided html must be contained within a <div> element.
-                // Here we check the Body element has exactly 1 child that is a Div
+                    var bodyChildren = htmlBodyElement?.Children;
+                    if (bodyChildren == null || bodyChildren.Length != 1)
+                    {
+                        yield return Core.Resources.IllegalHtmlOuterDiv;
+                        yield break;
+                    }
 
-                var bodyChildren = htmlBodyElement?.Children;
-                if (bodyChildren == null || bodyChildren.Length != 1)
-                {
-                    yield return Core.Resources.IllegalHtmlOuterDiv;
-                    yield break;
-                }
+                    var containerDiv = bodyChildren[0] as IHtmlDivElement;
+                    if (containerDiv == null)
+                    {
+                        yield return Core.Resources.IllegalHtmlOuterDiv;
+                        yield break;
+                    }
 
-                var containerDiv = bodyChildren[0] as IHtmlDivElement;
-                if (containerDiv == null)
-                {
-                    yield return Core.Resources.IllegalHtmlOuterDiv;
-                    yield break;
-                }
+                    // Div element must have some non-whitespace content
+                    if (string.IsNullOrWhiteSpace(containerDiv.InnerHtml))
+                    {
+                        yield return Core.Resources.IllegalHtmlEmpty;
+                        yield break;
+                    }
 
-                // Div element must have some non-whitespace content
-                if (string.IsNullOrWhiteSpace(containerDiv.InnerHtml))
-                {
-                    yield return Core.Resources.IllegalHtmlEmpty;
-                    yield break;
-                }
+                    var invalidHtml = new List<string>();
 
-                var invalidHtml = new List<string>();
+                    Action<IElement, IAttr> dangerousHrefHandler =
+                        _coreFeatureConfiguration.RejectDangerousNarrativeHrefs
+                            ? (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName))
+                            : (el, attr) => _logger.LogWarning("Narrative HTML contains a potentially dangerous href scheme in attribute '{Attribute}' on element '{Element}'. Value: '{Value}'.", attr.Name, el.NodeName, attr.Value);
 
-                Action<IElement, IAttr> dangerousHrefHandler;
-                if (_coreFeatureConfiguration.RejectDangerousNarrativeHrefs)
-                {
-                    dangerousHrefHandler = (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName));
-                }
-                else
-                {
-                    dangerousHrefHandler = (el, attr) => _logger.LogWarning("Narrative HTML contains a potentially dangerous href scheme in attribute '{Attribute}' on element '{Element}'. Value: '{Value}'.", attr.Name, el.NodeName, attr.Value);
-                }
+                    CheckHtmlElements(
+                        containerDiv,
+                        el => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlElement, el.NodeName)),
+                        (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName)),
+                        dangerousHrefHandler);
 
-                CheckHtmlElements(
-                    containerDiv,
-                    el => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlElement, el.NodeName)),
-                    (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName)),
-                    dangerousHrefHandler);
-
-                foreach (var htmlError in invalidHtml)
-                {
-                    yield return htmlError;
+                    foreach (var htmlError in invalidHtml)
+                    {
+                        yield return htmlError;
+                    }
                 }
             }
         }
@@ -333,7 +335,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
                 if (string.Equals("src", attr.Name, StringComparison.OrdinalIgnoreCase))
                 {
                     string normalizedSrc = NormalizeUrlSchemeValue(attr.Value);
-                    if (!AllowedSrcSchemes.Any(x => normalizedSrc.StartsWith(x, StringComparison.OrdinalIgnoreCase)))
+                    if (!IsRelativeSrc(normalizedSrc) && !AllowedSrcSchemes.Any(x => normalizedSrc.StartsWith(x, StringComparison.OrdinalIgnoreCase)))
                     {
                         onInvalidAttr(element, attr);
                     }
@@ -348,6 +350,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
                     }
                 }
             }
+        }
+
+        private static bool IsRelativeSrc(string value)
+        {
+            // A scheme's colon must precede any path, query, or fragment delimiter.
+            int colon = value.IndexOf(':', StringComparison.Ordinal);
+            return colon < 0 || value.AsSpan(0, colon).IndexOfAny('/', '?', '#') >= 0;
         }
 
         /// <summary>
