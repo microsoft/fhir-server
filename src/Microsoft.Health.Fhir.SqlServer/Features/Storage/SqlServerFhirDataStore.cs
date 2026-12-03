@@ -147,6 +147,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         internal static TimeSpan MergeResourcesTransactionHeartbeatPeriod => TimeSpan.FromSeconds(10);
 
+        /// <summary>
+        /// Gets or sets how long a write waits for its stopped heartbeat to end before continuing without it.
+        /// </summary>
+        internal TimeSpan HeartbeatStopTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
@@ -246,6 +251,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                                 await Task.Delay(defaultRetryDelayInMilliseconds, cancellationToken);
                                 continue;
                             }
+                        }
+                        else if (sqlEx.Number == FhirSqlErrorCodes.DeadlockVictim && wasEnlistedInAmbientTransaction)
+                        {
+                            // SQL rolled back the whole enclosing transaction, so nothing can be retried inside it. Fail fast with a 409,
+                            // as for a conflict, so the client can retry the whole transaction bundle.
+                            _logger.LogWarning(e, "Conflict: deadlock in ambient transaction; failing fast (SQL error {SqlErrorNumber}).", sqlEx.Number);
+                            throw new ResourceConflictException(Resources.ResourceConcurrentUpdateConflict);
                         }
                         else if (sqlEx.Number == FhirSqlErrorCodes.SurrogateIdCollision && transactionConnection == null && retries++ < maxRetries)
                         {
@@ -641,8 +653,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 if (!externallyCompleted)
                 {
                     StopHeartbeat();
-                    await heartbeatTask;
+                    await WaitForHeartbeatToStopAsync(heartbeatTask, transactionId);
                 }
+            }
+        }
+
+        // A merge enlisted in the caller's SQL transaction commits its dbo.Transactions row inside that transaction, so a heartbeat sent
+        // after that blocks on the row until the caller's transaction ends, and the caller can't end it until this write returns.
+        // Cancellation normally breaks that wait at once, but the wait is bounded in case it doesn't; the heartbeat is then left to
+        // finish in the background, which it does once the caller's transaction ends. The heartbeat keeps running during the merge
+        // itself, because without it TransactionWatchdog could complete a slow merge's row before the merge commits it.
+        private async Task WaitForHeartbeatToStopAsync(Task heartbeatTask, long transactionId)
+        {
+            try
+            {
+                await heartbeatTask.WaitAsync(HeartbeatStopTimeout);
+            }
+            catch (TimeoutException)
+            {
+                _logger.LogWarning("Heartbeat of transaction {TransactionId} did not stop within {Timeout}; not waiting for it.", transactionId, HeartbeatStopTimeout);
             }
         }
 
