@@ -245,15 +245,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
                     var invalidHtml = new List<string>();
 
-                    Action<IElement, IAttr> dangerousHrefHandler;
-                    if (_coreFeatureConfiguration.RejectDangerousNarrativeHrefs)
-                    {
-                        dangerousHrefHandler = (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName));
-                    }
-                    else
-                    {
-                        dangerousHrefHandler = (el, attr) => _logger.LogWarning("Narrative HTML contains a potentially dangerous href scheme in attribute '{Attribute}' on element '{Element}'. Value: '{Value}'.", attr.Name, el.NodeName, attr.Value);
-                    }
+                    Action<IElement, IAttr> dangerousHrefHandler =
+                        _coreFeatureConfiguration.RejectDangerousNarrativeHrefs
+                            ? (el, attr) => invalidHtml.Add(string.Format(Core.Resources.IllegalHtmlAttribute, attr.Name, el.NodeName))
+                            : (el, attr) => _logger.LogWarning("Narrative HTML contains a potentially dangerous href scheme in attribute '{Attribute}' on element '{Element}'. Value: '{Value}'.", attr.Name, el.NodeName, attr.Value);
 
                     CheckHtmlElements(
                         containerDiv,
