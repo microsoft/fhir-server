@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using System.Transactions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Abstractions.Exceptions;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
@@ -74,6 +75,41 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             await transaction.RunCommittedActionsAsync(CancellationToken.None);
 
             Assert.Equal(10, ran);
+        }
+
+        [Fact]
+        public async Task GivenATransactionThatRunsPastItsTimeout_WhenCommitted_ThenTheRequestTimesOut()
+        {
+            using var transaction = new ElasticCrossShardTransaction(_ => throw new InvalidOperationException(), TimeSpan.FromMilliseconds(200), NullLogger.Instance);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => transaction.GetConnectionAsync(0, CancellationToken.None));
+
+            await WaitUntilAsync(() => transaction.TimedOut);
+            RequestTimeoutException ex = await Assert.ThrowsAsync<RequestTimeoutException>(() => transaction.CommitAsync(CancellationToken.None));
+
+            Assert.Equal(ElasticCrossShardTransaction.TimedOutMessage, ex.Message);
+            Assert.IsType<TransactionAbortedException>(ex.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenATransactionThatIsRolledBack_WhenItsTimeoutPasses_ThenItIsNotReportedAsTimedOut()
+        {
+            using var transaction = new ElasticCrossShardTransaction(_ => throw new InvalidOperationException(), TimeSpan.FromMilliseconds(200), NullLogger.Instance);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => transaction.GetConnectionAsync(0, CancellationToken.None));
+
+            transaction.Rollback();
+            await System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(1));
+
+            Assert.False(transaction.TimedOut);
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (!condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The condition wasn't met in time.");
+                await System.Threading.Tasks.Task.Delay(50);
+            }
         }
 
         private sealed class InDoubtEnlistment : ISinglePhaseNotification

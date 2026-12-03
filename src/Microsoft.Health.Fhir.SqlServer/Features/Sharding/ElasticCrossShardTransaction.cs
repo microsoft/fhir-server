@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Abstractions.Exceptions;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.SqlServer;
 
@@ -38,6 +40,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     {
         internal const string OutcomeUnknownMessage = "The outcome of the transaction is unknown: its changes may or may not have been saved. Read the resources again before retrying the request.";
 
+        internal const string TimedOutMessage = "The transaction took too long and was rolled back, so none of its changes were saved. Retry the request.";
+
         private const int MaxConcurrentCommittedActions = 8;
 
         private readonly Func<short, ISqlConnectionBuilder> _connectionBuilders;
@@ -51,6 +55,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private readonly List<Action> _endedActions = new();
         private readonly object _lock = new();
         private CommittableTransaction _transaction;
+        private long _startedAt;
+        private volatile bool _rollbackRequested;
+        private volatile bool _timedOut;
         private bool _completed;
         private bool _committed;
         private bool _outcomeUnknown;
@@ -76,6 +83,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         public bool OutcomeUnknown => _outcomeUnknown;
 
+        public bool TimedOut => _timedOut;
+
         public async Task<SqlConnection> GetConnectionAsync(short shardId, CancellationToken cancellationToken)
         {
             await _enlistLock.WaitAsync(cancellationToken);
@@ -92,7 +101,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     return existing;
                 }
 
-                _transaction ??= new CommittableTransaction(new TransactionOptions { IsolationLevel = IsolationLevel.ReadCommitted, Timeout = _timeout });
+                if (_transaction == null)
+                {
+                    _transaction = new CommittableTransaction(new TransactionOptions { IsolationLevel = IsolationLevel.ReadCommitted, Timeout = _timeout });
+                    _startedAt = Stopwatch.GetTimestamp();
+
+                    // System.Transactions aborts a transaction that outlives its timeout on a timer thread, without telling the
+                    // writer; its next command then fails with an error that doesn't say why.
+                    _transaction.TransactionCompleted += OnTransactionCompleted;
+                }
 
                 SqlConnection connection = await _connectionBuilders(shardId).GetSqlConnectionAsync(cancellationToken: cancellationToken);
                 try
@@ -185,6 +202,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 _outcomeUnknown = true;
                 throw;
             }
+            catch (TransactionAbortedException ex) when (_timedOut || ex.InnerException is TimeoutException)
+            {
+                _timedOut = true;
+                throw CreateTimeoutException(ex);
+            }
             finally
             {
                 await CloseConnectionsAsync();
@@ -253,6 +275,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             _completed = true;
+            _rollbackRequested = true;
             lock (_lock)
             {
                 _committedActions.Clear();
@@ -343,6 +366,28 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 logger.LogError(ex, "The outcome of cross-shard transaction {DistributedIdentifier} is unknown.", transaction.TransactionInformation.DistributedIdentifier);
                 throw new TransactionFailedException(OutcomeUnknownMessage);
+            }
+        }
+
+        /// <summary>
+        /// Creates the error returned when a transaction ran past its timeout. Nothing it wrote committed, so the client can
+        /// retry the request.
+        /// </summary>
+        /// <param name="innerException">The failure caused by the timeout.</param>
+        /// <returns>The exception.</returns>
+        internal static RequestTimeoutException CreateTimeoutException(Exception innerException)
+            => new RequestTimeoutException(TimedOutMessage, innerException);
+
+        private void OnTransactionCompleted(object sender, TransactionEventArgs e)
+        {
+            // An abort we didn't ask for is either the timeout or a failed command; the elapsed time tells them apart. The timer
+            // is coarse, so allow it to fire slightly early.
+            if (!_rollbackRequested
+                && e.Transaction?.TransactionInformation.Status == TransactionStatus.Aborted
+                && Stopwatch.GetElapsedTime(_startedAt) >= _timeout * 0.9)
+            {
+                _timedOut = true;
+                _logger.LogWarning("A cross-shard transaction over {Shards} databases ran past its {Timeout} timeout and was aborted.", ShardCount, _timeout);
             }
         }
 

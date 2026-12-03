@@ -614,6 +614,46 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.False(transaction.Committed);
         }
 
+        [Fact]
+        public async Task GivenACrossShardTransactionThatTimedOut_WhenAShardMergeFails_ThenItIsNotRetriedAndTheRequestTimesOut()
+        {
+            _transactions.OnBegin = t => t.TimedOut = true;
+            _shards[0].TransactionMergeExceptions.Enqueue(new System.Transactions.TransactionAbortedException("aborted"));
+
+            RequestTimeoutException ex = await Assert.ThrowsAsync<RequestTimeoutException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.IsType<System.Transactions.TransactionAbortedException>(ex.InnerException);
+            FakeCrossShardTransaction transaction = Assert.Single(_transactions.Started);
+            Assert.True(transaction.RolledBack);
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatTimedOut_WhenAShardMergeFails_ThenTheRequestTimesOut()
+        {
+            var transaction = new FakeCrossShardTransaction { TimedOut = true };
+            _transactionContext.Current.Returns(transaction);
+            var failure = new InvalidOperationException("The transaction associated with the current connection has completed but has not been disposed.");
+            _shards[0].TransactionMergeExceptions.Enqueue(failure);
+            _shards[1].TransactionMergeExceptions.Enqueue(failure);
+
+            RequestTimeoutException ex = await Assert.ThrowsAsync<RequestTimeoutException>(
+                () => _store.MergeAsync(TwoShardTransaction(), new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
+
+            Assert.Same(failure, ex.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatDidNotTimeOut_WhenAShardMergeFails_ThenTheFailureIsUnchanged()
+        {
+            _transactionContext.Current.Returns(new FakeCrossShardTransaction());
+            _shards[0].TransactionMergeExceptions.Enqueue(new InvalidOperationException("boom"));
+            _shards[1].TransactionMergeExceptions.Enqueue(new InvalidOperationException("boom"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _store.MergeAsync(TwoShardTransaction(), new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

@@ -109,9 +109,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public int ReplicaRepairIntervalSeconds { get; set; } = 10;
 
         /// <summary>
-        /// Gets or sets the timeout of a cross-shard transaction.
+        /// Gets or sets the timeout of a cross-shard transaction. Every sequential transaction bundle runs in one, timed from its
+        /// first write, so keep this longer than the bundle limit (<c>FhirServer:Bundle:MaxExecutionTimeInSeconds</c>, 100 by
+        /// default): a slow bundle then ends with the bundle's own 408 rather than an aborted transaction.
         /// </summary>
-        public int CrossShardTransactionTimeoutSeconds { get; set; } = 60;
+        public int CrossShardTransactionTimeoutSeconds { get; set; } = 120;
 
         /// <summary>
         /// Gets or sets how transaction bundles that write to more than one database commit.
