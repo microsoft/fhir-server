@@ -30,6 +30,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Caching;
@@ -40,6 +41,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage;
@@ -52,6 +54,7 @@ using Microsoft.Health.SqlServer.Features.Storage;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using SortOrder = Microsoft.Health.Fhir.Core.Features.Search.SortOrder;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 {
@@ -61,6 +64,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
+    [Collection(ModelInfoProviderSerialCollection.Name)]
     public class SqlServerSearchServiceTests
     {
         private readonly ISearchOptionsFactory _searchOptionsFactory;
@@ -73,6 +77,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly IVectorSearchQueryProcessor _vectorSearchQueryProcessor;
+        private readonly FakeApproximateVectorSearchProvider _approximateVectorSearchProvider;
         private readonly ScopedCache<CustomQueryProcedures> _customQueries;
         private readonly ScopedCache<DatabaseParameters> _databaseParameters;
         private readonly SqlServerSearchService _searchService;
@@ -80,6 +86,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 
         public SqlServerSearchServiceTests()
         {
+            ModelInfoProvider.SetProvider(
+                MockModelInfoProviderBuilder.Create(FhirSpecification.R4)
+                    .AddKnownTypes(KnownResourceTypes.DocumentReference)
+                    .Build());
             _searchOptionsFactory = Substitute.For<ISearchOptionsFactory>();
             _fhirDataStore = Substitute.For<IFhirDataStore>();
             _model = Substitute.For<ISqlServerFhirModel>();
@@ -90,6 +100,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             _requestContextAccessor.RequestContext.Partition.Returns(new SqlPartitionInfo { Id = "partition-a", Database = "database-a" });
             _queryHashCalculator = Substitute.For<ISqlQueryHashCalculator>();
             _queryPlanReuseChecker = Substitute.For<IQueryPlanReuseChecker>();
+            _vectorSearchQueryProcessor = Substitute.For<IVectorSearchQueryProcessor>();
+            _approximateVectorSearchProvider = new FakeApproximateVectorSearchProvider();
             _customQueries = new ScopedCache<CustomQueryProcedures>(
                 TestPartitionCache<CustomQueryProcedures>.Returning(CustomQueryProcedures.Create([])),
                 _requestContextAccessor);
@@ -126,6 +138,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _fhirDataStore,
                 _model,
                 sqlRootExpressionRewriter,
+                new InstantDateTimeRewriter(),
                 chainFlatteningRewriter,
                 sortRewriter,
                 partitionEliminationRewriter,
@@ -143,7 +156,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _customQueries,
                 _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
-                NullLogger<SqlServerSearchService>.Instance);
+                NullLogger<SqlServerSearchService>.Instance,
+                _vectorSearchQueryProcessor,
+                _approximateVectorSearchProvider);
         }
 
         [Theory]
@@ -543,6 +558,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 });
         }
 
+        // The guard must fail closed only when a compartment-bound caller reaches other resources (include or chain)
+        // without a compartment authorization context; plain searches and non-compartment callers must proceed.
+        [Theory]
+        [InlineData("include", true, "Patient")]
+        [InlineData("chain", true, "Patient")]
+        [InlineData("none", false, "Patient")]
+        [InlineData("include", false, null)]
+        public async Task GivenCompartmentBoundCallerWithoutCompartmentScope_WhenSearchIsRun_ThenGuardFailsClosedOnlyForChainOrInclude(string shape, bool shouldThrow, string compartmentResourceType)
+        {
+            // Arrange
+            var fhirRequestContext = Substitute.For<IFhirRequestContext>();
+            fhirRequestContext.Properties.Returns(new Dictionary<string, object>());
+            fhirRequestContext.AccessControlContext.Returns(new AccessControlContext { CompartmentResourceType = compartmentResourceType });
+            _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
+
+            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var options = CreateIncludesCountOptions(CreateGuardTestExpression(shape));
+
+            if (shouldThrow)
+            {
+                // Act
+                await Assert.ThrowsAsync<InvalidOperationException>(() => searchService.SearchAsync(options, CancellationToken.None));
+
+                // Assert
+                await _sqlRetryService.DidNotReceiveWithAnyArgs().ExecuteSql(
+                    Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<Func<SqlException, bool>>());
+            }
+            else
+            {
+                // Act
+                Exception exception = await Record.ExceptionAsync(() => searchService.SearchAsync(options, CancellationToken.None));
+
+                // Assert
+                Assert.IsNotType<InvalidOperationException>(exception);
+            }
+        }
+
         private static SqlServerFhirModel CreateConcreteModel(ISqlRetryService sqlRetryService)
         {
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
@@ -676,6 +732,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _fhirDataStore,
                 model,
                 sqlRootExpressionRewriter,
+                new InstantDateTimeRewriter(),
                 chainFlatteningRewriter,
                 sortRewriter,
                 partitionEliminationRewriter,
@@ -733,6 +790,33 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 }.Concat(includes).ToArray());
         }
 
+        private static Expression CreateGuardTestExpression(string shape)
+        {
+            switch (shape)
+            {
+                case "include":
+                    return CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false));
+                case "chain":
+                    var reference = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"), null, null, ["Patient"]);
+                    return Expression.And(
+                        Expression.SearchParameter(
+                            SearchParameterInfo.ResourceTypeSearchParameter,
+                            Expression.Equals(FieldName.TokenCode, null, "Patient")),
+                        Expression.Chained(
+                            ["Observation"],
+                            reference,
+                            ["Patient"],
+                            true,
+                            Expression.SearchParameter(
+                                SearchParameterInfo.ResourceTypeSearchParameter,
+                                Expression.Equals(FieldName.TokenCode, null, "Observation"))));
+                case "none":
+                    return CreateIncludesExpression();
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(shape), shape, null);
+            }
+        }
+
         private static SqlException CreateSqlException(int number, string message)
         {
             return SqlExceptionFactory.GetSqlException(number, message);
@@ -767,6 +851,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -819,6 +904,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -871,6 +957,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -933,11 +1020,182 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Same(_model, model);
         }
 
+        [Fact]
+        public async Task GivenSemanticSearchWithExplicitSort_WhenSearching_ThenVectorQueryIsPrepared()
+        {
+            // Arrange
+            var vectorSearchParameter = new SearchParameterInfo(
+                name: "SemanticText",
+                code: "semantic-text",
+                searchParamType: SearchParamType.Special,
+                url: new Uri("https://example.org/fhir/SearchParameter/semantic-text"));
+            var expectedException = new InvalidOperationException("Stop after vector query preparation.");
+            _vectorSearchQueryProcessor
+                .PrepareAsync(Arg.Any<Expression>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<PreparedVectorSearchQuery>(expectedException));
+            var searchOptions = new SearchOptions
+            {
+                MaxItemCount = 10,
+                Expression = new VectorSearchExpression(vectorSearchParameter, "breathing difficulty"),
+                SearchParameters = Array.Empty<SearchParameterInfo>(),
+                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+                Sort = new[] { (new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Descending) },
+            };
+
+            // Act
+            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _searchService.SearchAsync(searchOptions, CancellationToken.None));
+
+            // Assert
+            Assert.Same(expectedException, exception);
+            await _vectorSearchQueryProcessor.Received(1).PrepareAsync(searchOptions.Expression, Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenPreparedSemanticQuery_WhenSearching_ThenApproximateSearchDecisionIsRequested()
+        {
+            // Arrange
+            var vectorSearchParameter = new SearchParameterInfo(
+                name: "SemanticText",
+                code: "semantic-text",
+                searchParamType: SearchParamType.Special,
+                url: new Uri("https://example.org/fhir/SearchParameter/semantic-text"));
+            var expectedException = new InvalidOperationException("Stop after the approximate search decision.");
+            var searchOptions = new SearchOptions
+            {
+                MaxItemCount = 10,
+                Expression = new VectorSearchExpression(vectorSearchParameter, "breathing difficulty"),
+                SearchParameters = Array.Empty<SearchParameterInfo>(),
+                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+                Sort = Array.Empty<(SearchParameterInfo, SortOrder)>(),
+            };
+            _vectorSearchQueryProcessor
+                .PrepareAsync(searchOptions.Expression, Arg.Any<CancellationToken>())
+                .Returns(new PreparedVectorSearchQuery(
+                    vectorSearchParameter,
+                    embeddingModelId: 3,
+                    Enumerable.Repeat(0.25f, VectorSearchConfiguration.SupportedDimensions).ToArray(),
+                    minimumScore: 0.65m));
+            _approximateVectorSearchProvider.Exception = expectedException;
+
+            // Act
+            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => _searchService.SearchAsync(searchOptions, CancellationToken.None));
+
+            // Assert
+            Assert.Same(expectedException, exception);
+            Assert.Equal(1, _approximateVectorSearchProvider.CallCount);
+            Assert.Empty(_sqlRetryService.ReceivedCalls());
+        }
+
+        [Theory]
+        [InlineData(false, "not-json")]
+        [InlineData(true, "not-json")]
+        [InlineData(false, "[123]")]
+        [InlineData(true, "[123]")]
+        [InlineData(false, "[\"NaN\",10,123]")]
+        [InlineData(true, "[\"NaN\",10,123]")]
+        public async Task GivenInvalidSemanticContinuation_WhenSearchingMatchesOrReplayingIncludes_ThenRejectedBeforeSql(
+            bool includesReplay,
+            string continuationToken)
+        {
+            // Arrange
+            var vectorSearchParameter = new SearchParameterInfo(
+                name: "SemanticText",
+                code: "semantic-text",
+                searchParamType: SearchParamType.Special,
+                url: new Uri("https://example.org/fhir/SearchParameter/semantic-text"));
+            var searchOptions = new SearchOptions
+            {
+                MaxItemCount = 1,
+                Expression = new VectorSearchExpression(vectorSearchParameter, "breathing difficulty"),
+                SearchParameters = Array.Empty<SearchParameterInfo>(),
+                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+                Sort = Array.Empty<(SearchParameterInfo, SortOrder)>(),
+                ContinuationToken = includesReplay ? null : continuationToken,
+                IncludesContinuationToken = includesReplay
+                    ? new IncludesContinuationToken(
+                        new object[] { (short)10, 100L, 300L, null, null, false, null, continuationToken, 1 }).ToJson()
+                    : null,
+            };
+            _vectorSearchQueryProcessor
+                .PrepareAsync(searchOptions.Expression, Arg.Any<CancellationToken>())
+                .Returns(new PreparedVectorSearchQuery(
+                    vectorSearchParameter,
+                    embeddingModelId: 3,
+                    Enumerable.Repeat(0.25f, VectorSearchConfiguration.SupportedDimensions).ToArray(),
+                    minimumScore: 0.65m));
+
+            // Act
+            BadRequestException exception = await Assert.ThrowsAsync<BadRequestException>(
+                () => _searchService.SearchAsync(searchOptions, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(Microsoft.Health.Fhir.SqlServer.Resources.InvalidContinuationToken, exception.Message);
+            Assert.Empty(_sqlRetryService.ReceivedCalls());
+            await _vectorSearchQueryProcessor.Received(1).PrepareAsync(searchOptions.Expression, Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenSemanticRelevanceSort_WhenSortUpdated_ThenDistanceAndStableKeysArePreserved(bool explicitScoreSort)
+        {
+            var vectorSearchParameter = new SearchParameterInfo(
+                name: "SemanticText",
+                code: "semantic-text",
+                searchParamType: SearchParamType.Special,
+                url: new Uri("https://example.org/fhir/SearchParameter/semantic-text"));
+            var searchOptions = new SqlSearchOptions(new SearchOptions
+            {
+                SearchParameters = Array.Empty<SearchParameterInfo>(),
+                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+                Sort = explicitScoreSort
+                    ? [(SearchParameterInfo.ScoreSearchParameter, SortOrder.Ascending)]
+                    : [],
+                ResourceVersionTypes = ResourceVersionType.Latest,
+            })
+            {
+                PreparedVectorQuery = new PreparedVectorSearchQuery(
+                    vectorSearchParameter,
+                    embeddingModelId: 3,
+                    Enumerable.Repeat(0.25f, VectorSearchConfiguration.SupportedDimensions).ToArray(),
+                    minimumScore: 0.65m),
+            };
+
+            SqlSearchOptions updated = _searchService.UpdateSort(searchOptions, searchExpression: null);
+
+            Assert.Equal(
+                [SearchParameterNames.Score, SearchParameterNames.ResourceType, SearchParameterNames.LastUpdated],
+                updated.Sort.Select(sort => sort.searchParameterInfo.Name));
+            Assert.All(updated.Sort, sort => Assert.Equal(SortOrder.Ascending, sort.sortOrder));
+        }
+
         public static IEnumerable<object[]> SingleColumnTableData()
         {
             yield return new object[] { VLatest.TokenSearchParam.TableName, VLatest.TokenSearchParam.Code.Metadata.Name };
             yield return new object[] { VLatest.StringSearchParam.TableName, VLatest.StringSearchParam.Text.Metadata.Name };
             yield return new object[] { VLatest.ReferenceSearchParam.TableName, VLatest.ReferenceSearchParam.ReferenceResourceId.Metadata.Name };
+        }
+
+        private static ResourceWrapper CreateResourceWrapper(
+            string resourceType,
+            string resourceId,
+            string version,
+            long resourceSurrogateId)
+        {
+            return new ResourceWrapper(
+                resourceId,
+                version,
+                resourceType,
+                new RawResource($"{{\"resourceType\":\"{resourceType}\",\"id\":\"{resourceId}\"}}", FhirResourceFormat.Json, isMetaSet: false),
+                request: null,
+                DateTimeOffset.MinValue,
+                deleted: false,
+                searchIndices: null,
+                compartmentIndices: null,
+                lastModifiedClaims: null,
+                resourceSurrogateId: resourceSurrogateId);
         }
 
         [Theory]
@@ -1090,7 +1348,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Fact]
         public void ApplyDateEqualitySemantics_WhenContainmentEnabledAndScalarOff_PassesExpressionThroughUnchanged()
         {
-            SearchParameterExpression containment = BuildExactDayBirthdateEquality();
+            SearchParameterExpression containment = BuildExactDayCalendarDateEquality();
 
             Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(containment, enableFhirDateContainment: true, enableScalarTemporalRewriter: false);
 
@@ -1107,51 +1365,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Null(SqlServerSearchService.ApplyDateEqualitySemantics(null, enableFhirDateContainment: true, enableScalarTemporalRewriter: true));
         }
 
-        // Full date-equality flag matrix for an EXACT-DAY birthdate query, exercising the single mutually-exclusive
-        // dispatch (ApplyDateEqualitySemantics) exactly as CreateDefaultSearchExpression wires it. The scalar-temporal
-        // optimization and the containment range form are never layered: each flag combination resolves to exactly one
-        // path. VP2: a partial-precision stored birthdate (e.g. year-only '1990', stored as a multi-day range with
-        // IsLongerThanADay = true and DateTimeEnd = 1990-12-31T23:59) MATCHES under the overlap form
-        // (DateTimeStart <= hi AND DateTimeEnd >= lo) but is DROPPED under containment. The overlap predicate is
-        // present iff legacy overlap is applied; the IsLongerThanADay=false collapse appears only when the
-        // rewriter runs. No path may emit a temporal UNION.
         [Theory]
-        [InlineData(true, true, true, false)] // both ON => End-only collapse (containment); year-only dropped
-        [InlineData(false, true, false, false)] // containment ON, rewriter OFF => containment two-predicate; year-only dropped
-        [InlineData(true, false, false, true)] // containment OFF => legacy overlap; year-only matched
-        [InlineData(false, false, false, true)] // both OFF => legacy overlap; year-only matched
+        [InlineData(true, true, true, false)]
+        [InlineData(false, true, false, false)]
+        [InlineData(true, false, true, true)]
+        [InlineData(false, false, false, true)]
         public void DateEqualityPipeline_AcrossFlagMatrix_AppliesExpectedSemanticsAndNeverUnions(
             bool enableScalarTemporalRewriter,
             bool enableFhirDateContainment,
-            bool expectEndOnlyCollapse,
+            bool expectScalarDayPredicate,
             bool expectLegacyOverlap)
         {
-            SearchParameterExpression query = BuildExactDayBirthdateEquality();
+            SearchParameterExpression query = BuildExactDayCalendarDateEquality();
 
             Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(
                 query, enableFhirDateContainment, enableScalarTemporalRewriter);
 
-            bool hasEndOnlyCollapse = ContainsPredicate(
+            bool hasScalarDayPredicate = ContainsPredicate(
                 result,
                 e => e is BinaryExpression { FieldName: SqlFieldName.DateTimeIsLongerThanADay, BinaryOperator: BinaryOperator.Equal, Value: false });
             bool hasOverlapPredicate = ContainsPredicate(
                 result,
                 e => e is BinaryExpression { FieldName: FieldName.DateTimeStart, BinaryOperator: BinaryOperator.LessThanOrEqual });
 
-            Assert.Equal(expectEndOnlyCollapse, hasEndOnlyCollapse);
+            Assert.Equal(expectScalarDayPredicate, hasScalarDayPredicate);
             Assert.Equal(expectLegacyOverlap, hasOverlapPredicate);
             Assert.False(ContainsPredicate(result, e => e is UnionExpression), "No date-equality flag combination may emit a temporal UNION.");
         }
 
-        private static SearchParameterExpression BuildExactDayBirthdateEquality()
+        private static SearchParameterExpression BuildExactDayCalendarDateEquality()
         {
             var dateParam = new SearchParameterInfo(
-                "birthdate",
-                "birthdate",
+                "payment-date",
+                "payment-date",
                 SearchParamType.Date,
-                new Uri("http://hl7.org/fhir/SearchParameter/individual-birthdate"),
-                expression: "Patient.birthDate",
-                baseResourceTypes: new[] { "Patient" });
+                new Uri("http://hl7.org/fhir/SearchParameter/ClaimResponse-payment-date"),
+                expression: "ClaimResponse.payment.date",
+                baseResourceTypes: new[] { "ClaimResponse" })
+            {
+                IsSystemDefined = true,
+                TemporalType = TemporalType.Date,
+            };
 
             // Exact UTC calendar day (end-of-day to the tick) so the scalar-temporal rewriter collapses it.
             var lo = new DateTimeOffset(1990, 5, 15, 0, 0, 0, TimeSpan.Zero);
@@ -1186,6 +1440,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     return union.Expressions.Any(e => ContainsPredicate(e, predicate));
                 default:
                     return false;
+            }
+        }
+
+        private sealed class FakeApproximateVectorSearchProvider : IApproximateVectorSearchProvider
+        {
+            public int CallCount { get; private set; }
+
+            public Exception Exception { get; set; }
+
+            public Task<int?> GetCandidateMultiplierAsync(CancellationToken cancellationToken)
+            {
+                CallCount++;
+                return Exception == null ? Task.FromResult<int?>(null) : Task.FromException<int?>(Exception);
             }
         }
     }

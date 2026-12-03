@@ -15,8 +15,8 @@ using Hl7.Fhir.Rest;
 using Hl7.Fhir.Utility;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -34,6 +34,7 @@ using Microsoft.Health.JobManagement;
 using Microsoft.Health.JobManagement.UnitTests;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NSubstitute;
 using Xunit;
 
@@ -116,7 +117,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
 
             return new ReindexOrchestratorJob(
                 _queueClient,
-                () => _searchService.CreateMockScope(),
+                _searchService.CreateMockScopeProvider(),
                 _searchDefinitionManager,
                 _searchParameterStatusManager,
                 _searchParameterOperations,
@@ -319,6 +320,74 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
         }
 
         [Fact]
+        public async Task GivenCmkFailure_WhenOrchestratorExecutes_ThenFailureIsCustomerCaused()
+        {
+            // Arrange
+            var failure = new CustomerManagedKeyException("Customer managed key is inaccessible.");
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(_cancellationToken)
+                .Returns(Task.FromException<IReadOnlyCollection<ResourceSearchParameterStatus>>(failure));
+            var jobInfo = await CreateReindexJobRecord();
+            var orchestrator = CreateReindexOrchestratorJob();
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => orchestrator.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+            var result = Assert.IsType<ReindexOrchestratorJobResult>(exception.Error);
+            Assert.Contains(result.Error, issue => issue.Diagnostics == failure.Message);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        [InlineData(null)]
+        public async Task GivenWorkerFailure_WhenOrchestratorProcessesResult_ThenClassificationIsPreserved(bool? isCustomerCaused)
+        {
+            // Arrange
+            var parameter = CreateSearchParameterInfo();
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(_cancellationToken)
+                .Returns(new List<ResourceSearchParameterStatus>
+                {
+                    new ResourceSearchParameterStatus { Uri = parameter.Url, Status = SearchParameterStatus.Supported },
+                });
+            _searchDefinitionManager.TryGetSearchParameter(parameter.Url.OriginalString, out Arg.Any<SearchParameterInfo>())
+                .Returns(call =>
+                {
+                    call[1] = parameter;
+                    return true;
+                });
+            _searchParameterOperations.GetSearchParametersByUrlsAsync(Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, ITypedElement> { [parameter.Url.OriginalString] = Substitute.For<ITypedElement>() });
+            SetupGetSurrogateIdRangesMock(count: 5, resourceType: "Patient");
+            var jobInfo = await CreateReindexJobRecord();
+            var orchestrator = CreateReindexOrchestratorJob();
+            var execution = orchestrator.ExecuteAsync(jobInfo, _cancellationToken);
+            var workers = await WaitForJobsAsync(jobInfo.GroupId, TimeSpan.FromSeconds(10));
+            var worker = Assert.Single(workers);
+            worker.Status = JobStatus.Failed;
+            var workerResult = JObject.Parse("{\"SucceededResourceCount\":2,\"Error\":\"SQL connection failed.\"}");
+            if (isCustomerCaused.HasValue)
+            {
+                workerResult["isCustomerCaused"] = isCustomerCaused.Value;
+            }
+
+            worker.Result = workerResult.ToString();
+            await _queueClient.CompleteJobAsync(worker, false, _cancellationToken);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => execution);
+
+            // Assert
+            Assert.Equal(isCustomerCaused ?? false, exception.IsCustomerCaused);
+            var result = Assert.IsType<ReindexOrchestratorJobResult>(exception.Error);
+            Assert.Equal(2, result.SucceededResources);
+            Assert.Equal(3, result.FailedResources);
+            Assert.Contains(result.Error, issue => issue.Diagnostics.Contains("SQL connection failed.", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public async Task ExecuteAsync_WithExceptionInProcessing_ThrowsJobExecutionExceptionWithErrorResult()
         {
             // Arrange
@@ -337,6 +406,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
             Assert.NotNull(jobResult);
             Assert.NotNull(jobResult.Error);
             Assert.Contains(jobResult.Error, e => e.Severity == OperationOutcomeConstants.IssueSeverity.Error);
+            Assert.False(exception.IsCustomerCaused);
         }
 
         [Fact]
@@ -762,6 +832,65 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
             Assert.NotNull(orchestratorResult);
             Assert.Equal(250, orchestratorResult.SucceededResources);
             Assert.Equal(0, orchestratorResult.FailedResources);
+        }
+
+        [Fact]
+        public async Task GivenAProcessingJobCompletedWithWarnings_WhenExecuted_ThenTheWarningsAreReportedWithoutFailingTheJob()
+        {
+            var searchParam = CreateSearchParameterInfo();
+            var searchParamStatus = new ResourceSearchParameterStatus
+            {
+                LastUpdated = DateTime.UtcNow,
+                Uri = new Uri(searchParam.Url.OriginalString),
+                Status = SearchParameterStatus.Supported,
+            };
+
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(_cancellationToken)
+                .Returns(new List<ResourceSearchParameterStatus> { searchParamStatus });
+            _searchDefinitionManager.TryGetSearchParameter(searchParam.Url.OriginalString, out Arg.Any<SearchParameterInfo>())
+                .Returns(callInfo =>
+                {
+                    callInfo[1] = searchParam;
+                    return true;
+                });
+            _searchDefinitionManager.GetSearchParameters("Patient").Returns(new List<SearchParameterInfo> { searchParam });
+            _searchDefinitionManager.GetSearchParameter(searchParam.Url.OriginalString).Returns(searchParam);
+            _searchService.GetUsedResourceTypes(Arg.Any<CancellationToken>()).Returns(new List<string> { "Patient" });
+            _searchParameterOperations.GetSearchParametersByUrlsAsync(Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, ITypedElement> { [searchParam.Url.OriginalString] = Substitute.For<ITypedElement>() });
+            _searchParameterOperations.GetSearchParameterHash(Arg.Any<string>()).Returns("hash");
+            _searchService.SearchForReindexAsync(
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<string>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(CreateSearchResult(resourceCount: 250));
+
+            var jobInfo = await CreateReindexJobRecord(maxResourcePerQuery: 100);
+            var orchestrator = CreateReindexOrchestratorJob(isSql: false);
+            var executeTask = orchestrator.ExecuteAsync(jobInfo, _cancellationToken);
+
+            var processingJobs = await WaitForJobsAsync(jobInfo.GroupId, TimeSpan.FromSeconds(30), expectedMinimumJobs: 1);
+            var processingJob = Assert.Single(processingJobs);
+            processingJob.Status = JobStatus.Completed;
+            processingJob.Result = JsonConvert.SerializeObject(new ReindexProcessingJobResult
+            {
+                SucceededResourceCount = 250,
+
+                // 103 distinct warnings, two of them repeated: 100 are listed and the 3 other distinct ones are counted once.
+                Warnings = Enumerable.Range(0, ReindexProcessingJobResult.MaxWarnings + 3).Select(i => $"warning {i}").Concat(new[] { "warning 0", "warning 102" }).ToList(),
+            });
+            await _queueClient.CompleteJobAsync(processingJob, false, _cancellationToken);
+
+            var orchestratorResult = JsonConvert.DeserializeObject<ReindexOrchestratorJobResult>(await executeTask);
+
+            Assert.Equal(250, orchestratorResult.SucceededResources);
+            Assert.Equal(0, orchestratorResult.FailedResources);
+            Assert.All(orchestratorResult.Error, e => Assert.Equal(OperationOutcomeConstants.IssueSeverity.Warning, e.Severity));
+            Assert.Equal(
+                Enumerable.Range(0, ReindexProcessingJobResult.MaxWarnings).Select(i => $"warning {i}").Append(string.Format(Core.Resources.ReindexWarningsOmitted, 3)).OrderBy(d => d),
+                orchestratorResult.Error.Select(e => e.Diagnostics).OrderBy(d => d));
         }
 
         [Fact]
