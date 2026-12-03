@@ -29,6 +29,6 @@ The optimization is SQL-only and uses the existing index schema. It requires no 
 
 The predicate allows index-friendly plans, not a guaranteed seek or speedup. Workloads with many partial dates still need range comparisons. See [SQL search architecture](../SqlSearchArchitecture.md#calendar-date-equality) for implementation details.
 
-Enable both `FhirSqlServer:EnableScalarTemporalEqualityRewriter` and `FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification`, then restart because classification runs during built-in definition initialization. Without classification, scalar enablement logs a startup warning and retains existing SQL. Both settings default to false. The containment setting and `FhirSqlServer:EnableInstantDateTimeRewriter` remain independent and also default to false.
+Enable both `FhirSqlServer:EnableScalarTemporalEqualityRewriter` and `FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification`, then restart because classification runs during built-in definition initialization. Without classification, scalar enablement logs a startup warning and retains existing SQL. Both settings now default to true. The containment setting remains independent and defaults to false; `FhirSqlServer:EnableInstantDateTimeRewriter` is independent and now also defaults to true.
 
-Before enablement, validate representative results, paging, authorization, and query plans. Turning off scalar optimization restores the unoptimized path without changing the configured equality semantics.
+Representative results, paging, authorization, and query plans remain rollback criteria. Turning off scalar optimization restores the unoptimized path without changing the configured equality semantics.

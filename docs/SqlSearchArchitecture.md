@@ -64,7 +64,7 @@ preserved when those parameter names are present.
 
 `FhirSqlServer:EnableScalarTemporalEqualityRewriter` optimizes full UTC-day equality for built-in calendar-date search parameters.
 It requires `FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification` before definitions initialize.
-Both flags default to `false`. Their environment variables are `FhirSqlServer__EnableScalarTemporalEqualityRewriter`
+Both flags default to `true`. Their environment variables are `FhirSqlServer__EnableScalarTemporalEqualityRewriter`
 and `FhirServer__CoreFeatures__EnableSearchParameterTemporalClassification`.
 Restart after changing these settings. Derived `TemporalType` metadata is not serialized, and existing definition instances retain their classification on reload.
 If scalar optimization is enabled without classification, the server logs a startup warning and uses existing SQL.
@@ -84,7 +84,7 @@ See [the scalar temporal equality ADR](arch/adr-2605-scalar-temporal-equality-re
 ## Instant date predicates
 
 `FhirSqlServer:EnableInstantDateTimeRewriter` enables single-column date predicates for model-proven FHIR `instant` search parameters.
-The setting defaults to `false`. Its environment variable is `FhirSqlServer__EnableInstantDateTimeRewriter`.
+The setting defaults to `true`. Its environment variable is `FhirSqlServer__EnableInstantDateTimeRewriter`.
 It also requires `FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification` to be enabled at startup
 (environment variable `FhirServer__CoreFeatures__EnableSearchParameterTemporalClassification`).
 If the SQL setting is enabled while Core classification is off, the server logs a startup warning and uses

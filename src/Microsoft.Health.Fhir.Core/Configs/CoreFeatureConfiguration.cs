@@ -113,9 +113,9 @@ namespace Microsoft.Health.Fhir.Core.Configs
 
         /// <summary>
         /// Gets or sets a value indicating whether built-in search parameters are classified by temporal type.
-        /// This setting is read when search parameter definitions are initialized.
+        /// This setting is read when search parameter definitions are initialized and is enabled by default.
         /// </summary>
-        public bool EnableSearchParameterTemporalClassification { get; set; }
+        public bool EnableSearchParameterTemporalClassification { get; set; } = true;
 
         /// <summary>
         /// Whether the service supports SQL read only replicas.

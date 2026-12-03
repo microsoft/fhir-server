@@ -116,8 +116,8 @@ search parameter expression: `Date`, `DateTime`, `Instant`, `Period`, `Timing`, 
 It is more specific than the FHIR search type `date`, which can index several different temporal types.
 
 `FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification` controls classification during
-definition loading. It defaults to `false` and is read at startup; changing it requires a restart.
-This setting is a temporary rollout safeguard.
+definition loading. It defaults to `true` and is read at startup; changing it requires a restart.
+Set it to `false` to restore the unclassified definition behavior.
 When enabled, the provider-aware `SearchParameterInfo` constructor classifies built-in definitions
 using the active version's `IModelInfoProvider`. Custom definitions remain `Unknown`.
 A retained definition keeps its expression and matching classification. Classification is not

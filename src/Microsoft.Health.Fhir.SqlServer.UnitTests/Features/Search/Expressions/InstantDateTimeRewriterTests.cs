@@ -26,9 +26,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
         private static readonly DateTimeOffset Boundary = new DateTimeOffset(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);
 
         [Fact]
-        public void GivenDefaultConfiguration_WhenCreated_ThenInstantRewritingIsDisabled()
+        public void GivenDefaultConfiguration_WhenCreated_ThenInstantRewritingIsEnabled()
         {
-            Assert.False(new FhirSqlServerConfiguration().EnableInstantDateTimeRewriter);
+            Assert.True(new FhirSqlServerConfiguration().EnableInstantDateTimeRewriter);
         }
 
         [Theory]

@@ -37,21 +37,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Registration
         /// overlapping month/year stored dates. No temporal <c>UNION ALL</c> is introduced.
         /// Requires both <c>FhirSqlServer:EnableScalarTemporalEqualityRewriter</c> and
         /// <c>FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification</c>.
-        /// Both default to false. Environment variables use double underscores in place of colons.
+        /// Both are enabled by default. Environment variables use double underscores in place of colons.
         /// Classification occurs during definition initialization. Restart after changing these settings.
         /// Without classification, logs a startup warning and retains existing SQL.
         /// Custom definitions and other temporal leaf types retain existing SQL and search semantics.
         /// Tracked alongside AB#191826.
         /// </summary>
-        public bool EnableScalarTemporalEqualityRewriter { get; set; } = false;
+        public bool EnableScalarTemporalEqualityRewriter { get; set; } = true;
 
         /// <summary>
         /// Gets or sets whether SQL date predicates use only StartDateTime for system-defined
         /// parameters whose complete property path resolves exclusively to FHIR instant.
         /// Stored instant endpoints are equal. No schema or index changes are required.
-        /// Disabled by default and independent of the date containment and scalar equality settings.
+        /// Enabled by default and independent of the date containment and scalar equality settings.
         /// </summary>
-        public bool EnableInstantDateTimeRewriter { get; set; } = false;
+        public bool EnableInstantDateTimeRewriter { get; set; } = true;
 
         /// <summary>
         /// When true, date/time <c>eq</c> equality uses the FHIR-spec containment form Core already emits

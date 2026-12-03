@@ -22,6 +22,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Registration
     [Trait(Traits.Category, Categories.Search)]
     public class TemporalSearchConfigurationTests
     {
+        [Fact]
+        public void GivenDefaultConfiguration_WhenCreated_ThenTemporalOptimizationsAreEnabled()
+        {
+            var coreConfiguration = new CoreFeatureConfiguration();
+            var sqlConfiguration = new FhirSqlServerConfiguration();
+
+            Assert.True(coreConfiguration.EnableSearchParameterTemporalClassification);
+            Assert.True(sqlConfiguration.EnableInstantDateTimeRewriter);
+            Assert.True(sqlConfiguration.EnableScalarTemporalEqualityRewriter);
+            Assert.False(sqlConfiguration.EnableFhirDateContainment);
+        }
+
         [Theory]
         [InlineData(false, false)]
         [InlineData(false, true)]
@@ -47,17 +59,24 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Registration
             var configuration = provider.GetRequiredService<FhirSqlServerConfiguration>();
 
             Assert.Equal(scalar, configuration.EnableScalarTemporalEqualityRewriter);
-            Assert.False(configuration.EnableInstantDateTimeRewriter);
+            Assert.True(configuration.EnableInstantDateTimeRewriter);
             Assert.False(configuration.EnableFhirDateContainment);
             var warnings = logger.ReceivedCalls().Where(call => call.GetMethodInfo().Name == nameof(ILogger.Log)
                 && (LogLevel)call.GetArguments()[0] == LogLevel.Warning).ToList();
-            if (scalar && !classification)
+            if (classification)
             {
-                Assert.Contains("EnableScalarTemporalEqualityRewriter", Assert.Single(warnings).GetArguments()[2].ToString());
+                Assert.Empty(warnings);
             }
             else
             {
-                Assert.Empty(warnings);
+                Assert.Single(warnings, warning => warning.GetArguments()[2].ToString().Contains("EnableInstantDateTimeRewriter"));
+
+                Assert.Equal(
+                    scalar ? 2 : 1,
+                    warnings.Count);
+                Assert.Equal(
+                    scalar,
+                    warnings.Any(warning => warning.GetArguments()[2].ToString().Contains("EnableScalarTemporalEqualityRewriter")));
             }
         }
     }
