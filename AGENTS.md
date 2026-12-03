@@ -72,6 +72,7 @@ This is the **Microsoft FHIR Server** — an open-source, standards-compliant im
 | `src/Microsoft.Health.Fhir.[Stu3\|R4\|R5].*/` | Version-specific implementations |
 | `docs/arch/` | Architectural Decision Records (ADRs) |
 | `docs/flow diagrams/` | Mermaid architecture and request-flow diagrams |
+| `docs/formal/` | TLA+ models of concurrent components, with scripts to model-check them |
 | `tools/AsyncJobGenerator` | Scaffold tool for new background job types |
 
 ---

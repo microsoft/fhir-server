@@ -21,7 +21,7 @@ using Newtonsoft.Json.Linq;
 
 namespace Microsoft.Health.Fhir.Api.Features.Security
 {
-    public class SecurityProvider : IProvideCapability
+    public class SecurityProvider : IProvideRequestDependentCapability
     {
         private readonly SecurityConfiguration _securityConfiguration;
         private readonly ILogger<SecurityConfiguration> _logger;

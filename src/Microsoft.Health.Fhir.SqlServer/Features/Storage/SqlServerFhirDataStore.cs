@@ -1440,21 +1440,40 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             EnsureArg.IsNotNull(builder, nameof(builder));
 
-            await builder.PopulateDefaultResourceInteractions()
-                .SyncSearchParameters()
-                .AddGlobalSearchParameters()
-                .SyncProfilesAsync(cancellationToken);
+            _logger.LogInformation("SqlServerFhirDataStore. Building Capability Statement.");
+
+            builder = await BuildCapabilityStepAsync("Default Resource Interactions", () => Task.FromResult(builder.PopulateDefaultResourceInteractions()));
+            builder = await BuildCapabilityStepAsync("Search Parameters", () => Task.FromResult(builder.SyncSearchParameters()));
+            builder = await BuildCapabilityStepAsync("Global Search Parameters", () => Task.FromResult(builder.AddGlobalSearchParameters()));
+            builder = await BuildCapabilityStepAsync("Sync Profiles", () => builder.SyncProfilesAsync(cancellationToken));
 
             if (_coreFeatures.SupportsBatch)
             {
                 // Batch supported added in listedCapability
-                builder.AddGlobalInteraction(SystemRestfulInteraction.Batch);
+                await BuildCapabilityStepAsync("Global Interaction Batch", () => Task.FromResult(builder.AddGlobalInteraction(SystemRestfulInteraction.Batch)));
             }
 
             if (_coreFeatures.SupportsTransaction)
             {
                 // Transaction supported added in listedCapability
-                builder.AddGlobalInteraction(SystemRestfulInteraction.Transaction);
+                await BuildCapabilityStepAsync("Global Interaction Transaction", () => Task.FromResult(builder.AddGlobalInteraction(SystemRestfulInteraction.Transaction)));
+            }
+        }
+
+        // Same message shape as CosmosFhirDataStore.BuildAsync, so one query covers both data stores.
+        private async Task<ICapabilityStatementBuilder> BuildCapabilityStepAsync(string stepName, Func<Task<ICapabilityStatementBuilder>> step)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            try
+            {
+                ICapabilityStatementBuilder result = await step();
+                _logger.LogInformation("SqlServerFhirDataStore. '{CapabilityStepName}' built. Elapsed: {ElapsedTime}. Memory: {MemoryInUse}.", stepName, watch.Elapsed, GC.GetTotalMemory(forceFullCollection: false));
+                return result;
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "SqlServerFhirDataStore. '{CapabilityStepName}' failed. Elapsed: {ElapsedTime}. Memory: {MemoryInUse}.", stepName, watch.Elapsed, GC.GetTotalMemory(forceFullCollection: false));
+                throw;
             }
         }
 

@@ -16,7 +16,7 @@ using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.CosmosDb.Features.Operations
 {
-    public class PurgeOperationCapabilityProvider : IProvideCapability
+    public class PurgeOperationCapabilityProvider : IProvideRequestDependentCapability
     {
         private readonly IUrlResolver _resolver;
         private readonly ILogger<PurgeOperationCapabilityProvider> _logger;
