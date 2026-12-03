@@ -24,6 +24,7 @@
     <!-- Transitive Dependency of Microsoft.SqlServer.SqlManagementObjects. Fixing version to mitigate CVE -->
     <PackageReference Include="Azure.Storage.Blobs" />
     <PackageReference Include="System.Drawing.Common" />
+    <PackageReference Include="System.Text.RegularExpressions" />
   </ItemGroup>
 
   <ItemGroup>
