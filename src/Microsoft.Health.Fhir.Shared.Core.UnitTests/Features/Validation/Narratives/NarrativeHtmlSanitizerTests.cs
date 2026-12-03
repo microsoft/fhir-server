@@ -90,6 +90,62 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
         }
 
         [Theory]
+        [InlineData("StructureDefinition-us-core-birthsex")]
+        [InlineData("StructureDefinition-us-core-ethnicity")]
+#if !Stu3
+        [InlineData("StructureDefinition-us-core-patient")]
+#endif
+        [InlineData("StructureDefinition-us-core-race")]
+        [InlineData("StructureDefinition-us-core-organization")]
+        [InlineData("StructureDefinition-us-core-careplan")]
+        public void GivenValidationFixtureProfile_WhenValidatingNarrative_ThenValidationIsSuccessful(string sample)
+        {
+            var profile = Samples.GetJsonSample<StructureDefinition>(sample);
+
+            var results = _sanitizer.Validate(profile.Text.Div);
+
+            Assert.Empty(results);
+        }
+
+        [Theory]
+        [InlineData("tbl_spacer.png")]
+        [InlineData("images/icon_element.gif")]
+        [InlineData("../images/icon.png")]
+        [InlineData("/images/icon.png")]
+        [InlineData("//example.invalid/image.png")]
+        [InlineData("images/icon.png?source=https://example.invalid")]
+        [InlineData("?image=urn:example")]
+        [InlineData("#image:1")]
+        [InlineData("  tbl_spacer.png")]
+        public void GivenRelativeImageSource_WhenValidatingAndSanitizing_ThenSourceIsPreserved(string source)
+        {
+            var html = $"<div><img src=\"{source}\"></div>";
+
+            var errors = _sanitizer.Validate(html);
+            var sanitized = _sanitizer.Sanitize(html);
+
+            Assert.Empty(errors);
+            Assert.Equal(html, sanitized);
+        }
+
+        [Theory]
+        [InlineData("javascript:alert(1)")]
+        [InlineData("java&#x09;script:alert(1)")]
+        [InlineData("file:///image.png")]
+        [InlineData("ftp://example.invalid/image.png")]
+        [InlineData("custom:image.png?relative")]
+        public void GivenDisallowedImageScheme_WhenValidatingAndSanitizing_ThenSourceIsRejected(string source)
+        {
+            var html = $"<div><img src=\"{source}\"></div>";
+
+            var errors = _sanitizer.Validate(html);
+            var sanitized = _sanitizer.Sanitize(html);
+
+            Assert.NotEmpty(errors);
+            Assert.Equal("<div><img></div>", sanitized);
+        }
+
+        [Theory]
         [InlineData("<div>Example!</div>", "<div>Example!</div>")]
         [InlineData("<div><p></div>", "<div><p></p></div>")]
         [InlineData("<div><script></script></div>", "<div></div>")]

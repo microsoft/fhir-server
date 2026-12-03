@@ -186,6 +186,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
         /// <summary>
         /// Validates that the provided HTML uses only Elements and Attributes specified in the FHIR specification
         /// and rejects malformed comments and markup declarations, including CDATA sections.
+        /// Image sources may use relative references or an allowed absolute URL scheme.
         /// </summary>
         /// <param name="html">The raw input HTML</param>
         /// <returns>An enumeration of errors</returns>
@@ -201,9 +202,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
 
                 parser.Error += (sender, error) => errors.Add((HtmlErrorEvent)error);
 
-                using var dom = parser.ParseDocument(string.Format(HtmlTemplate, html))
+                using (var dom = parser.ParseDocument(string.Format(HtmlTemplate, html)))
                 {
-
                     // Ignored parse errors must not bypass element and attribute validation.
                     if (errors.Any(x => RaiseErrorTypes.Contains((HtmlParseError)x.Code)))
                     {
@@ -340,7 +340,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
                 if (string.Equals("src", attr.Name, StringComparison.OrdinalIgnoreCase))
                 {
                     string normalizedSrc = NormalizeUrlSchemeValue(attr.Value);
-                    if (!AllowedSrcSchemes.Any(x => normalizedSrc.StartsWith(x, StringComparison.OrdinalIgnoreCase)))
+                    if (!IsRelativeSrc(normalizedSrc) && !AllowedSrcSchemes.Any(x => normalizedSrc.StartsWith(x, StringComparison.OrdinalIgnoreCase)))
                     {
                         onInvalidAttr(element, attr);
                     }
@@ -355,6 +355,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation.Narratives
                     }
                 }
             }
+        }
+
+        private static bool IsRelativeSrc(string value)
+        {
+            // A scheme's colon must precede any path, query, or fragment delimiter.
+            int colon = value.IndexOf(':', StringComparison.Ordinal);
+            return colon < 0 || value.AsSpan(0, colon).IndexOfAny('/', '?', '#') >= 0;
         }
 
         /// <summary>
