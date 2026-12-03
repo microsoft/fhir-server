@@ -39,7 +39,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
         {
             var serializer = new FhirJsonSerializer();
 
-            _htmlOutputFormatter = new HtmlOutputFormatter(serializer, NullLogger<HtmlOutputFormatter>.Instance, new NarrativeHtmlSanitizer(NullLogger<NarrativeHtmlSanitizer>.Instance, Options.Create(new CoreFeatureConfiguration())), ArrayPool<char>.Shared);
+            _htmlOutputFormatter = new HtmlOutputFormatter(serializer, Deserializers.ResourceDeserializer, NullLogger<HtmlOutputFormatter>.Instance, new NarrativeHtmlSanitizer(NullLogger<NarrativeHtmlSanitizer>.Instance, Options.Create(new CoreFeatureConfiguration())), ArrayPool<char>.Shared);
             _fhirJsonOutputFormatter = new FhirJsonOutputFormatter(serializer, Deserializers.ResourceDeserializer, ArrayPool<char>.Shared, new BundleSerializer(serializer), ModelInfoProvider.Instance);
 
             _configuration = new FormatterConfiguration(

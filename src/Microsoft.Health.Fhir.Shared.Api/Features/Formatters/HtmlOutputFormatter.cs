@@ -23,7 +23,10 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Api.Models;
+using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Validation.Narratives;
+using Microsoft.Health.Fhir.Shared.Core.Features.Search;
 using Newtonsoft.Json;
 using Task = System.Threading.Tasks.Task;
 
@@ -32,22 +35,26 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
     public class HtmlOutputFormatter : TextOutputFormatter
     {
         private readonly FhirJsonSerializer _fhirJsonSerializer;
+        private readonly ResourceDeserializer _deserializer;
         private readonly ILogger<HtmlOutputFormatter> _logger;
         private readonly INarrativeHtmlSanitizer _htmlSanitizer;
         private IArrayPool<char> _charPool;
 
         public HtmlOutputFormatter(
             FhirJsonSerializer fhirJsonSerializer,
+            ResourceDeserializer deserializer,
             ILogger<HtmlOutputFormatter> logger,
             INarrativeHtmlSanitizer htmlSanitizer,
             ArrayPool<char> charPool)
         {
             EnsureArg.IsNotNull(fhirJsonSerializer, nameof(fhirJsonSerializer));
+            EnsureArg.IsNotNull(deserializer, nameof(deserializer));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(htmlSanitizer, nameof(htmlSanitizer));
             EnsureArg.IsNotNull(charPool, nameof(charPool));
 
             _fhirJsonSerializer = fhirJsonSerializer;
+            _deserializer = deserializer;
             _logger = logger;
             _htmlSanitizer = htmlSanitizer;
             _charPool = new JsonArrayPool(charPool);
@@ -87,6 +94,14 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
 
             var resourceInstance = (Resource)context.Object;
             string div = null;
+
+            if (resourceInstance is Hl7.Fhir.Model.Bundle bundle)
+            {
+                foreach (RawBundleEntryComponent rawEntry in bundle.Entry.OfType<RawBundleEntryComponent>().Where(x => x.Resource == null && x.ResourceElement != null))
+                {
+                    rawEntry.Resource = rawEntry.ResourceElement.ToPoco<Resource>(_deserializer);
+                }
+            }
 
             if (resourceInstance is DomainResource domainResourceInstance && !string.IsNullOrEmpty(domainResourceInstance.Text?.Div))
             {

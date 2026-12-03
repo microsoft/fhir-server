@@ -81,13 +81,16 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
             else if (typeof(Hl7.Fhir.Model.Bundle).IsAssignableFrom(context.ObjectType))
             {
                 // Need to set Resource property for resources in entries
-                var bundle = context.Object as Hl7.Fhir.Model.Bundle;
+                var bundle = (Hl7.Fhir.Model.Bundle)context.Object;
+                bool isBatchOrTransactionResponse = bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse;
 
                 foreach (var entry in bundle.Entry.Where(x => x is RawBundleEntryComponent))
                 {
                     var rawResource = entry as RawBundleEntryComponent;
                     entry.Resource = _deserializer.Deserialize(rawResource.ResourceElement).ToPoco<Resource>();
-                    if (hasElements)
+
+                    // Batch and transaction entries were always POCOs before, so they never added required elements.
+                    if (hasElements && !isBatchOrTransactionResponse)
                     {
                         var typeinfo = summaryProvider.Provide(entry.Resource.TypeName);
                         var required = typeinfo.GetElements().Where(e => e.IsRequired).ToList();

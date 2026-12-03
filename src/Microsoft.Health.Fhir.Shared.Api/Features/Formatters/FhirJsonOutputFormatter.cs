@@ -82,21 +82,25 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
             var summaryProvider = _modelInfoProvider.StructureDefinitionSummaryProvider;
             var additionalElements = new HashSet<string>();
 
-            if (context.Object is Hl7.Fhir.Model.Bundle)
+            if (context.Object is Hl7.Fhir.Model.Bundle bundle)
             {
-                var bundle = context.Object as Hl7.Fhir.Model.Bundle;
                 resource = bundle;
+                bool isBatchOrTransactionResponse = bundle.Type is Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse;
+
                 if (hasElements ||
                     summarySearchParameter != Hl7.Fhir.Rest.SummaryType.False ||
-                    !bundle.Entry.All(x => x is RawBundleEntryComponent))
+                    !BundleSerializer.CanSerialize(bundle) ||
+                    (isBatchOrTransactionResponse && (pretty || selectedEncoding.CodePage != Encoding.UTF8.CodePage)))
                 {
-                    // The raw serializer does not support filtered resources or mixed raw/POCO entries.
+                    // The raw serializer does not support filtered resources or mixed raw/POCO entries, and writes UTF-8 without indenting raw resources.
                     foreach (var rawBundleEntryComponent in bundle.Entry)
                     {
                         if (rawBundleEntryComponent is RawBundleEntryComponent)
                         {
                             rawBundleEntryComponent.Resource = ((RawBundleEntryComponent)rawBundleEntryComponent).ResourceElement.ToPoco<Resource>(_deserializer);
-                            if (hasElements)
+
+                            // Batch and transaction entries were always POCOs before, so they never added required elements.
+                            if (hasElements && !isBatchOrTransactionResponse)
                             {
                                 var typeinfo = summaryProvider.Provide(rawBundleEntryComponent.Resource.TypeName);
                                 var required = typeinfo.GetElements().Where(e => e.IsRequired).ToList();
@@ -107,7 +111,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
                 }
                 else
                 {
-                    await _bundleSerializer.Serialize(context.Object as Hl7.Fhir.Model.Bundle, context.HttpContext.Response.Body, pretty);
+                    await _bundleSerializer.Serialize(bundle, context.HttpContext.Response.Body, pretty);
                     return;
                 }
             }
