@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -13,6 +13,7 @@ using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
 using Medino;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
@@ -622,6 +623,58 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public async Task GivenStoredSearchParametersAcrossPages_WhenLoading_ThenValidOnesArePublishedAndInvalidOnesAreSkipped()
+        {
+            const int validCount = 250;
+            string ValidUrl(int i) => $"http://test/SearchParameter/stored-{i}";
+            var entries = Enumerable.Range(0, validCount)
+                .Select(i => StoredSearchParameter($"{{\"resourceType\":\"SearchParameter\",\"id\":\"stored-{i}\",\"url\":\"{ValidUrl(i)}\",\"name\":\"stored-{i}\",\"status\":\"active\",\"description\":\"d\",\"code\":\"stored-{i}\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}}"))
+                .ToList();
+
+            // A composite on the last page resolves a component that was loaded on the first page, before anything is published.
+            string definition = ModelInfoProvider.Instance.Version == FhirSpecification.Stu3 ? $"{{\"reference\":\"{ValidUrl(0)}\"}}" : $"\"{ValidUrl(0)}\"";
+            entries.Add(StoredSearchParameter($"{{\"resourceType\":\"SearchParameter\",\"id\":\"stored-composite\",\"url\":\"http://test/SearchParameter/stored-composite\",\"name\":\"stored-composite\",\"status\":\"active\",\"description\":\"d\",\"code\":\"stored-composite\",\"base\":[\"Patient\"],\"type\":\"composite\",\"expression\":\"Patient\",\"component\":[{{\"definition\":{definition},\"expression\":\"identifier\"}}]}}"));
+            entries.Insert(50, StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"stored-no-expression\",\"url\":\"http://test/SearchParameter/stored-no-expression\",\"name\":\"stored-no-expression\",\"status\":\"active\",\"description\":\"d\",\"code\":\"stored-no-expression\",\"base\":[\"Patient\"],\"type\":\"token\"}"));
+            entries.Insert(150, StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"stored-unparsable\"", isParsable: false));
+
+            var searchService = Substitute.For<ISearchService>();
+            var searchOptions = new List<SearchOptions>();
+            searchService.SearchAsync(Arg.Do<SearchOptions>(searchOptions.Add), Arg.Any<CancellationToken>())
+                .Returns(callInfo =>
+                {
+                    int page = int.Parse(callInfo.Arg<SearchOptions>().ContinuationToken ?? "0");
+                    string next = (page + 1) * 100 < entries.Count ? (page + 1).ToString() : null;
+                    return new SearchResult(entries.Skip(page * 100).Take(100), next, null, new List<Tuple<string, string>>());
+                });
+
+            var logger = Substitute.For<ILogger<SearchParameterDefinitionManager>>();
+            var searchParameterDefinitionManager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.Equal(3, searchOptions.Count);
+            Assert.All(searchOptions, options => Assert.Equal(100, options.MaxItemCount));
+            for (int i = 0; i < validCount; i++)
+            {
+                Assert.Equal(ValidUrl(i), searchParameterDefinitionManager.GetSearchParameter("Patient", $"stored-{i}").Url.OriginalString);
+            }
+
+            Assert.Equal(
+                ValidUrl(0),
+                searchParameterDefinitionManager.GetSearchParameter("Patient", "stored-composite").Component.Single().ResolvedSearchParameter.Url.OriginalString);
+            Assert.False(searchParameterDefinitionManager.TryGetSearchParameter("http://test/SearchParameter/stored-no-expression", out _));
+            Assert.Equal(2, CountLoadFailures(logger));
+        }
+
+        [Fact]
         public void GivenExistingSearchParameters_WhenDeletingSearchParameter_ThenSearchParameterShouldBeDeleted()
         {
             var searchParameters = new SearchParameterInfo[]
@@ -722,6 +775,27 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(expectedSearchParam.Type, actualSearchParam.Type);
             Assert.Equal(expectedSearchParam.Url, actualSearchParam.Url);
         }
+
+        private static SearchResultEntry StoredSearchParameter(string json, bool isParsable = true)
+        {
+            var placeholder = new RawResource("{\"resourceType\":\"SearchParameter\",\"id\":\"placeholder\"}", FhirResourceFormat.Json, false);
+            var rawResource = new RawResource(json, FhirResourceFormat.Json, false);
+            var wrapper = new ResourceWrapper(
+                new ResourceElement((isParsable ? rawResource : placeholder).ToITypedElement(ModelInfoProvider.Instance)),
+                rawResource,
+                new ResourceRequest("POST"),
+                false,
+                null,
+                null,
+                null);
+            return new SearchResultEntry(wrapper);
+        }
+
+        private static int CountLoadFailures(ILogger logger)
+            => logger.ReceivedCalls().Count(call =>
+                call.GetMethodInfo().Name == nameof(ILogger.Log) &&
+                (LogLevel)call.GetArguments()[0] >= LogLevel.Warning &&
+                call.GetArguments()[2].ToString().StartsWith("LoadSearchParamsFromDataStore: Error loading", StringComparison.Ordinal));
 
         private static SearchResult GetSearchResultFromSearchParam(SearchParameter searchParam, string continuationToken)
         {

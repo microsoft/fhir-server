@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Linq;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
@@ -22,7 +21,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
             EnsureArg.IsNotNull(bundle, nameof(bundle));
             EnsureArg.Is(KnownResourceTypes.Bundle, bundle.InstanceType, StringComparison.Ordinal, nameof(bundle));
 
-            _entries = new Lazy<IReadOnlyList<BundleEntryWrapper>>(() => bundle.Select("entry").Select(x => new BundleEntryWrapper(x)).ToArray());
+            _entries = new Lazy<IReadOnlyList<BundleEntryWrapper>>(() => bundle.Children("entry").Select(x => new BundleEntryWrapper(x)).ToArray());
         }
 
         public IReadOnlyList<BundleEntryWrapper> Entries => _entries.Value;

@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -18,7 +17,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Data;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
@@ -60,25 +58,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(searchParameterComparer, nameof(searchParameterComparer));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
-            ILookup<string, SearchParameterInfo> searchParametersLookup = ValidateAndGetFlattenedList(
-                searchParameters,
-                uriDictionary,
-                modelInfoProvider,
-                isSystemDefined,
-                enableTemporalClassification,
-                logger).ToLookup(
-                    entry => entry.ResourceType,
-                    entry => entry.SearchParameter);
+            SearchParameterDefinitionBuildSession session = CreateSession(uriDictionary, resourceTypeDictionary, modelInfoProvider, searchParameterComparer, logger);
+            session.Apply(searchParameters, isSystemDefined, enableTemporalClassification);
+            session.Publish();
+        }
 
-            // Build the inheritance. For example, the _id search parameter is on Resource
-            // and should be available to all resources that inherit Resource.
-            foreach (string resourceType in modelInfoProvider.GetResourceTypeNames())
-            {
-                // Recursively build the search parameter definitions. For example,
-                // Appointment inherits from DomainResource, which inherits from Resource
-                // and therefore Appointment should include all search parameters DomainResource and Resource supports.
-                BuildSearchParameterDefinition(searchParametersLookup, resourceType, resourceTypeDictionary, uriDictionary, modelInfoProvider, searchParameterComparer, logger);
-            }
+        internal static SearchParameterDefinitionBuildSession CreateSession(
+            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
+            ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> resourceTypeDictionary,
+            IModelInfoProvider modelInfoProvider,
+            ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
+            ILogger logger)
+        {
+            return new SearchParameterDefinitionBuildSession(uriDictionary, resourceTypeDictionary, modelInfoProvider, searchParameterComparer, logger);
         }
 
         private static bool ShouldExcludeEntry(string resourceType, string searchParameterName, IModelInfoProvider modelInfoProvider)
@@ -117,7 +109,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         private static SearchParameterInfo GetOrCreateSearchParameterInfo(
             SearchParameterWrapper searchParameter,
-            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
+            SearchParameterDefinitionBuildSession.UrlScope uriDictionary,
             IModelInfoProvider modelInfoProvider,
             bool classifyTemporalType)
         {
@@ -128,9 +120,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     : new SearchParameterInfo(searchParameter));
         }
 
-        private static List<(string ResourceType, SearchParameterInfo SearchParameter)> ValidateAndGetFlattenedList(
+        internal static List<(string ResourceType, SearchParameterInfo SearchParameter)> ValidateAndGetFlattenedList(
             IReadOnlyCollection<ITypedElement> searchParamCollection,
-            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
+            SearchParameterDefinitionBuildSession.UrlScope uriDictionary,
             IModelInfoProvider modelInfoProvider,
             bool isSystemDefined,
             bool enableTemporalClassification,
@@ -232,7 +224,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             string resourceTypeUrl = SearchParameterInfo.ResourceTypeSearchParameter.Url?.OriginalString;
             if (!string.IsNullOrWhiteSpace(resourceTypeUrl))
             {
-                uriDictionary[resourceTypeUrl] = SearchParameterInfo.ResourceTypeSearchParameter;
+                uriDictionary.Set(resourceTypeUrl, SearchParameterInfo.ResourceTypeSearchParameter);
             }
 
             // Do the second pass to make sure the definition is valid.
@@ -263,7 +255,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     for (int componentIndex = 0; componentIndex < composites.Count; componentIndex++)
                     {
                         ITypedElement component = composites[componentIndex];
-                        var definitionUrl = GetComponentDefinition(component);
+                        var definitionUrl = SearchParameterElementReader.GetComponentDefinition(component);
 
                         if (definitionUrl == null ||
                             !uriDictionary.TryGetValue(definitionUrl, out SearchParameterInfo componentSearchParameter))
@@ -284,7 +276,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                             continue;
                         }
 
-                        if (string.IsNullOrWhiteSpace(component.Scalar("expression")?.ToString()))
+                        if (string.IsNullOrWhiteSpace(SearchParameterElementReader.GetStringChild(component, "expression")))
                         {
                             AddIssue(
                                 Core.Resources.SearchParameterDefinitionInvalidComponentExpression,
@@ -352,146 +344,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         issues.ToArray());
                 }
             }
-        }
-
-        private static HashSet<SearchParameterInfo> BuildSearchParameterDefinition(
-            ILookup<string, SearchParameterInfo> searchParametersLookup,
-            string resourceType,
-            ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> resourceTypeDictionary,
-            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
-            IModelInfoProvider modelInfoProvider,
-            ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
-            ILogger logger)
-        {
-            HashSet<SearchParameterInfo> results;
-            if (resourceTypeDictionary.TryGetValue(resourceType, out ConcurrentDictionary<string, ConcurrentQueue<string>> cachedSearchParameters))
-            {
-                results = new HashSet<SearchParameterInfo>(
-                    cachedSearchParameters.Values
-                        .SelectMany(x => x)
-                        .Where(uri => uriDictionary.TryGetValue(uri, out _))
-                        .Select(uri => uriDictionary[uri]));
-            }
-            else
-            {
-                results = new HashSet<SearchParameterInfo>();
-            }
-
-            Type type = modelInfoProvider.GetTypeForFhirType(resourceType);
-
-            Debug.Assert(type != null, $"The type for {resourceType} should not be null.");
-
-            string baseType = modelInfoProvider.GetFhirTypeNameForType(type.BaseType);
-
-            if (baseType != null && !string.Equals(KnownResourceTypes.Base, baseType, StringComparison.OrdinalIgnoreCase))
-            {
-                HashSet<SearchParameterInfo> baseResults = BuildSearchParameterDefinition(searchParametersLookup, baseType, resourceTypeDictionary, uriDictionary, modelInfoProvider, searchParameterComparer, logger);
-                results.UnionWith(baseResults);
-            }
-
-            results.UnionWith(searchParametersLookup[resourceType]);
-
-            var searchParameterDictionary = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
-            foreach (SearchParameterInfo searchParam in results)
-            {
-                string searchParamUrl = searchParam?.Url?.OriginalString;
-                if (string.IsNullOrWhiteSpace(searchParamUrl))
-                {
-                    logger.LogError(
-                        "Search parameter has no URL. ResourceType={ResourceType}, Code={Code}, Type={Type}",
-                        resourceType,
-                        searchParam?.Code,
-                        searchParam?.Type);
-
-                    throw new InvalidOperationException(
-                        $"Search parameter '{searchParam?.Code ?? "<null>"}' on resource type '{resourceType}' has no URL.");
-                }
-
-                searchParameterDictionary.AddOrUpdate(
-                    searchParam.Code,
-                    _ => new ConcurrentQueue<string>(new[] { searchParamUrl }),
-                    (_, existing) =>
-                    {
-                        var isBaseTypeSearchParameter = searchParam.IsBaseTypeSearchParameter();
-                        if (existing.TryPeek(out var existingUrl) &&
-                            !string.IsNullOrWhiteSpace(existingUrl) &&
-                            uriDictionary.TryGetValue(existingUrl, out var sp) &&
-                            sp != null)
-                        {
-                            if (searchParam.Type != sp.Type)
-                            {
-                                logger.LogWarning("The types of the incoming and existing search parameter are different.");
-                                return existing;
-                            }
-
-                            isBaseTypeSearchParameter |= sp.IsBaseTypeSearchParameter();
-                            if (searchParameterComparer.CompareExpression(searchParam.Expression, sp.Expression, isBaseTypeSearchParameter) == int.MinValue)
-                            {
-                                logger.LogWarning("The expressions of the incoming and existing search parameter are different.");
-                                return existing;
-                            }
-
-                            if (searchParam.Type == SearchParamType.Composite)
-                            {
-                                var incomingComponent = searchParam.Component?.Select<SearchParameterComponentInfo, (string, string)>(x => new(x.DefinitionUrl.OriginalString, x.Expression)).ToList() ?? new List<(string, string)>();
-                                var existingComponent = sp.Component?.Select<SearchParameterComponentInfo, (string, string)>(x => new(x.DefinitionUrl.OriginalString, x.Expression)).ToList() ?? new List<(string, string)>();
-                                if (searchParameterComparer.CompareComponent(incomingComponent, existingComponent) != 0)
-                                {
-                                    logger.LogWarning("The components of the incoming and existing search parameter are different.");
-                                    return existing;
-                                }
-                            }
-                        }
-
-                        var existingUrls = existing
-                            .Where(url =>
-                            {
-                                if (string.IsNullOrWhiteSpace(url))
-                                {
-                                    return false;
-                                }
-
-                                return uriDictionary.TryGetValue(url, out SearchParameterInfo _);
-                            })
-                            .ToList();
-
-                        var list = existingUrls
-                            .Select(url => uriDictionary[url])
-                            .ToList();
-
-                        if (!existingUrls.Contains(searchParamUrl, StringComparer.Ordinal))
-                        {
-                            list.Add(searchParam);
-                        }
-
-                        if (isBaseTypeSearchParameter)
-                        {
-                            list.Sort((x, y) => searchParameterComparer.CompareExpression(x.Expression, y.Expression, isBaseTypeSearchParameter));
-                        }
-                        else
-                        {
-                            list.Sort((x, y) => searchParameterComparer.CompareExpression(y.Expression, x.Expression));
-                        }
-
-                        return new ConcurrentQueue<string>(
-                            list.Select(sp => sp.Url?.OriginalString)
-                                .Where(url => !string.IsNullOrWhiteSpace(url)));
-                    });
-            }
-
-            if (!resourceTypeDictionary.TryAdd(resourceType, searchParameterDictionary))
-            {
-                resourceTypeDictionary[resourceType] = searchParameterDictionary;
-            }
-
-            return results;
-        }
-
-        private static string GetComponentDefinition(ITypedElement component)
-        {
-            // In Stu3 the Url is under 'definition.reference'
-            return component.Scalar("definition.reference")?.ToString() ??
-                   component.Scalar("definition")?.ToString();
         }
     }
 }

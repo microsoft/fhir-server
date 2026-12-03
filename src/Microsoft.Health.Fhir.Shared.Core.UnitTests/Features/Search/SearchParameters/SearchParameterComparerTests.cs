@@ -123,6 +123,57 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
             Assert.Equal(result, _comparer.CompareExpression(expression1, expression2, baseTypeExpression));
         }
 
+        [Fact]
+        public void GivenExpressions_WhenComparingRepeatedly_ThenEveryCallReturnsTheSameResult()
+        {
+            var cases = new (string X, string Y, int Result)[]
+            {
+                ("Patient.name", "Patient.name", 0),
+                ("Patient.name", "Patient.name | Patient.gender", -1),
+                ("Patient.name | Patient.gender", "Patient.name", 1),
+                ("Patient.name", "Patient.gender", int.MinValue),
+                ("Patient.name | Patient.name | Patient.gender", "Patient.name | Patient.gender", 1),
+                ("Patient.name | Patient.gender", "Patient.name | Patient.name | Patient.gender", -1),
+                ("Patient.name | Patient.name", "Patient.name | Patient.gender", 0),
+                ("Patient.name | Patient.gender", "Patient.name | Patient.name", int.MinValue),
+                ("Patient.name | Patient.name | Patient.gender", "Patient.name | Patient.name | Patient.gender", 0),
+            };
+
+            for (int round = 0; round < 3; round++)
+            {
+                foreach (var (x, y, result) in cases)
+                {
+                    Assert.Equal(result, _comparer.CompareExpression(x, y));
+                }
+            }
+        }
+
+        [Fact]
+        public void GivenIdenticalInvalidExpressions_WhenComparing_ThenEveryCallThrowsAndLogsAnError()
+        {
+            var logger = Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>();
+            var comparer = new SearchParameterComparer(logger);
+
+            Assert.ThrowsAny<Exception>(() => comparer.CompareExpression("Patient..invalid", "Patient..invalid"));
+            Assert.ThrowsAny<Exception>(() => comparer.CompareExpression("Patient..invalid", "Patient..invalid"));
+
+            Assert.Equal(2, CountLogCalls(logger, LogLevel.Error));
+        }
+
+        [Fact]
+        public void GivenInformationLogging_WhenComparingExpressions_ThenNoInformationLogIsWritten()
+        {
+            var logger = Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>();
+            logger.IsEnabled(Arg.Is<LogLevel>(l => l >= LogLevel.Information)).Returns(true);
+            var comparer = new SearchParameterComparer(logger);
+
+            comparer.CompareExpression("Patient.name | Patient.gender", "Patient.name");
+            comparer.CompareExpression("Patient.name", "Patient.name");
+
+            Assert.Equal(0, CountLogCalls(logger, LogLevel.Information));
+            Assert.Equal(0, CountLogCalls(logger, LogLevel.Debug));
+        }
+
         [Theory]
         [MemberData(nameof(GetCompareSearchParameterData))]
         public void GivenSearchParameters_WhenComparing_ThenCorrectResultShouldBeReturn(
@@ -1143,6 +1194,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
             {
                 yield return d;
             }
+        }
+
+        private static int CountLogCalls(ILogger logger, LogLevel level)
+        {
+            return logger.ReceivedCalls()
+                .Count(c => c.GetMethodInfo().Name == nameof(ILogger.Log) && (LogLevel)c.GetArguments()[0] == level);
         }
 
         private void DebugOutput(string message)

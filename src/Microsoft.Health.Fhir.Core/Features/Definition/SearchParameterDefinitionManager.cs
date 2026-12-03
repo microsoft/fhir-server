@@ -383,6 +383,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             string continuationToken = null;
             int totalLoaded = 0;
+            SearchParameterDefinitionBuildSession session = SearchParameterDefinitionBuilder.CreateSession(
+                UrlLookup,
+                TypeLookup,
+                _modelInfoProvider,
+                _searchParameterComparer,
+                _logger);
 
             do
             {
@@ -390,7 +396,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
                 searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
                 searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
-                searchOptions.MaxItemCount = 10;
+                searchOptions.MaxItemCount = 100;
                 searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
                 if (continuationToken != null)
                 {
@@ -402,17 +408,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                 if (result?.Results != null)
                 {
-                    foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
+                    foreach (SearchResultEntry entry in result.Results)
                     {
+                        ITypedElement searchParam = null;
                         try
                         {
-                            SearchParameterDefinitionBuilder.Build(
-                                new List<ITypedElement>() { searchParam },
-                                UrlLookup,
-                                TypeLookup,
-                                _modelInfoProvider,
-                                _searchParameterComparer,
-                                _logger);
+                            searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
+                            session.Apply(new List<ITypedElement>() { searchParam });
 
                             totalLoaded++;
                         }
@@ -424,16 +426,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                                 issueDetails.Append(issue.Diagnostics).Append("; ");
                             }
 
-                            _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
+                            _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam?.GetStringScalar("url"), issueDetails.ToString());
                         }
-                        catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                        catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
                         {
-                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
+                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam?.GetStringScalar("url"));
                         }
                     }
                 }
             }
             while (continuationToken != null);
+
+            session.Publish();
 
             _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
         }

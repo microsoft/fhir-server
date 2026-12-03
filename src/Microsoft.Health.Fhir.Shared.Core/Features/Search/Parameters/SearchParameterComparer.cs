@@ -26,8 +26,30 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 {
     public class SearchParameterComparer : ISearchParameterComparer<SearchParameterInfo>
     {
+        private const int MaxCachedExpressions = 4096;
+        private const int MaxCachedExpressionChars = 8 * 1024 * 1024;
+        private const int MaxSingleExpressionChars = 65536;
+
+        private static readonly HashSet<Type> SupportedNodeTypes = new HashSet<Type>
+        {
+            typeof(AxisExpression),
+            typeof(BinaryExpression),
+            typeof(ChildExpression),
+            typeof(IdentifierExpression),
+            typeof(ConstantExpression),
+            typeof(IndexerExpression),
+            typeof(NewNodeListInitExpression),
+            typeof(UnaryExpression),
+            typeof(VariableRefExpression),
+            typeof(FunctionCallExpression),
+        };
+
+        private readonly object _cacheLock = new object();
+        private readonly Dictionary<string, LinkedListNode<CacheEntry>> _cache = new Dictionary<string, LinkedListNode<CacheEntry>>(StringComparer.Ordinal);
+        private readonly LinkedList<CacheEntry> _lru = new LinkedList<CacheEntry>();
         private readonly FhirPathCompiler _compiler;
         private readonly ILogger<ISearchParameterComparer<SearchParameterInfo>> _logger;
+        private long _cachedChars;
 
         public SearchParameterComparer(ILogger<ISearchParameterComparer<SearchParameterInfo>> logger)
         {
@@ -49,7 +71,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             {
                 if (!string.Equals(x.Url.OriginalString, y.Url.OriginalString, StringComparison.OrdinalIgnoreCase))
                 {
-                    _logger.LogInformation($"Url mismatch: '{x.Url}', '{x.Url}'");
+                    _logger.LogInformation("Url mismatch: '{UrlX}', '{UrlY}'", x.Url, y.Url);
                     return int.MinValue;
                 }
 
@@ -58,27 +80,27 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                 result = CompareBase(baseX, baseY);
                 if (result == int.MinValue)
                 {
-                    _logger.LogInformation($"Base mismatch: '{string.Join(",", baseX)}', '{string.Join(",", baseY)}'");
+                    _logger.LogInformation("Base mismatch: '{BaseX}', '{BaseY}'", string.Join(",", baseX), string.Join(",", baseY));
                     return result;
                 }
             }
 
             if (!string.Equals(x.Code, y.Code, StringComparison.OrdinalIgnoreCase))
             {
-                _logger.LogInformation($"Code mismatch: '{x.Code}', '{x.Code}'");
+                _logger.LogInformation("Code mismatch: '{CodeX}', '{CodeY}'", x.Code, y.Code);
                 return int.MinValue;
             }
 
             if (x.Type != y.Type)
             {
-                _logger.LogInformation($"Type mismatch: '{x.Type}', '{x.Type}'");
+                _logger.LogInformation("Type mismatch: '{TypeX}', '{TypeY}'", x.Type, y.Type);
                 return int.MinValue;
             }
 
             var expressionResult = CompareExpression(x.Expression, y.Expression, isBaseTypeSearchParameter);
             if (expressionResult == int.MinValue)
             {
-                _logger.LogInformation($"Expression mismatch: '{x.Expression}', '{y.Expression}'");
+                _logger.LogInformation("Expression mismatch: '{ExpressionX}', '{ExpressionY}'", x.Expression, y.Expression);
                 return expressionResult;
             }
 
@@ -90,13 +112,13 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                 var componentResult = CompareComponent(componentX, componentY);
                 if (componentResult == int.MinValue)
                 {
-                    _logger.LogInformation($"Component mismatch: '{componentX.Count} components', '{componentY.Count} components'");
+                    _logger.LogInformation("Component mismatch: '{ComponentCountX} components', '{ComponentCountY} components'", componentX.Count, componentY.Count);
                     return componentResult;
                 }
 
                 if ((result != 0 && componentResult != 0 && result != componentResult) || (expressionResult != 0 && componentResult != 0 && expressionResult != componentResult))
                 {
-                    _logger.LogInformation($"Superset/subset relation mismatch: base={result}, component={componentResult}");
+                    _logger.LogInformation("Superset/subset relation mismatch: base={BaseResult}, component={ComponentResult}", result, componentResult);
                     return int.MinValue;
                 }
 
@@ -170,13 +192,29 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                     return CompareBaseTypeExpression(x, y);
                 }
 
-                var expX = _compiler.Parse(x);
-                var expY = _compiler.Parse(y);
-                return CompareExpression(expX, expY);
+                ParsedExpression parsedX = GetOrParse(x);
+                ParsedExpression parsedY = GetOrParse(y);
+
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug(
+                        "Flatten '{ExpressionX}' to {CountX} expressions and '{ExpressionY}' to {CountY} expressions.",
+                        parsedX.Root,
+                        parsedX.Flattened.Length,
+                        parsedY.Root,
+                        parsedY.Flattened.Length);
+                }
+
+                if (string.Equals(x, y, StringComparison.Ordinal) && parsedX.AllNodesSupported)
+                {
+                    return 0;
+                }
+
+                return CompareFlattened(parsedX.Flattened, parsedY.Flattened);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, $"Failed to compare expressions: '{x}', '{y}'");
+                _logger.LogError(ex, "Failed to compare expressions: '{ExpressionX}', '{ExpressionY}'", x, y);
                 throw;
             }
         }
@@ -210,44 +248,91 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             return IsBaseResourceType(resourceTypeY) ? 1 : int.MinValue;
         }
 
-        private int CompareExpression(Expression x, Expression y)
+        private ParsedExpression GetOrParse(string expression)
         {
-            if (x == null || y == null)
+            if (expression.Length > MaxSingleExpressionChars)
             {
-                return int.MinValue;
+                return Parse(expression);
             }
 
-            var expsX = new List<Expression>();
-            var expsY = new List<Expression>();
-
-            Flatten(x, expsX);
-            Flatten(y, expsY);
-
-            _logger.LogInformation($"Flatten '{x}' to {expsX.Count} expressions.");
-            _logger.LogInformation($"Flatten '{y}' to {expsY.Count} expressions.");
-            if (expsX.Count <= expsY.Count)
+            lock (_cacheLock)
             {
-                foreach (var expX in expsX)
+                if (_cache.TryGetValue(expression, out LinkedListNode<CacheEntry> node))
                 {
-                    if (!expsY.Any(y => Equals(expX, y)))
+                    _lru.Remove(node);
+                    _lru.AddFirst(node);
+                    return node.Value.Parsed;
+                }
+            }
+
+            ParsedExpression parsed = Parse(expression);
+
+            lock (_cacheLock)
+            {
+                if (_cache.TryGetValue(expression, out LinkedListNode<CacheEntry> existing))
+                {
+                    return existing.Value.Parsed;
+                }
+
+                _cache.Add(expression, _lru.AddFirst(new CacheEntry(expression, parsed)));
+                _cachedChars += expression.Length;
+
+                while (_cache.Count > MaxCachedExpressions || _cachedChars > MaxCachedExpressionChars)
+                {
+                    LinkedListNode<CacheEntry> oldest = _lru.Last;
+                    _lru.RemoveLast();
+                    _cache.Remove(oldest.Value.Expression);
+                    _cachedChars -= oldest.Value.Expression.Length;
+                }
+            }
+
+            return parsed;
+        }
+
+        private ParsedExpression Parse(string expression)
+        {
+            Expression root = _compiler.Parse(expression);
+            var flattened = new List<Expression>();
+            Flatten(root, flattened);
+            Expression[] flattenedArray = flattened.ToArray();
+
+            // Equals(e, e) is false exactly when e reaches a node type Equals does not handle, so an
+            // expression compared with itself yields 0 only when this holds.
+            bool allNodesSupported = Array.TrueForAll(flattenedArray, e => Equals(e, e));
+            return new ParsedExpression(root, flattenedArray, allNodesSupported);
+        }
+
+        private static int CompareFlattened(Expression[] expsX, Expression[] expsY)
+        {
+            if (expsX.Length <= expsY.Length)
+            {
+                return ContainsAll(expsY, expsX) ? (expsX.Length == expsY.Length ? 0 : -1) : int.MinValue;
+            }
+
+            return ContainsAll(expsX, expsY) ? 1 : int.MinValue;
+        }
+
+        private static bool ContainsAll(Expression[] superset, Expression[] subset)
+        {
+            foreach (Expression candidate in subset)
+            {
+                bool found = false;
+                foreach (Expression expression in superset)
+                {
+                    if (Equals(candidate, expression))
                     {
-                        return int.MinValue;
+                        found = true;
+                        break;
                     }
                 }
 
-                _logger.LogInformation($"{expsX.Count} expressions.");
-                return expsX.Count == expsY.Count ? 0 : -1;
-            }
-
-            foreach (var expY in expsY)
-            {
-                if (!expsX.Any(x => Equals(expY, x)))
+                if (!found)
                 {
-                    return int.MinValue;
+                    return false;
                 }
             }
 
-            return 1;
+            return true;
         }
 
         private static bool Equals(Expression x, Expression y)
@@ -259,148 +344,105 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 
             if (x is BracketExpression || y is BracketExpression)
             {
-                x = x is BracketExpression ? ((BracketExpression)x).Operand : x;
-                y = y is BracketExpression ? ((BracketExpression)y).Operand : y;
+                x = x is BracketExpression bracketX ? bracketX.Operand : x;
+                y = y is BracketExpression bracketY ? bracketY.Operand : y;
                 return Equals(x, y);
             }
 
-            var typeNameX = x.GetType().Name;
-            var typeNameY = y.GetType().Name;
-            if (!string.Equals(typeNameX, typeNameY, StringComparison.OrdinalIgnoreCase))
+            if (x.GetType() != y.GetType() || !SupportedNodeTypes.Contains(x.GetType()))
             {
                 return false;
             }
 
-            switch (typeNameX)
+            switch (x)
             {
-                case nameof(AxisExpression):
-                    var axisX = (AxisExpression)x;
-                    var axisY = (AxisExpression)y;
-                    return string.Equals(axisX.AxisName, axisY.AxisName, StringComparison.OrdinalIgnoreCase);
+                case AxisExpression axisX:
+                    return string.Equals(axisX.AxisName, ((AxisExpression)y).AxisName, StringComparison.OrdinalIgnoreCase);
 
-                case nameof(BinaryExpression):
-                    var binX = (BinaryExpression)x;
-                    var binY = (BinaryExpression)y;
-                    if (!string.Equals(binX.Op, binY.Op, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
+                case VariableRefExpression varX:
+                    return string.Equals(varX.Name, ((VariableRefExpression)y).Name, StringComparison.OrdinalIgnoreCase);
 
-                    goto case nameof(FunctionCallExpression);
+                case ConstantExpression constX:
+                    var constY = (ConstantExpression)y;
+                    return string.Equals(constX.Value?.ToString(), constY.Value?.ToString(), StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(constX.Unit?.Value, constY.Unit?.Value, StringComparison.OrdinalIgnoreCase);
 
-                case nameof(BracketExpression):
-                    var bracketX = (BracketExpression)x;
-                    var bracketY = (BracketExpression)y;
-                    return Equals(bracketX.Operand, bracketY.Operand);
+                case NewNodeListInitExpression newX:
+                    return SequenceEquals(newX.Contents, ((NewNodeListInitExpression)y).Contents);
 
-                case nameof(ChildExpression):
-                    var childX = (ChildExpression)x;
-                    var childY = (ChildExpression)y;
-                    if (!string.Equals(childX.ChildName, childY.ChildName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
+                case BinaryExpression binX:
+                    return string.Equals(binX.Op, ((BinaryExpression)y).Op, StringComparison.OrdinalIgnoreCase)
+                        && FunctionCallEquals(binX, (FunctionCallExpression)y);
 
-                    goto case nameof(FunctionCallExpression);
+                case ChildExpression childX:
+                    return string.Equals(childX.ChildName, ((ChildExpression)y).ChildName, StringComparison.OrdinalIgnoreCase)
+                        && FunctionCallEquals(childX, (FunctionCallExpression)y);
 
-                case nameof(IdentifierExpression):
-                case nameof(ConstantExpression):
-                    var idX = (ConstantExpression)x;
-                    var idY = (ConstantExpression)y;
-                    if (!string.Equals(idX.Value?.ToString(), idY.Value?.ToString(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
+                case IndexerExpression idxX:
+                    return Equals(idxX.Index, ((IndexerExpression)y).Index)
+                        && FunctionCallEquals(idxX, (FunctionCallExpression)y);
 
-                    return string.Equals(idX.Unit?.Value, idY.Unit?.Value, StringComparison.OrdinalIgnoreCase);
-
-                case nameof(IndexerExpression):
-                    var idxX = (IndexerExpression)x;
-                    var idxY = (IndexerExpression)y;
-                    if (!Equals(idxX.Index, idxY.Index))
-                    {
-                        return false;
-                    }
-
-                    goto case nameof(FunctionCallExpression);
-
-                case nameof(NewNodeListInitExpression):
-                    var newX = (NewNodeListInitExpression)x;
-                    var newY = (NewNodeListInitExpression)y;
-                    var contentsX = newX.Contents?.ToList() ?? new List<Expression>();
-                    var contentsY = newY.Contents?.ToList() ?? new List<Expression>();
-                    if (contentsX.Count != contentsY.Count)
-                    {
-                        return false;
-                    }
-
-                    for (int i = 0; i < contentsX.Count; i++)
-                    {
-                        if (!Equals(contentsX[i], contentsY[i]))
-                        {
-                            return false;
-                        }
-                    }
-
-                    break;
-
-                case nameof(UnaryExpression):
-                    var unaryX = (UnaryExpression)x;
+                case UnaryExpression unaryX:
                     var unaryY = (UnaryExpression)y;
-                    if (!string.Equals(unaryX.Op, unaryY.Op, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
+                    return string.Equals(unaryX.Op, unaryY.Op, StringComparison.OrdinalIgnoreCase)
+                        && Equals(unaryX.Operand, unaryY.Operand)
+                        && FunctionCallEquals(unaryX, unaryY);
 
-                    if (!Equals(unaryX.Operand, unaryY.Operand))
-                    {
-                        return false;
-                    }
-
-                    goto case nameof(FunctionCallExpression);
-
-                case nameof(VariableRefExpression):
-                    var varX = (VariableRefExpression)x;
-                    var varY = (VariableRefExpression)y;
-                    return string.Equals(varX.Name, varY.Name, StringComparison.OrdinalIgnoreCase);
-
-                case nameof(FunctionCallExpression):
-                    var funcX = (FunctionCallExpression)x;
-                    var funcY = (FunctionCallExpression)y;
-
-                    if (!string.Equals(funcX.FunctionName, funcY.FunctionName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
-
-                    if (!Equals(funcX.Focus, funcY.Focus))
-                    {
-                        return false;
-                    }
-
-                    var argsX = funcX.Arguments?.ToList() ?? new List<Expression>();
-                    var argsY = funcY.Arguments?.ToList() ?? new List<Expression>();
-                    if (argsX.Count != argsY.Count)
-                    {
-                        return false;
-                    }
-
-                    // TODO: does the ordering of arguments matter?
-                    for (int i = 0; i < argsX.Count; i++)
-                    {
-                        if (!Equals(argsX[i], argsY[i]))
-                        {
-                            return false;
-                        }
-                    }
-
-                    break;
+                case FunctionCallExpression funcX:
+                    return FunctionCallEquals(funcX, (FunctionCallExpression)y);
 
                 default:
                     return false;
             }
+        }
 
-            return true;
+        private static bool FunctionCallEquals(FunctionCallExpression x, FunctionCallExpression y)
+        {
+            return string.Equals(x.FunctionName, y.FunctionName, StringComparison.OrdinalIgnoreCase)
+                && Equals(x.Focus, y.Focus)
+                && SequenceEquals(x.Arguments, y.Arguments);
+        }
+
+        private static bool SequenceEquals(IEnumerable<Expression> x, IEnumerable<Expression> y)
+        {
+            if (x is IReadOnlyList<Expression> listX && y is IReadOnlyList<Expression> listY)
+            {
+                if (listX.Count != listY.Count)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < listX.Count; i++)
+                {
+                    if (!Equals(listX[i], listY[i]))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            using IEnumerator<Expression> enumeratorX = (x ?? Enumerable.Empty<Expression>()).GetEnumerator();
+            using IEnumerator<Expression> enumeratorY = (y ?? Enumerable.Empty<Expression>()).GetEnumerator();
+            while (true)
+            {
+                bool hasX = enumeratorX.MoveNext();
+                if (hasX != enumeratorY.MoveNext())
+                {
+                    return false;
+                }
+
+                if (!hasX)
+                {
+                    return true;
+                }
+
+                if (!Equals(enumeratorX.Current, enumeratorY.Current))
+                {
+                    return false;
+                }
+            }
         }
 
         private static void Flatten(Expression expression, List<Expression> expressions)
@@ -441,6 +483,24 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
         {
             return string.Equals(resourceType, KnownResourceTypes.Resource, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(resourceType, KnownResourceTypes.DomainResource, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private readonly record struct CacheEntry(string Expression, ParsedExpression Parsed);
+
+        private sealed class ParsedExpression
+        {
+            public ParsedExpression(Expression root, Expression[] flattened, bool allNodesSupported)
+            {
+                Root = root;
+                Flattened = flattened;
+                AllNodesSupported = allNodesSupported;
+            }
+
+            public Expression Root { get; }
+
+            public Expression[] Flattened { get; }
+
+            public bool AllNodesSupported { get; }
         }
     }
 }

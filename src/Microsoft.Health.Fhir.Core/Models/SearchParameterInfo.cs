@@ -9,11 +9,9 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using EnsureThat;
-using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Utility;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.ValueSets;
@@ -65,8 +63,8 @@ namespace Microsoft.Health.Fhir.Core.Models
         {
             var components = wrapper.Component
                 .Select(x => new SearchParameterComponentInfo(
-                    new Uri(GetComponentDefinition(x)),
-                    x.Scalar("expression")?.ToString()))
+                    new Uri(SearchParameterElementReader.GetComponentDefinition(x)),
+                    SearchParameterElementReader.GetStringChild(x, "expression")))
                 .ToArray();
 
             SearchParamType searchParamType = EnumUtility.ParseLiteral<SearchParamType>(wrapper.Type)
@@ -83,13 +81,6 @@ namespace Microsoft.Health.Fhir.Core.Models
             TargetResourceTypes = wrapper.Target;
             BaseResourceTypes = wrapper.Base;
             VectorConfig = wrapper.VectorConfig;
-
-            string GetComponentDefinition(ITypedElement component)
-            {
-                // In Stu3 the Url is under 'definition.reference'
-                return component.Scalar("definition.reference")?.ToString() ??
-                   component.Scalar("definition")?.ToString();
-            }
         }
 
         internal SearchParameterInfo(SearchParameterWrapper wrapper, IModelInfoProvider modelInfoProvider)
