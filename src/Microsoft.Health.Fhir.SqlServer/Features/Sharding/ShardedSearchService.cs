@@ -52,6 +52,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     internal sealed class ShardedSearchService : SearchService
     {
         private const int MaxParallelPointerReads = 8;
+
+        /// <summary>
+        /// The most resource ids a patient search restricts a shard to that holds only the patient's pointed resources.
+        /// </summary>
+        internal const int MaxPointerIdRestriction = 100;
+
         private const int IncludesCountBatchSize = 1000;
         private const int MaxIncludesCountMatches = 100_000;
         private const int MaxWildcardRevIncludeKeys = 100_000;
@@ -1241,6 +1247,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             ShardSearchAnalysis analysis = _routing.Analyze(expression, AllResourceTypes);
 
             IReadOnlyList<short> shards;
+            Dictionary<short, HashSet<string>> restrictions = null;
             if (analysis.Types?.Count == 0)
             {
                 shards = Array.Empty<short>();
@@ -1254,7 +1261,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 HashSet<short> route = null;
                 foreach (IReadOnlyList<ShardRouteAtom> atoms in analysis.RoutableConjuncts)
                 {
-                    HashSet<short> conjunctShards = await ResolveAtomsAsync(atoms, analysis.Types, map, cancellationToken);
+                    (HashSet<short> conjunctShards, Dictionary<short, HashSet<string>> conjunctIds) = await ResolveAtomsAsync(atoms, analysis.Types, map, cancellationToken);
                     if (route == null)
                     {
                         route = conjunctShards;
@@ -1264,23 +1271,54 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                         route.IntersectWith(conjunctShards);
                     }
 
+                    if (conjunctIds != null)
+                    {
+                        restrictions ??= new Dictionary<short, HashSet<string>>();
+                        foreach ((short shardId, HashSet<string> ids) in conjunctIds)
+                        {
+                            if (restrictions.TryGetValue(shardId, out HashSet<string> existing))
+                            {
+                                existing.IntersectWith(ids);
+                            }
+                            else
+                            {
+                                restrictions[shardId] = ids;
+                            }
+                        }
+                    }
+
                     if (route.Count == 0)
                     {
                         break;
                     }
                 }
 
+                if (route != null && restrictions != null)
+                {
+                    // A shard every pointed resource of which another conjunct excludes can't match.
+                    route.RemoveWhere(s => restrictions.TryGetValue(s, out HashSet<string> ids) && ids.Count == 0);
+                }
+
                 shards = route == null ? map.ShardIds : map.ShardIds.Where(route.Contains).ToList();
             }
 
-            return new ShardSearchPlan(analysis, shards, CreateNonCopyExpression(analysis));
+            return new ShardSearchPlan(analysis, shards, CreateNonCopyExpression(analysis), CreateIdRestrictions(analysis, shards, restrictions));
         }
 
-        private async Task<HashSet<short>> ResolveAtomsAsync(IReadOnlyList<ShardRouteAtom> atoms, IReadOnlySet<string> types, ShardMapSnapshot map, CancellationToken cancellationToken)
+        /// <summary>
+        /// Resolves the shards a routable conjunct can match on.
+        /// </summary>
+        /// <returns>
+        /// The shards, and, when the conjunct names only patients and the search a single type, the ids of the pointed resources
+        /// on each shard that isn't the home shard of any of the patients. A resource on such a shard matches the conjunct only
+        /// if it's in the patient's compartment, and so has a pointer (ADR 2611 §1), so the shard can only match those ids.
+        /// </returns>
+        private async Task<(HashSet<short> Shards, Dictionary<short, HashSet<string>> PointedIds)> ResolveAtomsAsync(IReadOnlyList<ShardRouteAtom> atoms, IReadOnlySet<string> types, ShardMapSnapshot map, CancellationToken cancellationToken)
         {
             var shards = new HashSet<short>();
             var keys = new List<ShardResourceKey>();
             var patients = new List<string>();
+            bool patientsOnly = true;
             foreach (ShardRouteAtom atom in atoms)
             {
                 if (atom.IsPatient)
@@ -1290,37 +1328,51 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 else if (_dataStore.IsCopiedToShards(atom.Resource.ResourceType))
                 {
                     shards.Add(map.ShardIds[0]);
+                    patientsOnly = false;
                 }
                 else
                 {
                     keys.Add(atom.Resource);
+                    patientsOnly = false;
                 }
             }
 
+            Dictionary<short, HashSet<string>> pointedIds = null;
             if (patients.Count > 0)
             {
                 string pointerType = types?.Count == 1 ? types.First() : null;
                 if (pointerType != null && !_model.TryGetResourceTypeId(pointerType, out _))
                 {
                     // No resource has a type the database doesn't know, so no shard can match.
-                    return new HashSet<short>();
+                    return (new HashSet<short>(), null);
                 }
 
-                var pointerShards = new ConcurrentBag<short>();
+                var homeShards = new ConcurrentBag<short>();
+                var pointers = new ConcurrentBag<(short ShardId, string ResourceId)>();
                 await Parallel.ForEachAsync(
                     patients.Distinct(StringComparer.Ordinal),
                     new ParallelOptions { MaxDegreeOfParallelism = MaxParallelPointerReads, CancellationToken = cancellationToken },
                     async (patientId, ct) =>
                     {
                         short patientShard = map.GetShardId(ShardPlacementHash.GetPatientBucket(patientId, _placement.BucketCount));
-                        pointerShards.Add(patientShard);
+                        homeShards.Add(patientShard);
                         foreach (CompartmentPointerEntry pointer in await _stores.GetShard(patientShard).GetCompartmentPointersAsync(patientId, pointerType, ct))
                         {
-                            pointerShards.Add(map.GetShardId(pointer.HomeBucket));
+                            pointers.Add((map.GetShardId(pointer.HomeBucket), pointer.ResourceId));
                         }
                     });
 
-                shards.UnionWith(pointerShards);
+                shards.UnionWith(homeShards);
+                shards.UnionWith(pointers.Select(p => p.ShardId));
+
+                if (pointerType != null && patientsOnly)
+                {
+                    var homes = new HashSet<short>(homeShards);
+                    pointedIds = pointers
+                        .Where(p => !homes.Contains(p.ShardId))
+                        .GroupBy(p => p.ShardId)
+                        .ToDictionary(g => g.Key, g => new HashSet<string>(g.Select(p => p.ResourceId), StringComparer.Ordinal));
+                }
             }
 
             if (keys.Count > 0)
@@ -1329,7 +1381,33 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 shards.UnionWith(homes.Values.Where(s => s != ShardStoreProvider.CatalogShardId));
             }
 
-            return shards;
+            return (shards, pointedIds);
+        }
+
+        /// <summary>
+        /// Creates the <c>_id</c> condition each restricted shard of the route adds to the search, so the shard seeks the few
+        /// pointed resources instead of scanning the type for the patient's references.
+        /// </summary>
+        private Dictionary<short, Expression> CreateIdRestrictions(ShardSearchAnalysis analysis, IReadOnlyList<short> shards, Dictionary<short, HashSet<string>> restrictions)
+        {
+            if (restrictions == null || analysis.Types?.Count != 1)
+            {
+                return null;
+            }
+
+            SearchParameterInfo idParameter = null;
+            var result = new Dictionary<short, Expression>();
+            foreach (short shardId in shards)
+            {
+                if (restrictions.TryGetValue(shardId, out HashSet<string> ids) && ids.Count > 0 && ids.Count <= MaxPointerIdRestriction)
+                {
+                    idParameter ??= _searchParameterDefinitionManagerResolver.Invoke().GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.Id);
+                    string[] sorted = ids.OrderBy(i => i, StringComparer.Ordinal).ToArray();
+                    result[shardId] = Expression.SearchParameter(idParameter, Expression.In(FieldName.TokenCode, null, sorted));
+                }
+            }
+
+            return result.Count == 0 ? null : result;
         }
 
         /// <summary>
@@ -1383,19 +1461,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         private static SearchOptions ForShard(SearchOptions searchOptions, ShardSearchPlan plan, short shardId, out bool skip)
         {
             skip = false;
-            if (shardId == plan.Shards[0] || plan.NonCopyExpression.IsUnchanged)
+            Expression expression = searchOptions.Expression;
+            if (shardId != plan.Shards[0] && !plan.NonCopyExpression.IsUnchanged)
+            {
+                if (plan.NonCopyExpression.IsSkip)
+                {
+                    skip = true;
+                    return null;
+                }
+
+                expression = plan.NonCopyExpression.Expression;
+            }
+
+            // Historical and deleted versions can reference a patient their resource's pointers no longer name.
+            if (plan.IdRestrictions != null
+                && searchOptions.ResourceVersionTypes == ResourceVersionType.Latest
+                && plan.IdRestrictions.TryGetValue(shardId, out Expression restriction))
+            {
+                expression = expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and
+                    ? Expression.And(and.Expressions.Append(restriction).ToList())
+                    : expression == null ? restriction : Expression.And(expression, restriction);
+            }
+
+            if (ReferenceEquals(expression, searchOptions.Expression))
             {
                 return searchOptions;
             }
 
-            if (plan.NonCopyExpression.IsSkip)
-            {
-                skip = true;
-                return null;
-            }
-
             SearchOptions options = searchOptions.Clone();
-            options.Expression = plan.NonCopyExpression.Expression;
+            options.Expression = expression;
             return options;
         }
 
@@ -2179,11 +2273,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         private sealed class ShardSearchPlan
         {
-            public ShardSearchPlan(ShardSearchAnalysis analysis, IReadOnlyList<short> shards, ShardSearchExpression nonCopyExpression)
+            public ShardSearchPlan(ShardSearchAnalysis analysis, IReadOnlyList<short> shards, ShardSearchExpression nonCopyExpression, IReadOnlyDictionary<short, Expression> idRestrictions)
             {
                 Analysis = analysis;
                 Shards = shards;
                 NonCopyExpression = nonCopyExpression;
+                IdRestrictions = idRestrictions;
             }
 
             public ShardSearchAnalysis Analysis { get; }
@@ -2194,6 +2289,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             public IReadOnlyList<short> Shards { get; }
 
             public ShardSearchExpression NonCopyExpression { get; }
+
+            /// <summary>
+            /// Gets the <c>_id</c> condition each shard that can only match a patient's pointed resources adds to the search,
+            /// or <c>null</c> when no shard has one.
+            /// </summary>
+            public IReadOnlyDictionary<short, Expression> IdRestrictions { get; }
         }
 
         private sealed class ShardSearchExpression
