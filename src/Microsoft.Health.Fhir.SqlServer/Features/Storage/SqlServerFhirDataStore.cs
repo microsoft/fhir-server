@@ -1440,38 +1440,41 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             EnsureArg.IsNotNull(builder, nameof(builder));
 
-            Stopwatch watch = Stopwatch.StartNew();
-            builder = builder.PopulateDefaultResourceInteractions();
-            LogCapabilityStepCompleted("Default Resource Interactions", watch);
+            _logger.LogInformation("SqlServerFhirDataStore. Building Capability Statement.");
 
-            watch.Restart();
-            builder = builder.SyncSearchParameters();
-            LogCapabilityStepCompleted("Search Parameters", watch);
-
-            watch.Restart();
-            builder = builder.AddGlobalSearchParameters();
-            LogCapabilityStepCompleted("Global Search Parameters", watch);
-
-            watch.Restart();
-            builder = await builder.SyncProfilesAsync(cancellationToken);
-            LogCapabilityStepCompleted("Sync Profiles", watch);
+            builder = await BuildCapabilityStepAsync("Default Resource Interactions", () => Task.FromResult(builder.PopulateDefaultResourceInteractions()));
+            builder = await BuildCapabilityStepAsync("Search Parameters", () => Task.FromResult(builder.SyncSearchParameters()));
+            builder = await BuildCapabilityStepAsync("Global Search Parameters", () => Task.FromResult(builder.AddGlobalSearchParameters()));
+            builder = await BuildCapabilityStepAsync("Sync Profiles", () => builder.SyncProfilesAsync(cancellationToken));
 
             if (_coreFeatures.SupportsBatch)
             {
                 // Batch supported added in listedCapability
-                builder.AddGlobalInteraction(SystemRestfulInteraction.Batch);
+                await BuildCapabilityStepAsync("Global Interaction Batch", () => Task.FromResult(builder.AddGlobalInteraction(SystemRestfulInteraction.Batch)));
             }
 
             if (_coreFeatures.SupportsTransaction)
             {
                 // Transaction supported added in listedCapability
-                builder.AddGlobalInteraction(SystemRestfulInteraction.Transaction);
+                await BuildCapabilityStepAsync("Global Interaction Transaction", () => Task.FromResult(builder.AddGlobalInteraction(SystemRestfulInteraction.Transaction)));
             }
         }
 
-        private void LogCapabilityStepCompleted(string stepName, Stopwatch watch)
+        // Same message shape as CosmosFhirDataStore.BuildAsync, so one query covers both data stores.
+        private async Task<ICapabilityStatementBuilder> BuildCapabilityStepAsync(string stepName, Func<Task<ICapabilityStatementBuilder>> step)
         {
-            _logger.LogInformation("SqlServerFhirDataStore. Capability Statement step '{CapabilityStepName}' completed. Elapsed: {ElapsedTime}.", stepName, watch.Elapsed);
+            Stopwatch watch = Stopwatch.StartNew();
+            try
+            {
+                ICapabilityStatementBuilder result = await step();
+                _logger.LogInformation("SqlServerFhirDataStore. '{CapabilityStepName}' built. Elapsed: {ElapsedTime}. Memory: {MemoryInUse}.", stepName, watch.Elapsed, GC.GetTotalMemory(forceFullCollection: false));
+                return result;
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "SqlServerFhirDataStore. '{CapabilityStepName}' failed. Elapsed: {ElapsedTime}. Memory: {MemoryInUse}.", stepName, watch.Elapsed, GC.GetTotalMemory(forceFullCollection: false));
+                throw;
+            }
         }
 
         internal async Task<IReadOnlyList<ResourceWrapper>> GetResourcesByTransactionIdAsync(long transactionId, CancellationToken cancellationToken)
