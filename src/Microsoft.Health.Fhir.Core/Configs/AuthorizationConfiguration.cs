@@ -29,6 +29,14 @@ namespace Microsoft.Health.Fhir.Core.Configs
         // Set to false only when a deployment explicitly needs legacy permissive user-scope behavior.
         public bool ErrorOnMissingFhirUserClaim { get; set; } = true;
 
+        // Default is false: a patient-level SMART scope presented with a Practitioner fhirUser and no
+        // patient claim is rejected, because the server cannot bind the scope to a single patient.
+        // Set to true only when the identity provider cannot supply the patient launch context: the
+        // request is then authorized as if the scopes were user-level, i.e. limited to the
+        // practitioner's compartment and the scopes' resource type and search restrictions. This
+        // grants more than the single patient the scope describes.
+        public bool UsePractitionerCompartmentForPatientScopes { get; set; } = false;
+
         public bool EnableSmartWithoutAuth { get; set; } = false;
     }
 }

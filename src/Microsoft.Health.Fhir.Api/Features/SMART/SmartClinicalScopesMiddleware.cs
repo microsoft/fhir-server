@@ -641,14 +641,28 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
                     }
 
                     // Legacy patient tokens may identify the patient through fhirUser, but a user
-                    // identity must never widen a patient scope to a practitioner's compartment.
-                    if (isPatientScope
-                        && (fhirRequestContext.AccessControlContext.CompartmentResourceType != KnownResourceTypes.Patient
-                            || !_resourceIdPolicy.IsValid(fhirRequestContext.AccessControlContext.CompartmentId)))
+                    // identity must never widen a patient scope to a practitioner's compartment unless
+                    // the deployment has opted in to user-level semantics for that case. A patient
+                    // claim always selects the Patient compartment above, so the opt-in only applies
+                    // when no patient context was supplied.
+                    if (isPatientScope)
                     {
-                        _logger.LogWarning(Api.Resources.SmartPatientContextInvalid);
-                        await WriteErrorResponseAsync(fhirRequestContext, context, HttpStatusCode.BadRequest, Api.Resources.SmartPatientContextInvalid);
-                        return;
+                        string compartmentResourceType = fhirRequestContext.AccessControlContext.CompartmentResourceType;
+                        bool usePractitionerCompartment = authorizationConfiguration.UsePractitionerCompartmentForPatientScopes
+                            && compartmentResourceType == KnownResourceTypes.Practitioner;
+
+                        if ((compartmentResourceType != KnownResourceTypes.Patient && !usePractitionerCompartment)
+                            || !_resourceIdPolicy.IsValid(fhirRequestContext.AccessControlContext.CompartmentId))
+                        {
+                            _logger.LogWarning(Api.Resources.SmartPatientContextInvalid);
+                            await WriteErrorResponseAsync(fhirRequestContext, context, HttpStatusCode.BadRequest, Api.Resources.SmartPatientContextInvalid);
+                            return;
+                        }
+
+                        if (usePractitionerCompartment)
+                        {
+                            _logger.LogInformation("Patient-level SMART scopes are authorized against the Practitioner compartment because UsePractitionerCompartmentForPatientScopes is enabled.");
+                        }
                     }
                 }
             }
