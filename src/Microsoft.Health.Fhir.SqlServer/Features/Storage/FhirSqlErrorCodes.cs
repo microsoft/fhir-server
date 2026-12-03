@@ -13,6 +13,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         public const int ConstraintViolation = 547;
 
         /// <summary>
+        /// The transaction was chosen as a deadlock victim and rolled back.
+        /// </summary>
+        public const int DeadlockVictim = 1205;
+
+        /// <summary>
         /// Number of concurrent calls to MergeResources is above optimal.
         /// </summary>
         public const int MergeResourcesConcurrentCallsIsAboveOptimal = 50410;

@@ -166,6 +166,100 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             }
         }
 
+        [Fact]
+        public async Task GivenSqlCommandThatBeginsATransaction_WhenCancelled_ThenTheTransactionIsNotLeftOpen()
+        {
+            var sqlRetryService = CreateSqlRetryService();
+            using var cancellationTokenSource = new CancellationTokenSource();
+            short sessionId = 0;
+            using var sqlCommand = new SqlCommand { CommandText = "BEGIN TRANSACTION; WAITFOR DELAY '00:01:00'; COMMIT TRANSACTION" };
+
+            await Assert.ThrowsAnyAsync<Exception>(() => sqlRetryService.ExecuteSql(
+                sqlCommand,
+                async (command, cancellationToken) =>
+                {
+                    sessionId = await GetSessionIdAsync(command.Connection);
+                    cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(1));
+                    await command.ExecuteNonQueryAsync(cancellationToken);
+                },
+                NullLogger.Instance,
+                null,
+                cancellationTokenSource.Token,
+                disableRetries: true));
+
+            Assert.Equal(0, await GetOpenTransactionCountAsync(_fixture.TestConnectionString, sessionId));
+        }
+
+        [Fact]
+        public async Task GivenSqlCommandThatBeginsATransaction_WhenCommandTimesOut_ThenTheTransactionIsNotLeftOpen()
+        {
+            var sqlRetryService = CreateSqlRetryService();
+            short sessionId = 0;
+            using var sqlCommand = new SqlCommand { CommandText = "BEGIN TRANSACTION; WAITFOR DELAY '00:01:00'; COMMIT TRANSACTION", CommandTimeout = 1 };
+
+            await Assert.ThrowsAsync<SqlException>(() => sqlRetryService.ExecuteSql(
+                sqlCommand,
+                async (command, cancellationToken) =>
+                {
+                    sessionId = await GetSessionIdAsync(command.Connection);
+                    await command.ExecuteNonQueryAsync(cancellationToken);
+                },
+                NullLogger.Instance,
+                null,
+                CancellationToken.None,
+                disableRetries: true));
+
+            Assert.Equal(0, await GetOpenTransactionCountAsync(_fixture.TestConnectionString, sessionId));
+        }
+
+        [Fact]
+        public async Task GivenConnectionActionThatBeginsATransaction_WhenCancelled_ThenTheTransactionIsNotLeftOpen()
+        {
+            var sqlRetryService = CreateSqlRetryService();
+            using var cancellationTokenSource = new CancellationTokenSource();
+            short sessionId = 0;
+
+            await Assert.ThrowsAnyAsync<Exception>(() => sqlRetryService.ExecuteSql(
+                async (connection, cancellationToken, _) =>
+                {
+                    sessionId = await GetSessionIdAsync(connection);
+                    await using var command = new SqlCommand("BEGIN TRANSACTION; WAITFOR DELAY '00:01:00'; COMMIT TRANSACTION", connection);
+                    cancellationTokenSource.CancelAfter(TimeSpan.FromSeconds(1));
+                    await command.ExecuteNonQueryAsync(cancellationToken);
+                },
+                NullLogger.Instance,
+                cancellationTokenSource.Token,
+                shouldNotRetry: _ => true));
+
+            Assert.Equal(0, await GetOpenTransactionCountAsync(_fixture.TestConnectionString, sessionId));
+        }
+
+        internal static async Task<short> GetSessionIdAsync(SqlConnection connection)
+        {
+            await using var command = new SqlCommand("SELECT CAST(@@SPID AS smallint)", connection);
+            return (short)await command.ExecuteScalarAsync(CancellationToken.None);
+        }
+
+        internal static async Task<int> GetOpenTransactionCountAsync(string connectionString, short sessionId)
+        {
+            await using var connection = new SqlConnection(NonPooled(connectionString));
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("SELECT open_transaction_count FROM sys.dm_exec_sessions WHERE session_id = @SessionId", connection);
+            command.Parameters.AddWithValue("@SessionId", sessionId);
+            return await command.ExecuteScalarAsync() is int count ? count : 0;
+        }
+
+        // The fixture drops its database after clearing only its own connection pools.
+        internal static string NonPooled(string connectionString)
+        {
+            return new SqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
+        }
+
+        private SqlRetryService CreateSqlRetryService()
+        {
+            return new SqlRetryService(_fixture.SqlConnectionBuilder, _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()));
+        }
+
         private async Task ExecuteSql(string commandText)
         {
             using SqlConnection sqlConnection = await _fixture.SqlConnectionBuilder.GetSqlConnectionAsync();

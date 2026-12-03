@@ -249,6 +249,73 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         }
 
         [Fact]
+        public async Task MergeAsync_OnDeadlock_WhenEnlistedInAmbientTransaction_ThrowsResourceConflictExceptionWithoutRetry()
+        {
+            // Arrange - SQL rolls back the whole transaction of a deadlock victim, so a sequential transaction bundle can't
+            // continue and must fail with a 409 that lets the client retry the bundle, rather than a 500.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var sqlException = SqlExceptionFactory.GetSqlException(FhirSqlErrorCodes.DeadlockVictim, "Transaction was deadlocked and has been chosen as the deadlock victim.");
+            using var cts = new CancellationTokenSource();
+
+            sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+            .Throws(sqlException);
+
+            sqlRetryService
+                .TryLogEvent(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<DateTime?>(), Arg.Any<CancellationToken>())
+                .Returns(async callInfo =>
+                {
+                    cts.Cancel();
+                    await Task.CompletedTask;
+                });
+
+            var transactionHandler = new SqlTransactionHandler();
+            using var transactionScope = transactionHandler.BeginTransaction();
+
+            var dataStore = CreateSqlServerFhirDataStore(sqlRetryService, transactionHandler);
+            var resources = CreateResourceWrapperOperations();
+
+            // Act & Assert
+            await Assert.ThrowsAsync<ResourceConflictException>(
+                () => dataStore.MergeAsync(resources, new MergeOptions(enlistTransaction: true, isBundleTransaction: true), cts.Token));
+
+            await sqlRetryService.DidNotReceive()
+                .TryLogEvent(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<DateTime?>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task MergeAsync_OnDeadlock_WithoutAmbientTransaction_IsNotConvertedToConflict()
+        {
+            // Arrange - outside a caller's transaction a deadlock stays a SqlException, so the existing transient-error
+            // handling still applies to it.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var sqlException = SqlExceptionFactory.GetSqlException(FhirSqlErrorCodes.DeadlockVictim, "Transaction was deadlocked and has been chosen as the deadlock victim.");
+
+            sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+            .Throws(sqlException);
+
+            var dataStore = CreateSqlServerFhirDataStore(sqlRetryService);
+            var resources = CreateResourceWrapperOperations();
+
+            // Act & Assert
+            SqlException thrown = await Assert.ThrowsAsync<SqlException>(
+                () => dataStore.MergeAsync(resources, new MergeOptions(enlistTransaction: true, isBundleTransaction: false), CancellationToken.None));
+
+            Assert.Equal(FhirSqlErrorCodes.DeadlockVictim, thrown.Number);
+        }
+
+        [Fact]
         public async Task MergeAsync_OnSqlConflict_WhenEnlistTransactionWithoutAmbientScope_RetriesBeforeThrowing()
         {
             // Arrange - a regular (non-bundle) upsert sets enlistTransaction: true but runs without an ambient
@@ -681,6 +748,83 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 (Exception exception, string message) = Assert.Single(logger.Warnings);
                 Assert.Same(heartbeatException, exception);
                 Assert.Equal("Error from SQL database on MergeResourcesPutTransactionHeartbeatAsync", message);
+            }
+        }
+
+        [Fact]
+        public async Task GivenHeartbeatThatIgnoresCancellation_WhenMergeEnds_ThenMergeReturnsWithoutWaitingForIt()
+        {
+            // Arrange - a heartbeat sent after an enlisted merge commits its transaction row blocks on that row until the caller's
+            // transaction ends. If cancelling it hangs, the write must still return, or the caller can never end the transaction.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var logger = new RecordingLogger<SqlServerFhirDataStore>();
+            var heartbeatStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseHeartbeat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(Array.Empty<ResourceWrapper>());
+            sqlRetryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(async call =>
+                {
+                    SqlCommand command = call.Arg<SqlCommand>();
+                    switch (command.CommandText)
+                    {
+                        case "dbo.MergeResourcesBeginTransaction":
+                            command.Parameters["@TransactionId"].Value = 41L;
+                            command.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                            break;
+                        case "dbo.MergeResourcesPutTransactionHeartbeat":
+                            heartbeatStarted.TrySetResult();
+                            await releaseHeartbeat.Task;
+                            break;
+                        case "dbo.MergeResources":
+                            await heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                            break;
+                        default:
+                            throw new InvalidOperationException($"Unexpected SQL command: {command.CommandText}");
+                    }
+                });
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, logger: logger);
+            dataStore.HeartbeatStopTimeout = TimeSpan.FromMilliseconds(100);
+            typeof(SqlServerFhirModel)
+                .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(GetModel(dataStore), new Dictionary<Uri, short>
+                {
+                    { SearchParameterNames.IdUri, 1 },
+                    { SearchParameterNames.LastUpdatedUri, 2 },
+                });
+            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2023-01-01T00:00:00Z\"}}");
+            var operation = new ResourceWrapperOperation(resource, true, false, null, false, false, null);
+
+            try
+            {
+                // Act
+                MergeOutcome outcome = await dataStore.MergeAsync(new[] { operation }, MergeOptions.Default, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+                // Assert
+                Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+                Assert.False(releaseHeartbeat.Task.IsCompleted);
+                (Exception exception, string message) = Assert.Single(logger.Warnings);
+                Assert.Null(exception);
+                Assert.StartsWith("Heartbeat of transaction 41 did not stop within", message, StringComparison.Ordinal);
+            }
+            finally
+            {
+                releaseHeartbeat.TrySetResult();
             }
         }
 
