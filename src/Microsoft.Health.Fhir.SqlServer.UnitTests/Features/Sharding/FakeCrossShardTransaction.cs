@@ -39,6 +39,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public bool OutcomeUnknown { get; set; }
 
+        public bool TimedOut { get; set; }
+
         public Exception CommitException { get; set; }
 
         public int ShardCount => Writes.Count;

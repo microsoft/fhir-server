@@ -241,10 +241,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             CancellationToken cancellationToken)
         {
             var outcomes = new List<MergeOutcome>(groups.Count);
-            foreach (IGrouping<short, WriteRoute> group in groups)
+            try
             {
-                IReadOnlyList<ResourceWrapperOperation> operations = group.Select(r => r.Operation).ToList();
-                outcomes.Add(await GetStore(group.Key).MergeInTransactionAsync(operations, mergeOptions, transaction, cancellationToken));
+                foreach (IGrouping<short, WriteRoute> group in groups)
+                {
+                    IReadOnlyList<ResourceWrapperOperation> operations = group.Select(r => r.Operation).ToList();
+                    outcomes.Add(await GetStore(group.Key).MergeInTransactionAsync(operations, mergeOptions, transaction, cancellationToken));
+                }
+            }
+            catch (Exception ex) when (transaction.TimedOut && ex is not RequestTimeoutException)
+            {
+                throw ElasticCrossShardTransaction.CreateTimeoutException(ex);
             }
 
             MergeOutcome outcome = Combine(outcomes);
@@ -309,20 +316,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                             CompleteCommittedWritesAsync(routes, outcome, map, CancellationToken.None));
                         return outcome;
                     }
-                    catch (Exception ex) when (!committed && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
+                    catch (Exception ex) when (!committed && !transaction.TimedOut && attempt < _configuration.MaxCrossShardTransactionRetries && IsRetriableTransactionFailure(ex) && !cancellationToken.IsCancellationRequested)
                     {
                         transaction.Rollback();
                         await transaction.RunRolledBackActionsAsync(CancellationToken.None);
                         _metrics.TransactionRetried();
                         _logger.LogWarning(ex, "Cross-shard transaction over {Shards} shards failed on attempt {Attempt}; retrying it.", groups.Count, attempt + 1);
                     }
-                    catch (Exception) when (!committed)
+                    catch (Exception ex) when (!committed)
                     {
                         transaction.Rollback();
                         await transaction.RunRolledBackActionsAsync(CancellationToken.None);
                         _metrics.TransactionCompleted(groups.Count, committed: false);
                         _responseHeaders.SetTransaction(attempt, groups.Count);
                         outcomeUnknown = transaction.OutcomeUnknown;
+                        if (transaction.TimedOut && ex is not RequestTimeoutException)
+                        {
+                            throw ElasticCrossShardTransaction.CreateTimeoutException(ex);
+                        }
+
                         throw;
                     }
                 }

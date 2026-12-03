@@ -29,6 +29,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
     {
         private const int MaxTimeoutRetries = 3;
 
+        // The references of a page of resources. The seek on the clustered index (one per surrogate id) is pinned: compiled for
+        // some JSON lengths, the optimizer chose a scan of the whole type's partition of IXU_ReferenceResourceId_..., which took
+        // over a minute on a large shard.
+        private const string ReferencesBySurrogateIdFromSql = @"
+FROM OPENJSON(@SurrogateIds) WITH (value bigint '$') s
+     JOIN dbo.ReferenceSearchParam r WITH (FORCESEEK(IXC_ReferenceSearchParam(ResourceTypeId, ResourceSurrogateId)))
+       ON r.ResourceTypeId = @ResourceTypeId AND r.ResourceSurrogateId = s.value
+WHERE r.SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
+  AND r.ReferenceResourceTypeId IS NOT NULL";
+
+        private const string ReferenceTargetsSql = "SELECT DISTINCT r.ReferenceResourceTypeId, r.ReferenceResourceId" + ReferencesBySurrogateIdFromSql;
+
+        private const string ReferencesSql = "SELECT DISTINCT r.ResourceSurrogateId, r.ReferenceResourceTypeId, r.ReferenceResourceId" + ReferencesBySurrogateIdFromSql;
+
         private readonly SqlServerFhirDataStore _dataStore;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlServerFhirModel _model;
@@ -410,16 +424,8 @@ WHERE EXISTS (SELECT * FROM dbo.Resource R WHERE R.ResourceTypeId = K.ResourceTy
                 return Array.Empty<ShardResourceKey>();
             }
 
-            using var cmd = new SqlCommand(
-                @"SELECT DISTINCT ReferenceResourceTypeId, ReferenceResourceId
-FROM dbo.ReferenceSearchParam
-WHERE ResourceTypeId = @ResourceTypeId
-  AND ResourceSurrogateId IN (SELECT value FROM OPENJSON(@SurrogateIds) WITH (value bigint '$'))
-  AND SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
-  AND ReferenceResourceTypeId IS NOT NULL");
-            cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
-            cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
-            cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            using var cmd = new SqlCommand(ReferenceTargetsSql);
+            AddReferenceLookupParameters(cmd, resourceType, surrogateIds, searchParameterUrls);
             return await cmd.ExecuteReaderAsync(
                 _sqlRetryService,
                 reader => new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(0)), reader.GetString(1)),
@@ -435,22 +441,22 @@ WHERE ResourceTypeId = @ResourceTypeId
                 return Array.Empty<(long, ShardResourceKey)>();
             }
 
-            using var cmd = new SqlCommand(
-                @"SELECT DISTINCT ResourceSurrogateId, ReferenceResourceTypeId, ReferenceResourceId
-FROM dbo.ReferenceSearchParam
-WHERE ResourceTypeId = @ResourceTypeId
-  AND ResourceSurrogateId IN (SELECT value FROM OPENJSON(@SurrogateIds) WITH (value bigint '$'))
-  AND SearchParamId IN (SELECT value FROM OPENJSON(@SearchParamIds) WITH (value smallint '$'))
-  AND ReferenceResourceTypeId IS NOT NULL");
-            cmd.Parameters.AddWithValue("@ResourceTypeId", _model.GetResourceTypeId(resourceType));
-            cmd.Parameters.AddWithValue("@SurrogateIds", JsonSerializer.Serialize(surrogateIds.Distinct()));
-            cmd.Parameters.AddWithValue("@SearchParamIds", JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct()));
+            using var cmd = new SqlCommand(ReferencesSql);
+            AddReferenceLookupParameters(cmd, resourceType, surrogateIds, searchParameterUrls);
             return await cmd.ExecuteReaderAsync(
                 _sqlRetryService,
                 reader => (reader.GetInt64(0), new ShardResourceKey(_model.GetResourceTypeName(reader.GetInt16(1)), reader.GetString(2))),
                 _logger,
                 cancellationToken,
                 isReadOnly: true);
+        }
+
+        private void AddReferenceLookupParameters(SqlCommand cmd, string resourceType, IReadOnlyCollection<long> surrogateIds, IReadOnlyCollection<Uri> searchParameterUrls)
+        {
+            // Fixed parameter types, so every page size shares one plan.
+            cmd.Parameters.Add("@ResourceTypeId", SqlDbType.SmallInt).Value = _model.GetResourceTypeId(resourceType);
+            cmd.Parameters.Add("@SurrogateIds", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(surrogateIds.Distinct());
+            cmd.Parameters.Add("@SearchParamIds", SqlDbType.NVarChar, -1).Value = JsonSerializer.Serialize(searchParameterUrls.Select(u => _model.GetSearchParamId(u)).Distinct());
         }
 
         public async Task<IReadOnlyList<ShardResourceKey>> GetReferencingResourcesAsync(string referencedResourceType, IReadOnlyCollection<string> referencedResourceIds, string resourceType, int limit, CancellationToken cancellationToken)

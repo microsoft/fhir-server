@@ -26,6 +26,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         bool OutcomeUnknown { get; }
 
         /// <summary>
+        /// Gets a value indicating whether the transaction was aborted because it ran past its timeout. Commands on its
+        /// connections then fail, and nothing it wrote commits.
+        /// </summary>
+        bool TimedOut { get; }
+
+        /// <summary>
         /// Gets the open connection to a database, enlisted in the transaction. Commands must not run concurrently on it.
         /// </summary>
         /// <param name="shardId">The shard id, or <see cref="ShardStoreProvider.CatalogShardId"/>.</param>
