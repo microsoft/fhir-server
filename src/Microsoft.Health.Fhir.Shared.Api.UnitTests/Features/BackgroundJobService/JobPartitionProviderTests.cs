@@ -46,8 +46,13 @@ public sealed class JobPartitionProviderTests
     {
         // Arrange
         var manager = Substitute.For<IPartitionManager>();
+        var partitionA = Substitute.For<IPartitionInfo>();
+        partitionA.Id.Returns("a");
+        var partitionB = Substitute.For<IPartitionInfo>();
+        partitionB.Id.Returns("b");
+
         manager.IsEnabled.Returns(true);
-        manager.PartitionIds.Returns(new[] { "a", "b" });
+        manager.GetPartitions().Returns(new[] { partitionA, partitionB });
         manager.TryGetPartition(Arg.Any<string>(), out Arg.Any<IPartitionInfo>())
             .Returns(call =>
             {

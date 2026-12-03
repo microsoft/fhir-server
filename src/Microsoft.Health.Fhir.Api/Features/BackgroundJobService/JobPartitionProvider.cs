@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using EnsureThat;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
@@ -28,7 +29,7 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
         }
 
         /// <inheritdoc />
-        public IReadOnlyList<string> PartitionIds => _partitionManager.IsEnabled ? _partitionManager.PartitionIds : new string[] { null };
+        public IReadOnlyList<string> PartitionIds => _partitionManager.IsEnabled ? _partitionManager.GetPartitions().Select(p => p.Id).ToList() : new string[] { null };
 
         /// <inheritdoc />
         /// Does this work? I'm concerned that since the jobs are created in parallel that each job is overriding the context of the last one since they are all using the same contextAccessor.
