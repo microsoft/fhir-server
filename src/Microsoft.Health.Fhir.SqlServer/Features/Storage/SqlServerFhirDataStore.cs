@@ -199,6 +199,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (byte)number;
         }
 
+        internal static void ResetShardCountCache()
+        {
+            _numberOfShards?.Reset();
+        }
+
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
