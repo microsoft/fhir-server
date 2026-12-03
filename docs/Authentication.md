@@ -47,7 +47,7 @@ patient context is an intentional security-related behavior change. `user/` and
 Some identity providers return the launch patient only in the token response and
 cannot add it to the access token. The server then has no patient to bind a
 patient scope to. Deployments that must accept such tokens can set
-`FhirServer:Security:Authorization:UsePractitionerCompartmentForPatientScopes`
+`FhirServer:CoreFeatures:EnableSmartPatientScopePractitionerFallback`
 to `true`. The default is `false`.
 
 When the setting is enabled, a token with patient scopes, a Practitioner-valued

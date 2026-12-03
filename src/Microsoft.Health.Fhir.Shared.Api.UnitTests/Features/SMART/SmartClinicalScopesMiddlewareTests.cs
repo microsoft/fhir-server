@@ -88,7 +88,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
                 Assert.Equal(expectedScopeRestrictions, fhirRequestContext.AccessControlContext.AllowedResourceActions);
             }
@@ -126,7 +126,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
                 Assert.Equal(expectedScopeRestrictions, fhirRequestContext.AccessControlContext.AllowedResourceActions);
             }
@@ -162,7 +162,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
             _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
             Assert.Equal(expectedScopeRestrictions, fhirRequestContext.AccessControlContext.AllowedResourceActions);
         }
@@ -206,7 +206,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(httpContext);
             }
         }
@@ -250,7 +250,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(
                     httpContext,
                     new[] { Api.Resources.MixedSMARTScopeContextsAreNotAllowed });
@@ -296,7 +296,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(
                     httpContext,
                     new[]
@@ -347,7 +347,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(
                     httpContext,
                     new[]
@@ -398,7 +398,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(
                     httpContext,
                     new[]
@@ -501,7 +501,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(httpContext);
             }
         }
@@ -553,7 +553,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 ValidateErrorResponse(httpContext);
             }
         }
@@ -589,7 +589,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
             _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
             Assert.Equal(expectedApplyFineGrainedAccessControl, fhirRequestContext.AccessControlContext.ApplyFineGrainedAccessControl);
         }
@@ -628,7 +628,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             using var stream = new MemoryStream();
             httpContext.Response.Body = stream;
 
-            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+            await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
             ValidateErrorResponse(httpContext);
         }
 
@@ -659,7 +659,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
                 Assert.Equal(
                     new ScopeRestriction("Patient", DataActions.Read | DataActions.Export | DataActions.Search, "system"),
@@ -698,7 +698,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
                 Assert.Empty(fhirRequestContext.AccessControlContext.AllowedResourceActions);
             }
         }
@@ -734,7 +734,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
                 Assert.Equal(new Uri("https://fhirServer/Patient/foo"), fhirRequestContext.AccessControlContext.FhirUserClaim);
             }
@@ -772,7 +772,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
 
                 _authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, fhirRequestContextAccessor);
 
-                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), _authorizationService);
+                await _smartClinicalScopesMiddleware.Invoke(httpContext, fhirRequestContextAccessor, Options.Create(fhirConfiguration.Security), Options.Create(fhirConfiguration.CoreFeatures), _authorizationService);
 
                 Assert.Equal(new Uri("https://fhirServer/Patient/foo1"), fhirRequestContext.AccessControlContext.FhirUserClaim);
             }
@@ -926,7 +926,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             };
             var httpContext = new DefaultHttpContext();
 
-            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, usePractitionerCompartmentForPatientScopes: true);
+            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, enablePractitionerFallback: true);
 
             Assert.True(nextCalled);
             Assert.Equal((int)HttpStatusCode.OK, httpContext.Response.StatusCode);
@@ -964,7 +964,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 using var stream = new MemoryStream();
                 httpContext.Response.Body = stream;
 
-                var (_, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, errorOnMissingFhirUserClaim, usePractitionerCompartmentForPatientScopes: true);
+                var (_, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, errorOnMissingFhirUserClaim, enablePractitionerFallback: true);
 
                 Assert.False(nextCalled);
                 ValidateErrorResponse(httpContext);
@@ -982,7 +982,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             };
             var httpContext = new DefaultHttpContext();
 
-            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, usePractitionerCompartmentForPatientScopes: true);
+            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, enablePractitionerFallback: true);
 
             Assert.True(nextCalled);
             Assert.Equal("Patient", accessControlContext.CompartmentResourceType);
@@ -1717,13 +1717,13 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             IEnumerable<Claim> claims,
             bool errorOnMissingFhirUserClaim = true,
             bool useLongResourceIds = false,
-            bool usePractitionerCompartmentForPatientScopes = false)
+            bool enablePractitionerFallback = false)
         {
             var securityConfiguration = new SecurityConfiguration { Enabled = true };
+            var coreFeatureConfiguration = new CoreFeatureConfiguration { EnableSmartPatientScopePractitionerFallback = enablePractitionerFallback };
             var authorizationConfiguration = securityConfiguration.Authorization;
             authorizationConfiguration.Enabled = true;
             authorizationConfiguration.ErrorOnMissingFhirUserClaim = errorOnMissingFhirUserClaim;
-            authorizationConfiguration.UsePractitionerCompartmentForPatientScopes = usePractitionerCompartmentForPatientScopes;
             await LoadRoles(authorizationConfiguration);
 
             var identity = new ClaimsIdentity(claims);
@@ -1745,7 +1745,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             var middleware = ActivatorUtilities.CreateInstance<SmartClinicalScopesMiddleware>(services, next);
             var authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, accessor);
 
-            await middleware.Invoke(httpContext, accessor, Options.Create(securityConfiguration), authorizationService);
+            await middleware.Invoke(httpContext, accessor, Options.Create(securityConfiguration), Options.Create(coreFeatureConfiguration), authorizationService);
 
             return (requestContext.AccessControlContext, nextCalled);
         }

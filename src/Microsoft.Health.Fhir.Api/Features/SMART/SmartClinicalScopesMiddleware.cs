@@ -256,10 +256,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
             HttpContext context,
             RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
             IOptions<SecurityConfiguration> securityConfigurationOptions,
+            IOptions<CoreFeatureConfiguration> coreFeatureConfigurationOptions,
             IAuthorizationService<DataActions> authorizationService)
         {
             EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
             EnsureArg.IsNotNull(securityConfigurationOptions, nameof(securityConfigurationOptions));
+            EnsureArg.IsNotNull(coreFeatureConfigurationOptions, nameof(coreFeatureConfigurationOptions));
 
             var authorizationConfiguration = securityConfigurationOptions.Value.Authorization;
 
@@ -648,7 +650,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
                     if (isPatientScope)
                     {
                         string compartmentResourceType = fhirRequestContext.AccessControlContext.CompartmentResourceType;
-                        bool usePractitionerCompartment = authorizationConfiguration.UsePractitionerCompartmentForPatientScopes
+                        bool usePractitionerCompartment = coreFeatureConfigurationOptions.Value.EnableSmartPatientScopePractitionerFallback
                             && compartmentResourceType == KnownResourceTypes.Practitioner;
 
                         if ((compartmentResourceType != KnownResourceTypes.Patient && !usePractitionerCompartment)
@@ -661,7 +663,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
 
                         if (usePractitionerCompartment)
                         {
-                            _logger.LogInformation("Patient-level SMART scopes are authorized against the Practitioner compartment because UsePractitionerCompartmentForPatientScopes is enabled.");
+                            _logger.LogInformation("Patient-level SMART scopes are authorized against the Practitioner compartment because EnableSmartPatientScopePractitionerFallback is enabled.");
                         }
                     }
                 }
