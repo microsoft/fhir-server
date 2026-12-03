@@ -1729,8 +1729,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                 {
                     callInfo.Arg<RouteContext>().Handler = context =>
                     {
-                        // A stored size must not replace or duplicate the size measured from the serialized body.
-                        _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.ResourceSizePropertyName] = 7L * 1024 * 1024;
                         context.Response.StatusCode = StatusCodes.Status400BadRequest;
                         return Task.CompletedTask;
                     };
@@ -1772,7 +1770,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         public async Task GivenABatchWithALargeEntry_WhenProcessed_ThenBundleStatisticsIncludeResourceSizeAndSearchIndexValues(BundleProcessingLogic processingLogic)
         {
             const int largeEntryPayloadSize = 6 * 1024 * 1024;
-            const long storedLargeEntryBytes = largeEntryPayloadSize + 128;
             _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
             _bundleConfiguration.SupportsBundleOrchestrator = true;
 
@@ -1784,6 +1781,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                     Div = $"<div xmlns=\"http://www.w3.org/1999/xhtml\">{new string('a', largeEntryPayloadSize)}</div>",
                 },
             };
+
+            // The size the entry body had when it was serialized for the sub-request.
+            long serializedLargeEntryBytes = new FhirJsonSerializer().SerializeToBytes(largePatient).LongLength;
 
             var bundle = new Hl7.Fhir.Model.Bundle
             {
@@ -1808,12 +1808,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                 {
                     callInfo.Arg<RouteContext>().Handler = context =>
                     {
-                        // Simulates the values recorded by ResourceWrapperFactory for the inner request.
-                        if (context.Request.Method == "POST")
-                        {
-                            _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.ResourceSizePropertyName] = storedLargeEntryBytes;
-                        }
-
+                        // Simulates the value recorded by ResourceWrapperFactory for the inner request.
                         if (context.Request.Method == "PUT")
                         {
                             _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.SearchIndexValuesPropertyName] = 150;
@@ -1834,7 +1829,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             JToken largeEntry = Assert.Single(statistics["resourceSize"]["large"]);
             Assert.Equal(0, largeEntry["index"].Value<int>());
             Assert.Equal("Patient", largeEntry["resourceType"].Value<string>());
-            Assert.Equal(storedLargeEntryBytes, largeEntry["resourceBytes"].Value<long>());
+            Assert.Equal(serializedLargeEntryBytes, largeEntry["resourceBytes"].Value<long>());
             Assert.Equal(1, statistics["resourceSize"]["over5MiB"].Value<int>());
 
             JToken heavyEntry = Assert.Single(statistics["searchIndex"]["heavy"]);

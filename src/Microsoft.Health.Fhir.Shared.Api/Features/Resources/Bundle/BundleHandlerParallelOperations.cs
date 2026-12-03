@@ -426,7 +426,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     }
                     finally
                     {
-                        RegisterEntryPersistenceStatistics(statistics, resourceExecutionContext, entryRequestContext);
+                        RegisterEntrySearchIndexValues(statistics, resourceExecutionContext, entryRequestContext);
                     }
 
                     entryComponent = CreateEntryComponent(fhirJsonParser, httpContext);

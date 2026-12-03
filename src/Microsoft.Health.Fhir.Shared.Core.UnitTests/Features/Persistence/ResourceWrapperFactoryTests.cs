@@ -12,7 +12,6 @@ using Hl7.Fhir.Serialization;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
-using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Compartment;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -250,26 +249,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Persistence
             _resourceWrapperFactory.Create(Samples.GetDefaultPatient(), deleted: false, keepMeta: false);
 
             Assert.False(_fhirRequestContextAccessor.RequestContext.Properties.ContainsKey(ResourceWrapperFactory.SearchIndexValuesPropertyName));
-            Assert.False(_fhirRequestContextAccessor.RequestContext.Properties.ContainsKey(ResourceWrapperFactory.ResourceSizePropertyName));
-        }
-
-        [Fact]
-        public void GivenABundleEntryRequest_WhenCreate_ThenTheStoredResourceSizeInUtf8BytesIsStoredOnRequestContext()
-        {
-            _fhirRequestContextAccessor.RequestContext.ExecutingBatchOrTransaction = true;
-            _searchIndexer.Extract(Arg.Any<ResourceElement>()).Returns(new List<SearchIndexEntry>());
-            var patient = new Hl7.Fhir.Model.Patient
-            {
-                Id = "patient-1",
-                Meta = new Hl7.Fhir.Model.Meta { LastUpdated = DateTimeOffset.UtcNow },
-                Name = { new Hl7.Fhir.Model.HumanName { Family = "Jos\u00e9 \u540d" } },
-            };
-
-            ResourceWrapper wrapper = _resourceWrapperFactory.Create(patient.ToResourceElement(), deleted: false, keepMeta: false);
-
-            long expectedBytes = System.Text.Encoding.UTF8.GetByteCount(wrapper.RawResource.Data);
-            Assert.True(expectedBytes > wrapper.RawResource.Data.Length, "Non-ASCII characters must be counted as UTF-8 bytes, not characters.");
-            Assert.Equal(expectedBytes, _fhirRequestContextAccessor.RequestContext.Properties[ResourceWrapperFactory.ResourceSizePropertyName]);
         }
 
         [Fact]
@@ -283,7 +262,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Persistence
             _resourceWrapperFactory.Create(Samples.GetDefaultPatient(), deleted: true, keepMeta: false);
 
             Assert.False(_fhirRequestContextAccessor.RequestContext.Properties.ContainsKey(ResourceWrapperFactory.SearchIndexValuesPropertyName));
-            Assert.False(_fhirRequestContextAccessor.RequestContext.Properties.ContainsKey(ResourceWrapperFactory.ResourceSizePropertyName));
         }
 
         [Fact]

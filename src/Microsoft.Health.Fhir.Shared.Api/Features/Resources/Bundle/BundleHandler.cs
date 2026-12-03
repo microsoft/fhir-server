@@ -784,6 +784,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     {
                         // Snapshot now, as serializing here did, so later changes to the bundle cannot reach the entry.
                         httpContext.Items[FhirJsonInputFormatter.BundleEntryResourceKey] = entry.Resource.DeepCopy();
+
+                        // Complexity and statistics are computed before execution and need the size the body would have had.
+                        resourceSizeInBytes = ResourceJsonSize.Measure(entry.Resource);
                     }
                 }
             }
@@ -911,7 +914,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                         }
                         finally
                         {
-                            RegisterEntryPersistenceStatistics(statistics, resourceContext, entryRequestContext);
+                            RegisterEntrySearchIndexValues(statistics, resourceContext, entryRequestContext);
                         }
 
                         _resourceIdProvider.Create = originalResourceIdProvider;
@@ -1269,20 +1272,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             return statistics;
         }
 
-        private static void RegisterEntryPersistenceStatistics(BundleHandlerStatistics statistics, BundleHandlerInternalOperationExecutionContext resourceContext, IFhirRequestContext entryRequestContext)
+        private static void RegisterEntrySearchIndexValues(BundleHandlerStatistics statistics, BundleHandlerInternalOperationExecutionContext resourceContext, IFhirRequestContext entryRequestContext)
         {
             if (entryRequestContext.Properties.TryGetValue(ResourceWrapperFactory.SearchIndexValuesPropertyName, out object value) && value is int indexValues)
             {
                 // PATCH payloads are Parameters/Binary; the routed type is the resource that was indexed.
                 statistics.RegisterEntrySearchIndexValues(resourceContext.Index, entryRequestContext.ResourceType ?? resourceContext.ResourceType, indexValues);
-            }
-
-            // Entries passed to the sub-request without serializing have no request size, so use the stored size.
-            if (resourceContext.ResourceSizeInBytes == 0 &&
-                entryRequestContext.Properties.TryGetValue(ResourceWrapperFactory.ResourceSizePropertyName, out object sizeValue) &&
-                sizeValue is long resourceBytes)
-            {
-                statistics.RegisterResourceSize(resourceContext.Index, entryRequestContext.ResourceType ?? resourceContext.ResourceType, resourceBytes);
             }
         }
 

@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -31,11 +30,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         /// Request context property that holds the number of search index values extracted for a bundle entry's resource.
         /// </summary>
         public const string SearchIndexValuesPropertyName = "Bundle.Entry.SearchIndexValues";
-
-        /// <summary>
-        /// Request context property that holds the UTF-8 size, in bytes, of a bundle entry's resource as stored.
-        /// </summary>
-        public const string ResourceSizePropertyName = "Bundle.Entry.ResourceSizeInBytes";
 
         private readonly IRawResourceFactory _rawResourceFactory;
         private readonly ISearchIndexer _searchIndexer;
@@ -105,7 +99,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
             if (!deleted && fhirRequestContext.ExecutingBatchOrTransaction)
             {
                 fhirRequestContext.Properties[SearchIndexValuesPropertyName] = searchIndices.Count;
-                fhirRequestContext.Properties[ResourceSizePropertyName] = (long)Encoding.UTF8.GetByteCount(rawResource.Data);
             }
 
             AddLongReferenceIdIssues(fhirRequestContext, searchIndices);
