@@ -428,7 +428,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
 
             await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, "2024-01-01", new Coding(tagSystem, "alpha")));
             await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
-            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, "2024-03-01", new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, "2024-02-01", new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
             await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaLateId, "2024-04-01", new Coding(tagSystem, "alpha")));
             await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, "2024-02-01", new Coding(tagSystem, "gamma")));
 
