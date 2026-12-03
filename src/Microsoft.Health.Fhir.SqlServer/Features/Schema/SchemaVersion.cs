@@ -135,5 +135,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
         V123 = 123,
         V124 = 124,
         V125 = 125,
+        V126 = 126,
     }
 }
