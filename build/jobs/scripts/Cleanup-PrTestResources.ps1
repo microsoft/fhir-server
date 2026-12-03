@@ -9,9 +9,11 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $DeploymentEnvironmentName,
 
+    # Matches $(prName), which can be either a numeric PR number (e.g. 6126)
+    # or a manual branch label (e.g. hotfix) for non-PR hotfix pipeline runs.
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[0-9]+$')]
-    [string] $PrNumber,
+    [ValidatePattern('\A[a-z0-9]+(?:-[a-z0-9]+)*\z', Options = 'None')]
+    [string] $PrName,
 
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[0-9]+$')]
@@ -20,7 +22,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($ResourceGroupName -ne "msh-fhir-pr-$PrNumber-$BuildId") {
+if ($ResourceGroupName -ne "msh-fhir-pr-$PrName-$BuildId") {
     throw "Cleanup is restricted to the current PR build's resource group."
 }
 if ($DeploymentEnvironmentName -notmatch "^f[a-z0-9]+-$BuildId$") {
