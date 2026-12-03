@@ -1160,32 +1160,41 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     clinicalScopeResources.Add(clinicalScopeResourceType);
                 }
 
-                if (!allowAllResourceTypes && finalSmartSearchExpressions.Count > 1)
+                if (!allowAllResourceTypes)
                 {
-                    // The SQL Server rewriters apply a negation (":not", ":missing=true") found anywhere in a scope
-                    // union to the union as a whole, so with more than one leg a negated scope would invert the
-                    // other scopes. A negated scope is enforced correctly only as the sole leg; otherwise it is
-                    // withdrawn like an unenforceable scope, and the other scopes still apply.
+                    // The SQL Server scope-union generator does not apply a negation (":not", ":missing=true") inside
+                    // a scope leg, so a negated constraint would match the resources it should exclude, even when it
+                    // is the only leg. A negated scope is withdrawn like an unenforceable scope; the other scopes
+                    // still apply.
+                    bool isSystemLevelSearch = requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*");
                     foreach ((Expression leg, string resourceType, ResourceType? clinicalScopeResource, string parameter) in negatedScopeLegs)
                     {
                         finalSmartSearchExpressions.Remove(leg);
-                        unenforceableScopeConstraints.Add((resourceType, parameter));
                         if (clinicalScopeResource.HasValue)
                         {
+                            unenforceableScopeConstraints.Add((resourceType, parameter));
+
                             // One entry is added per leg, so this keeps the type authorized while another leg remains.
                             clinicalScopeResources.Remove(clinicalScopeResource.Value);
                         }
                         else
                         {
+                            // A wildcard scope covers each requested type, so each one must still be authorized by
+                            // another scope.
+                            IEnumerable<string> withdrawnResourceTypes = isSystemLevelSearch
+                                ? new[] { KnownResourceTypes.All }
+                                : requiredResourceTypes.Distinct(StringComparer.Ordinal);
+                            foreach (string withdrawnResourceType in withdrawnResourceTypes)
+                            {
+                                unenforceableScopeConstraints.Add((withdrawnResourceType, parameter));
+                            }
+
                             constrainedAllResourceTypesScopeCount--;
                         }
                     }
 
                     hasConstrainedAllResourceTypesScope = constrainedAllResourceTypesScopeCount > 0;
-                }
 
-                if (!allowAllResourceTypes)
-                {
                     // A requested resource type whose only scopes were withdrawn above has nothing left that
                     // authorizes it. Deny explicitly rather than returning a silently empty or partial result, so
                     // the configuration problem is diagnosable. Not relaxed by "Prefer: handling=lenient".
@@ -1339,7 +1348,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 {
                     // Same as a single wildcard constraint merged into the query: a wildcard scope's constraint must
                     // hold for every requested type, so it cannot be withdrawn. A negated or :missing=true constraint
-                    // is denied because SQL applies the negation to the whole union rather than to its own leg.
+                    // is denied because SQL does not apply a negation inside a scope union leg.
                     if (!TryParseScopeParameter(_expressionParser, param, targetResourceTypes, parsedParameters, out string unenforceableParameter) ||
                         parsedParameters.Any(ContainsNegation))
                     {

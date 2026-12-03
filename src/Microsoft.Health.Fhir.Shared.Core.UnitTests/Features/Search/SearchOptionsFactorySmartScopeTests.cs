@@ -130,7 +130,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(AvailableParameterCode + ":missing", "true")]
         public void GivenANegatedScopeAndAnotherScopeForTheSameType_WhenCreated_ThenOnlyTheOtherScopeIsApplied(string negatedCode, string negatedValue)
         {
-            // SQL applies a negation inside a union leg to the whole union, so the negated scope is withdrawn.
+            // SQL does not apply a negation inside a scope union leg, so the negated scope is withdrawn.
             SearchOptionsFactory factory = CreateFactory(
                 new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))),
                 new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
@@ -145,14 +145,52 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [Theory]
         [InlineData(AvailableParameterCode + ":not", "loinc-2")]
         [InlineData(AvailableParameterCode + ":missing", "true")]
-        public void GivenOnlyANegatedScope_WhenCreated_ThenTheNegatedScopeIsApplied(string negatedCode, string negatedValue)
+        public void GivenOnlyANegatedScope_WhenCreated_ThenRequestIsDenied(string negatedCode, string negatedValue)
         {
+            // Even as the only union leg, SQL would drop the negation and return the resources it should exclude.
             SearchOptionsFactory factory = CreateFactory(
                 new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))));
 
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
 
-            Assert.Contains(negatedCode, options.Expression.ToString(), StringComparison.Ordinal);
+            Assert.Contains(negatedCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(TagParameterCode + ":not", "secret")]
+        [InlineData(TagParameterCode + ":missing", "true")]
+        public void GivenANegatedWildcardScopeAndScopesForEachIncludedType_WhenCreatedWithInclude_ThenTheOtherScopesStillAuthorize(string negatedCode, string negatedValue)
+        {
+            // The withdrawn wildcard scope covered Observation and Patient, and each still has its own scope.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((negatedCode, negatedValue))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"),
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "system"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create("_include", "Observation:subject:Patient") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            Assert.DoesNotContain(negatedCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenANegatedWildcardScopeAndAScopeForOnlyOneIncludedType_WhenCreatedWithInclude_ThenRequestIsDenied()
+        {
+            // Patient was authorized only by the withdrawn wildcard scope.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode + ":not", "secret"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(
+                    KnownResourceTypes.Observation,
+                    new[] { Tuple.Create("_include", "Observation:subject:Patient") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
         }
 
         [Theory]
@@ -160,8 +198,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(AvailableParameterCode + ":missing", "true")]
         public void GivenASystemLevelSearchAndATypeWhoseOnlyScopeIsNegated_WhenCreated_ThenRequestIsDenied(string negatedCode, string negatedValue)
         {
-            // A typed search builds only its own type's scope, so the negated scope stays the sole leg there.
-            // A system-level search unions every type's scope, so the negated scope is withdrawn.
+            // Every type's scope is unioned, so the negated scope is withdrawn and Observation has nothing left.
             SearchOptionsFactory factory = CreateFactory(
                 new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))),
                 new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
@@ -329,7 +366,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(TagParameterCode + ":missing", "true")]
         public void GivenSeveralFilteredWildcardScopesWhereOneIsNegated_WhenCreated_ThenRequestIsDenied(string negatedCode, string negatedValue)
         {
-            // SQL applies a negation inside a union leg to the whole union, so it cannot be enforced per scope.
+            // SQL does not apply a negation inside a scope union leg, so it cannot be enforced per scope.
             SearchOptionsFactory factory = CreateFactory(
                 new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha"))),
                 new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((negatedCode, negatedValue))));
