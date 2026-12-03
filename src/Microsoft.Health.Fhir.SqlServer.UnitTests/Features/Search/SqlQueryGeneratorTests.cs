@@ -1515,6 +1515,40 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     }
 
     [Fact]
+    public void GivenSmartScopeUnionAsTheOnlyPredicate_WhenSqlGenerated_ThenEachScopeIsAUnionAllBranch()
+    {
+        // Arrange - a system-level search with no _type and two filtered wildcard scopes: the union is the sole predicate.
+        var tagUrl = new Uri("http://hl7.org/fhir/SearchParameter/Resource-tag");
+        var tag = new SearchParameterInfo("_tag", "_tag", SearchParamType.Token, tagUrl, null, "Resource.meta.tag", ["Resource"]);
+
+        Expression CreateLeg(string value)
+        {
+            var parameterAnd = Expression.And(Expression.SearchParameter(tag, Expression.StringEquals(FieldName.TokenCode, null, value, false)));
+            parameterAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var scopeAnd = Expression.And(parameterAnd);
+            scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            return scopeAnd;
+        }
+
+        var smartUnion = Expression.Union(UnionOperator.All, [CreateLeg("alpha"), CreateLeg("beta")]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(TokenQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal)],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(tagUrl).Returns((short)42);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - each scope is its own CTE, and the CTEs are combined with UNION ALL.
+        string generatedSql = _strBuilder.ToString();
+        Assert.Matches(@"cte2 AS\s*\(\s*SELECT [^)]*FROM cte0\s+UNION ALL\s+SELECT [^)]*FROM cte1", generatedSql);
+    }
+
+    [Fact]
     public void GivenSmartScopeUnionFollowedByChain_WhenChainTargetPredicateGenerated_ThenItJoinsOnChainTarget()
     {
         // Arrange - Observation?subject:Patient.gender=male where the Observation scope adds a SMART union.

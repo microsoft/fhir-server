@@ -999,6 +999,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 var finalSmartSearchExpressions = new List<Expression>();
                 bool isFineGrainedAccessControlWithSearchParameters = false;
                 var unenforceableScopeConstraints = new List<(string ResourceType, string Parameter)>();
+                var negatedScopeLegs = new List<(Expression Leg, string ResourceType, ResourceType? ClinicalScopeResource, string Parameter)>();
+                int constrainedAllResourceTypesScopeCount = 0;
 
                 if (!hasIncludeOrRevInclude)
                 {
@@ -1044,10 +1046,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             KnownResourceTypes.DomainResource,
                             includeResourceTypePredicate: false,
                             out Expression wildcardAndExp,
-                            out string wildcardUnenforceableParameter))
+                            out string wildcardUnenforceableParameter,
+                            out string wildcardNegatedParameter))
                         {
                             finalSmartSearchExpressions.Add(wildcardAndExp);
                             hasConstrainedAllResourceTypesScope = true;
+                            constrainedAllResourceTypesScopeCount++;
+                            if (wildcardNegatedParameter != null)
+                            {
+                                negatedScopeLegs.Add((wildcardAndExp, KnownResourceTypes.All, null, wildcardNegatedParameter));
+                            }
                         }
                         else if (requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*"))
                         {
@@ -1068,10 +1076,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                                     parsedCandidateType.ToString(),
                                     includeResourceTypePredicate: true,
                                     out Expression candidateAndExp,
-                                    out string candidateUnenforceableParameter))
+                                    out string candidateUnenforceableParameter,
+                                    out string candidateNegatedParameter))
                                 {
                                     unenforceableScopeConstraints.Add((candidateResourceType, candidateUnenforceableParameter));
                                     continue;
+                                }
+
+                                if (candidateNegatedParameter != null)
+                                {
+                                    negatedScopeLegs.Add((candidateAndExp, candidateResourceType, parsedCandidateType, candidateNegatedParameter));
                                 }
 
                                 finalSmartSearchExpressions.Add(candidateAndExp);
@@ -1117,7 +1131,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             clinicalScopeResourceType.ToString(),
                             includeResourceTypePredicate: true,
                             out Expression andExp,
-                            out string unenforceableParameter))
+                            out string unenforceableParameter,
+                            out string negatedParameter))
                         {
                             // This predicate is the authorization constraint attached to the scope (for example
                             // patient=<id> on "patient/Observation.rs?patient=<id>"). Dropping only the predicate
@@ -1129,6 +1144,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             continue;
                         }
 
+                        if (negatedParameter != null)
+                        {
+                            negatedScopeLegs.Add((andExp, restriction.Resource, clinicalScopeResourceType, negatedParameter));
+                        }
+
                         finalSmartSearchExpressions.Add(andExp);
                     }
                     else
@@ -1138,6 +1158,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     }
 
                     clinicalScopeResources.Add(clinicalScopeResourceType);
+                }
+
+                if (!allowAllResourceTypes && finalSmartSearchExpressions.Count > 1)
+                {
+                    // The SQL Server rewriters apply a negation (":not", ":missing=true") found anywhere in a scope
+                    // union to the union as a whole, so with more than one leg a negated scope would invert the
+                    // other scopes. A negated scope is enforced correctly only as the sole leg; otherwise it is
+                    // withdrawn like an unenforceable scope, and the other scopes still apply.
+                    foreach ((Expression leg, string resourceType, ResourceType? clinicalScopeResource, string parameter) in negatedScopeLegs)
+                    {
+                        finalSmartSearchExpressions.Remove(leg);
+                        unenforceableScopeConstraints.Add((resourceType, parameter));
+                        if (clinicalScopeResource.HasValue)
+                        {
+                            // One entry is added per leg, so this keeps the type authorized while another leg remains.
+                            clinicalScopeResources.Remove(clinicalScopeResource.Value);
+                        }
+                        else
+                        {
+                            constrainedAllResourceTypesScopeCount--;
+                        }
+                    }
+
+                    hasConstrainedAllResourceTypesScope = constrainedAllResourceTypesScopeCount > 0;
                 }
 
                 if (!allowAllResourceTypes)
@@ -1290,34 +1334,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             var scopeLegs = new List<Expression>();
             foreach (ScopeRestriction restriction in enforceableScopes)
             {
-                var andedParameters = new List<Expression>();
+                var parsedParameters = new List<Expression>();
                 foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
                 {
-                    var normalizedParams = new SearchParams();
-                    normalizedParams.Add(param.Item1, param.Item2);
-                    foreach (Tuple<string, string> q in normalizedParams.Parameters)
+                    // Same as a single wildcard constraint merged into the query: a wildcard scope's constraint must
+                    // hold for every requested type, so it cannot be withdrawn. A negated or :missing=true constraint
+                    // is denied because SQL applies the negation to the whole union rather than to its own leg.
+                    if (!TryParseScopeParameter(_expressionParser, param, targetResourceTypes, parsedParameters, out string unenforceableParameter) ||
+                        parsedParameters.Any(ContainsNegation))
                     {
-                        Expression parsed;
-                        try
-                        {
-                            parsed = _expressionParser.Parse(targetResourceTypes, q.Item1, q.Item2)
-                                .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null);
-                        }
-                        catch (SearchParameterNotSupportedException)
-                        {
-                            // Same as a single wildcard constraint merged into the query: a wildcard scope's
-                            // constraint must hold for every requested type, so it cannot be withdrawn.
-                            throw new InvalidSearchOperationException(
-                                string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
-                        }
-
-                        var parameterExpression = Expression.And(parsed);
-                        parameterExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
-                        andedParameters.Add(parameterExpression);
+                        throw new InvalidSearchOperationException(
+                            string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, unenforceableParameter ?? param.Item1));
                     }
                 }
 
-                var scopeLeg = Expression.And(andedParameters.ToArray());
+                var andedParameters = parsedParameters.Select(parsed =>
+                {
+                    var parameterExpression = Expression.And(parsed);
+                    parameterExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+                    return (Expression)parameterExpression;
+                }).ToArray();
+
+                var scopeLeg = Expression.And(andedParameters);
                 scopeLeg.IsSmartV2UnionExpressionForScopesSearchParameters = true;
                 scopeLegs.Add(scopeLeg);
             }
@@ -1326,6 +1364,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             unionExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
             searchExpressions.Add(unionExpression);
             return true;
+        }
+
+        private static bool ContainsNegation(Expression expression)
+        {
+            return expression.AcceptVisitor(NegationPresenceVisitor.Instance, context: null);
         }
 
         private static void ThrowIfWildcardScopeHasComplexParameters(ScopeRestriction restriction)
@@ -1380,6 +1423,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             List<Expression> parsedExpressions,
             out string unenforceableParameter)
         {
+            return TryParseScopeParameter(expressionParser, param, new[] { targetResourceType }, parsedExpressions, out unenforceableParameter);
+        }
+
+        private static bool TryParseScopeParameter(
+            IExpressionParser expressionParser,
+            Tuple<string, string> param,
+            string[] targetResourceTypes,
+            List<Expression> parsedExpressions,
+            out string unenforceableParameter)
+        {
             unenforceableParameter = null;
 
             // Normalize each parameter through SearchParams before parsing for the target resource type.
@@ -1390,7 +1443,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 Expression parsed;
                 try
                 {
-                    parsed = expressionParser.Parse(new[] { targetResourceType }, q.Item1, q.Item2)
+                    parsed = expressionParser.Parse(targetResourceTypes, q.Item1, q.Item2)
                         .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null);
                 }
                 catch (SearchParameterNotSupportedException)
@@ -1423,10 +1476,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             string targetResourceType,
             bool includeResourceTypePredicate,
             out Expression scopeExpression,
-            out string unenforceableParameter)
+            out string unenforceableParameter,
+            out string negatedParameter)
         {
             scopeExpression = null;
             unenforceableParameter = null;
+            negatedParameter = null;
 
             var andedSmartSearchExpressions = new List<Expression>();
             foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
@@ -1441,6 +1496,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 if (!TryParseScopeParameter(_expressionParser, param, targetResourceType, fineGrainedSmartSearchExpressions, out unenforceableParameter))
                 {
                     return false;
+                }
+
+                if (negatedParameter == null && fineGrainedSmartSearchExpressions.Any(ContainsNegation))
+                {
+                    negatedParameter = param.Item1;
                 }
 
                 var individualAndExp = Expression.And(fineGrainedSmartSearchExpressions.ToArray());
@@ -1494,6 +1554,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             }
 
             public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
+        }
+
+        private sealed class NegationPresenceVisitor : DefaultExpressionVisitor<object, bool>
+        {
+            public static readonly NegationPresenceVisitor Instance = new NegationPresenceVisitor();
+
+            private NegationPresenceVisitor()
+                : base((found, current) => found || current)
+            {
+            }
+
+            public override bool VisitNotExpression(NotExpression expression, object context) => true;
+
+            public override bool VisitMissingSearchParameter(MissingSearchParameterExpression expression, object context) => expression.IsMissing;
         }
     }
 }
