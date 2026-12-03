@@ -398,6 +398,78 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData(null)]
+        [InlineData("_lastUpdated")]
+        [InlineData("-_lastUpdated")]
+        public async Task GivenMultipleFilteredWildcardScopes_WhenSearching_ThenEachMatchingResourceIsReturnedOnceAndOthersAreExcluded(string sort)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Two filtered wildcard scopes must combine as a union: a resource matching either tag is returned exactly once,
+            // and a resource matching neither is excluded, with and without sorting.
+            string tagSystem = $"http://example.org/smart-wildcard-union/{Guid.NewGuid():N}";
+            string alphaId = CreateSmartV2TestResourceId("wildcard-alpha");
+            string betaId = CreateSmartV2TestResourceId("wildcard-beta");
+            string bothId = CreateSmartV2TestResourceId("wildcard-both");
+            string neitherId = CreateSmartV2TestResourceId("wildcard-neither");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, "2024-01-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, "2024-03-01", new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, "2024-02-01", new Coding(tagSystem, "gamma")));
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|alpha"))),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                var query = new List<Tuple<string, string>>
+                {
+                    Tuple.Create("_id", string.Join(",", alphaId, betaId, bothId, neitherId)),
+                    Tuple.Create(KnownQueryParameterNames.Count, "10"),
+                };
+
+                if (sort != null)
+                {
+                    query.Add(Tuple.Create(KnownQueryParameterNames.Sort, sort));
+                }
+
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(3, returnedIds.Length);
+                Assert.Equal(new[] { alphaId, betaId, bothId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+                Assert.DoesNotContain(neitherId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { alphaId, betaId, bothId, neitherId });
+            }
+        }
+
+        private static Observation CreateWildcardUnionObservation(string id, string effectiveDate, params Coding[] tags)
+        {
+            return new Observation
+            {
+                Id = id,
+                Status = ObservationStatus.Final,
+                Code = new CodeableConcept("http://loinc.org", "8867-4"),
+                Effective = effectiveDate == null ? null : new FhirDateTime(effectiveDate),
+                Meta = new Meta { Tag = tags.ToList() },
+            };
+        }
+
         private async Task<(string LocalA, string ExternalA, string OtherServerA, string LocalB)> CreatePatientIdCollisionObservationsAsync(string patientA, string patientB)
         {
             // Three Observations about "Patient A" on different servers, and one about the local Patient B.
