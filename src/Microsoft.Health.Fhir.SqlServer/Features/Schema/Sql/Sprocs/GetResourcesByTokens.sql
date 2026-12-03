@@ -7,8 +7,8 @@ DECLARE @st datetime = getUTCdate()
 
 BEGIN TRY
   IF NOT EXISTS (SELECT * FROM @Tokens WHERE CodeOverflow IS NOT NULL OR SystemValue IS NOT NULL) -- fastest
-    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource
-      FROM (SELECT DISTINCT TOP (@Top) 
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, TransactionId, OffsetInFile
+      FROM (SELECT DISTINCT TOP (@Top)
                    Sid1 = ResourceSurrogateId
               FROM @Tokens A 
                    JOIN dbo.TokenSearchParam B WITH (INDEX = IX_SearchParamId_Code_INCLUDE_SystemId) 
@@ -19,14 +19,14 @@ BEGIN TRY
               ORDER BY
                    ResourceSurrogateId
            ) A
-           JOIN dbo.Resource WITH (INDEX = 1) ON ResourceSurrogateId = Sid1
+           JOIN dbo.Resource ON ResourceSurrogateId = Sid1
       WHERE ResourceTypeId = @ResourceTypeId
       ORDER BY 
            ResourceSurrogateId
       OPTION (MAXDOP 1)
   ELSE IF NOT EXISTS (SELECT * FROM @Tokens WHERE CodeOverflow IS NOT NULL) -- sytem lookup but no overflow
-    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource
-      FROM (SELECT DISTINCT TOP (@Top) 
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, TransactionId, OffsetInFile
+      FROM (SELECT DISTINCT TOP (@Top)
                    Sid1 = ResourceSurrogateId
               FROM (SELECT Code
                           ,CodeOverflow
@@ -42,14 +42,14 @@ BEGIN TRY
               ORDER BY
                    ResourceSurrogateId
            ) A
-           JOIN dbo.Resource WITH (INDEX = 1) ON ResourceSurrogateId = Sid1
+           JOIN dbo.Resource ON ResourceSurrogateId = Sid1
       WHERE ResourceTypeId = @ResourceTypeId
       ORDER BY 
            ResourceSurrogateId
       OPTION (MAXDOP 1)
   ELSE
-    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource
-      FROM (SELECT DISTINCT TOP (@Top) 
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, TransactionId, OffsetInFile
+      FROM (SELECT DISTINCT TOP (@Top)
                    Sid1 = ResourceSurrogateId
               FROM (SELECT Code
                           ,CodeOverflow
@@ -66,7 +66,7 @@ BEGIN TRY
               ORDER BY
                    ResourceSurrogateId
            ) A
-           JOIN dbo.Resource WITH (INDEX = 1) ON ResourceSurrogateId = Sid1
+           JOIN dbo.Resource ON ResourceSurrogateId = Sid1
       WHERE ResourceTypeId = @ResourceTypeId
       ORDER BY 
            ResourceSurrogateId

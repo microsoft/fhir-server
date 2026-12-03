@@ -380,6 +380,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 StringBuilder.Append(VLatest.Resource.RawResource, resourceTableAlias);
+                if (_schemaInfo.Current >= SchemaVersionConstants.LakePrerequisite)
+                {
+                    StringBuilder.Append(", ").Append(VLatest.Resource.TransactionId, resourceTableAlias)
+                        .Append(", ").Append(VLatest.Resource.OffsetInFile, resourceTableAlias);
+                }
+                else
+                {
+                    StringBuilder.Append(", CAST(NULL AS bigint) AS TransactionId, CAST(NULL AS int) AS OffsetInFile");
+                }
 
                 if (_semanticMatchesRankedInTop)
                 {
@@ -407,11 +416,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     expression.ResourceTableExpressions.Any(e => e.AcceptVisitor(ExpressionContainsParameterVisitor.Instance, SearchParameterNames.ResourceType)) &&
                     !expression.ResourceTableExpressions.Any(e => e.AcceptVisitor(ExpressionContainsParameterVisitor.Instance, SearchParameterNames.Id)))
                 {
-                    StringBuilder.Append("FROM ").Append(VLatest.Resource).Append(" ").Append(resourceTableAlias);
-
-                    // If this is a simple search over a resource type (like GET /Observation)
-                    // make sure the optimizer does not decide to do a scan on the clustered index, since we have an index specifically for this common case
-                    StringBuilder.Append(" WITH (INDEX(").Append(VLatest.Resource.IX_Resource_ResourceTypeId_ResourceSurrgateId).AppendLine("))");
+                    StringBuilder.Append("FROM ").Append(VLatest.Resource).Append(" ").AppendLine(resourceTableAlias);
                 }
                 else
                 {

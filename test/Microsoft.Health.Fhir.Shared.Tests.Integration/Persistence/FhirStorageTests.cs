@@ -183,10 +183,10 @@ IF (SELECT count(*) FROM EventLog WHERE Process = 'MergeResources' AND Status = 
             await _fixture.SqlHelper.ExecuteSqlCmd("DELETE FROM dbo.Resource"); // remove all data
 
             // add resource
-            var type = "Patient";
-            var patient = (Patient)Samples.GetJsonSample(type).ToPoco();
-            patient.Id = Guid.NewGuid().ToString();
-            await Mediator.UpsertResourceAsync(patient.ToResourceElement());
+            var type = "Observation";
+            var observation = Samples.GetJsonSample("Weight").ToPoco<Observation>();
+            observation.Id = Guid.NewGuid().ToString();
+            var saved = await Mediator.UpsertResourceAsync(observation.ToResourceElement());
 
             await Task.Delay(100); // avoid time -> surrogate id -> time round trip error
             var till = DateTimeOffset.UtcNow;
@@ -204,7 +204,10 @@ IF (SELECT count(*) FROM EventLog WHERE Process = 'MergeResources' AND Status = 
             Assert.Equal("1", resource.Version);
             Assert.False(resource.IsHistory); // current
 
-            await UpdateResource(patient); // update resource
+            observation.Text = new Narrative { Status = Narrative.NarrativeStatus.Generated, Div = "<div>version 2</div>" };
+            var updated = await Mediator.UpsertResourceAsync(observation.ToResourceElement(), WeakETag.FromVersionId(saved.RawResourceElement.VersionId));
+            observation.Text.Div = "<div>version 3</div>";
+            await Mediator.UpsertResourceAsync(observation.ToResourceElement(), WeakETag.FromVersionId(updated.RawResourceElement.VersionId));
 
             // !!! pre time travel behavior
             // same parameters
@@ -260,20 +263,6 @@ IF (SELECT count(*) FROM EventLog WHERE Process = 'MergeResources' AND Status = 
             return BackgroundTaskRequestContext.RunAsync(
                 _fixture.FhirRequestContextAccessor,
                 () => _fixture.SearchService.SearchAsync(type, queryParameters, CancellationToken.None));
-        }
-
-        private async Task UpdateResource(Patient patient)
-        {
-            var oldId = patient.Id;
-            await _fixture.SqlHelper.ExecuteSqlCmd($"UPDATE dbo.Resource SET IsHistory = 1 WHERE ResourceId = '{oldId}' AND Version = 1");
-            var newId = Guid.NewGuid().ToString();
-            patient.Id = newId;
-            await Mediator.UpsertResourceAsync(patient.ToResourceElement()); // there is no control to keep history, so insert as new and update to old
-            await _fixture.SqlHelper.ExecuteSqlCmd($"UPDATE dbo.Resource SET ResourceId = '{oldId}', Version = 2, IsHistory = 1 WHERE ResourceId = '{newId}' AND Version = 1");
-            newId = Guid.NewGuid().ToString();
-            patient.Id = newId;
-            await Mediator.UpsertResourceAsync(patient.ToResourceElement()); // there is no control to keep history, so insert as new and update to old
-            await _fixture.SqlHelper.ExecuteSqlCmd($"UPDATE dbo.Resource SET ResourceId = '{oldId}', Version = 3 WHERE ResourceId = '{newId}' AND Version = 1");
         }
 
         [Fact]
@@ -1019,6 +1008,37 @@ IF (SELECT count(*) FROM EventLog WHERE Process = 'MergeResources' AND Status = 
             ResourceWrapper reindexed = await _dataStore.GetAsync(resourceKey1, CancellationToken.None);
 
             VerifyReindexedResource(original, reindexed);
+        }
+
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenAReference_WhenReindexing_ThenTheOldReferenceIsReplaced()
+        {
+            var oldId = Guid.NewGuid().ToString();
+            var newId = Guid.NewGuid().ToString();
+            var observation = Samples.GetJsonSample("Weight").ToPoco<Observation>();
+            observation.Id = Guid.NewGuid().ToString();
+            observation.Subject = new ResourceReference($"Patient/{oldId}");
+            var saved = await Mediator.UpsertResourceAsync(observation.ToResourceElement());
+
+            var oldQuery = new[] { Tuple.Create("subject", $"Patient/{oldId}") };
+            var newQuery = new[] { Tuple.Create("subject", $"Patient/{newId}") };
+            var original = await _dataStore.GetAsync(new ResourceKey("Observation", saved.RawResourceElement.Id), CancellationToken.None);
+            var subject = _searchParameterDefinitionManager.GetSearchParameter("Observation", "subject");
+            var indices = new List<SearchIndexEntry> { new SearchIndexEntry(subject, new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Patient", oldId)) };
+            var updated = new ResourceWrapper(original.ResourceId, original.Version, original.ResourceTypeName, original.RawResource, original.Request, original.LastModified, false, indices, original.CompartmentIndices, original.LastModifiedClaims, original.SearchParameterHash, original.ResourceSurrogateId);
+            await _dataStore.UpdateSearchParameterIndicesAsync(updated, CancellationToken.None);
+
+            var before = await _fixture.SearchService.SearchAsync("Observation", oldQuery, CancellationToken.None);
+            Assert.Contains(before.Results, result => result.Resource.ResourceId == saved.RawResourceElement.Id);
+
+            indices[0] = new SearchIndexEntry(subject, new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Patient", newId));
+            await _dataStore.UpdateSearchParameterIndicesAsync(updated, CancellationToken.None);
+
+            var afterOld = await _fixture.SearchService.SearchAsync("Observation", oldQuery, CancellationToken.None);
+            var afterNew = await _fixture.SearchService.SearchAsync("Observation", newQuery, CancellationToken.None);
+            Assert.DoesNotContain(afterOld.Results, result => result.Resource.ResourceId == saved.RawResourceElement.Id);
+            Assert.Contains(afterNew.Results, result => result.Resource.ResourceId == saved.RawResourceElement.Id);
         }
 
         [Fact]

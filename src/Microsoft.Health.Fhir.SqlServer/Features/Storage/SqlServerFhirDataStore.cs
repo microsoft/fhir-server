@@ -978,6 +978,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 cmd.Parameters.AddWithValue("@IsResourceChangeCaptureEnabled", _coreFeatures.SupportsResourceChangeCapture);
                 cmd.Parameters.AddWithValue("@TransactionId", transactionId);
 
+                if (_schemaInformation.Current >= SchemaVersionConstants.LakePrerequisite)
+                {
+                    SqlAdlsStore.Initialize(_sqlRetryService, _logger);
+                    if (SqlAdlsStore.IsEnabled)
+                    {
+                        await SqlAdlsStore.WriteTransactionAsync(transactionId, mergeWrappers, cancellationToken);
+                    }
+                }
+
                 new ResourceListTableValuedParameterDefinition("@Resources").AddParameter(cmd.Parameters, new ResourceListRowGenerator(_model, _compressedRawResourceConverter).GenerateRows(mergeWrappers));
                 new ResourceWriteClaimListTableValuedParameterDefinition("@ResourceWriteClaims").AddParameter(cmd.Parameters, new ResourceWriteClaimListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));
                 ReferenceSearchParamListRowGenerator.LogTruncatedReferences(mergeWrappers, _model.ResourceIdPolicy.MaxLength, _logger);

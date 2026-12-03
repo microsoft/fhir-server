@@ -16,6 +16,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merg
             HasVersionToCompare = hasVersionToCompare;
         }
 
+        internal int? OffsetInFile { get; set; }
+
         /// <summary>
         /// Resource wrapper
         /// </summary>
