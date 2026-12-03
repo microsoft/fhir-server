@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using EnsureThat;
 using Microsoft.AspNetCore.Authorization;
@@ -63,7 +64,7 @@ namespace Microsoft.Health.Fhir.Api.Modules
 
                 if (_securityConfiguration.Authorization.Enabled)
                 {
-                    services.Add<RoleLoader>().Transient().AsImplementedInterfaces();
+                    services.AddGlobalCache<RoleCache, IReadOnlyDictionary<string, Role>>(required: true);
                     services.AddSingleton(_securityConfiguration.Authorization);
 
                     services.AddSingleton<IAuthorizationService<DataActions>, RoleBasedFhirAuthorizationService>();

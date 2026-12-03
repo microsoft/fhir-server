@@ -1,15 +1,13 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security.Authorization;
@@ -63,10 +61,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
         public async Task GivenDefaultRoles_WhenLoaded_ThenSmartUserRoleDoesNotGrantWriteDataActions()
         {
             // Arrange
-            AuthorizationConfiguration authorizationConfiguration = await LoadDefaultRolesAsync();
+            RoleCache roleCache = CreateDefaultRoleCache();
 
             // Act
-            Role smartUser = authorizationConfiguration.Roles.Single(r => r.Name == SmartUserRoleName);
+            Role smartUser = (await roleCache.GetAsync(CancellationToken.None))[SmartUserRoleName];
 
             // Assert
             Assert.Equal(DataActions.None, smartUser.AllowedDataActions & WriteDataActions);
@@ -78,7 +76,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
         public async Task GivenSmartUserRoleWithAllSmartScopes_WhenCheckingWriteAccess_ThenAccessIsDenied(string operation)
         {
             // Arrange
-            IAuthorizationService<DataActions> authorizationService = await CreateSmartUserAuthorizationServiceAsync();
+            IAuthorizationService<DataActions> authorizationService = CreateSmartUserAuthorizationService();
 
             // Act
             bool granted = await CheckAccessAsync(authorizationService, operation);
@@ -92,7 +90,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
         public async Task GivenSmartUserRoleWithAllSmartScopes_WhenCheckingReadAccess_ThenAccessIsGranted(string operation)
         {
             // Arrange
-            IAuthorizationService<DataActions> authorizationService = await CreateSmartUserAuthorizationServiceAsync();
+            IAuthorizationService<DataActions> authorizationService = CreateSmartUserAuthorizationService();
 
             // Act
             bool granted = await CheckAccessAsync(authorizationService, operation);
@@ -123,9 +121,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
             };
         }
 
-        private static async Task<IAuthorizationService<DataActions>> CreateSmartUserAuthorizationServiceAsync()
+        private static IAuthorizationService<DataActions> CreateSmartUserAuthorizationService()
         {
-            AuthorizationConfiguration authorizationConfiguration = await LoadDefaultRolesAsync();
+            var authorizationConfiguration = new AuthorizationConfiguration();
 
             var requestContext = new FhirRequestContext(
                 method: "POST",
@@ -148,24 +146,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
             var requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
             requestContextAccessor.RequestContext.Returns(requestContext);
 
-            return new RoleBasedFhirAuthorizationService(authorizationConfiguration, requestContextAccessor);
+            return new RoleBasedFhirAuthorizationService(authorizationConfiguration, CreateDefaultRoleCache(), requestContextAccessor);
         }
 
-        private static async Task<AuthorizationConfiguration> LoadDefaultRolesAsync()
+        private static RoleCache CreateDefaultRoleCache()
         {
             Stream defaultRoles = typeof(DefaultRolesTests).Assembly.GetManifestResourceStream(DefaultRolesResourceName);
             Assert.NotNull(defaultRoles);
-
-            var hostEnvironment = Substitute.For<IHostEnvironment>();
-            hostEnvironment.ContentRootFileProvider
-                .GetFileInfo("roles.json")
-                .CreateReadStream()
-                .Returns(defaultRoles);
-
-            var authorizationConfiguration = new AuthorizationConfiguration();
-            var roleLoader = new RoleLoader(authorizationConfiguration, hostEnvironment);
-            await roleLoader.StartAsync(CancellationToken.None);
-            return authorizationConfiguration;
+            return TestRoleCache.FromStream(defaultRoles);
         }
     }
 }

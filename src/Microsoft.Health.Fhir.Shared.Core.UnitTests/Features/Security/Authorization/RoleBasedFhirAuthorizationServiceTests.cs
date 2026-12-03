@@ -3,7 +3,9 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using Microsoft.Health.Core.Features.Context;
@@ -35,20 +37,24 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security.Authorization
             var fhirConfiguration = new FhirServerConfiguration();
             _authorizationConfiguration = fhirConfiguration.Security.Authorization;
             _authorizationConfiguration.Enabled = true;
-            List<Role> roles = new List<Role>();
-            roles.Add(new Role("Read", DataActions.Read, "/"));
-            roles.Add(new Role("Write", DataActions.Write, "/"));
-            roles.Add(new Role("Create", DataActions.Create, "/"));
-            roles.Add(new Role("ReadById", DataActions.ReadById, "/"));
-            roles.Add(new Role("Update", DataActions.Update, "/"));
-            roles.Add(new Role("Delete", DataActions.Delete, "/"));
-            roles.Add(new Role("Search", DataActions.Search, "/"));
-            _authorizationConfiguration.Roles = roles;
+
+            // One role per data action, named after the action.
+            string[] actions = ["read", "write", "create", "readById", "update", "delete", "search"];
+            RoleCache roleCache = TestRoleCache.FromJson(new
+            {
+                roles = actions.Select(action => new
+                {
+                    name = char.ToUpperInvariant(action[0]) + action[1..],
+                    dataActions = new[] { action },
+                    notDataActions = Array.Empty<string>(),
+                    scopes = new[] { "/" },
+                }).ToArray(),
+            });
 
             _fhirRequestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
 
             _roleBasedFhirAuthorizationService = new RoleBasedFhirAuthorizationService(
-                _authorizationConfiguration, _fhirRequestContextAccessor);
+                _authorizationConfiguration, roleCache, _fhirRequestContextAccessor);
         }
 
         public static IEnumerable<object[]> GetAuthorizationTestData()

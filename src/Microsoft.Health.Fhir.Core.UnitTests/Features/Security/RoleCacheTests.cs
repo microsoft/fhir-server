@@ -5,27 +5,20 @@
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Extensions.FileProviders;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
-using Newtonsoft.Json.Linq;
-using NSubstitute;
 using Xunit;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
 {
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Security)]
-    public class RoleLoaderTests
+    public class RoleCacheTests
     {
         public static IEnumerable<object[]> GetInvalidRoles()
         {
@@ -159,6 +152,31 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
                     },
                 },
             };
+
+            yield return new object[]
+            {
+                "role name duplicated ignoring case",
+                new
+                {
+                    roles = new[]
+                    {
+                        new
+                        {
+                            name = "abc",
+                            dataActions = new[] { "*" },
+                            notDataActions = new string[] { },
+                            scopes = new[] { "/" },
+                        },
+                        new
+                        {
+                            name = "ABC",
+                            dataActions = new[] { "*" },
+                            notDataActions = new string[] { },
+                            scopes = new[] { "/" },
+                        },
+                    },
+                },
+            };
         }
 
         [Fact]
@@ -178,11 +196,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
                 },
             };
 
-            AuthorizationConfiguration authConfig = await LoadAsync(roles);
+            IReadOnlyDictionary<string, Role> loaded = await LoadAsync(roles);
 
-            Role actualRole = Assert.Single(authConfig.Roles);
+            Role actualRole = Assert.Single(loaded.Values);
             Assert.Equal(roles.roles.First().name, actualRole.Name);
             Assert.Equal(DataActions.All & ~DataActions.HardDelete, actualRole.AllowedDataActions);
+            Assert.Same(actualRole, loaded["X"]);
         }
 
         [Fact]
@@ -203,11 +222,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
                     }).ToArray(),
             };
 
-            AuthorizationConfiguration authConfig = await LoadAsync(roles);
+            IReadOnlyDictionary<string, Role> loaded = await LoadAsync(roles);
 
             Assert.All(
-                actionNames.Zip(authConfig.Roles.Select(r => r.AllowedDataActions)),
-                t => Assert.Equal(t.First, t.Second));
+                actionNames,
+                a => Assert.Equal(a, loaded[$"role{a}"].AllowedDataActions));
         }
 
         [Theory]
@@ -218,19 +237,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
             await Assert.ThrowsAsync<InvalidDefinitionException>(() => LoadAsync(roles));
         }
 
-        private static async Task<AuthorizationConfiguration> LoadAsync(object roles)
-        {
-            IFileProvider fileProvider = Substitute.For<IFileProvider>();
-            var hostEnvironment = Substitute.For<IHostEnvironment>();
-            hostEnvironment.ContentRootFileProvider
-                .GetFileInfo("roles.json")
-                .CreateReadStream()
-                .Returns(new MemoryStream(Encoding.UTF8.GetBytes(JObject.FromObject(roles).ToString())));
-
-            var authConfig = new AuthorizationConfiguration();
-            var roleLoader = new RoleLoader(authConfig, hostEnvironment);
-            await roleLoader.StartAsync(CancellationToken.None);
-            return authConfig;
-        }
+        private static async Task<IReadOnlyDictionary<string, Role>> LoadAsync(object roles) =>
+            await TestRoleCache.FromJson(roles).GetAsync(CancellationToken.None);
     }
 }
