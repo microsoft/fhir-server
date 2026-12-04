@@ -133,7 +133,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 return;
             }
 
-            SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
             foreach (var info in _systemDefinitions)
             {
                 info.IsSystemDefined = true;
@@ -204,8 +203,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             bool isInitialBuild = _accepted.Count == 0 && _typeLookup.IsEmpty;
             foreach (string code in codes)
             {
-                ArgumentNullException.ThrowIfNull(code);
-
                 // Every Apply injects _type. Its usual, already-canonical singleton queues need no replay.
                 var canonical = SearchParameterInfo.ResourceTypeSearchParameter;
                 if (code == canonical.Code && declared[code].Count() == 1 && !_pending.ContainsKey(canonical.Url.OriginalString) &&

@@ -789,6 +789,51 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public async Task GivenCancellationRequestedDuringStaging_WhenLoading_ThenNoStagedParametersArePublishedAndSubsequentLoadSucceeds()
+        {
+            var entries = new[]
+            {
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"cancel-param-1\",\"url\":\"http://test/SearchParameter/cancel-param-1\",\"name\":\"cancel-param-1\",\"status\":\"active\",\"description\":\"d\",\"code\":\"cancel-param-1\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"cancel-param-dup\",\"url\":\"http://test/SearchParameter/cancel-param-1\",\"name\":\"cancel-param-dup\",\"status\":\"active\",\"description\":\"d\",\"code\":\"cancel-param-1\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.active\"}"),
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(entries, null, null, new List<Tuple<string, string>>()));
+
+            using var cts = new CancellationTokenSource();
+            bool cancelOnStagingError = true;
+            var logger = new CallbackLogger<SearchParameterDefinitionManager>(level =>
+            {
+                if (cancelOnStagingError && level >= LogLevel.Error)
+                {
+                    cts.Cancel();
+                }
+            });
+
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => manager.EnsureInitializedAsync(cts.Token));
+
+            Assert.False(manager.TryGetSearchParameter("http://test/SearchParameter/cancel-param-1", out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "cancel-param-1", out _));
+
+            cancelOnStagingError = false;
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.True(manager.TryGetSearchParameter("http://test/SearchParameter/cancel-param-1", out _));
+            Assert.True(manager.TryGetSearchParameter("Patient", "cancel-param-1", out _));
+        }
+
+        [Fact]
         public void GivenExistingSearchParameters_WhenDeletingSearchParameter_ThenSearchParameterShouldBeDeleted()
         {
             var searchParameters = new SearchParameterInfo[]
@@ -1372,6 +1417,25 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             await mediator.DidNotReceive().PublishAsync(
                 Arg.Any<Messages.Search.SearchParametersInitializedNotification>(),
                 Arg.Any<CancellationToken>());
+        }
+
+        private sealed class CallbackLogger<T> : ILogger<T>
+        {
+            private readonly Action<LogLevel> _onLog;
+
+            public CallbackLogger(Action<LogLevel> onLog)
+            {
+                _onLog = onLog;
+            }
+
+            public IDisposable BeginScope<TState>(TState state)
+                => NullLogger.Instance.BeginScope(state);
+
+            public bool IsEnabled(LogLevel logLevel)
+                => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+                => _onLog(logLevel);
         }
     }
 }
