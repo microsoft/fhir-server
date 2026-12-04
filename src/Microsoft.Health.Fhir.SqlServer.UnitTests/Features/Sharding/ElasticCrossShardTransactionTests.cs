@@ -7,6 +7,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Exceptions;
@@ -100,6 +101,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             await System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(1));
 
             Assert.False(transaction.TimedOut);
+        }
+
+        [Fact]
+        public void GivenAConnectionThatCannotBeUnenlisted_WhenReleased_ThenItIsStillDisposed()
+        {
+            var connection = new SqlConnection("Server=.;Database=master;Integrated Security=true");
+
+            ElasticCrossShardTransaction.ReleaseConnection(connection, NullLogger.Instance);
+
+            Assert.Empty(connection.ConnectionString);
         }
 
         private static async Task WaitUntilAsync(Func<bool> condition)
