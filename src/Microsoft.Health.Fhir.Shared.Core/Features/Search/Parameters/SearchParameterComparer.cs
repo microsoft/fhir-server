@@ -31,7 +31,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
         private const int MaxCachedExpressionLength = 4096;
 
         // Parsing dominates comparison cost and the same expressions are compared many times during startup.
-        private readonly ConcurrentDictionary<string, List<Expression>> _flattenedExpressions = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, Expression[]> _flattenedExpressions = new(StringComparer.Ordinal);
         private readonly FhirPathCompiler _compiler;
         private readonly ILogger<ISearchParameterComparer<SearchParameterInfo>> _logger;
 
@@ -214,7 +214,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             return IsBaseResourceType(resourceTypeY) ? 1 : int.MinValue;
         }
 
-        private List<Expression> GetFlattenedExpression(string expression)
+        private IReadOnlyList<Expression> GetFlattenedExpression(string expression)
         {
             if (expression.Length > MaxCachedExpressionLength)
             {
@@ -223,24 +223,25 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                 return uncached;
             }
 
-            if (_flattenedExpressions.TryGetValue(expression, out List<Expression> flattened))
+            if (_flattenedExpressions.TryGetValue(expression, out Expression[] cached))
             {
-                return flattened;
+                return cached;
             }
 
-            flattened = new List<Expression>();
+            var flattened = new List<Expression>();
             Flatten(_compiler.Parse(expression), flattened);
+            Expression[] snapshot = flattened.ToArray();
 
             if (_flattenedExpressions.Count >= MaxCachedExpressions)
             {
                 _flattenedExpressions.Clear();
             }
 
-            _flattenedExpressions.TryAdd(expression, flattened);
-            return flattened;
+            _flattenedExpressions.TryAdd(expression, snapshot);
+            return snapshot;
         }
 
-        private static int CompareFlattenedExpressions(List<Expression> expsX, List<Expression> expsY)
+        private static int CompareFlattenedExpressions(IReadOnlyList<Expression> expsX, IReadOnlyList<Expression> expsY)
         {
             if (expsX.Count <= expsY.Count)
             {

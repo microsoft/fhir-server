@@ -20,8 +20,8 @@ using Microsoft.Health.Fhir.ValueSets;
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     /// <summary>
-    /// Builds private changes under the manager's writer lock. Each successful Apply contributes its changes;
-    /// Publish installs the definitions before any bucket can refer to them.
+    /// Builds private changes for a single thread while the caller holds the manager's writer lock.
+    /// Each successful Apply contributes its changes; Publish installs the definitions before any bucket can refer to them.
     /// </summary>
     internal sealed class SearchParameterDefinitionBuildSession
     {
@@ -35,7 +35,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         private readonly Dictionary<string, SearchParameterInfo> _urls = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SearchParameterInfo> _pending = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Type, string Code), ConcurrentQueue<string>> _buckets = new();
-        private readonly HashSet<SearchParameterInfo> _systemDefinitions = new();
+        private readonly HashSet<SearchParameterInfo> _systemDefinitions = new(ReferenceEqualityComparer.Instance);
         private readonly List<SearchParameterDefinitionBuilder.ValidationResult> _accepted = new();
         private HashSet<string> _recheck = new(StringComparer.Ordinal);
         private bool _published;
@@ -61,6 +61,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         internal SearchParameterInfo GetOrCreate(SearchParameterWrapper wrapper, bool classifyTemporalType)
         {
             string url = wrapper.Url;
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                throw new FormatException("Search parameter URL is missing or empty.");
+            }
+
             if (!TryGetValue(url, out var info))
             {
                 info = classifyTemporalType ? new SearchParameterInfo(wrapper, _modelInfoProvider) : new SearchParameterInfo(wrapper);
@@ -132,10 +137,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             foreach (var info in _systemDefinitions)
             {
                 info.IsSystemDefined = true;
-                if (_logger.IsEnabled(LogLevel.Debug))
-                {
-                    _logger.LogDebug("SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}", info.Url, info.Code, true);
-                }
             }
 
             foreach (var validation in _accepted)
@@ -162,6 +163,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 else
                 {
                     _typeLookup[type][code] = bucket;
+                }
+            }
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                foreach (var info in _systemDefinitions)
+                {
+                    _logger.LogDebug("SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}", info.Url, info.Code, true);
                 }
             }
         }
@@ -216,11 +225,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     foreach (var group in own)
                     {
                         var replacement = Merge(group.Key, group.Distinct().ToArray(), validation);
-                        leafHasCollision |= replacement is { Count: > 1 };
-                        if (replacement != null)
-                        {
-                            changes[(group.Key, code)] = replacement;
-                        }
+                        leafHasCollision |= replacement.Count > 1;
+                        changes[(group.Key, code)] = replacement;
                     }
 
                     if (leafHasCollision)
@@ -252,14 +258,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     state.Live = live;
                     state.Inherited = inherited;
                     var local = firstVisit ? regrouped.GetValueOrDefault(key) : null;
-                    if (local == null && live == null && !own.Contains(type) && inherited == null)
+                    bool hasLocalSource = local != null || live != null || own.Contains(type);
+                    if (!hasLocalSource && inherited == null)
                     {
                         continue;
                     }
 
                     // Preserve insertion order: live entries, then all inherited candidates (even rejected
                     // collisions), then local declarations. A revisited ancestor reads its last output.
-                    SearchParameterInfo[] results = local == null && live == null && !own.Contains(type)
+                    SearchParameterInfo[] results = !hasLocalSource
                         ? inherited
                         : (local ?? ReadLive(live)).Concat(inherited ?? []).Concat(own[type]).Distinct().ToArray();
                     if (state.Results != null && state.Results.SequenceEqual(results, ReferenceEqualityComparer.Instance))
@@ -474,7 +481,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     types.Add(type);
                     parents.Add(-1);
 
-                    // A provider with a cycle is treated as ending at the already-visited type.
+                    // Sentinel -1 terminates cyclic base chains as roots.
                     indices.Add(type, -1);
                     var baseType = model.GetTypeForFhirType(type)?.BaseType;
                     var parent = baseType == null ? null : model.GetFhirTypeNameForType(baseType);

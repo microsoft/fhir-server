@@ -163,7 +163,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                     if (searchParameterInfo.Code == "_profile" && searchParameterInfo.Type == SearchParamType.Reference)
                     {
-                        // Published objects must not change until both validation and propagation succeed.
+                        // _profile can't be handled as a reference since it points to an external permalink.
+                        // Published objects must not change until Publish().
                         (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
                     }
                 }
@@ -183,21 +184,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             var validatedSearchParameters = new List<(string ResourceType, SearchParameterInfo SearchParameter)>
             {
-                // _type is currently missing from the search params definition bundle, so we inject it in here.
+                // _type is missing from STU3/R4 bundles and excluded in R4B/R5, so always inject the static Token definition.
                 (KnownResourceTypes.Resource, SearchParameterInfo.ResourceTypeSearchParameter),
             };
 
-            // The static Token definition supersedes the _type entry in the R4B/R5 bundles.
             session.RegisterResourceType();
 
             // Do the second pass to make sure the definition is valid.
             foreach (var searchParameter in searchParameters)
             {
-                if (searchParameter == null)
-                {
-                    continue;
-                }
-
                 // If this is a composite search parameter, then make sure components are defined.
                 if (string.Equals(searchParameter.Type, SearchParamType.Composite.GetLiteral(), StringComparison.OrdinalIgnoreCase))
                 {
@@ -314,27 +309,42 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
         }
 
-        internal sealed record ValidationResult(
-            List<(string ResourceType, SearchParameterInfo SearchParameter)> Declared,
-            List<SearchParameterInfo> DeferredSystemDefined,
-            List<SearchParameterInfo> DeferredProfileTypeFixes,
-            List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> DeferredComponentResolutions)
+        internal sealed class ValidationResult
         {
-            internal bool FixesProfile(SearchParameterInfo info) => DeferredProfileTypeFixes?.Contains(info, ReferenceEqualityComparer.Instance) == true;
+            private readonly List<SearchParameterInfo> _deferredProfileTypeFixes;
+            private readonly List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> _deferredComponentResolutions;
+
+            internal ValidationResult(
+                IReadOnlyList<(string ResourceType, SearchParameterInfo SearchParameter)> declared,
+                IReadOnlyList<SearchParameterInfo> deferredSystemDefined,
+                List<SearchParameterInfo> deferredProfileTypeFixes,
+                List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> deferredComponentResolutions)
+            {
+                Declared = EnsureArg.IsNotNull(declared, nameof(declared));
+                DeferredSystemDefined = deferredSystemDefined;
+                _deferredProfileTypeFixes = deferredProfileTypeFixes;
+                _deferredComponentResolutions = deferredComponentResolutions;
+            }
+
+            internal IReadOnlyList<(string ResourceType, SearchParameterInfo SearchParameter)> Declared { get; }
+
+            internal IReadOnlyList<SearchParameterInfo> DeferredSystemDefined { get; }
+
+            internal bool FixesProfile(SearchParameterInfo info) => _deferredProfileTypeFixes?.Contains(info, ReferenceEqualityComparer.Instance) == true;
 
             internal void PublishResolutions()
             {
-                if (DeferredProfileTypeFixes != null)
+                if (_deferredProfileTypeFixes != null)
                 {
-                    foreach (var info in DeferredProfileTypeFixes)
+                    foreach (var info in _deferredProfileTypeFixes)
                     {
                         info.Type = SearchParamType.Uri;
                     }
                 }
 
-                if (DeferredComponentResolutions != null)
+                if (_deferredComponentResolutions != null)
                 {
-                    foreach (var (component, resolved) in DeferredComponentResolutions)
+                    foreach (var (component, resolved) in _deferredComponentResolutions)
                     {
                         component.ResolvedSearchParameter = resolved;
                     }

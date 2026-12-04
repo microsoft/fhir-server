@@ -412,7 +412,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 }
                 while (continuationToken != null);
             }
-            catch (Exception ex) when (entries.Count > 0)
+            catch (Exception ex) when (entries.Count > 0 && ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "LoadSearchParamsFromDataStore aborted after fetching {FetchedCount} search parameters; none were published.", entries.Count);
                 throw;
@@ -422,6 +422,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             lock (_writeLock)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 SearchParameterDefinitionBuildSession session = SearchParameterDefinitionBuilder.CreateSession(
                     UrlLookup,
                     TypeLookup,
@@ -443,7 +445,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     Load(entry, composite);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 session.Publish();
+                totalLoaded = loadedUrls.Count;
 
                 void Load(SearchResultEntry entry, ITypedElement searchParam)
                 {
@@ -460,14 +464,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         }
 
                         string url = SearchParameterElementReader.GetStringChild(searchParam, "url");
-                        if (loadedUrls.Contains(url))
+                        if (!string.IsNullOrEmpty(url) && loadedUrls.Contains(url))
                         {
                             throw new InvalidOperationException($"Duplicate stored SearchParameter URL '{url}'.");
                         }
 
                         session.Apply([searchParam]);
                         loadedUrls.Add(url);
-                        totalLoaded++;
                     }
                     catch (FhirException ex)
                     {

@@ -178,7 +178,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             SearchParameterInfo existingCustom = _urlLookup[Url("custom-immutable")];
             Assert.False(existingCustom.IsSystemDefined);
 
-            // Passes validation (non-empty expression), then collides on the same code during Propagation and fails expression parsing.
+            // Passes validation (non-empty expression), then collides on the same code during bucket merging and fails expression parsing.
             ITypedElement collidingMalformed = CustomSearchParameterWithCode("custom-malformed", "custom-immutable", new[] { "Patient" }, "Patient.id..(");
 
             SearchParameterDefinitionBuildSession session = CreateSession();
@@ -238,6 +238,47 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
 
             Assert.Equal(Microsoft.Health.Fhir.ValueSets.SearchParamType.Uri, published.Type);
             Assert.Equal(new[] { Url("old-profile"), Url("new-profile") }, _typeLookup["Patient"]["_profile"]);
+        }
+
+        [Fact]
+        public void GivenMixedSuccessfulAndFailedApplies_WhenPublished_ThenOnlySuccessfulApplyDeferredMutationsTakeEffect()
+        {
+            var profile = CustomSearchParameterWithCode("old-profile", "_profile", ["Resource"], "Resource.meta.profile");
+            var first = CustomSearchParameter("first", ["Patient"], "Patient.id");
+            var second = CustomSearchParameter("second", ["Patient"], "Patient.identifier");
+            var original = CustomCompositeSearchParameter("composite", "Patient", "first");
+            Build(_urlLookup, _typeLookup, [profile, first, second, original]);
+
+            var profileInfo = _urlLookup[Url("old-profile")];
+            profileInfo.Type = Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference;
+            var originalComponent = _urlLookup[Url("composite")].Component.Single();
+
+            var validCustom = CustomSearchParameter("valid-custom", ["Patient"], "Patient.name");
+            var replacement = CustomCompositeSearchParameter("composite", "Patient", "second");
+            var badCollision = CustomSearchParameterWithCode("bad-collision", "first", ["Patient"], "Patient.id..(");
+
+            var session = CreateSession();
+            session.Apply([validCustom], isSystemDefined: false);
+            Assert.Throws<FormatException>(() => session.Apply([profile, replacement, badCollision], isSystemDefined: true));
+            session.Publish();
+
+            Assert.True(_urlLookup.ContainsKey(Url("valid-custom")));
+            Assert.Equal(new[] { Url("valid-custom") }, _typeLookup["Patient"]["valid-custom"]);
+            Assert.Equal(Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference, profileInfo.Type);
+            Assert.False(profileInfo.IsSystemDefined);
+            Assert.Same(_urlLookup[Url("first")], originalComponent.ResolvedSearchParameter);
+            Assert.False(_urlLookup.ContainsKey(Url("bad-collision")));
+        }
+
+        [Fact]
+        public void GivenMissingUrl_WhenApplyThrows_ThenInvalidDefinitionUriIsReported()
+        {
+            ITypedElement missingUrl = ToTypedElement("{\"resourceType\":\"SearchParameter\",\"name\":\"no-url\",\"status\":\"active\",\"code\":\"no-url\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.id\"}");
+
+            var session = CreateSession();
+            var ex = Assert.Throws<InvalidDefinitionException>(() => session.Apply([missingUrl]));
+
+            Assert.Contains(ex.Issues, issue => issue.Diagnostics.Contains("url is invalid", StringComparison.Ordinal));
         }
 
         [Fact]

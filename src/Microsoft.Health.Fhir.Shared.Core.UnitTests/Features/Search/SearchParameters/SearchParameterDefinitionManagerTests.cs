@@ -883,6 +883,82 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Same(searchParam, resolved);
         }
 
+        [Fact]
+        public async Task GivenResourceScopedCustomSearchParameter_WhenDeleted_ThenRemovedFromInheritedBuckets()
+        {
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(Array.Empty<SearchResultEntry>(), null, null, new List<Tuple<string, string>>()));
+
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            const string url = "http://test/SearchParameter/resource-scoped-delete";
+            ITypedElement custom = new RawResource(
+                $"{{\"resourceType\":\"SearchParameter\",\"id\":\"resource-scoped-delete\",\"url\":\"{url}\",\"name\":\"resource-scoped-delete\",\"status\":\"active\",\"description\":\"d\",\"code\":\"resource-scoped-delete\",\"base\":[\"Resource\"],\"type\":\"token\",\"expression\":\"Resource.id\"}}",
+                FhirResourceFormat.Json,
+                false).ToITypedElement(ModelInfoProvider.Instance);
+
+            manager.AddNewSearchParameters([custom]);
+            Assert.True(manager.TryGetSearchParameter("Resource", "resource-scoped-delete", out _));
+            Assert.True(manager.TryGetSearchParameter("DomainResource", "resource-scoped-delete", out _));
+            Assert.True(manager.TryGetSearchParameter("Patient", "resource-scoped-delete", out _));
+            Assert.True(manager.TryGetSearchParameter("Bundle", "resource-scoped-delete", out _));
+
+            manager.DeleteSearchParameter(url);
+
+            Assert.False(manager.TryGetSearchParameter(url, out _));
+            Assert.False(manager.TryGetSearchParameter("Resource", "resource-scoped-delete", out _));
+            Assert.False(manager.TryGetSearchParameter("DomainResource", "resource-scoped-delete", out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "resource-scoped-delete", out _));
+            Assert.False(manager.TryGetSearchParameter("Bundle", "resource-scoped-delete", out _));
+        }
+
+        [Fact]
+        public async Task GivenConcurrentAddNewSearchParameters_WhenExecutedInParallel_ThenAllParametersArePublished()
+        {
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(Array.Empty<SearchResultEntry>(), null, null, new List<Tuple<string, string>>()));
+
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            const int count = 16;
+            ITypedElement[] parameters = Enumerable.Range(0, count)
+                .Select(i => new RawResource(
+                    $"{{\"resourceType\":\"SearchParameter\",\"id\":\"concurrent-{i}\",\"url\":\"http://test/SearchParameter/concurrent-{i}\",\"name\":\"concurrent-{i}\",\"status\":\"active\",\"description\":\"d\",\"code\":\"concurrent-{i}\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.id\"}}",
+                    FhirResourceFormat.Json,
+                    false).ToITypedElement(ModelInfoProvider.Instance))
+                .ToArray();
+
+            System.Threading.Tasks.Parallel.For(0, count, i => manager.AddNewSearchParameters([parameters[i]]));
+
+            for (int i = 0; i < count; i++)
+            {
+                Assert.True(manager.TryGetSearchParameter($"http://test/SearchParameter/concurrent-{i}", out _));
+                Assert.True(manager.TryGetSearchParameter("Patient", $"concurrent-{i}", out _));
+            }
+        }
+
         private static void ValidateSearchParam(SearchParameterInfo expectedSearchParam, SearchParameterInfo actualSearchParam)
         {
             Assert.Equal(expectedSearchParam.Code, actualSearchParam.Code);

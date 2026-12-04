@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using EnsureThat;
 using Hl7.Fhir.ElementModel;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
@@ -18,24 +19,34 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
     internal static class SearchParameterElementReader
     {
         internal static object GetScalarChild(ITypedElement element, string name)
-            => GetScalar(element.Children(name), name);
+        {
+            EnsureArg.IsNotNull(element, nameof(element));
+            EnsureArg.IsNotNullOrWhiteSpace(name, nameof(name));
+            return GetScalar(element.Children(name), name);
+        }
 
         internal static string GetStringChild(ITypedElement element, string name)
             => GetScalarChild(element, name)?.ToString();
 
         // STU3 declares component.definition as a Reference; later versions declare it as a canonical.
         internal static string GetComponentDefinition(ITypedElement component)
-            => GetScalar(component.Children("definition").SelectMany(definition => definition.Children("reference")), "definition.reference")?.ToString() ??
-               GetStringChild(component, "definition");
+        {
+            EnsureArg.IsNotNull(component, nameof(component));
+            return GetScalar(component.Children("definition").SelectMany(definition => definition.Children("reference")), "definition.reference")?.ToString() ??
+                GetStringChild(component, "definition");
+        }
 
         // Typed FHIR values are culture-neutral; formatting them with the server culture changes decimals.
         internal static string GetExtensionChoiceValue(ITypedElement nestedExtension)
-            => Convert.ToString(
+        {
+            EnsureArg.IsNotNull(nestedExtension, nameof(nestedExtension));
+            return Convert.ToString(
                 GetScalarChild(nestedExtension, "value") ??
                 GetScalarChild(nestedExtension, "valueCode") ??
                 GetScalarChild(nestedExtension, "valueInteger") ??
                 GetScalarChild(nestedExtension, "valueDecimal"),
                 CultureInfo.InvariantCulture);
+        }
 
         internal static InvalidOperationException MultipleElements(string path)
             => new($"Expected at most one '{path}' element but found more than one.");

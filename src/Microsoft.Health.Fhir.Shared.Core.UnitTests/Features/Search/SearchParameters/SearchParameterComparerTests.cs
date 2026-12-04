@@ -165,7 +165,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
         {
             var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
 
-            // Exceed the 4096-entry cache capacity across concurrent threads to exercise eviction under concurrency.
+            // Exceed the 4096-entry cache capacity across concurrent threads to exercise cache clears under concurrency.
             System.Threading.Tasks.Parallel.For(0, 5000, i =>
             {
                 string exprA = $"Patient.extension('http://example.org/ext-{i}').value";
@@ -174,6 +174,21 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
                 Assert.Equal(-1, comparer.CompareExpression(exprA, exprB));
                 Assert.Equal(1, comparer.CompareExpression(exprB, exprA));
             });
+        }
+
+        [Fact]
+        public void GivenExpressionsExceedingCacheLengthLimit_WhenComparing_ThenResultsAreCorrect()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+            string longBase = string.Join(" | ", Enumerable.Range(0, 120).Select(i => $"Patient.extension('http://example.org/long-expression-segment-{i}').value"));
+            string longSuperset = longBase + " | Patient.name";
+            string longDisjoint = string.Join(" | ", Enumerable.Range(120, 120).Select(i => $"Patient.extension('http://example.org/long-expression-segment-{i}').value"));
+
+            Assert.True(longBase.Length > 4096);
+            Assert.Equal(0, comparer.CompareExpression(longBase, longBase));
+            Assert.Equal(-1, comparer.CompareExpression(longBase, longSuperset));
+            Assert.Equal(1, comparer.CompareExpression(longSuperset, longBase));
+            Assert.Equal(int.MinValue, comparer.CompareExpression(longBase, longDisjoint));
         }
 
         [Fact]

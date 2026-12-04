@@ -13,7 +13,7 @@ using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 {
-    internal class SearchParameterWrapper
+    internal sealed class SearchParameterWrapper
     {
         private readonly Lazy<Fields> _fields;
         private readonly Lazy<IReadOnlyList<ITypedElement>> _component;
@@ -100,8 +100,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
                         case "extension":
                             HasExtension = true;
                             break;
-                        case var name when Array.IndexOf(Names, name) >= 0:
-                            AddScalar(name, child.Text);
+                        case "name":
+                        case "code":
+                        case "description":
+                        case "status":
+                        case "url":
+                        case "type":
+                        case "expression":
+                            AddScalar(child.Name, child.Text);
                             break;
                     }
                 }
@@ -110,9 +116,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
                 Target = targets?.ToArray() ?? [];
             }
 
-            public string[] Base { get; }
+            public IReadOnlyList<string> Base { get; }
 
-            public string[] Target { get; }
+            public IReadOnlyList<string> Target { get; }
 
             public bool HasComponent { get; }
 
