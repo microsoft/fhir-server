@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 {
@@ -132,6 +133,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         public int MaxShardQueryParallelism { get; set; } = 16;
 
         /// <summary>
+        /// Gets or sets the maximum connection pool size of each shard, per server instance. When <c>null</c>, each shard uses
+        /// the catalog's <c>SqlServer:MaxPoolSize</c>. A pool's size bounds how many queries a server instance runs on that shard
+        /// at once; requests over it wait for a connection. Each shard is a fraction of a single database's size, so the
+        /// single-database pool size can let a hot shard run more queries than its worker limit: size it so that the instance
+        /// count times this value, times the workers a parallel query uses, stays under the shard's worker limit.
+        /// </summary>
+        public int? ShardMaxPoolSize { get; set; }
+
+        /// <summary>
         /// Gets or sets how long a locator or compartment pointer must go unwritten before the orphan cleanup watchdog may
         /// delete it. Routing rows are written before the resource, outside its transaction, so the grace period protects
         /// rows whose write is still in flight. It must exceed the cross-shard transaction timeout plus the
@@ -209,6 +219,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             if (OrphanCleanupScanLimit <= 0)
             {
                 throw new InvalidOperationException($"{SectionName}:{nameof(OrphanCleanupScanLimit)} must be positive.");
+            }
+
+            if (ShardMaxPoolSize.HasValue && (ShardMaxPoolSize < SqlRetryService.MinimumMaxPoolSize || ShardMaxPoolSize >= SqlRetryService.MaxPoolSizeLimit))
+            {
+                throw new InvalidOperationException(
+                    $"{SectionName}:{nameof(ShardMaxPoolSize)} must be at least {SqlRetryService.MinimumMaxPoolSize} and less than {SqlRetryService.MaxPoolSizeLimit}.");
             }
 
             var ids = new HashSet<short>();
