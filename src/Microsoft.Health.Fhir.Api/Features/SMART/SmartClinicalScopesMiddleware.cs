@@ -644,16 +644,19 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
 
                     // Legacy patient tokens may identify the patient through fhirUser, but a user
                     // identity must never widen a patient scope to a practitioner's compartment unless
-                    // the deployment has opted in to user-level semantics for that case. A patient
-                    // claim always selects the Patient compartment above, so the opt-in only applies
-                    // when no patient context was supplied.
+                    // the deployment has opted in via EnableSmartPatientScopePractitionerFallback to
+                    // authorize against the Practitioner compartment. Any patient claim is handled above
+                    // (selecting the Patient compartment when valid, or rejecting when duplicate or
+                    // invalid), so the opt-in only applies when no patient claim was supplied.
                     if (isPatientScope)
                     {
                         string compartmentResourceType = fhirRequestContext.AccessControlContext.CompartmentResourceType;
                         bool usePractitionerCompartment = coreFeatureConfigurationOptions.Value.EnableSmartPatientScopePractitionerFallback
                             && compartmentResourceType == KnownResourceTypes.Practitioner;
+                        bool isAllowedCompartment = compartmentResourceType == KnownResourceTypes.Patient
+                            || usePractitionerCompartment;
 
-                        if ((compartmentResourceType != KnownResourceTypes.Patient && !usePractitionerCompartment)
+                        if (!isAllowedCompartment
                             || !_resourceIdPolicy.IsValid(fhirRequestContext.AccessControlContext.CompartmentId))
                         {
                             _logger.LogWarning(Api.Resources.SmartPatientContextInvalid);
