@@ -38,9 +38,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             int entryCount = Math.Max(_config.EntriesPerBundle, patients.Count);
             var usedObservationIds = new HashSet<string>(StringComparer.Ordinal);
             var entries = new JsonArray();
+            var shards = new SortedSet<int>();
             for (int i = 0; i < entryCount; i++)
             {
-                entries.Add(BuildEntry(random, patients[i % patients.Count], usedObservationIds));
+                var (entry, shard) = BuildEntry(random, patients[i % patients.Count], usedObservationIds);
+                entries.Add(entry);
+                shards.Add(shard);
             }
 
             var bundle = new JsonObject
@@ -55,7 +58,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 Json = bundle.ToJsonString(),
                 IsCrossShard = crossShard,
                 PatientIds = patients.Select(p => p.Id).ToList(),
-                Shards = patients.Select(p => ShardPlacement.GetShard(p.Id, _pools.ShardCount)).Distinct().OrderBy(s => s).ToList(),
+                Shards = shards.ToList(),
                 EntryCount = entryCount,
             };
         }
@@ -99,8 +102,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             return shards.Take(span).Select(s => _pools.ByShard[s][random.Next(_pools.ByShard[s].Length)]).ToList();
         }
 
-        private JsonObject BuildEntry(Random random, SamplePatient patient, HashSet<string> usedObservationIds)
+        /// <summary>Builds one entry and returns the shard that holds the resource it writes (its home, from the locator when sampled).</summary>
+        private (JsonObject Entry, int Shard) BuildEntry(Random random, SamplePatient patient, HashSet<string> usedObservationIds)
         {
+            int patientShard = ShardPlacement.GetShard(patient.Id, _pools.ShardCount);
             if (random.NextDouble() < _config.UpdateFraction)
             {
                 var candidates = patient.Observations?.Where(o => !string.IsNullOrEmpty(o.Id) && !usedObservationIds.Contains(o.Id)).ToList();
@@ -108,20 +113,22 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 {
                     var observation = candidates[random.Next(candidates.Count)];
                     usedObservationIds.Add(observation.Id);
-                    return new JsonObject
+                    var update = new JsonObject
                     {
                         ["resource"] = ObservationFactory.Build(random, observation.Id, patient.Id, observation.Code ?? ObservationFactory.PickCode(random, patient)),
                         ["request"] = new JsonObject { ["method"] = "PUT", ["url"] = $"Observation/{observation.Id}" },
                     };
+                    return (update, observation.GetHomeShard(patientShard, _pools.ShardCount));
                 }
             }
 
-            return new JsonObject
+            var create = new JsonObject
             {
                 ["fullUrl"] = "urn:uuid:" + NewGuid(random).ToString("D", CultureInfo.InvariantCulture),
                 ["resource"] = ObservationFactory.Build(random, null, patient.Id, ObservationFactory.PickCode(random, patient)),
                 ["request"] = new JsonObject { ["method"] = "POST", ["url"] = "Observation" },
             };
+            return (create, patientShard);
         }
 
         private static Guid NewGuid(Random random)

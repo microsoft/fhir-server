@@ -40,7 +40,10 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                     // subject and performer let the collector see external (absolute-URL) and cross-patient references.
                     using var bundle = await http.GetJsonAsync($"Observation?subject=Patient/{Uri.EscapeDataString(patient.Id)}&_count={options.ObservationsPerPatient}&_elements=id,code,effective,issued,subject,performer", ct);
                     var resources = FhirBundle.Matches(bundle).ToList();
-                    patient.Observations.AddRange(resources.Select(ParseObservation).Where(o => o != null).Take(options.ObservationsPerPatient));
+
+                    // Only Observations whose subject is the local Patient/{id} are placed by that patient; one with an external (absolute-URL)
+                    // subject that collides with the id is placed by its own id, so the harness must not treat it as the patient's.
+                    patient.Observations.AddRange(resources.Where(r => HasLocalSubject(r, patient.Id)).Select(ParseObservation).Where(o => o != null).Take(options.ObservationsPerPatient));
                     if (options.CrossPatientScan > 0)
                     {
                         lock (collector)
@@ -92,6 +95,12 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
             }
 
             return patient;
+        }
+
+        internal static bool HasLocalSubject(JsonElement resource, string patientId)
+        {
+            return resource.TryGetProperty("subject", out var subject)
+                && string.Equals(FhirBundle.GetString(subject, "reference"), "Patient/" + patientId, StringComparison.Ordinal);
         }
 
         internal static SampleObservation ParseObservation(JsonElement resource)

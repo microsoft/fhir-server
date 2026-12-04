@@ -28,6 +28,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.ShardLoad
                 throw new InvalidOperationException("The sample set has no patients with ids.");
             }
 
+            // An Observation that does not live on its patient's shard (first written with an external subject) is dropped: a PUT would
+            // rewrite that subject into a local one, and a bundle entry for it would enlist a shard the patient does not predict.
+            foreach (var patient in _all.Where(p => p.Observations != null))
+            {
+                int patientShard = ShardPlacement.GetShard(patient.Id, shardCount);
+                patient.Observations.RemoveAll(o => o.GetHomeShard(patientShard, shardCount) != patientShard);
+            }
+
             ByShard = _all.GroupBy(p => ShardPlacement.GetShard(p.Id, shardCount)).ToDictionary(g => g.Key, g => g.ToArray());
             ShardsWithPatients = ByShard.Keys.OrderBy(k => k).ToArray();
             CrossPatient = new CrossPatientPools(samples.CrossPatient, shardCount);

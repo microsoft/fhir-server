@@ -103,6 +103,43 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester.UnitTests
             Assert.Throws<InvalidOperationException>(() => generator.Generate(new Random(6), crossShard: true));
         }
 
+        [Fact]
+        public void GivenAnObservationNotOnItsPatientsShard_WhenBundlesAreGenerated_ThenItIsNeverUpdatedAndTheSpanFollowsTheHomeShards()
+        {
+            const int shardCount = 10;
+            const string patientId = "p-1";
+            int patientShard = ShardPlacement.GetShard(patientId, shardCount);
+            string foreignId = Enumerable.Range(0, 1000).Select(i => $"o-{i}").First(id => ShardPlacement.GetShard("Observation/" + id, shardCount) != patientShard);
+            string localById = Enumerable.Range(0, 1000).Select(i => $"l-{i}").First(id => ShardPlacement.GetShard("Observation/" + id, shardCount) == patientShard);
+            var patient = new SamplePatient
+            {
+                Id = patientId,
+                Observations =
+                {
+                    new SampleObservation { Id = foreignId, Code = "s|c", PlacedById = true },
+                    new SampleObservation { Id = "moved", Code = "s|c", HomeShard = (patientShard + 1) % shardCount },
+                    new SampleObservation { Id = "local", Code = "s|c", HomeShard = patientShard },
+                    new SampleObservation { Id = localById, Code = "s|c", PlacedById = true },
+                },
+            };
+            var pools = new SamplePools(new SampleSet { Patients = { patient } }, shardCount);
+            var generator = new TransactionBundleGenerator(pools, new TransactionConfig { PatientsPerSameShardBundle = 1, EntriesPerBundle = 2, UpdateFraction = 1 });
+            var random = new Random(7);
+
+            var putUrls = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < 200; i++)
+            {
+                var bundle = generator.Generate(random, crossShard: false);
+                Assert.Equal(new[] { patientShard }, bundle.Shards);
+                foreach (var request in JsonNode.Parse(bundle.Json)["entry"].AsArray().Select(e => e["request"]).Where(r => (string)r["method"] == "PUT"))
+                {
+                    putUrls.Add((string)request["url"]);
+                }
+            }
+
+            Assert.Equal(new[] { "Observation/" + localById, "Observation/local" }, putUrls.Order(StringComparer.Ordinal));
+        }
+
         private static List<int> ShardsReferencedBy(string bundleJson)
         {
             var bundle = JsonNode.Parse(bundleJson);
