@@ -654,6 +654,79 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 () => _store.MergeAsync(TwoShardTransaction(), new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
         }
 
+        [Fact]
+        public async Task GivenACrossShardTransactionThatIsCancelled_WhenMerged_ThenTheWholeTransactionIsRetried()
+        {
+            _shards[1].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+
+            MergeOutcome outcome = await _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None);
+
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Collection(
+                _transactions.Started,
+                first => Assert.True(first.RolledBack),
+                second => Assert.True(second.Committed));
+            AssertTransactionHeaders(retries: 1, shards: 2);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardTransactionThatKeepsBeingCancelled_WhenRetriesRunOut_ThenItIsAConflict()
+        {
+            _configuration.MaxCrossShardTransactionRetries = 1;
+            _shards[1].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+            _shards[1].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+
+            await Assert.ThrowsAsync<ResourceConflictException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Equal(2, _transactions.Started.Count);
+            Assert.All(_transactions.Started, t => Assert.True(t.RolledBack));
+            AssertTransactionHeaders(retries: 1, shards: 2);
+        }
+
+        [Fact]
+        public async Task GivenACrossShardTransactionThatTimedOut_WhenAShardMergeIsCancelled_ThenTheRequestTimesOut()
+        {
+            _transactions.OnBegin = t => t.TimedOut = true;
+            _shards[0].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+
+            await Assert.ThrowsAsync<RequestTimeoutException>(
+                () => _store.MergeAsync(TwoShardTransaction(), ParallelTransaction, CancellationToken.None));
+
+            Assert.Single(_transactions.Started);
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatIsCancelled_WhenAShardMergeFails_ThenItIsAConflict()
+        {
+            _transactionContext.Current.Returns(new FakeCrossShardTransaction());
+            _shards[0].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+            _shards[1].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+
+            await Assert.ThrowsAsync<ResourceConflictException>(
+                () => _store.MergeAsync(TwoShardTransaction(), new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GivenAnOpenSequentialTransactionThatTimedOut_WhenAShardMergeIsCancelled_ThenTheRequestTimesOut()
+        {
+            _transactionContext.Current.Returns(new FakeCrossShardTransaction { TimedOut = true });
+            _shards[0].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+            _shards[1].TransactionMergeExceptions.Enqueue(CreateDistributedTransactionCancelled());
+
+            await Assert.ThrowsAsync<RequestTimeoutException>(
+                () => _store.MergeAsync(TwoShardTransaction(), new MergeOptions(enlistTransaction: true, isBundleTransaction: true), CancellationToken.None));
+        }
+
+        [Fact]
+        public void GivenAnUnknownCommitOutcomeCausedByACancellation_WhenClassified_ThenItIsNotACancelledTransaction()
+        {
+            var inDoubt = new System.Transactions.TransactionInDoubtException("in doubt", CreateDistributedTransactionCancelled());
+
+            Assert.False(ShardedFhirDataStore.IsDistributedTransactionCancelled(inDoubt));
+            Assert.True(ShardedFhirDataStore.IsDistributedTransactionCancelled(new AggregateException(new InvalidOperationException("outer", CreateDistributedTransactionCancelled()))));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -850,6 +923,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 Operation(Observation(observationId, subject: PatientOnShard(1), performer: PatientOnShard(2))),
                 Operation(Wrapper(KnownResourceTypes.Patient, PatientOnShard(0))),
             };
+
+        private static Microsoft.Data.SqlClient.SqlException CreateDistributedTransactionCancelled() =>
+            Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.SqlExceptionFactory.GetSqlException(FhirSqlErrorCodes.DistributedTransactionCancelled, "The Microsoft Distributed Transaction Coordinator (MS DTC) has cancelled the distributed transaction.");
 
         private static ResourceWrapperOperation[] TwoShardTransaction() =>
             new[]

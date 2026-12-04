@@ -18,6 +18,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         public const int DeadlockVictim = 1205;
 
         /// <summary>
+        /// The distributed transaction the command was enlisted in was cancelled, so its work was rolled back.
+        /// </summary>
+        public const int DistributedTransactionCancelled = 1206;
+
+        /// <summary>
         /// Number of concurrent calls to MergeResources is above optimal.
         /// </summary>
         public const int MergeResourcesConcurrentCallsIsAboveOptimal = 50410;
