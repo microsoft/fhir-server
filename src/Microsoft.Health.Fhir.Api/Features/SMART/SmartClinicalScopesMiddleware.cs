@@ -256,10 +256,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
             HttpContext context,
             RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
             IOptions<SecurityConfiguration> securityConfigurationOptions,
+            IOptions<CoreFeatureConfiguration> coreFeatureConfigurationOptions,
             IAuthorizationService<DataActions> authorizationService)
         {
             EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
             EnsureArg.IsNotNull(securityConfigurationOptions, nameof(securityConfigurationOptions));
+            EnsureArg.IsNotNull(coreFeatureConfigurationOptions, nameof(coreFeatureConfigurationOptions));
 
             var authorizationConfiguration = securityConfigurationOptions.Value.Authorization;
 
@@ -641,14 +643,31 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
                     }
 
                     // Legacy patient tokens may identify the patient through fhirUser, but a user
-                    // identity must never widen a patient scope to a practitioner's compartment.
-                    if (isPatientScope
-                        && (fhirRequestContext.AccessControlContext.CompartmentResourceType != KnownResourceTypes.Patient
-                            || !_resourceIdPolicy.IsValid(fhirRequestContext.AccessControlContext.CompartmentId)))
+                    // identity must never widen a patient scope to a practitioner's compartment unless
+                    // the deployment has opted in via EnableSmartPatientScopePractitionerFallback to
+                    // authorize against the Practitioner compartment. Any patient claim is handled above
+                    // (selecting the Patient compartment when valid, or rejecting when duplicate or
+                    // invalid), so the opt-in only applies when no patient claim was supplied.
+                    if (isPatientScope)
                     {
-                        _logger.LogWarning(Api.Resources.SmartPatientContextInvalid);
-                        await WriteErrorResponseAsync(fhirRequestContext, context, HttpStatusCode.BadRequest, Api.Resources.SmartPatientContextInvalid);
-                        return;
+                        string compartmentResourceType = fhirRequestContext.AccessControlContext.CompartmentResourceType;
+                        bool usePractitionerCompartment = coreFeatureConfigurationOptions.Value.EnableSmartPatientScopePractitionerFallback
+                            && compartmentResourceType == KnownResourceTypes.Practitioner;
+                        bool isAllowedCompartment = compartmentResourceType == KnownResourceTypes.Patient
+                            || usePractitionerCompartment;
+
+                        if (!isAllowedCompartment
+                            || !_resourceIdPolicy.IsValid(fhirRequestContext.AccessControlContext.CompartmentId))
+                        {
+                            _logger.LogWarning(Api.Resources.SmartPatientContextInvalid);
+                            await WriteErrorResponseAsync(fhirRequestContext, context, HttpStatusCode.BadRequest, Api.Resources.SmartPatientContextInvalid);
+                            return;
+                        }
+
+                        if (usePractitionerCompartment)
+                        {
+                            _logger.LogInformation("Patient-level SMART scopes are authorized against the Practitioner compartment because EnableSmartPatientScopePractitionerFallback is enabled.");
+                        }
                     }
                 }
             }

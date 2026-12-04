@@ -122,7 +122,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                 Tuple.Create("_id", $"{selectedResourceId},{otherResourceId}"),
             };
 
-            await middleware.Invoke(new DefaultHttpContext { User = principal }, _contextAccessor, Options.Create(securityConfiguration), authorizationService);
+            await middleware.Invoke(new DefaultHttpContext { User = principal }, _contextAccessor, Options.Create(securityConfiguration), Options.Create(new CoreFeatureConfiguration()), authorizationService);
             var results = await _searchService.Value.SearchAsync(resourceType, query, CancellationToken.None);
             var selectedResource = await _fixture.GetResourceHandler.HandleAsync(
                 new GetResourceRequest(new ResourceKey(resourceType, selectedResourceId), bundleResourceContext: null), CancellationToken.None);
@@ -5568,7 +5568,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                 authorizationService.CheckAccess(DataActions.Smart, Arg.Any<CancellationToken>()).Returns(DataActions.Smart);
                 var middleware = new SmartClinicalScopesMiddleware(
                     _ => Task.CompletedTask, NullLogger<SmartClinicalScopesMiddleware>.Instance, ResourceIdPolicy.Standard);
-                await middleware.Invoke(new DefaultHttpContext { User = principal }, _contextAccessor, Options.Create(securityConfiguration), authorizationService);
+                await middleware.Invoke(new DefaultHttpContext { User = principal }, _contextAccessor, Options.Create(securityConfiguration), Options.Create(new CoreFeatureConfiguration()), authorizationService);
 
                 var query = new List<Tuple<string, string>>
                 {
