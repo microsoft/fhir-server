@@ -11,13 +11,28 @@ TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tl
 TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 WORKERS="${TLC_WORKERS:-2}"
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
 ensure_jar() {
     if [[ ! -f "$TLA_JAR" ]]; then
         curl -fSL "$TLA_URL" -o "$TLA_JAR.tmp"
+        local downloaded
+        downloaded="$(sha256_file "$TLA_JAR.tmp")"
+        if [[ "$downloaded" != "$TLA_SHA256" ]]; then
+            rm -f "$TLA_JAR.tmp"
+            echo "ERROR: downloaded tla2tools.jar checksum mismatch (got $downloaded, expected $TLA_SHA256)" >&2
+            exit 1
+        fi
         mv "$TLA_JAR.tmp" "$TLA_JAR"
     fi
     local actual
-    actual="$(sha256sum "$TLA_JAR" | awk '{print $1}')"
+    actual="$(sha256_file "$TLA_JAR")"
     if [[ "$actual" != "$TLA_SHA256" ]]; then
         echo "ERROR: tla2tools.jar checksum mismatch (got $actual, expected $TLA_SHA256)" >&2
         exit 1
@@ -48,8 +63,7 @@ translate() {
 
 run_tlc() {
     local name="$1"
-    local expected="$2"
-    local cfg_body="$3"
+    local cfg_body="$2"
 
     local cfg_file="$SCRIPT_DIR/generated/${name}.cfg"
     local log_file="$SCRIPT_DIR/generated/${name}.out"
@@ -78,30 +92,19 @@ run_tlc() {
 
     local stats
     stats="$(grep -E 'states generated|Error:|violated' "$log_file" | head -n 5 || true)"
-    if [[ "$expected" == "PASS" ]]; then
-        if [[ $rc -ne 0 ]]; then
-            echo "FAIL [$name]: expected PASS, got exit code $rc"
-            echo "$stats"
-            cat "$log_file"
-            return 1
-        fi
-        echo "PASS [$name]: $stats"
-    else
-        if [[ $rc -eq 0 ]]; then
-            echo "FAIL [$name]: expected FAIL ($expected), but TLC passed!"
-            echo "$stats"
-            return 1
-        fi
-        local violated
-        violated="$(grep -E 'Invariant .* is violated' "$log_file" | head -n 1 || true)"
-        echo "PASS [$name] (caught expected break): $violated"
+    if [[ $rc -ne 0 ]]; then
+        echo "FAIL [$name]: expected PASS, got exit code $rc"
+        echo "$stats"
+        cat "$log_file"
+        return 1
     fi
+    echo "PASS [$name]: $stats"
 }
 
 ensure_jar
 translate
 
-run_tlc "faithful" "PASS" "SPECIFICATION Spec
+run_tlc "faithful" "SPECIFICATION Spec
 CONSTANTS
     BugPublishBucketsBeforeUrls = FALSE
     BugPublishUrlsBeforeResolutions = FALSE

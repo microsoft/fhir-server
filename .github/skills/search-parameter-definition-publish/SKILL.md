@@ -15,12 +15,12 @@ Unit tests check single-threaded outcomes, not every interleaving between multi-
 
 ## Coverage record
 
-Last confirmed in sync at commit: `182e773ec`
+Last confirmed in sync at commit: `fcef30f88`
 
 | Code file | Covered symbols | Modeled contract |
 |---|---|---|
-| `src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs` | `Apply`, `Publish`, `BuildBuckets`, `GetOrCreate` | Private staging in `_pending`/`_urls`/`_buckets`/`_systemDefinitions`; `_pending` cleared on failure; `Publish()` order: `IsSystemDefined` -> `PublishResolutions()` -> `_urlLookup` -> `_typeLookup` |
-| `src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs` | `ValidateAndGetFlattenedList`, `ValidationResult.PublishResolutions` | Deferred `_profile` `Reference -> Uri`, deferred `IsSystemDefined`, deferred composite `ResolvedSearchParameter`; validation failure leaves live objects untouched |
+| `src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs` | `Apply`, `Publish`, `BuildBuckets`, `GetOrCreate` | Private staging in `_pending`/`_urls`/`_buckets`; `_pending` cleared on failure; `Publish()` phase order: `PublishResolutions()` -> `_urlLookup` -> `_typeLookup` (`IsSystemDefined` deferral is enforced in C# and covered by unit tests, not modeled as a separate TLA+ state variable) |
+| `src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs` | `ValidateAndGetFlattenedList`, `ValidationResult.PublishResolutions` | Deferred `_profile` `Reference -> Uri` and deferred composite `ResolvedSearchParameter`; validation failure leaves live objects untouched (deferred `IsSystemDefined` is enforced in C# and unit-tested) |
 | `src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionManager.cs` | `_writeLock`, `GetSearchParameters`, `TryGetFromTypeLookup`, `AddNewSearchParameters`, `DeleteSearchParameter`, `LoadSearchParamsFromDataStore` | Lock-free pagination abort before `_writeLock`; non-composites staged before composites; duplicate stored URL guard (`loadedUrls`); `DeleteSearchParameter` clears `TypeLookup` buckets before `UrlLookup.TryRemove`; lock-free two-step `TypeLookup -> UrlLookup` reads |
 
 ## Check if your change touches covered code
@@ -28,7 +28,7 @@ Last confirmed in sync at commit: `182e773ec`
 Run from the repository root:
 
 ```bash
-git diff 182e773ec -- \
+git diff fcef30f88 -- \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionManager.cs
@@ -58,17 +58,17 @@ Requires either `java` on `PATH` or Docker with `eclipse-temurin:21-jre`. Both s
    ```bash
    .github/skills/search-parameter-definition-publish/spec/check-mutations.sh
    ```
-3. **Read every TLC result with `/statechart`**:
-   - When TLC reports an invariant violation, invoke `/statechart` on the model and TLC output to get the shortest counterexample path in plain words.
+3. **Read every TLC result with `/statechart` (or inspect `spec/generated/*.out` directly if `/statechart` is not installed)**:
+   - When TLC reports an invariant violation, invoke `/statechart` on the model and TLC output to get the shortest counterexample path in plain words (or read the error trace at the bottom of `spec/generated/faithful.out`).
    - When TLC passes, invoke `/statechart` to visualize how the system moves between states.
 
 ## Interpreting results: real bug vs modeling error
 
 1. **First compare the C# diff against `spec/SearchParameterPublish.tla`.**
-   - Every PlusCal label in `SearchParameterPublish.tla` corresponds to an indivisible step in the C# code (cited by line number in the spec header).
+   - Each PlusCal label in `SearchParameterPublish.tla` models an abstract protocol phase in the C# code (cited by symbol and line number in the spec header; per-item loops over URLs and buckets are coalesced into phase actions, and `-deadlock` is passed because all three modeled processes terminate cleanly at `LoaderEnd`/`WriterRelease`/`ReaderDone`).
    - If the C# code changed step order (for example, writing `_typeLookup` before `_urlLookup`, removing from `UrlLookup` before `TypeLookup`, mutating `SearchParameterInfo` before `Publish()`, or removing `loadedUrls`/composite staging), **update `SearchParameterPublish.tla` to match the new C# code first**, then run `run.sh`.
 2. **If TLC fails after the model matches the C# code:**
-   - Read the shortest trace with `/statechart`.
+   - Read the shortest trace with `/statechart` (or directly from `spec/generated/faithful.out`).
    - Trace each step back to the cited C# lines. If every transition in the trace can execute in C#, **it is a real bug** — report the counterexample in C# method/field terms and fix the C# code. Do not weaken invariants to make TLC pass.
    - Only treat it as a modeling error if the trace relies on a transition impossible in C# (for example, ignoring `_writeLock` or a newly added guard). Fix the model to reflect the real guard and re-run `check-mutations.sh`.
 3. **When an intentional behavior change updates the protocol:**
@@ -80,6 +80,6 @@ Requires either `java` on `PATH` or Docker with `eclipse-temurin:21-jre`. Both s
 
 - **Verified within bounds:** 2 resource types (`Resource`, `Patient`), 3 codes (`c_prof`, `c_custom`, `c_comp`), 4 URLs (`u_prof`, `u_comp_target`, `u_comp`, `u_bad`), 1 `DataStoreLoader` (with non-deterministic pagination abort vs full load of composite-before-component + duplicate URL + invalid entry), 1 `RuntimeWriter` (`DeleteSearchParameter` or failing `AddNewSearchParameters`), and 1 concurrent lock-free `LockFreeReader` interleaving at every step (606 states / 252 distinct states).
 - **Not covered by this model:**
-  - Exact FHIRPath expression comparison, `List.Sort` collision tie-break ordering, and full R4/STU3/R4B/R5 hierarchy traversal (covered by the cross-version legacy-oracle tests in `SearchParameterDefinitionBuildSessionTests`).
+  - Exact FHIRPath expression comparison, `List.Sort` collision tie-break ordering, and full R4/STU3/R4B/R5 hierarchy traversal (covered by the cross-version incremental-vs-full-rebuild equivalence tests and the captured legacy tie-order golden test `GivenManyEqualPriorityUrls_...` in `SearchParameterDefinitionBuildSessionTests`).
   - Cross-type snapshot atomicity during `Publish()` (a reader scanning `Patient` and `Observation` in sequence mid-`Publish()` can observe one type's updated bucket before the other's; only per-bucket/URL referential integrity is promised).
   - Multi-pod SQL/Cosmos cache propagation lag (separate concern outside `SearchParameterDefinitionManager`).

@@ -5,15 +5,15 @@
  * staging + duplicate-URL guard, DeleteSearchParameter() bucket-before-URL
  * retirement, and lock-free readers in SearchParameterDefinitionManager.
  *
- * Source files modeled (commit 182e773ec):
+ * Source files modeled:
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs
- *       GetOrCreate(): 61-79, Apply(): 93-125, Publish(): 127-177, BuildBuckets(): 188-276
+ *       GetOrCreate(): 61-79, Apply(): 93-125, Publish(): 127-175, BuildBuckets(): 187-348
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs
  *       ValidateAndGetFlattenedList(): 105-310, ValidationResult.PublishResolutions(): 335-351
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionManager.cs
- *       _writeLock: 53, GetSearchParameters(): 142-158, TryGetFromTypeLookup(): 541-560,
- *       AddNewSearchParameters(): 255-272, DeleteSearchParameter(): 296-328,
- *       LoadSearchParamsFromDataStore(): 380-482
+ *       _writeLock: 53, GetSearchParameters(): 142-156, TryGetFromTypeLookup(): 541-560,
+ *       AddNewSearchParameters(): 255-272, DeleteSearchParameter(): 296-326,
+ *       LoadSearchParamsFromDataStore(): 380-487
  *
  * Fault-injection constants (all FALSE in the faithful model; set individually
  * to TRUE by check-mutations.sh to verify every invariant can fail):
@@ -138,13 +138,13 @@ end define;
 
 \* =========================================================================
 \* Process 1: LoadSearchParamsFromDataStore + BuildSession (Apply / Publish)
-\* SearchParameterDefinitionManager.cs:357-446
-\* SearchParameterDefinitionBuildSession.cs:81-160
+\* SearchParameterDefinitionManager.cs:380-487
+\* SearchParameterDefinitionBuildSession.cs:93-175
 \* =========================================================================
 process DataStoreLoader = "loader"
 variables entry = "u_bad";
 begin
-    \* Lock-free pagination phase (SearchParameterDefinitionManager.cs:367-395).
+    \* Lock-free pagination phase (SearchParameterDefinitionManager.cs:388-419).
     \* Models raw page order where composite precedes its custom component,
     \* followed by a duplicate stored URL and an invalid entry.
     LoaderPaginate:
@@ -154,14 +154,14 @@ begin
             loaderDone := TRUE;
             goto LoaderEnd;
         or
-            \* Acquire _writeLock (SearchParameterDefinitionManager.cs:399).
+            \* Acquire _writeLock (SearchParameterDefinitionManager.cs:423).
             await writeLock = "none";
             writeLock := "loader";
             inSession := TRUE;
             if BugNoCompositeStaging then
                 queue := << "u_comp", "u_comp_target", "u_comp_target", "u_bad" >>;
             else
-                \* Non-composites staged before composites (SearchParameterDefinitionManager.cs:412-423).
+                \* Non-composites staged before composites (SearchParameterDefinitionManager.cs:434-446).
                 queue := << "u_comp_target", "u_comp_target", "u_bad", "u_comp" >>;
             end if;
             idx := 1;
@@ -172,16 +172,16 @@ begin
             entry := queue[idx];
             idx := idx + 1;
             if (~BugNoDuplicateUrlGuard) /\ (entry \in loadedUrls) then
-                \* Duplicate stored URL throws InvalidOperationException, caught & skipped (:434-437).
+                \* Duplicate stored URL throws InvalidOperationException, caught & skipped (Manager:467-470).
                 skip;
             elsif entry = "u_bad" then
                 \* Invalid entry touches existing _profile in pass 1, then fails validation.
-                \* Faithful code defers the fix and discards _pending in finally (:112-115).
+                \* Faithful code defers the fix and discards _pending in finally (BuildSession:121-124).
                 if BugMutateOnFailedApply then
                     spProfileType := "Uri";
                 end if;
             elsif entry = "u_comp_target" then
-                \* Valid custom non-composite SP: staged privately in session (:96-103).
+                \* Valid custom non-composite SP: staged privately in session (BuildSession:99-119).
                 sessUrls := sessUrls \cup {"u_comp_target"};
                 sessBuckets["Patient"]["c_custom"] := {"u_comp_target"};
                 if BugLeakSessionUrlDuringApply then
@@ -204,8 +204,8 @@ begin
             end if;
         end while;
 
-    \* Publish() split into separate atomic steps matching SearchParameterDefinitionBuildSession.cs:127-177.
-    \* LockFreeReader can interleave between EVERY step below.
+    \* Publish() split into separate phase steps matching SearchParameterDefinitionBuildSession.cs:127-175.
+    \* LockFreeReader can interleave between EVERY phase below.
     LoaderBeginPublish:
         inSession := FALSE;
         if BugPublishBucketsBeforeUrls then
@@ -216,7 +216,7 @@ begin
             \* Broken variant: publishes UrlLookup BEFORE PublishResolutions().
             urlLookup := urlLookup \cup sessUrls;
         else
-            \* Faithful Step 1: PublishResolutions() (:142-145) before UrlLookup.
+            \* Faithful Step 1: PublishResolutions() (BuildSession:141-144) before UrlLookup.
             spCompResolved := sessCompResolved;
         end if;
 
@@ -226,7 +226,7 @@ begin
         elsif BugPublishUrlsBeforeResolutions then
             spCompResolved := sessCompResolved;
         else
-            \* Faithful Step 2: write _urlLookup (:147-150) before _typeLookup.
+            \* Faithful Step 2: write _urlLookup (BuildSession:146-149) before _typeLookup.
             urlLookup := urlLookup \cup sessUrls;
         end if;
 
@@ -234,7 +234,7 @@ begin
         if BugPublishBucketsBeforeUrls then
             urlLookup := urlLookup \cup sessUrls;
         else
-            \* Faithful Step 3: write _typeLookup buckets (:157-167).
+            \* Faithful Step 3: write _typeLookup buckets (BuildSession:156-166).
             typeLookup["Patient"]["c_custom"] := sessBuckets["Patient"]["c_custom"] ||
             typeLookup["Patient"]["c_comp"] := sessBuckets["Patient"]["c_comp"];
         end if;
@@ -249,7 +249,7 @@ end process;
 
 \* =========================================================================
 \* Process 2: Runtime writer (DeleteSearchParameter + failing AddNewSearchParameters)
-\* SearchParameterDefinitionManager.cs:255-272, 296-328
+\* SearchParameterDefinitionManager.cs:255-272, 296-326
 \* =========================================================================
 process RuntimeWriter = "writer"
 begin
@@ -263,7 +263,7 @@ begin
                     \* Broken variant: removes from UrlLookup BEFORE clearing TypeLookup buckets.
                     urlLookup := urlLookup \ {"u_comp_target"};
                 else
-                    \* Faithful Step 1 (:301-310): clear TypeLookup buckets BEFORE UrlLookup.TryRemove.
+                    \* Faithful Step 1 (Manager:308-316): clear TypeLookup buckets BEFORE UrlLookup.TryRemove.
                     typeLookup["Patient"]["c_custom"] := typeLookup["Patient"]["c_custom"] \ {"u_comp_target"};
                 end if;
             end if;
@@ -280,7 +280,7 @@ begin
         if BugDeleteUrlBeforeBuckets then
             typeLookup["Patient"]["c_custom"] := typeLookup["Patient"]["c_custom"] \ {"u_comp_target"};
         else
-            \* Faithful Step 2 (:312): UrlLookup.TryRemove(url, out _).
+            \* Faithful Step 2 (Manager:318): UrlLookup.TryRemove(url, out _).
             urlLookup := urlLookup \ {"u_comp_target"};
         end if;
 
@@ -291,7 +291,7 @@ end process;
 
 \* =========================================================================
 \* Process 3: Lock-free reader (TryGetFromTypeLookup / GetSearchParameter)
-\* SearchParameterDefinitionManager.cs:136-210, 487-506
+\* SearchParameterDefinitionManager.cs:142-220, 541-560
 \* Reads TypeLookup and UrlLookup WITHOUT acquiring _writeLock.
 \* =========================================================================
 process LockFreeReader = "reader"
@@ -311,7 +311,7 @@ begin
         end either;
 
     ReaderStep2:
-        \* Second atomic step: dereferences sampled URLs against UrlLookup (:497-504).
+        \* Second atomic step: dereferences sampled URLs against UrlLookup (Manager:551-557).
         \* If a concurrent DeleteSearchParameter removed u_comp_target between Step1 and Step2,
         \* TryGetValue cleanly returns FALSE (no crash). If u_comp is found, its component
         \* resolution must already be populated.
