@@ -52,7 +52,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             for (int ordinal = 0; ordinal < ordered.Count; ordinal++)
             {
                 ShardConfiguration shard = ordered[ordinal];
-                IOptions<SqlServerDataStoreConfiguration> options = Options.Create(CloneForShard(catalogConfiguration.Value, shard.ConnectionString));
+                IOptions<SqlServerDataStoreConfiguration> options = Options.Create(CloneForShard(catalogConfiguration.Value, shard.ConnectionString, shardingConfiguration.Value.ShardMaxPoolSize));
                 var connectionBuilder = new DefaultSqlConnectionBuilder(options, retryLogicProvider);
                 var retryService = new SqlRetryService(connectionBuilder, options, retryServiceOptions, retryServiceDelegateOptions, coreFeatureConfiguration);
                 var storeClient = new SqlStoreClient(retryService, loggerFactory.CreateLogger<SqlStoreClient>(), schemaInformation);
@@ -85,8 +85,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         /// <param name="source">The catalog settings.</param>
         /// <param name="connectionString">The shard connection string.</param>
+        /// <param name="maxPoolSize">The shard's maximum pool size. When <c>null</c>, the catalog's is used.</param>
         /// <returns>The shard settings.</returns>
-        internal static SqlServerDataStoreConfiguration CloneForShard(SqlServerDataStoreConfiguration source, string connectionString)
+        internal static SqlServerDataStoreConfiguration CloneForShard(SqlServerDataStoreConfiguration source, string connectionString, int? maxPoolSize = null)
         {
             EnsureArg.IsNotNull(source, nameof(source));
             EnsureArg.IsNotNullOrWhiteSpace(connectionString, nameof(connectionString));
@@ -104,7 +105,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 TerminateWhenSchemaVersionUpdatedTo = source.TerminateWhenSchemaVersionUpdatedTo,
                 StatementTimeout = source.StatementTimeout,
                 CommandTimeout = source.CommandTimeout,
-                MaxPoolSize = source.MaxPoolSize,
+                MaxPoolSize = maxPoolSize ?? source.MaxPoolSize,
                 Region = source.Region,
             };
 #pragma warning restore CS0618 // Type or member is obsolete

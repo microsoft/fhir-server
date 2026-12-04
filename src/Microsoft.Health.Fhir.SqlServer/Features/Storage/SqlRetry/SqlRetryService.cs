@@ -45,6 +45,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// </summary>
         internal const int MinimumMaxPoolSize = 10;
 
+        /// <summary>
+        /// Exclusive upper bound of <see cref="SqlServerDataStoreConfiguration.MaxPoolSize"/>.
+        /// </summary>
+        internal const int MaxPoolSizeLimit = SqlConstants.MaxPoolSizeLimit;
+
         private const int RollbackTimeoutSeconds = 10;
 
         private ISqlConnectionBuilder _sqlConnectionBuilder;

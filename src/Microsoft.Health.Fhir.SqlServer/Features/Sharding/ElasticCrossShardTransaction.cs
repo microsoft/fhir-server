@@ -209,7 +209,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
             finally
             {
-                await CloseConnectionsAsync();
+                CloseConnections();
             }
         }
 
@@ -291,12 +291,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
             finally
             {
-                foreach (SqlConnection connection in _connections.Values)
-                {
-                    connection.Dispose();
-                }
-
-                _connections.Clear();
+                CloseConnections();
             }
         }
 
@@ -391,11 +386,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
         }
 
-        private async Task CloseConnectionsAsync()
+        /// <summary>
+        /// Unenlists <paramref name="connection"/> from its finished transaction, then disposes it.
+        /// </summary>
+        /// <remarks>
+        /// When a distributed transaction ends, SqlClient detaches it from the connection on the client only. The pooled
+        /// session stays enlisted on the server, showing an open transaction and a database lock, until the connection is
+        /// reused or the pool prunes it minutes later. Unenlisting before the connection goes back to the pool ends the
+        /// session's enlistment straight away. It is best-effort: the transaction has already ended, so a failure here
+        /// changes nothing it wrote.
+        /// </remarks>
+        /// <param name="connection">An enlisted connection whose transaction has committed or rolled back.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void ReleaseConnection(SqlConnection connection, ILogger logger)
+        {
+            try
+            {
+                connection.EnlistTransaction(null);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Couldn't unenlist a shard connection from its finished cross-shard transaction.");
+            }
+            finally
+            {
+                connection.Dispose();
+            }
+        }
+
+        private void CloseConnections()
         {
             foreach (SqlConnection connection in _connections.Values)
             {
-                await connection.DisposeAsync();
+                ReleaseConnection(connection, _logger);
             }
 
             _connections.Clear();

@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using Microsoft.Health.Fhir.SqlServer.Features.Sharding;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
@@ -66,6 +67,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
             configuration.OrphanCleanupGracePeriodSeconds++;
             configuration.Validate();
+        }
+
+        [Theory]
+        [InlineData(SqlRetryService.MinimumMaxPoolSize - 1, false)]
+        [InlineData(SqlRetryService.MinimumMaxPoolSize, true)]
+        [InlineData(SqlRetryService.MaxPoolSizeLimit - 1, true)]
+        [InlineData(SqlRetryService.MaxPoolSizeLimit, false)]
+        public void GivenAShardMaxPoolSize_WhenValidating_ThenItMustBeAUsablePoolSize(int maxPoolSize, bool valid)
+        {
+            ShardingConfiguration configuration = Create(Shard(0));
+            configuration.ShardMaxPoolSize = maxPoolSize;
+
+            Exception exception = Record.Exception(() => configuration.Validate());
+
+            Assert.Equal(valid, exception == null);
         }
 
         [Fact]

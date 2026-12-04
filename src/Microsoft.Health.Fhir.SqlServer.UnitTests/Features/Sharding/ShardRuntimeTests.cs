@@ -174,6 +174,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
             Assert.Equal(TimeSpan.FromSeconds(123), shard.CommandTimeout);
             Assert.Equal(77, shard.MaxPoolSize);
             Assert.Equal("Server=catalog", catalog.ConnectionString);
+
+            Assert.Equal(25, ShardContextProvider.CloneForShard(catalog, "Server=shard3", 25).MaxPoolSize);
+            Assert.Equal(77, catalog.MaxPoolSize);
 #pragma warning restore CS0618 // Type or member is obsolete
         }
 
