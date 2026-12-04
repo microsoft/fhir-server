@@ -41,6 +41,43 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
 
             Assert.Empty(options.KnownProxies);
             Assert.Empty(options.KnownIPNetworks);
+            Assert.Empty(options.AllowedHosts);
+        }
+
+        [Fact]
+        public void GivenMultipleAllowedHostsConfigured_WhenResolvingOptions_ThenAllAreLoadedTrimmed()
+        {
+            using ServiceProvider provider = BuildProvider(new Dictionary<string, string>
+            {
+                ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = "myservice.example.com",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:1"] = " *.example.org ",
+            });
+
+            ForwardedHeadersOptions options = provider.GetRequiredService<IOptions<ForwardedHeadersOptions>>().Value;
+
+            Assert.Equal(new[] { "myservice.example.com", "*.example.org" }, options.AllowedHosts);
+        }
+
+        [Theory]
+        [InlineData("10.0.0.4", "forwarded.example", "forwarded.example|/injected")]
+        [InlineData("10.0.0.4", "other.example", "localhost|/injected")]
+        [InlineData("198.51.100.7", "forwarded.example", "localhost|")]
+        [InlineData("198.51.100.7", "other.example", "localhost|")]
+        public async Task GivenProxiesAndAllowedHostsConfigured_WhenRequestHasForwardedHost_ThenHostIsAppliedOnlyWhenCallerIsTrustedAndHostIsAllowed(
+            string callerAddress,
+            string allowedHost,
+            string expectedResult)
+        {
+            string body = await SendForwardedRequestAsync(
+                new Dictionary<string, string>
+                {
+                    ["FhirServer:ForwardedHeaders:KnownProxies:0"] = "10.0.0.4",
+                    ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = allowedHost,
+                },
+                callerAddress);
+
+            Assert.Equal(expectedResult, body);
         }
 
         [Fact]
@@ -107,6 +144,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
         [InlineData("forwarded.example", "forwarded.example|/injected")]
         [InlineData("*.example", "forwarded.example|/injected")]
         [InlineData("other.example", "localhost|/injected")]
+        [InlineData("example", "localhost|/injected")]
         public async Task GivenAllowedHostsConfigured_WhenRequestHasForwardedHost_ThenHostIsAppliedOnlyWhenAllowed(
             string allowedHost,
             string expectedResult)
@@ -130,6 +168,45 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
                 ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = value,
             }));
             Assert.Contains("AllowedHosts", ex.Message);
+        }
+
+        [Theory]
+        [InlineData("example.com:443")]
+        [InlineData("*.example.com:8080")]
+        [InlineData("[::1]:443")]
+        [InlineData("localhost:5000")]
+        [InlineData("example.com:https")]
+        [InlineData("example.com:")]
+        [InlineData("*.example.com:443x")]
+        [InlineData("[::1]:x")]
+        [InlineData(":8080")]
+        public void GivenAllowedHostWithPort_WhenBuildingTheServerGraph_ThenStartupFails(string value)
+        {
+            InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => BuildProvider(new Dictionary<string, string>
+            {
+                ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = value,
+            }));
+            Assert.Contains("AllowedHosts", ex.Message);
+        }
+
+        [Theory]
+        [InlineData("example.com", "example.com")]
+        [InlineData("  example.com  ", "example.com")]
+        [InlineData("*.example.com", "*.example.com")]
+        [InlineData("*", "*")]
+        [InlineData("[::1]", "[::1]")]
+        public void GivenValidAllowedHost_WhenResolvingOptions_ThenHostIsLoadedWithoutPort(string value, string expected)
+        {
+            using ServiceProvider provider = BuildProvider(new Dictionary<string, string>
+            {
+                ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = value,
+            });
+
+            ForwardedHeadersOptions options = provider.GetRequiredService<IOptions<ForwardedHeadersOptions>>().Value;
+
+            Assert.Equal(new[] { expected }, options.AllowedHosts);
         }
 
         [Theory]
