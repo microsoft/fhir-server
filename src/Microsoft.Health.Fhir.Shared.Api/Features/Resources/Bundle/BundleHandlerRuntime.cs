@@ -5,11 +5,14 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Threading;
 using EnsureThat;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Fhir.Api.Features.Bundle;
 using Microsoft.Health.Fhir.Api.Features.Headers;
@@ -81,6 +84,56 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             }
 
             await Task.Delay(retryDelay * 1000, cancellationToken); // multiply by 1000 as retry-header specifies delay in seconds
+        }
+
+        /// <summary>
+        /// Prepares a bundle entry's <see cref="HttpContext"/> to be invoked again after a throttled attempt.
+        /// The request body is rewound so the retry reads the full payload, and the response body, status code
+        /// and headers written by the previous attempt are discarded so they don't leak into the retry's response.
+        /// </summary>
+        /// <param name="httpContext">The bundle entry's HTTP context.</param>
+        public static void ResetHttpContextForRetry(HttpContext httpContext)
+        {
+            EnsureArg.IsNotNull(httpContext, nameof(httpContext));
+
+            if (httpContext.Request.Body != null && httpContext.Request.Body.CanSeek)
+            {
+                httpContext.Request.Body.Seek(0, SeekOrigin.Begin);
+            }
+
+            httpContext.Response.Body?.Dispose();
+            httpContext.Response.Body = new MemoryStream();
+
+            // Cleared in place: the entry's FHIR request context holds a reference to this dictionary.
+            httpContext.Response.Headers.Clear();
+            httpContext.Response.StatusCode = StatusCodes.Status200OK;
+
+            IHttpResponseFeature responseFeature = httpContext.Features.Get<IHttpResponseFeature>();
+            if (responseFeature != null)
+            {
+                responseFeature.ReasonPhrase = null;
+            }
+        }
+
+        /// <summary>
+        /// Reads the Retry-After value, in seconds, that a bundle entry returned.
+        /// </summary>
+        /// <param name="httpContext">The bundle entry's HTTP context.</param>
+        /// <returns>The retry-after interval, or <c>null</c> if the entry didn't return a valid one.</returns>
+        public static TimeSpan? GetRetryAfter(HttpContext httpContext)
+        {
+            if (httpContext?.Response?.Headers == null)
+            {
+                return null;
+            }
+
+            StringValues retryAfterValues = httpContext.Response.Headers.GetCommaSeparatedValues(KnownHeaders.RetryAfter);
+            if (retryAfterValues != StringValues.Empty && int.TryParse(retryAfterValues[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int retryAfterSeconds) && retryAfterSeconds > 0)
+            {
+                return TimeSpan.FromSeconds(retryAfterSeconds);
+            }
+
+            return null;
         }
 
         /// <summary>

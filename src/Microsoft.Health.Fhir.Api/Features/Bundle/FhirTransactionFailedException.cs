@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
 using System.Net;
 using Microsoft.Health.Fhir.Core.Models;
@@ -18,13 +19,21 @@ namespace Microsoft.Health.Fhir.Api.Features.Bundle
         /// <param name="message">The exception message.</param>
         /// <param name="httpStatusCode">The status code to report to the user.</param>
         /// <param name="operationOutcomeIssues">A list of issues to include in the operation outcome.</param>
+        /// <param name="retryAfter">For a throttled (429) failure, how long the client should wait before retrying.</param>
         public FhirTransactionFailedException(
             string message,
             HttpStatusCode httpStatusCode,
-            IReadOnlyList<OperationOutcomeIssue> operationOutcomeIssues = null)
+            IReadOnlyList<OperationOutcomeIssue> operationOutcomeIssues = null,
+            TimeSpan? retryAfter = null)
             : base(message, httpStatusCode, operationOutcomeIssues)
         {
+            RetryAfter = retryAfter;
         }
+
+        /// <summary>
+        /// Gets how long the client should wait before retrying a throttled (429) transaction, if known.
+        /// </summary>
+        public TimeSpan? RetryAfter { get; }
 
         public bool IsErrorCausedDueClientFailure()
         {

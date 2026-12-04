@@ -201,6 +201,30 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Filters
             ValidateOperationOutcome(new FhirTransactionFailedException("Transaction failed.", statusCode, Array.Empty<OperationOutcomeIssue>()), statusCode);
         }
 
+        [Theory]
+        [InlineData(7, "7")]
+        [InlineData(null, "1")]
+        public void GivenAThrottledTransactionFailedException_WhenExecutingAnAction_ThenTheResponseHasRetryAfter(int? retryAfterSeconds, string expectedRetryAfter)
+        {
+            TimeSpan? retryAfter = retryAfterSeconds.HasValue ? TimeSpan.FromSeconds(retryAfterSeconds.Value) : null;
+
+            OperationOutcomeResult result = ValidateOperationOutcome(
+                new FhirTransactionFailedException("Transaction failed.", HttpStatusCode.TooManyRequests, Array.Empty<OperationOutcomeIssue>(), retryAfter),
+                HttpStatusCode.TooManyRequests);
+
+            Assert.Contains(result.Headers, h => string.Equals(h.Key, "Retry-After", StringComparison.OrdinalIgnoreCase) && string.Equals(h.Value, expectedRetryAfter, StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void GivenANonThrottledTransactionFailedException_WhenExecutingAnAction_ThenTheResponseHasNoRetryAfter()
+        {
+            OperationOutcomeResult result = ValidateOperationOutcome(
+                new FhirTransactionFailedException("Transaction failed.", HttpStatusCode.BadRequest, Array.Empty<OperationOutcomeIssue>(), TimeSpan.FromSeconds(7)),
+                HttpStatusCode.BadRequest);
+
+            Assert.DoesNotContain(result.Headers, h => string.Equals(h.Key, "Retry-After", StringComparison.OrdinalIgnoreCase));
+        }
+
         [Fact]
         public void GivenANotAcceptableException_WhenExecutingAnAction_ThenTheResponseShouldBeAnOperationOutcome()
         {

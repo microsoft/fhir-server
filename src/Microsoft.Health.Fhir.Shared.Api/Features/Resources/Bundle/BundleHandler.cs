@@ -898,6 +898,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                                     continue;
                                 }
 
+                                BundleHandlerRuntime.ResetHttpContextForRetry(httpContext);
                                 await resourceContext.Context.Handler.Invoke(httpContext);
                             }
                         }
