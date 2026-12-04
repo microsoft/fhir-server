@@ -253,6 +253,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 throw ElasticCrossShardTransaction.CreateTimeoutException(ex);
             }
+            catch (Exception ex) when (IsDistributedTransactionCancelled(ex))
+            {
+                throw CreateCancelledTransactionConflict(ex);
+            }
 
             MergeOutcome outcome = Combine(outcomes);
             transaction.OnCommitted(ct => CompleteCommittedWritesAsync(routes, outcome, map, ct));
@@ -335,6 +339,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                             throw ElasticCrossShardTransaction.CreateTimeoutException(ex);
                         }
 
+                        if (!outcomeUnknown && IsDistributedTransactionCancelled(ex))
+                        {
+                            throw CreateCancelledTransactionConflict(ex);
+                        }
+
                         throw;
                     }
                 }
@@ -359,7 +368,45 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 return false;
             }
 
-            return inner is ResourceConflictException or System.Transactions.TransactionException || inner.IsRetriable();
+            return inner is ResourceConflictException or System.Transactions.TransactionException || inner.IsRetriable() || IsDistributedTransactionCancelled(inner);
+        }
+
+        /// <summary>
+        /// Whether a failure is SQL error 1206: the distributed transaction was cancelled, for example because another
+        /// participant failed, so none of its work committed. A timed-out transaction also reports it; callers check
+        /// <see cref="ICrossShardTransaction.TimedOut"/> first.
+        /// </summary>
+        internal static bool IsDistributedTransactionCancelled(Exception ex)
+        {
+            for (Exception current = ex; current != null; current = current.InnerException)
+            {
+                // A commit whose outcome is unknown may have applied; it is never reported as a rolled-back conflict.
+                if (current is System.Transactions.TransactionInDoubtException or Microsoft.Health.Abstractions.Exceptions.TransactionFailedException)
+                {
+                    return false;
+                }
+
+                if (current is AggregateException aggregate)
+                {
+                    return aggregate.InnerExceptions.Any(IsDistributedTransactionCancelled);
+                }
+
+                if (current is Microsoft.Data.SqlClient.SqlException sqlException
+                    && (sqlException.Number == FhirSqlErrorCodes.DistributedTransactionCancelled
+                        || sqlException.Errors.Cast<Microsoft.Data.SqlClient.SqlError>().Any(e => e.Number == FhirSqlErrorCodes.DistributedTransactionCancelled)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private ResourceConflictException CreateCancelledTransactionConflict(Exception ex)
+        {
+            // Nothing the transaction wrote committed, so the client can retry the whole bundle, as for a deadlock (1205).
+            _logger.LogWarning(ex, "Conflict: the cross-shard transaction was cancelled (SQL error {SqlErrorNumber}).", FhirSqlErrorCodes.DistributedTransactionCancelled);
+            return new ResourceConflictException(Resources.ResourceConcurrentUpdateConflict);
         }
 
         public async Task<UpsertOutcome> UpsertAsync(ResourceWrapperOperation resource, CancellationToken cancellationToken)

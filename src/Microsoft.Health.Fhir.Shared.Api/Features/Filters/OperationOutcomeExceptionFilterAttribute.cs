@@ -167,6 +167,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Filters
                         break;
                     case FhirTransactionFailedException fhirTransactionFailedException:
                         operationOutcomeResult.StatusCode = fhirTransactionFailedException.ResponseStatusCode;
+
+                        if (fhirTransactionFailedException.ResponseStatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            operationOutcomeResult.Headers.AddRetryAfterHeaders(fhirTransactionFailedException.RetryAfter);
+                        }
+
                         break;
                     case FhirTransactionCancelledException fhirTransactionCancelledException:
                         operationOutcomeResult.StatusCode = fhirTransactionCancelledException.ResponseStatusCode;

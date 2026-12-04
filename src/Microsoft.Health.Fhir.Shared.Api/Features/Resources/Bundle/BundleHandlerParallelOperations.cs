@@ -421,6 +421,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                             }
 
                             // Attempt 2.
+                            BundleHandlerRuntime.ResetHttpContextForRetry(httpContext);
                             await resourceExecutionContext.Context.Handler.Invoke(httpContext);
                         }
                     }
@@ -508,8 +509,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             bool isOperationCancelledByClient)
         {
             var errorMessage = string.Format(Api.Resources.TransactionFailed, resourceContext.Context.HttpContext.Request.Method, resourceContext.Context.HttpContext.Request.Path);
+            TimeSpan? retryAfter = httpStatusCode == HttpStatusCode.TooManyRequests ? BundleHandlerRuntime.GetRetryAfter(resourceContext.Context.HttpContext) : null;
 
-            TransactionExceptionHandler.ThrowTransactionException(errorMessage, httpStatusCode, (OperationOutcome)entryComponent.Response.Outcome, isOperationCancelledByClient: isOperationCancelledByClient);
+            TransactionExceptionHandler.ThrowTransactionException(errorMessage, httpStatusCode, (OperationOutcome)entryComponent.Response.Outcome, isOperationCancelledByClient: isOperationCancelledByClient, retryAfter: retryAfter);
         }
 
         private static HttpStatusCode GetFinalHttpStatusCode(EntryComponent entryComponent, BundleExecutionContext bundleExecutionContext = null)

@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
@@ -790,6 +791,116 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.True(bundleResponse.Info.ProcessingLogic == BundleProcessingLogic.Sequential, "BundleProcessingLogic is different than the expected.");
             Assert.True(bundleResponse.Info.ExecutionTime.TotalMilliseconds > 0, "ExecutionTime is not higher than zero.");
             Assert.True(bundleResponse.Info.Complexity == BundleComplexity.Low, "BundleComplexity is different than the expected.");
+        }
+
+        [Theory]
+        [InlineData(BundleType.Batch, BundleProcessingLogic.Sequential)]
+        [InlineData(BundleType.Batch, BundleProcessingLogic.Parallel)]
+        [InlineData(BundleType.Transaction, BundleProcessingLogic.Sequential)]
+        [InlineData(BundleType.Transaction, BundleProcessingLogic.Parallel)]
+        public async Task GivenAnEntryWithABody_WhenItIsThrottledThenRetried_ThenTheRetryReadsTheFullBodyAndWritesAFreshResponse(BundleType bundleType, BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.TransactionDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = bundleType,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent
+                    {
+                        Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" },
+                        Resource = new Patient { Name = new List<HumanName> { new HumanName { Family = "Retry" } } },
+                    },
+                },
+            };
+
+            var requestBodies = new ConcurrentQueue<string>();
+            long responseBodyLengthAtRetry = -1;
+            bool retrySawThrottleHeader = true;
+            int callCount = 0;
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        using (var reader = new StreamReader(context.Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true))
+                        {
+                            requestBodies.Enqueue(await reader.ReadToEndAsync());
+                        }
+
+                        if (Interlocked.Increment(ref callCount) == 1)
+                        {
+                            context.Response.Headers["Retry-After"] = "1";
+                            await WriteOperationOutcomeAsync(context, StatusCodes.Status429TooManyRequests, OperationOutcome.IssueType.Throttled, "Request rate exceeded.");
+                        }
+                        else
+                        {
+                            responseBodyLengthAtRetry = context.Response.Body.Length;
+                            retrySawThrottleHeader = context.Response.Headers.ContainsKey("Retry-After");
+                            context.Response.StatusCode = StatusCodes.Status201Created;
+                        }
+                    };
+                });
+
+            BundleResponse bundleResponse = await _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default);
+
+            Assert.Equal(2, callCount);
+            string[] bodies = requestBodies.ToArray();
+            Assert.Contains("Retry", bodies[0], StringComparison.Ordinal);
+            Assert.Equal(bodies[0], bodies[1]);
+            Assert.Equal(0, responseBodyLengthAtRetry);
+            Assert.False(retrySawThrottleHeader);
+
+            EntryComponent entry = Assert.Single(bundleResponse.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>().Entry);
+            Assert.Equal("201", entry.Response.Status);
+            Assert.Null(entry.Response.Outcome);
+            Assert.False(_fhirRequestContext.ResponseHeaders.ContainsKey("Retry-After"));
+        }
+
+        [Theory]
+        [InlineData(BundleProcessingLogic.Sequential)]
+        [InlineData(BundleProcessingLogic.Parallel)]
+        public async Task GivenATransactionEntryThrottledTwice_WhenProcessed_ThenThe429CarriesTheEntryRetryAfter(BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.TransactionDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Transaction,
+                Entry = new List<EntryComponent>
+                {
+                    new EntryComponent
+                    {
+                        Request = new RequestComponent { Method = HTTPVerb.POST, Url = "/Patient" },
+                        Resource = new Patient(),
+                    },
+                },
+            };
+
+            int callCount = 0;
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(info =>
+                {
+                    info.Arg<RouteContext>().Handler = async context =>
+                    {
+                        Interlocked.Increment(ref callCount);
+                        context.Response.Headers["Retry-After"] = "1";
+                        await WriteOperationOutcomeAsync(context, StatusCodes.Status429TooManyRequests, OperationOutcome.IssueType.Throttled, "Request rate exceeded.");
+                    };
+                });
+
+            FhirTransactionFailedException exception = await Assert.ThrowsAsync<FhirTransactionFailedException>(
+                () => _bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default));
+
+            Assert.Equal(2, callCount);
+            Assert.Equal(HttpStatusCode.TooManyRequests, exception.ResponseStatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), exception.RetryAfter);
         }
 
         [Theory]

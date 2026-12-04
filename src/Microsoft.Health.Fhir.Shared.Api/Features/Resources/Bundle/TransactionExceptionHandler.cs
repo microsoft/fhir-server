@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
 using System.Net;
 using Hl7.Fhir.Model;
@@ -13,7 +14,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 {
     internal static class TransactionExceptionHandler
     {
-        public static void ThrowTransactionException(string errorMessage, HttpStatusCode statusCode, OperationOutcome operationOutcome, bool isOperationCancelledByClient)
+        public static void ThrowTransactionException(string errorMessage, HttpStatusCode statusCode, OperationOutcome operationOutcome, bool isOperationCancelledByClient, TimeSpan? retryAfter = null)
         {
             List<OperationOutcomeIssue> operationOutcomeIssues = GetOperationOutcomeIssues(operationOutcome.Issue);
 
@@ -22,7 +23,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 throw new FhirTransactionCancelledException(errorMessage, operationOutcomeIssues);
             }
 
-            throw new FhirTransactionFailedException(errorMessage, statusCode, operationOutcomeIssues);
+            throw new FhirTransactionFailedException(errorMessage, statusCode, operationOutcomeIssues, retryAfter);
         }
 
         public static List<OperationOutcomeIssue> GetOperationOutcomeIssues(IReadOnlyList<OperationOutcome.IssueComponent> operationOutcomeIssues)
