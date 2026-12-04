@@ -194,6 +194,53 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenAnAbortedApply_WhenPublished_ThenOldProfileAndComponentReferencesAreUnchanged()
+        {
+            var profile = CustomSearchParameterWithCode("old-profile", "_profile", ["Resource"], "Resource.meta.profile");
+            var first = CustomSearchParameter("first", ["Patient"], "Patient.id");
+            var second = CustomSearchParameter("second", ["Patient"], "Patient.identifier");
+            var original = CustomCompositeSearchParameter("composite", "Patient", "first");
+            Build(_urlLookup, _typeLookup, [profile, first, second, original]);
+
+            var profileInfo = _urlLookup[Url("old-profile")];
+            profileInfo.Type = Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference;
+            var originalComponent = _urlLookup[Url("composite")].Component.Single();
+            var oldQueue = _typeLookup["Patient"]["first"];
+            var replacement = CustomCompositeSearchParameter("composite", "Patient", "second");
+            var collision = CustomSearchParameterWithCode("bad-collision", "first", ["Patient"], "Patient.id..(");
+
+            var session = CreateSession();
+            Assert.Throws<FormatException>(() => session.Apply([profile, replacement, collision], isSystemDefined: true));
+            session.Publish();
+
+            Assert.Equal(Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference, profileInfo.Type);
+            Assert.False(profileInfo.IsSystemDefined);
+            Assert.Same(_urlLookup[Url("first")], originalComponent.ResolvedSearchParameter);
+            Assert.Same(oldQueue, _typeLookup["Patient"]["first"]);
+            Assert.False(_urlLookup.ContainsKey(Url("bad-collision")));
+        }
+
+        [Fact]
+        public void GivenAnExistingReferenceProfile_WhenOnlyAnotherProfileIsBuilt_ThenTheOldTypeStillParticipatesInTheMerge()
+        {
+            var oldProfile = CustomSearchParameterWithCode("old-profile", "_profile", ["Patient"], "Patient.meta.profile");
+            Build(_urlLookup, _typeLookup, [oldProfile]);
+            var published = _urlLookup[Url("old-profile")];
+            published.Type = Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference;
+            var newProfile = ToTypedElement($"{{\"resourceType\":\"SearchParameter\",\"url\":\"{Url("new-profile")}\",\"name\":\"NewProfile\",\"status\":\"active\",\"code\":\"_profile\",\"base\":[\"Patient\"],\"type\":\"uri\",\"expression\":\"Patient.meta.profile\"}}");
+
+            Build(_urlLookup, _typeLookup, [newProfile]);
+
+            Assert.Equal(Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference, published.Type);
+            Assert.Equal(new[] { Url("old-profile") }, _typeLookup["Patient"]["_profile"]);
+
+            Build(_urlLookup, _typeLookup, [oldProfile, newProfile]);
+
+            Assert.Equal(Microsoft.Health.Fhir.ValueSets.SearchParamType.Uri, published.Type);
+            Assert.Equal(new[] { Url("old-profile"), Url("new-profile") }, _typeLookup["Patient"]["_profile"]);
+        }
+
+        [Fact]
         public void GivenInheritedCodeCollisionAcrossHierarchy_WhenBuiltIncrementally_ThenLookupsMatchAFullRebuild()
         {
             // Declare overlapping search parameters with the same code across Resource, DomainResource, and Patient
@@ -217,6 +264,21 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenManyEqualPriorityUrls_WhenAnUnrelatedDefinitionIsApplied_ThenQueueOrderMatchesTheLegacyRebuild()
+        {
+            var tied = Enumerable.Range(0, 20)
+                .Select(i => CustomSearchParameterWithCode($"tie-{i}", "shared", ["Patient"], "Patient.id")).ToArray();
+            var session = CreateSession();
+            session.Apply(tied);
+            session.Apply([CustomSearchParameter("elsewhere", ["Observation"], "Observation.id")]);
+            session.Publish();
+
+            // Captured from the pre-optimization builder: a second visit sorts the tied queue again.
+            int[] legacyOrder = [0, 6, 5, 8, 7, 1, 2, 3, 4, 13, 16, 15, 17, 9, 10, 11, 12, 14, 18, 19];
+            Assert.Equal(legacyOrder.Select(i => Url($"tie-{i}")), _typeLookup["Patient"]["shared"]);
+        }
+
+        [Fact]
         public void GivenASessionWithNothingApplied_WhenPublished_ThenLookupsAreUnchanged()
         {
             BuildSpec(_urlLookup, _typeLookup);
@@ -227,6 +289,39 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
 
             Assert.Equal(urlCount, _urlLookup.Count);
             Assert.All(before, t => Assert.All(t.Value, b => Assert.Same(b.Value, _typeLookup[t.Key][b.Key])));
+        }
+
+        [Fact]
+        public void GivenAConcreteTypeSearchParameter_WhenBuilt_ThenUnrelatedResourceTypesAreNotRebuilt()
+        {
+            BuildSpec(_urlLookup, _typeLookup);
+            ConcurrentDictionary<string, ConcurrentQueue<string>> observation = _typeLookup["Observation"];
+            var observationQueues = observation.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+
+            Build(_urlLookup, _typeLookup, [CustomSearchParameter("custom-code", ["Patient"], "Patient.id")]);
+
+            Assert.Same(observation, _typeLookup["Observation"]);
+            Assert.Equal(observationQueues.Count, _typeLookup["Observation"].Count);
+            Assert.All(observationQueues, kvp => Assert.Same(kvp.Value, _typeLookup["Observation"][kvp.Key]));
+            Assert.Contains("custom-code", _typeLookup["Patient"].Keys);
+        }
+
+        [Fact]
+        public void GivenTheSpecSearchParameters_WhenBuiltAgain_ThenNoResourceTypeIsRebuilt()
+        {
+            BuildSpec(_urlLookup, _typeLookup);
+            var before = _typeLookup.ToDictionary(
+                t => t.Key,
+                t => (Dictionary: t.Value, Queues: t.Value.ToDictionary(b => b.Key, b => b.Value)));
+
+            BuildSpec(_urlLookup, _typeLookup);
+
+            Assert.All(before, t =>
+            {
+                Assert.Same(t.Value.Dictionary, _typeLookup[t.Key]);
+                Assert.Equal(t.Value.Queues.Count, _typeLookup[t.Key].Count);
+                Assert.All(t.Value.Queues, b => Assert.Same(b.Value, _typeLookup[t.Key][b.Key]));
+            });
         }
 
         private static (ConcurrentDictionary<string, SearchParameterInfo> UrlLookup, ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> TypeLookup) CreateLookups()

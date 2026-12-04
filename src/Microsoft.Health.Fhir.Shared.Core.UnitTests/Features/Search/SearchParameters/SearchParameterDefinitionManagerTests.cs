@@ -29,6 +29,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Context;
+using Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -722,12 +723,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
-        public async Task GivenStoredSearchParameterWithDuplicateUrl_WhenLoading_ThenCorruptEntryIsSkippedAndValidOnesLoad()
+        public async Task GivenDuplicateAndUnmergeableStoredDefinitions_WhenLoading_ThenOnlyBadEntriesAreSkipped()
         {
             var entries = new[]
             {
                 StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"valid-1\",\"url\":\"http://test/SearchParameter/valid-1\",\"name\":\"valid-1\",\"status\":\"active\",\"description\":\"d\",\"code\":\"valid-1\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
                 StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"dup-url\",\"url\":[\"http://test/SearchParameter/a\",\"http://test/SearchParameter/b\"],\"name\":\"dup-url\",\"status\":\"active\",\"description\":\"d\",\"code\":\"dup-url\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.identifier\"}"),
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"repeated-url\",\"url\":\"http://test/SearchParameter/valid-1\",\"name\":\"duplicate\",\"status\":\"active\",\"code\":\"alias\",\"base\":[\"Observation\"],\"type\":\"token\",\"expression\":\"Observation.id\"}"),
+                StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"invalid-collision\",\"url\":\"http://test/SearchParameter/invalid-collision\",\"name\":\"invalid-collision\",\"status\":\"active\",\"code\":\"valid-1\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.id..(\"}"),
                 StoredSearchParameter("{\"resourceType\":\"SearchParameter\",\"id\":\"valid-2\",\"url\":\"http://test/SearchParameter/valid-2\",\"name\":\"valid-2\",\"status\":\"active\",\"description\":\"d\",\"code\":\"valid-2\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.name\"}"),
             };
 
@@ -740,7 +743,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 ModelInfoProvider.Instance,
                 _mediator,
                 searchService.CreateMockScopeProvider(),
-                _searchParameterComparer,
+                new SearchParameterComparer(NullLogger<ISearchParameterComparer<SearchParameterInfo>>.Instance),
                 Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
                 Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
                 logger,
@@ -750,7 +753,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
             Assert.True(manager.TryGetSearchParameter("http://test/SearchParameter/valid-1", out _));
             Assert.True(manager.TryGetSearchParameter("http://test/SearchParameter/valid-2", out _));
-            Assert.Equal(1, CountLoadFailures(logger));
+            Assert.False(manager.TryGetSearchParameter("Observation", "valid-1", out _));
+            Assert.False(manager.TryGetSearchParameter("http://test/SearchParameter/invalid-collision", out _));
+            Assert.Equal(3, CountLoadFailures(logger));
         }
 
         [Fact]

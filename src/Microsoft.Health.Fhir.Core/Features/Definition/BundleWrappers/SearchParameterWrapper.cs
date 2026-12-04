@@ -15,7 +15,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 {
     internal class SearchParameterWrapper
     {
-        private readonly Lazy<ParsedFields> _fields;
+        private readonly Lazy<Fields> _fields;
         private readonly Lazy<IReadOnlyList<ITypedElement>> _component;
         private readonly Lazy<VectorSearchParameterConfig> _vectorConfig;
 
@@ -24,32 +24,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
             EnsureArg.IsNotNull(searchParameter, nameof(searchParameter));
             EnsureArg.Is(KnownResourceTypes.SearchParameter, searchParameter.InstanceType, StringComparison.Ordinal, nameof(searchParameter));
 
-            _fields = new Lazy<ParsedFields>(() => ParsedFields.Parse(searchParameter));
-            _component = new Lazy<IReadOnlyList<ITypedElement>>(() =>
-                _fields.Value.HasComponent
-                    ? searchParameter.Children("component").ToArray()
-                    : Array.Empty<ITypedElement>());
-            _vectorConfig = new Lazy<VectorSearchParameterConfig>(() =>
-                _fields.Value.HasExtension
-                    ? searchParameter.Children("extension").ParseVectorConfig()
-                    : null);
+            // Index raw children once without schema-resolving unknown fields (e.g. xpath in R5).
+            // POCOs and decorated elements without a matching source use only named, typed child reads.
+            _fields = new(() => new Fields(searchParameter));
+            _component = new(() => _fields.Value.HasComponent ? searchParameter.Children("component").ToArray() : []);
+            _vectorConfig = new(() => _fields.Value.HasExtension ? searchParameter.Children("extension").ParseVectorConfig() : null);
         }
 
-        public string Name => _fields.Value.Name.GetString("name");
+        public string Name => Scalar("name");
 
-        public string Code => _fields.Value.Code.GetString("code");
+        public string Code => Scalar("code");
 
-        public string Description => _fields.Value.Description.GetString("description");
+        public string Description => Scalar("description");
 
-        public string Status => _fields.Value.Status.GetString("status");
+        public string Status => Scalar("status");
 
 #pragma warning disable CA1056 // URI-like properties should not be strings
-        public string Url => _fields.Value.Url.GetString("url");
+        public string Url => Scalar("url");
 #pragma warning restore CA1056 // URI-like properties should not be strings
 
-        public string Type => _fields.Value.Type.GetString("type");
+        public string Type => Scalar("type");
 
-        public string Expression => _fields.Value.Expression.GetString("expression");
+        public string Expression => Scalar("expression");
 
         public IReadOnlyList<string> Base => _fields.Value.Base;
 
@@ -59,156 +55,77 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 
         public VectorSearchParameterConfig VectorConfig => _vectorConfig.Value;
 
-        // A duplicated scalar throws only when that property is read, as each FhirPath Scalar lookup did.
-        private readonly struct ScalarChild
+        private string Scalar(string name) => _fields.Value.Scalar(name);
+
+        private sealed class Fields
         {
-            private readonly string _value;
-            private readonly bool _hasElement;
-            private readonly bool _isDuplicated;
+            private static readonly string[] Names = ["name", "code", "description", "status", "url", "type", "expression"];
+            private readonly Dictionary<string, string> _scalars = new(Names.Length, StringComparer.Ordinal);
+            private HashSet<string> _duplicates;
 
-            private ScalarChild(string value, bool hasElement, bool isDuplicated)
+            public Fields(ITypedElement element)
             {
-                _value = value;
-                _hasElement = hasElement;
-                _isDuplicated = isDuplicated;
-            }
-
-            public ScalarChild With(string value)
-                => new(_hasElement ? _value : value, true, _hasElement);
-
-            public string GetString(string name)
-                => _isDuplicated ? throw SearchParameterElementReader.MultipleElements(name) : _value;
-        }
-
-        private sealed class ParsedFields
-        {
-            public ScalarChild Name { get; private set; }
-
-            public ScalarChild Code { get; private set; }
-
-            public ScalarChild Description { get; private set; }
-
-            public ScalarChild Status { get; private set; }
-
-            public ScalarChild Url { get; private set; }
-
-            public ScalarChild Expression { get; private set; }
-
-            public ScalarChild Type { get; private set; }
-
-            public IReadOnlyList<string> Base { get; private set; }
-
-            public IReadOnlyList<string> Target { get; private set; }
-
-            public bool HasComponent { get; private set; }
-
-            public bool HasExtension { get; private set; }
-
-            public static ParsedFields Parse(ITypedElement searchParameter)
-            {
-                if (searchParameter.Annotation<ISourceNode>() is { } sourceNode &&
-                    string.Equals(sourceNode.Name, searchParameter.Name, StringComparison.Ordinal))
+                if (element.Annotation<ISourceNode>() is not { } source || source.Name != element.Name)
                 {
-                    return ParseFromSourceNode(sourceNode);
+                    foreach (string name in Names)
+                    {
+                        foreach (var child in element.Children(name))
+                        {
+                            AddScalar(name, child.Value?.ToString());
+                        }
+                    }
+
+                    Base = element.Children("base").AsStringValues().ToArray();
+                    Target = element.Children("target").AsStringValues().ToArray();
+                    HasComponent = true;
+                    HasExtension = true;
+                    return;
                 }
 
-                return ParseFromTypedElement(searchParameter);
-            }
-
-            private static ParsedFields ParseFromSourceNode(ISourceNode sourceNode)
-            {
-                var fields = new ParsedFields();
-                List<string> baseTypes = null;
+                List<string> bases = null;
                 List<string> targets = null;
-                bool hasComponent = false;
-                bool hasExtension = false;
-
-                // Single pass over the backing ISourceNode avoids per-field ITypedElement schema-resolution
-                // scans (except when component/extension are present) while safely ignoring version-removed fields like R5 xpath.
-                foreach (ISourceNode child in sourceNode.Children())
+                foreach (var child in source.Children())
                 {
                     switch (child.Name)
                     {
-                        case "name":
-                            fields.Name = fields.Name.With(child.Text);
+                        case "base" when !string.IsNullOrWhiteSpace(child.Text):
+                            (bases ??= []).Add(child.Text);
                             break;
-                        case "code":
-                            fields.Code = fields.Code.With(child.Text);
-                            break;
-                        case "description":
-                            fields.Description = fields.Description.With(child.Text);
-                            break;
-                        case "status":
-                            fields.Status = fields.Status.With(child.Text);
-                            break;
-                        case "url":
-                            fields.Url = fields.Url.With(child.Text);
-                            break;
-                        case "expression":
-                            fields.Expression = fields.Expression.With(child.Text);
-                            break;
-                        case "type":
-                            fields.Type = fields.Type.With(child.Text);
-                            break;
-                        case "base":
-                            AddStringValue(ref baseTypes, child.Text);
-                            break;
-                        case "target":
-                            AddStringValue(ref targets, child.Text);
+                        case "target" when !string.IsNullOrWhiteSpace(child.Text):
+                            (targets ??= []).Add(child.Text);
                             break;
                         case "component":
-                            hasComponent = true;
+                            HasComponent = true;
                             break;
                         case "extension":
-                            hasExtension = true;
+                            HasExtension = true;
+                            break;
+                        case var name when Array.IndexOf(Names, name) >= 0:
+                            AddScalar(name, child.Text);
                             break;
                     }
                 }
 
-                fields.Base = baseTypes?.ToArray() ?? Array.Empty<string>();
-                fields.Target = targets?.ToArray() ?? Array.Empty<string>();
-                fields.HasComponent = hasComponent;
-                fields.HasExtension = hasExtension;
-                return fields;
+                Base = bases?.ToArray() ?? [];
+                Target = targets?.ToArray() ?? [];
             }
 
-            private static ParsedFields ParseFromTypedElement(ITypedElement searchParameter)
-            {
-                // Children() would type-check every element, and that throws on elements unknown to this
-                // FHIR version (e.g. R5 has no SearchParameter.xpath). Children(name) only visits the named ones.
-                return new ParsedFields
-                {
-                    Name = ReadScalar(searchParameter, "name"),
-                    Code = ReadScalar(searchParameter, "code"),
-                    Description = ReadScalar(searchParameter, "description"),
-                    Status = ReadScalar(searchParameter, "status"),
-                    Url = ReadScalar(searchParameter, "url"),
-                    Expression = ReadScalar(searchParameter, "expression"),
-                    Type = ReadScalar(searchParameter, "type"),
-                    Base = searchParameter.Children("base").AsStringValues().ToArray(),
-                    Target = searchParameter.Children("target").AsStringValues().ToArray(),
-                    HasComponent = true,
-                    HasExtension = searchParameter.Children("extension").Any(),
-                };
-            }
+            public string[] Base { get; }
 
-            private static ScalarChild ReadScalar(ITypedElement searchParameter, string name)
-            {
-                var result = default(ScalarChild);
-                foreach (ITypedElement child in searchParameter.Children(name))
-                {
-                    result = result.With(child.Value?.ToString());
-                }
+            public string[] Target { get; }
 
-                return result;
-            }
+            public bool HasComponent { get; }
 
-            // Matches TypedElementExtensions.AsStringValues: blank values are dropped.
-            private static void AddStringValue(ref List<string> values, string value)
+            public bool HasExtension { get; }
+
+            public string Scalar(string name) => _duplicates?.Contains(name) == true
+                ? throw SearchParameterElementReader.MultipleElements(name) : _scalars.GetValueOrDefault(name);
+
+            private void AddScalar(string name, string value)
             {
-                if (!string.IsNullOrWhiteSpace(value))
+                if (!_scalars.TryAdd(name, value))
                 {
-                    (values ??= new List<string>()).Add(value);
+                    (_duplicates ??= new(StringComparer.Ordinal)).Add(name);
                 }
             }
         }

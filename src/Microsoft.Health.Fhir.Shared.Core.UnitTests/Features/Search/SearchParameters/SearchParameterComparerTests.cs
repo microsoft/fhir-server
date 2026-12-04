@@ -165,8 +165,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
         {
             var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
 
-            // Exceed the 1024-entry LRU cache capacity across concurrent threads to exercise eviction and recency updates.
-            System.Threading.Tasks.Parallel.For(0, 1500, i =>
+            // Exceed the 4096-entry cache capacity across concurrent threads to exercise eviction under concurrency.
+            System.Threading.Tasks.Parallel.For(0, 5000, i =>
             {
                 string exprA = $"Patient.extension('http://example.org/ext-{i}').value";
                 string exprB = $"Patient.extension('http://example.org/ext-{i}').value | Patient.name";

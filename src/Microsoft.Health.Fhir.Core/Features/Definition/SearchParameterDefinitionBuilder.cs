@@ -52,11 +52,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             bool enableTemporalClassification = false)
         {
             EnsureArg.IsNotNull(searchParameters, nameof(searchParameters));
-            EnsureArg.IsNotNull(uriDictionary, nameof(uriDictionary));
-            EnsureArg.IsNotNull(resourceTypeDictionary, nameof(resourceTypeDictionary));
-            EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
-            EnsureArg.IsNotNull(searchParameterComparer, nameof(searchParameterComparer));
-            EnsureArg.IsNotNull(logger, nameof(logger));
 
             SearchParameterDefinitionBuildSession session = CreateSession(uriDictionary, resourceTypeDictionary, modelInfoProvider, searchParameterComparer, logger);
             session.Apply(searchParameters, isSystemDefined, enableTemporalClassification);
@@ -107,22 +102,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return new BundleWrapper(modelInfoProvider.ToTypedElement(rawResource));
         }
 
-        private static SearchParameterInfo GetOrCreateSearchParameterInfo(
-            SearchParameterWrapper searchParameter,
-            SearchParameterDefinitionBuildSession.UrlScope uriDictionary,
-            IModelInfoProvider modelInfoProvider,
-            bool classifyTemporalType)
-        {
-            return uriDictionary.GetOrAdd(
-                searchParameter.Url,
-                _ => classifyTemporalType
-                    ? new SearchParameterInfo(searchParameter, modelInfoProvider)
-                    : new SearchParameterInfo(searchParameter));
-        }
-
         internal static ValidationResult ValidateAndGetFlattenedList(
             IReadOnlyCollection<ITypedElement> searchParamCollection,
-            SearchParameterDefinitionBuildSession.UrlScope uriDictionary,
+            SearchParameterDefinitionBuildSession session,
             IReadOnlySet<SearchParameterInfo> stagedSystemDefined,
             IModelInfoProvider modelInfoProvider,
             bool isSystemDefined,
@@ -159,13 +141,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                 try
                 {
-                    SearchParameterInfo searchParameterInfo = GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType);
+                    SearchParameterInfo searchParameterInfo = session.GetOrCreate(searchParameter, classifyTemporalType);
 
                     // Mark spec-defined search parameters as system-defined.
                     // Once marked, this should remain true across subsequent Build/Apply calls.
                     // Defer in-place mutations until Publish() so a failed Apply or aborted session leaves existing definitions untouched.
                     bool wasSystemDefined = searchParameterInfo.IsSystemDefined ||
-                        (stagedSystemDefined != null && stagedSystemDefined.Contains(searchParameterInfo));
+                        stagedSystemDefined.Contains(searchParameterInfo);
                     if (!wasSystemDefined && isSystemDefined)
                     {
                         (deferredSystemDefined ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
@@ -181,16 +163,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                     if (searchParameterInfo.Code == "_profile" && searchParameterInfo.Type == SearchParamType.Reference)
                     {
-                        // _profile can't be handled as a reference since it points to an external permalink.
-                        // Fix newly created pending instances immediately so Merge sees Uri; defer fixes on existing instances until Publish().
-                        if (uriDictionary.IsPending(searchParameter.Url))
-                        {
-                            searchParameterInfo.Type = SearchParamType.Uri;
-                        }
-                        else
-                        {
-                            (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
-                        }
+                        // Published objects must not change until both validation and propagation succeed.
+                        (deferredProfileTypeFixes ??= new List<SearchParameterInfo>()).Add(searchParameterInfo);
                     }
                 }
                 catch (FormatException)
@@ -213,25 +187,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 (KnownResourceTypes.Resource, SearchParameterInfo.ResourceTypeSearchParameter),
             };
 
-            // _type is a system-defined parameter baked into the FHIR specification.
-            // It must always be marked as such so that SearchParameterStatusManager never sets
-            // IsSearchable = false on it (which causes SearchParameterNotSupportedException
-            // in background tasks that lack an HTTP request context).
-            // Note: Build()/Apply() is called multiple times — once with isSystemDefined=true for the
-            // spec bundle, and again with isSystemDefined=false for custom/user SearchParameters.
-            // We unconditionally set true here because _type is always system-defined regardless
-            // of which call site invokes Build()/Apply().
-            SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
-
-            // Unconditionally register the static ResourceTypeSearchParameter in uriDictionary.
-            // The R4B/R5 bundles include a _type entry whose parsed type may differ from the
-            // authoritative static definition (Token). Overwriting ensures the Token-typed
-            // definition is always the single source of truth.
-            string resourceTypeUrl = SearchParameterInfo.ResourceTypeSearchParameter.Url?.OriginalString;
-            if (!string.IsNullOrWhiteSpace(resourceTypeUrl))
-            {
-                uriDictionary.Set(resourceTypeUrl, SearchParameterInfo.ResourceTypeSearchParameter);
-            }
+            // The static Token definition supersedes the _type entry in the R4B/R5 bundles.
+            session.RegisterResourceType();
 
             // Do the second pass to make sure the definition is valid.
             foreach (var searchParameter in searchParameters)
@@ -256,7 +213,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         continue;
                     }
 
-                    SearchParameterInfo compositeSearchParameter = GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType);
+                    SearchParameterInfo compositeSearchParameter = session.GetOrCreate(searchParameter, classifyTemporalType);
 
                     for (int componentIndex = 0; componentIndex < composites.Count; componentIndex++)
                     {
@@ -264,7 +221,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         var definitionUrl = SearchParameterElementReader.GetComponentDefinition(component);
 
                         if (definitionUrl == null ||
-                            !uriDictionary.TryGetValue(definitionUrl, out SearchParameterInfo componentSearchParameter))
+                            !session.TryGetValue(definitionUrl, out SearchParameterInfo componentSearchParameter))
                         {
                             AddIssue(
                                 Core.Resources.SearchParameterDefinitionInvalidComponentReference,
@@ -326,7 +283,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         }
                     }
 
-                    validatedSearchParameters.Add((baseResourceType, GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType)));
+                    validatedSearchParameters.Add((baseResourceType, session.GetOrCreate(searchParameter, classifyTemporalType)));
                 }
             }
 
@@ -357,27 +314,32 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
         }
 
-        internal readonly struct ValidationResult
+        internal sealed record ValidationResult(
+            List<(string ResourceType, SearchParameterInfo SearchParameter)> Declared,
+            List<SearchParameterInfo> DeferredSystemDefined,
+            List<SearchParameterInfo> DeferredProfileTypeFixes,
+            List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> DeferredComponentResolutions)
         {
-            public ValidationResult(
-                List<(string ResourceType, SearchParameterInfo SearchParameter)> declared,
-                List<SearchParameterInfo> deferredSystemDefined,
-                List<SearchParameterInfo> deferredProfileTypeFixes,
-                List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> deferredComponentResolutions)
+            internal bool FixesProfile(SearchParameterInfo info) => DeferredProfileTypeFixes?.Contains(info, ReferenceEqualityComparer.Instance) == true;
+
+            internal void PublishResolutions()
             {
-                Declared = declared;
-                DeferredSystemDefined = deferredSystemDefined;
-                DeferredProfileTypeFixes = deferredProfileTypeFixes;
-                DeferredComponentResolutions = deferredComponentResolutions;
+                if (DeferredProfileTypeFixes != null)
+                {
+                    foreach (var info in DeferredProfileTypeFixes)
+                    {
+                        info.Type = SearchParamType.Uri;
+                    }
+                }
+
+                if (DeferredComponentResolutions != null)
+                {
+                    foreach (var (component, resolved) in DeferredComponentResolutions)
+                    {
+                        component.ResolvedSearchParameter = resolved;
+                    }
+                }
             }
-
-            public List<(string ResourceType, SearchParameterInfo SearchParameter)> Declared { get; }
-
-            public List<SearchParameterInfo> DeferredSystemDefined { get; }
-
-            public List<SearchParameterInfo> DeferredProfileTypeFixes { get; }
-
-            public List<(SearchParameterComponentInfo Component, SearchParameterInfo Resolved)> DeferredComponentResolutions { get; }
         }
     }
 }
