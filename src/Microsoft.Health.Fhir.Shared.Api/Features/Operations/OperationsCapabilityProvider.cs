@@ -26,7 +26,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations
     /// FHIR versions since the OperationDefinition has a different format
     /// for STU3 compared to R4 and R5.
     /// </summary>
-    public partial class OperationsCapabilityProvider : IProvideCapability
+    public partial class OperationsCapabilityProvider : IProvideRequestDependentCapability
     {
         private readonly OperationsConfiguration _operationConfiguration;
         private readonly FeatureConfiguration _featureConfiguration;
