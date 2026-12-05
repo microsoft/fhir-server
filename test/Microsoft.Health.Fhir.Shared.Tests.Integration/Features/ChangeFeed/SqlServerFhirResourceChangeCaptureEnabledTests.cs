@@ -99,6 +99,37 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.ChangeFeed
         }
 
         [Fact]
+        public async Task GivenChangeCaptureEnabled_WhenHardDeletingVersionedResource_ThenAllVersionsBecomeInvisible()
+        {
+            var saved = await _fixture.Mediator.UpsertResourceAsync(Samples.GetJsonSample("Weight"));
+            var updatedResource = Samples.GetJsonSample("WeightInGrams").ToPoco();
+            updatedResource.Id = saved.RawResourceElement.Id;
+            var updated = await _fixture.Mediator.UpsertResourceAsync(updatedResource.ToResourceElement(), WeakETag.FromVersionId(saved.RawResourceElement.VersionId));
+
+            await _fixture.DataStore.HardDeleteAsync(new ResourceKey("Observation", saved.RawResourceElement.Id), false, false, CancellationToken.None);
+
+            Assert.Null(await _fixture.DataStore.GetAsync(new ResourceKey("Observation", saved.RawResourceElement.Id, saved.RawResourceElement.VersionId), CancellationToken.None));
+            Assert.Null(await _fixture.DataStore.GetAsync(new ResourceKey("Observation", saved.RawResourceElement.Id, updated.RawResourceElement.VersionId), CancellationToken.None));
+
+            using var conn = await _fixture.SqlConnectionWrapperFactory.ObtainSqlConnectionWrapperAsync(CancellationToken.None, false);
+            using var cmd = conn.CreateRetrySqlCommand();
+            cmd.CommandText = "SELECT Version, IsHistory, IsDeleted, RawResource, HistoryTransactionId FROM dbo.Resource WHERE ResourceId = @id AND ResourceTypeId = (SELECT ResourceTypeId FROM dbo.ResourceType WHERE Name = 'Observation') ORDER BY Version";
+            cmd.Parameters.AddWithValue("@id", saved.RawResourceElement.Id);
+            using var reader = await cmd.ExecuteReaderAsync(CancellationToken.None);
+            for (var version = 1; version <= 2; version++)
+            {
+                Assert.True(await reader.ReadAsync(CancellationToken.None));
+                Assert.Equal(version, reader.GetInt32(0));
+                Assert.Equal(version == 1, reader.GetBoolean(1));
+                Assert.True(reader.GetBoolean(2));
+                Assert.Equal(new byte[] { 0x0F }, (byte[])reader.GetValue(3));
+                Assert.False(reader.IsDBNull(4));
+            }
+
+            Assert.False(await reader.ReadAsync(CancellationToken.None));
+        }
+
+        [Fact]
         public async Task GivenADatabaseSupportsResourceChangeCapture_WhenImportingNegativeVersions_ThenResourceChangesShouldBeReturned()
         {
             await ExecuteSql("TRUNCATE TABLE dbo.Resource");

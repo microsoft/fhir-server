@@ -8,6 +8,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
+using System.Data.SqlTypes;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -717,7 +718,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                         out bool isPartialEntry,
                                         out bool isRawResourceMetaSet,
                                         out string searchParameterHash,
-                                        out byte[] rawResourceBytes,
+                                        out SqlBytes rawResourceBytes,
+                                        out long? transactionId,
+                                        out int? offsetInFile,
                                         out bool isInvisible,
                                         out bool isHistory,
                                         out double? semanticDistance);
@@ -742,8 +745,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                     {
                                         rawResource = new Lazy<string>(() =>
                                         {
-                                            using var rawResourceStream = new MemoryStream(rawResourceBytes);
-                                            var decompressedResource = _compressedRawResourceConverter.ReadCompressedRawResource(rawResourceStream);
+                                            var decompressedResource = SqlStoreClient.ReadRawResource(rawResourceBytes, _compressedRawResourceConverter.ReadCompressedRawResource, transactionId, offsetInFile, _sqlRetryService, _logger);
 
                                             _logger.LogDebug("{NameOfResourceSurrogateId}: {ResourceSurrogateId}; {NameOfResourceTypeId}: {ResourceTypeId}; Decompressed length: {RawResourceLength}", nameof(resourceSurrogateId), resourceSurrogateId, nameof(resourceTypeId), resourceTypeId, decompressedResource.Length);
 
@@ -1043,7 +1045,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             out bool isPartialEntry,
                             out bool isRawResourceMetaSet,
                             out string searchParameterHash,
-                            out byte[] rawResourceBytes,
+                            out SqlBytes rawResourceBytes,
+                            out long? transactionId,
+                            out int? offsetInFile,
                             out bool isInvisible,
                             out bool isHistory,
                             out double? _);
@@ -1053,8 +1057,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             continue;
                         }
 
-                        using var rawResourceStream = new MemoryStream(rawResourceBytes);
-                        var rawResource = _compressedRawResourceConverter.ReadCompressedRawResource(rawResourceStream);
+                        var rawResource = SqlStoreClient.ReadRawResource(rawResourceBytes, _compressedRawResourceConverter.ReadCompressedRawResource, transactionId, offsetInFile, _sqlRetryService, _logger);
 
                         if (string.IsNullOrEmpty(rawResource))
                         {
@@ -1906,7 +1909,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             out bool isPartialEntry,
             out bool isRawResourceMetaSet,
             out string searchParameterHash,
-            out byte[] rawResourceBytes,
+            out SqlBytes rawResourceBytes,
+            out long? transactionId,
+            out int? offsetInFile,
             out bool isInvisible,
             out bool isHistory,
             out double? semanticDistance)
@@ -1921,9 +1926,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             isPartialEntry = reader.Read(_isPartial, 7);
             isRawResourceMetaSet = reader.Read(VLatest.Resource.IsRawResourceMetaSet, 8);
             searchParameterHash = reader.Read(VLatest.Resource.SearchParamHash, 9);
-            rawResourceBytes = reader.GetSqlBytes(10).Value;
-            isInvisible = rawResourceBytes.Length == 1 && rawResourceBytes[0] == 0xF;
-            isHistory = readIsHistory && reader.FieldCount > 11 ? reader.Read(VLatest.Resource.IsHistory, 11) : false;
+            rawResourceBytes = reader.GetSqlBytes(10);
+            var transactionIdOrdinal = -1;
+            var offsetOrdinal = -1;
+            var isHistoryOrdinal = -1;
+            for (var ordinal = 11; ordinal < reader.FieldCount; ordinal++)
+            {
+                var columnName = reader.GetName(ordinal);
+                if (string.Equals(columnName, VLatest.Resource.TransactionId.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    transactionIdOrdinal = ordinal;
+                }
+                else if (string.Equals(columnName, VLatest.Resource.OffsetInFile.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    offsetOrdinal = ordinal;
+                }
+                else if (string.Equals(columnName, VLatest.Resource.IsHistory.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    isHistoryOrdinal = ordinal;
+                }
+            }
+
+            transactionId = transactionIdOrdinal >= 0 && !reader.IsDBNull(transactionIdOrdinal) ? reader.GetInt64(transactionIdOrdinal) : (long?)null;
+            offsetInFile = offsetOrdinal >= 0 && !reader.IsDBNull(offsetOrdinal) ? reader.GetInt32(offsetOrdinal) : (int?)null;
+            isInvisible = rawResourceBytes != null && !rawResourceBytes.IsNull && rawResourceBytes.Value.Length == 1 && rawResourceBytes.Value[0] == 0xF;
+            isHistory = readIsHistory && isHistoryOrdinal >= 0 && reader.GetBoolean(isHistoryOrdinal);
 
             // Resources returned by _include/_revinclude are not semantic matches and have no distance.
             semanticDistance = readSemanticScore && reader.GetValue(SemanticDistanceColumnName) is var distance and not DBNull
@@ -2295,7 +2322,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                         out bool isPartialEntry,
                                         out bool isRawResourceMetaSet,
                                         out string searchParameterHash,
-                                        out byte[] rawResourceBytes,
+                                        out SqlBytes rawResourceBytes,
+                                        out long? transactionId,
+                                        out int? offsetInFile,
                                         out bool isInvisible,
                                         out bool isHistory,
                                         out double? _);
@@ -2309,8 +2338,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                     {
                                         var rawResource = new Lazy<string>(() =>
                                         {
-                                            using var rawResourceStream = new MemoryStream(rawResourceBytes);
-                                            var decompressedResource = _compressedRawResourceConverter.ReadCompressedRawResource(rawResourceStream);
+                                            var decompressedResource = SqlStoreClient.ReadRawResource(rawResourceBytes, _compressedRawResourceConverter.ReadCompressedRawResource, transactionId, offsetInFile, _sqlRetryService, _logger);
 
                                             _logger.LogDebug("{NameOfResourceSurrogateId}: {ResourceSurrogateId}; {NameOfResourceTypeId}: {ResourceTypeId}; Decompressed length: {RawResourceLength}", nameof(resourceSurrogateId), resourceSurrogateId, nameof(resourceTypeId), resourceTypeId, decompressedResource.Length);
 

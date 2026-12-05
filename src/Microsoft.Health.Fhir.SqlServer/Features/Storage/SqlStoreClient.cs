@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Data.SqlTypes;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -120,7 +121,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     if (reader.FieldCount > 4 && version == 0)
                     {
                         matchedVersion = reader.Read(table.Version, 4).ToString();
-                        matchedRawResource = new RawResource(ReadRawResource(reader, decompress, 5), FhirResourceFormat.Json, true);
+                        var rawResourceBytes = CopySqlBytes(reader.GetSqlBytes(5));
+                        var transactionId = reader.FieldCount > 6 && !reader.IsDBNull(6) ? reader.GetInt64(6) : (long?)null;
+                        var offsetInFile = reader.FieldCount > 7 && !reader.IsDBNull(7) ? reader.GetInt32(7) : (int?)null;
+                        matchedRawResource = new RawResource(new Lazy<string>(() => ReadRawResource(rawResourceBytes, decompress, transactionId, offsetInFile, _sqlRetryService, _logger)), FhirResourceFormat.Json, true);
                     }
 
                     return (new ResourceDateKey(resourceTypeId, resourceId, resourceSurrogateId, version.ToString(CultureInfo.InvariantCulture)), (matchedVersion, matchedRawResource));
@@ -130,24 +134,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return resources;
         }
 
-        private static Lazy<string> ReadRawResource(SqlDataReader reader, Func<MemoryStream, string> decompress, int index)
+        internal static string ReadRawResource(SqlBytes rawResourceBytes, Func<MemoryStream, string> decompress, long? transactionId, int? offsetInFile, ISqlRetryService sqlRetryService, ILogger logger)
         {
-            var rawResourceBytes = reader.GetSqlBytes(index).Value;
-            Lazy<string> rawResource;
-            if (rawResourceBytes.Length == 1 && rawResourceBytes[0] == 0xF) // invisible resource
+            return ReadRawResource(rawResourceBytes == null || rawResourceBytes.IsNull ? null : rawResourceBytes.Value, decompress, transactionId, offsetInFile, sqlRetryService, logger);
+        }
+
+        private static string ReadRawResource(byte[] rawResourceBytes, Func<MemoryStream, string> decompress, long? transactionId, int? offsetInFile, ISqlRetryService sqlRetryService, ILogger logger)
+        {
+            if (rawResourceBytes == null)
             {
-                rawResource = new Lazy<string>(_invisibleResource);
-            }
-            else
-            {
-                rawResource = new Lazy<string>(() =>
+                if (!offsetInFile.HasValue || !transactionId.HasValue)
                 {
-                    using var rawResourceStream = new MemoryStream(rawResourceBytes);
-                    return decompress(rawResourceStream);
-                });
+                    throw new InvalidDataException("A raw resource must be present in SQL or have a transaction ID and lake offset.");
+                }
+
+                SqlAdlsStore.Initialize(sqlRetryService, logger);
+                return SqlAdlsStore.ReadResource(transactionId.Value, offsetInFile.Value);
             }
 
-            return rawResource;
+            if (rawResourceBytes.Length == 1 && rawResourceBytes[0] == 0xF)
+            {
+                return _invisibleResource;
+            }
+
+            using var rawResourceStream = new MemoryStream(rawResourceBytes);
+            return decompress(rawResourceStream);
+        }
+
+        private static byte[] CopySqlBytes(SqlBytes bytes)
+        {
+            return bytes == null || bytes.IsNull ? null : bytes.Value.ToArray();
+        }
+
+        private Lazy<string> ReadRawResource(SqlDataReader reader, Func<MemoryStream, string> decompress, int rawIndex, int transactionIdIndex, int offsetIndex)
+        {
+            var rawResourceBytes = CopySqlBytes(reader.GetSqlBytes(rawIndex));
+            var transactionId = reader.FieldCount > transactionIdIndex && !reader.IsDBNull(transactionIdIndex) ? reader.GetInt64(transactionIdIndex) : (long?)null;
+            var offsetInFile = reader.FieldCount > offsetIndex && !reader.IsDBNull(offsetIndex) ? reader.GetInt32(offsetIndex) : (int?)null;
+            return new Lazy<string>(() => ReadRawResource(rawResourceBytes, decompress, transactionId, offsetInFile, _sqlRetryService, _logger));
         }
 
         internal async Task<IReadOnlyList<ResourceWrapper>> GetResourcesByTransactionIdAsync(long transactionId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, CancellationToken cancellationToken)
@@ -158,7 +182,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (await cmd.ExecuteReaderAsync(_sqlRetryService, (reader) => { return ReadResourceWrapper(reader, true, decompress, getResourceTypeName); }, _logger, cancellationToken)).Where(_ => _.RawResource.Data != _invisibleResource).ToList();
         }
 
-        private static ResourceWrapper ReadResourceWrapper(SqlDataReader reader, bool readRequestMethod, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName)
+        private ResourceWrapper ReadResourceWrapper(SqlDataReader reader, bool readRequestMethod, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName)
         {
             var resourceTypeId = reader.Read(VLatest.Resource.ResourceTypeId, 0);
             var resourceId = reader.Read(VLatest.Resource.ResourceId, 1);
@@ -166,10 +190,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             var version = reader.Read(VLatest.Resource.Version, 3);
             var isDeleted = reader.Read(VLatest.Resource.IsDeleted, 4);
             var isHistory = reader.Read(VLatest.Resource.IsHistory, 5);
-            var rawResource = ReadRawResource(reader, decompress, 6);
             var isRawResourceMetaSet = reader.Read(VLatest.Resource.IsRawResourceMetaSet, 7);
             var searchParamHash = reader.Read(VLatest.Resource.SearchParamHash, 8);
             var requestMethod = readRequestMethod ? reader.Read(VLatest.Resource.RequestMethod, 9) : null;
+            var rawResource = ReadRawResource(reader, decompress, 6, readRequestMethod ? 10 : 9, readRequestMethod ? 11 : 10);
             return new ResourceWrapper(
                 resourceId,
                 version.ToString(CultureInfo.InvariantCulture),

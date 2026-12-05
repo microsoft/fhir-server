@@ -81,12 +81,11 @@ BEGIN TRY
 
   BEGIN TRANSACTION
 
-  -- Update the search parameter hash value in the main resource table
+  -- Update the search parameter hash value in the current resource table
   UPDATE B
     SET SearchParamHash = A.SearchParamHash
     OUTPUT deleted.ResourceTypeId, deleted.ResourceSurrogateId INTO @Ids 
-    FROM @Resources A JOIN dbo.Resource B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceSurrogateId = A.ResourceSurrogateId
-    WHERE B.IsHistory = 0
+    FROM @Resources A JOIN dbo.CurrentResources B ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceSurrogateId = A.ResourceSurrogateId
   SET @Rows = @@rowcount
 
   -- ResourceWriteClaim - Incremental update pattern
@@ -156,16 +155,18 @@ BEGIN TRY
       OPTION (HASH JOIN)
 
   DELETE FROM A
-    FROM dbo.ReferenceSearchParam A WITH (INDEX = 1)
-    WHERE EXISTS 
-            (SELECT * 
-               FROM @ReferenceSearchParamsDelete B 
-               WHERE B.ResourceTypeId = A.ResourceTypeId 
+    FROM dbo.ReferenceSearchParams A
+    WHERE EXISTS
+            (SELECT *
+               FROM @ReferenceSearchParamsDelete B
+                    LEFT JOIN dbo.ResourceIdIntMap M ON M.ResourceTypeId = B.ReferenceResourceTypeId AND M.ResourceId = B.ReferenceResourceId
+               WHERE B.ResourceTypeId = A.ResourceTypeId
                  AND B.ResourceSurrogateId = A.ResourceSurrogateId
                  AND B.SearchParamId = A.SearchParamId
                  AND (B.BaseUri = A.BaseUri OR B.BaseUri IS NULL AND A.BaseUri IS NULL)
                  AND (B.ReferenceResourceTypeId = A.ReferenceResourceTypeId OR B.ReferenceResourceTypeId IS NULL AND A.ReferenceResourceTypeId IS NULL)
-                 AND B.ReferenceResourceId = A.ReferenceResourceId
+                 AND ((A.ReferenceResourceIdInt = 0 AND A.ReferenceResourceId = B.ReferenceResourceId)
+                      OR (A.ReferenceResourceIdInt <> 0 AND A.ReferenceResourceIdInt = M.ResourceIdInt))
              )
 
   INSERT INTO @ReferenceSearchParamsInsert

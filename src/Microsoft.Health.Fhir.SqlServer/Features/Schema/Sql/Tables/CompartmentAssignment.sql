@@ -3,7 +3,7 @@
     ResourceTypeId              smallint            NOT NULL,
     ResourceSurrogateId         bigint              NOT NULL,
     CompartmentTypeId           tinyint             NOT NULL,
-    ReferenceResourceId         varchar(64)         COLLATE Latin1_General_100_CS_AS NOT NULL,
+    ReferenceResourceId         varchar(128)        COLLATE Latin1_General_100_CS_AS NOT NULL,
     CONSTRAINT PKC_CompartmentAssignment PRIMARY KEY CLUSTERED (ResourceTypeId, ResourceSurrogateId, CompartmentTypeId, ReferenceResourceId)
     WITH (DATA_COMPRESSION = PAGE)
     ON PartitionScheme_ResourceTypeId(ResourceTypeId),

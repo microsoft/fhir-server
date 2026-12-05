@@ -8,7 +8,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
     public static class SchemaVersionConstants
     {
         public const int Min = (int)SchemaVersion.V113;
-        public const int Max = (int)SchemaVersion.V122;
+        public const int Max = (int)SchemaVersion.V123;
         public const int MinForUpgrade = (int)SchemaVersion.V111; // this is the latest full schema snapshot, starting with which we can upgrade to the latest version.
         public const int SearchParameterStatusSchemaVersion = (int)SchemaVersion.V6;
         public const int SupportForReferencesWithMissingTypeVersion = (int)SchemaVersion.V7;
@@ -32,7 +32,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
         public const int ExportTimeTravel = (int)SchemaVersion.V44;
         public const int Merge = (int)SchemaVersion.V50;
         public const int IncrementalImport = (int)SchemaVersion.V53;
-        public const int LakePrerequisite = (int)SchemaVersion.V84;
+        public const int LakePrerequisite = (int)SchemaVersion.V123;
         public const int MergeThrottling = (int)SchemaVersion.V87;
         public const int SearchParameterOptimisticConcurrency = (int)SchemaVersion.V95;
         public const int SearchParameterMaxLastUpdatedStoredProcedure = (int)SchemaVersion.V96;
