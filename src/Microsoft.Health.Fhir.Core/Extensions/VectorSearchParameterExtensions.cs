@@ -10,7 +10,7 @@ using System.Linq;
 using Hl7.Fhir.ElementModel;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
+using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core.Extensions
@@ -27,7 +27,7 @@ namespace Microsoft.Health.Fhir.Core.Extensions
         {
             ITypedElement[] vectorExtensions = extensions
                 .Where(extension => string.Equals(
-                    extension.Scalar("url")?.ToString(),
+                    SearchParameterElementReader.GetStringChild(extension, "url"),
                     VectorSearchParameterConfig.ExtensionUrl,
                     StringComparison.Ordinal))
                 .ToArray();
@@ -43,17 +43,10 @@ namespace Microsoft.Health.Fhir.Core.Extensions
             }
 
             var configuration = new VectorSearchParameterConfig();
-            foreach (ITypedElement nestedExtension in vectorExtensions[0].Select("extension"))
+            foreach (ITypedElement nestedExtension in vectorExtensions[0].Children("extension"))
             {
-                string url = nestedExtension.Scalar("url")?.ToString();
-
-                // Typed FHIR values are culture-neutral; formatting them with the server culture changes decimals.
-                string value = Convert.ToString(
-                    nestedExtension.Scalar("value") ??
-                    nestedExtension.Scalar("valueCode") ??
-                    nestedExtension.Scalar("valueInteger") ??
-                    nestedExtension.Scalar("valueDecimal"),
-                    CultureInfo.InvariantCulture);
+                string url = SearchParameterElementReader.GetStringChild(nestedExtension, "url");
+                string value = SearchParameterElementReader.GetExtensionChoiceValue(nestedExtension);
 
                 if (string.Equals(url, VectorSearchParameterConfig.ExtractionPolicyExtensionUrl, StringComparison.Ordinal))
                 {

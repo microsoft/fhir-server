@@ -9,23 +9,14 @@ using System.Linq;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
 using Microsoft.Health.Fhir.Core.Extensions;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 {
-    internal class SearchParameterWrapper
+    internal sealed class SearchParameterWrapper
     {
-        private readonly Lazy<string> _url;
+        private readonly Lazy<Fields> _fields;
         private readonly Lazy<IReadOnlyList<ITypedElement>> _component;
-        private readonly Lazy<string> _expression;
-        private readonly Lazy<IReadOnlyList<string>> _base;
-        private readonly Lazy<string> _name;
-        private readonly Lazy<string> _code;
-        private readonly Lazy<IReadOnlyList<string>> _target;
-        private readonly Lazy<string> _description;
-        private readonly Lazy<string> _status;
-        private Lazy<string> _type;
         private readonly Lazy<VectorSearchParameterConfig> _vectorConfig;
 
         public SearchParameterWrapper(ITypedElement searchParameter)
@@ -33,42 +24,116 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
             EnsureArg.IsNotNull(searchParameter, nameof(searchParameter));
             EnsureArg.Is(KnownResourceTypes.SearchParameter, searchParameter.InstanceType, StringComparison.Ordinal, nameof(searchParameter));
 
-            _name = new Lazy<string>(() => searchParameter.Scalar("name")?.ToString());
-            _code = new Lazy<string>(() => searchParameter.Scalar("code")?.ToString());
-            _description = new Lazy<string>(() => searchParameter.Scalar("description")?.ToString());
-            _status = new Lazy<string>(() => searchParameter.Scalar("status")?.ToString());
-            _url = new Lazy<string>(() => searchParameter.Scalar("url")?.ToString());
-            _expression = new Lazy<string>(() => searchParameter.Scalar("expression")?.ToString());
-            _type = new Lazy<string>(() => searchParameter.Scalar("type")?.ToString());
-
-            _base = new Lazy<IReadOnlyList<string>>(() => searchParameter.Select("base")?.AsStringValues().ToArray());
-            _component = new Lazy<IReadOnlyList<ITypedElement>>(() => searchParameter.Select("component")?.ToArray());
-            _target = new Lazy<IReadOnlyList<string>>(() => searchParameter.Select("target")?.AsStringValues().ToArray());
-            _vectorConfig = new Lazy<VectorSearchParameterConfig>(() => searchParameter.Select("extension").ParseVectorConfig());
+            // Index raw children once without schema-resolving unknown fields (e.g. xpath in R5).
+            // POCOs and decorated elements without a matching source use only named, typed child reads.
+            _fields = new(() => new Fields(searchParameter));
+            _component = new(() => _fields.Value.HasComponent ? searchParameter.Children("component").ToArray() : []);
+            _vectorConfig = new(() => _fields.Value.HasExtension ? searchParameter.Children("extension").ParseVectorConfig() : null);
         }
 
-        public string Name => _name.Value;
+        public string Name => Scalar("name");
 
-        public string Code => _code.Value;
+        public string Code => Scalar("code");
 
-        public string Description => _description.Value;
+        public string Description => Scalar("description");
 
-        public string Status => _status.Value;
+        public string Status => Scalar("status");
 
 #pragma warning disable CA1056 // URI-like properties should not be strings
-        public string Url => _url.Value;
+        public string Url => Scalar("url");
 #pragma warning restore CA1056 // URI-like properties should not be strings
 
-        public string Type => _type.Value;
+        public string Type => Scalar("type");
 
-        public string Expression => _expression.Value;
+        public string Expression => Scalar("expression");
 
-        public IReadOnlyList<string> Base => _base.Value;
+        public IReadOnlyList<string> Base => _fields.Value.Base;
 
-        public IReadOnlyList<string> Target => _target.Value;
+        public IReadOnlyList<string> Target => _fields.Value.Target;
 
         public IReadOnlyList<ITypedElement> Component => _component.Value;
 
         public VectorSearchParameterConfig VectorConfig => _vectorConfig.Value;
+
+        private string Scalar(string name) => _fields.Value.Scalar(name);
+
+        private sealed class Fields
+        {
+            private static readonly string[] Names = ["name", "code", "description", "status", "url", "type", "expression"];
+            private readonly Dictionary<string, string> _scalars = new(Names.Length, StringComparer.Ordinal);
+            private HashSet<string> _duplicates;
+
+            public Fields(ITypedElement element)
+            {
+                if (element.Annotation<ISourceNode>() is not { } source || source.Name != element.Name)
+                {
+                    foreach (string name in Names)
+                    {
+                        foreach (var child in element.Children(name))
+                        {
+                            AddScalar(name, child.Value?.ToString());
+                        }
+                    }
+
+                    Base = element.Children("base").AsStringValues().ToArray();
+                    Target = element.Children("target").AsStringValues().ToArray();
+                    HasComponent = true;
+                    HasExtension = true;
+                    return;
+                }
+
+                List<string> bases = null;
+                List<string> targets = null;
+                foreach (var child in source.Children())
+                {
+                    switch (child.Name)
+                    {
+                        case "base" when !string.IsNullOrWhiteSpace(child.Text):
+                            (bases ??= []).Add(child.Text);
+                            break;
+                        case "target" when !string.IsNullOrWhiteSpace(child.Text):
+                            (targets ??= []).Add(child.Text);
+                            break;
+                        case "component":
+                            HasComponent = true;
+                            break;
+                        case "extension":
+                            HasExtension = true;
+                            break;
+                        case "name":
+                        case "code":
+                        case "description":
+                        case "status":
+                        case "url":
+                        case "type":
+                        case "expression":
+                            AddScalar(child.Name, child.Text);
+                            break;
+                    }
+                }
+
+                Base = bases?.ToArray() ?? [];
+                Target = targets?.ToArray() ?? [];
+            }
+
+            public IReadOnlyList<string> Base { get; }
+
+            public IReadOnlyList<string> Target { get; }
+
+            public bool HasComponent { get; }
+
+            public bool HasExtension { get; }
+
+            public string Scalar(string name) => _duplicates?.Contains(name) == true
+                ? throw SearchParameterElementReader.MultipleElements(name) : _scalars.GetValueOrDefault(name);
+
+            private void AddScalar(string name, string value)
+            {
+                if (!_scalars.TryAdd(name, value))
+                {
+                    (_duplicates ??= new(StringComparer.Ordinal)).Add(name);
+                }
+            }
+        }
     }
 }

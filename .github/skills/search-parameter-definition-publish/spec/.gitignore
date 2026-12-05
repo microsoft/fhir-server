@@ -1,0 +1,4 @@
+tla2tools.jar
+generated/
+states/
+*.out

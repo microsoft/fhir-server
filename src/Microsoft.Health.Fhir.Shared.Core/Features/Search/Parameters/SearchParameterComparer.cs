@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -26,6 +27,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 {
     public class SearchParameterComparer : ISearchParameterComparer<SearchParameterInfo>
     {
+        private const int MaxCachedExpressions = 4096;
+        private const int MaxCachedExpressionLength = 4096;
+
+        // Parsing dominates comparison cost and the same expressions are compared many times during startup.
+        private readonly ConcurrentDictionary<string, Expression[]> _flattenedExpressions = new(StringComparer.Ordinal);
         private readonly FhirPathCompiler _compiler;
         private readonly ILogger<ISearchParameterComparer<SearchParameterInfo>> _logger;
 
@@ -170,9 +176,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                     return CompareBaseTypeExpression(x, y);
                 }
 
-                var expX = _compiler.Parse(x);
-                var expY = _compiler.Parse(y);
-                return CompareExpression(expX, expY);
+                return CompareFlattenedExpressions(GetFlattenedExpression(x), GetFlattenedExpression(y));
             }
             catch (Exception ex)
             {
@@ -210,21 +214,35 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             return IsBaseResourceType(resourceTypeY) ? 1 : int.MinValue;
         }
 
-        private int CompareExpression(Expression x, Expression y)
+        private IReadOnlyList<Expression> GetFlattenedExpression(string expression)
         {
-            if (x == null || y == null)
+            if (expression.Length > MaxCachedExpressionLength)
             {
-                return int.MinValue;
+                var uncached = new List<Expression>();
+                Flatten(_compiler.Parse(expression), uncached);
+                return uncached;
             }
 
-            var expsX = new List<Expression>();
-            var expsY = new List<Expression>();
+            if (_flattenedExpressions.TryGetValue(expression, out Expression[] cached))
+            {
+                return cached;
+            }
 
-            Flatten(x, expsX);
-            Flatten(y, expsY);
+            var flattened = new List<Expression>();
+            Flatten(_compiler.Parse(expression), flattened);
+            Expression[] snapshot = flattened.ToArray();
 
-            _logger.LogInformation($"Flatten '{x}' to {expsX.Count} expressions.");
-            _logger.LogInformation($"Flatten '{y}' to {expsY.Count} expressions.");
+            if (_flattenedExpressions.Count >= MaxCachedExpressions)
+            {
+                _flattenedExpressions.Clear();
+            }
+
+            _flattenedExpressions.TryAdd(expression, snapshot);
+            return snapshot;
+        }
+
+        private static int CompareFlattenedExpressions(IReadOnlyList<Expression> expsX, IReadOnlyList<Expression> expsY)
+        {
             if (expsX.Count <= expsY.Count)
             {
                 foreach (var expX in expsX)
@@ -235,7 +253,6 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                     }
                 }
 
-                _logger.LogInformation($"{expsX.Count} expressions.");
                 return expsX.Count == expsY.Count ? 0 : -1;
             }
 
