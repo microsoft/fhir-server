@@ -13,16 +13,13 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Api.Features.Filters;
-using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
-using Microsoft.Health.Fhir.Core.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Features.Schema;
@@ -41,17 +38,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int _stackDepth = 0;
 
         private const string _joinShift = "     ";
-        private const string ApproximateQueryVariable = "@SemanticQuery";
-        private const string SemanticDistanceColumnName = "SemanticDistance";
         internal const string ParametersHashStart = "/* HASH ";
         internal const string ParametersHashEnd = " */";
 
-        private string _cteMainSelect; // This is represents the CTE that is the main selector for use with includes
-        private List<string> _includeCteIds;
-        private Dictionary<string, List<string>> _includeLimitCtesByResourceType; // ctes of each include value, by their resource type
-
-        // Include:iterate may be applied on results from multiple ctes
-        private List<string> _includeFromCteIds;
+        private string _cteMainSelect; // Match CTE from which includes expand.
+        private IncludeSqlWriter _includeWriter;
 
         private int _tableExpressionCounter = -1;
         private int _smartv2ScopeUnionCTE = -1;
@@ -64,7 +55,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private bool _firstChainAfterUnionVisited = false;
         private int _lastChainAfterUnionPredecessorIndex = -1;
         private bool _lastChainAfterUnionJoinOnTarget = false;
-        private HashSet<int> _cteToLimit = new HashSet<int>();
         private bool _hasIdentifier = false;
         private int _searchParamCount = 0;
         private bool previousSqlQueryGeneratorFailure = false;
@@ -121,6 +111,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public ISqlServerFhirModel Model { get; }
 
+        private IncludeSqlWriter Includes => _includeWriter ??= new IncludeSqlWriter(StringBuilder, Parameters, Model);
+
         public override object VisitSqlRoot(SqlRootExpression expression, SearchOptions context)
         {
             if (!(context is SearchOptions searchOptions))
@@ -131,20 +123,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _rootExpression = expression;
             SqlSearchOptions sqlSearchOptions = context as SqlSearchOptions;
             bool isVectorSearch = sqlSearchOptions?.PreparedVectorQuery != null;
-            int approximateCandidateMultiplier = 0;
-            bool isApproximateVectorSearch = isVectorSearch && UsesApproximateVectorSearch(sqlSearchOptions, out approximateCandidateMultiplier);
+            int? approximateCandidateMultiplier = isVectorSearch ? SemanticSearchSqlWriter.GetCandidateMultiplier(sqlSearchOptions) : null;
 
             // _include/_revinclude expand only the returned semantic matches, so the Top CTE ranks and pages them before
             // the include CTEs run; the final select then reads their distance instead of searching vectors again.
             _semanticMatchesRankedInTop = TopRewriter.SemanticMatchesExpandIncludes(expression, context)
                 && expression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Top);
 
-            if (isApproximateVectorSearch)
+            if (approximateCandidateMultiplier.HasValue)
             {
-                // VECTOR_SEARCH accepts only a variable as the query vector, so it cannot be cast inline.
-                object queryEmbeddingParameter = Parameters.AddParameter(SqlVectorFormatter.Format(sqlSearchOptions.PreparedVectorQuery.Embedding), includeInHash: false);
-                StringBuilder.Append("DECLARE ").Append(ApproximateQueryVariable).Append(" VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append(") = CAST(")
-                    .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).AppendLine("));");
+                SemanticSearchSqlWriter.AppendQueryDeclaration(GetContext(), sqlSearchOptions.PreparedVectorQuery);
             }
 
             // Fail-closed invariant: when a SMART compartment membership context was attached for this search
@@ -172,7 +160,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     throw new InvalidOperationException("Expected no predicates on the Resource table because of the presence of TableExpressions");
                 }
 
-                bool isIncludesCount = IsIncludesCount(context);
+                bool isIncludesCount = IncludeSqlWriter.IsIncludesCount(context);
 
                 // Union expressions must be executed first than all other expressions. The overral idea is that Union All expressions will
                 // filter the highest group of records, and the following expressions will be executed on top of this group of records.
@@ -197,7 +185,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 if (_semanticMatchesRankedInTop)
                 {
-                    StringBuilder.Append(", ").Append(SemanticDistanceColumnName).Append(" float");
+                    StringBuilder.Append(", ").Append(SemanticSearchSqlWriter.DistanceColumnName).Append(" float");
                 }
 
                 if (!isIncludesCount)
@@ -254,7 +242,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         {
                             sb.Remove(sb.Length - 1, 1); // remove last comma
                             AddParametersHash(); // hash is required in upper SQL
-                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue" : string.Empty)}{(_semanticMatchesRankedInTop ? $", {SemanticDistanceColumnName}" : string.Empty)} FROM cte{_tableExpressionCounter}");
+                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue" : string.Empty)}{(_semanticMatchesRankedInTop ? $", {SemanticSearchSqlWriter.DistanceColumnName}" : string.Empty)} FROM cte{_tableExpressionCounter}");
                             AddOptionClause();
 
                             if (_smartV2UnionVisited)
@@ -328,7 +316,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                     // The $includes count is over distinct (ResourceTypeId, ResourceSurrogateId) pairs, which a single
                     // count_big(DISTINCT ...) cannot express, so the distinct set is computed in a derived table below.
-                    StringBuilder.AppendLine(IsIncludesCount(context) ? "count_big(*)" : "count_big(DISTINCT Sid1)");
+                    StringBuilder.AppendLine(IncludeSqlWriter.IsIncludesCount(context) ? "count_big(*)" : "count_big(DISTINCT Sid1)");
                 }
                 else
                 {
@@ -384,7 +372,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (_semanticMatchesRankedInTop)
                 {
                     // Matches carry the distance ranked by Top; included resources carry NULL.
-                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticDistanceColumnName);
+                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticSearchSqlWriter.DistanceColumnName);
                 }
                 else if (isVectorSearch)
                 {
@@ -428,7 +416,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 if (isVectorSearch && !_semanticMatchesRankedInTop)
                 {
-                    AppendSemanticSearch(sqlSearchOptions, isApproximateVectorSearch, approximateCandidateMultiplier, expression, resourceTableAlias, TableExpressionName(_tableExpressionCounter));
+                    SemanticSearchSqlWriter.AppendSearch(GetContext(resourceTableAlias), sqlSearchOptions, approximateCandidateMultiplier, expression, TableExpressionName(_tableExpressionCounter), _searchParamIds);
                 }
 
                 using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
@@ -439,13 +427,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         denormalizedPredicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
                     }
 
-                    AppendHistoryClause(delimitedClause, context.ResourceVersionTypes);
+                    ResourceVersionSqlWriter.AppendHistoryClause(delimitedClause, context.ResourceVersionTypes);
 
-                    AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
+                    ResourceVersionSqlWriter.AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
 
                     if (isVectorSearch && !_semanticMatchesRankedInTop)
                     {
-                        AppendSemanticContinuation(delimitedClause, sqlSearchOptions, isApproximateVectorSearch, resourceTableAlias);
+                        SemanticSearchSqlWriter.AppendContinuation(GetContext(resourceTableAlias), delimitedClause, sqlSearchOptions, approximateCandidateMultiplier.HasValue);
                     }
                 }
 
@@ -462,7 +450,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.Append("IsMatch DESC, ");
                     }
 
-                    if (isVectorSearch && (searchOptions.Sort.Count == 0 || IsScoreSort(searchOptions)))
+                    if (isVectorSearch && (searchOptions.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(searchOptions)))
                     {
                         StringBuilder
                             .Append("SemanticDistance ASC, ")
@@ -537,7 +525,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             else
             {
                 // this is selecting only from the last CTE (for a count)
-                if (IsIncludesCount(context))
+                if (IncludeSqlWriter.IsIncludesCount(context))
                 {
                     StringBuilder.Append("FROM (SELECT DISTINCT T1, Sid1 FROM ").Append(TableExpressionName(_tableExpressionCounter)).AppendLine(") AS IncludedResources");
                 }
@@ -548,189 +536,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             return null;
-        }
-
-        // Attaches the best-chunk SemanticDistance of each candidate resource as "semantic". Candidates are restricted to
-        // filterCte, the CTE holding the structured filter results, when one exists.
-        private void AppendSemanticSearch(SqlSearchOptions options, bool isApproximate, int candidateMultiplier, SqlRootExpression expression, string resourceTableAlias, string filterCte)
-        {
-            if (isApproximate)
-            {
-                AppendApproximateVectorSearchJoin(options, candidateMultiplier, expression, resourceTableAlias, filterCte);
-            }
-            else
-            {
-                AppendVectorSearchApply(options.PreparedVectorQuery, resourceTableAlias);
-            }
-        }
-
-        // Resumes after the last (distance, resource) returned by the previous page.
-        private void AppendSemanticContinuation(in IndentedStringBuilder.DelimitedScope delimitedClause, SqlSearchOptions options, bool isApproximate, string resourceTableAlias)
-        {
-            if (options.SemanticContinuationToken is not { } continuationToken)
-            {
-                return;
-            }
-
-            object distanceParameter = Parameters.AddParameter(continuationToken.Distance, includeInHash: false);
-            object resourceTypeParameter = Parameters.AddParameter(continuationToken.ResourceTypeId, includeInHash: false);
-            object surrogateIdParameter = Parameters.AddParameter(continuationToken.ResourceSurrogateId, includeInHash: false);
-
-            delimitedClause.BeginDelimitedElement();
-            StringBuilder
-                .Append("(semantic.SemanticDistance > ").Append(distanceParameter)
-                .Append(" OR (semantic.SemanticDistance = ").Append(distanceParameter).Append(" AND (")
-                .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" > ").Append(resourceTypeParameter)
-                .Append(" OR (").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" = ").Append(resourceTypeParameter)
-                .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" > ").Append(surrogateIdParameter)
-                .Append("))))");
-
-            if (isApproximate)
-            {
-                delimitedClause.BeginDelimitedElement();
-                AppendApproximateContinuationDuplicateGuard(options.PreparedVectorQuery, resourceTableAlias, distanceParameter);
-            }
-        }
-
-        private void AppendVectorSearchApply(PreparedVectorSearchQuery preparedQuery, string resourceTableAlias)
-        {
-            const string vectorTableAlias = "v";
-
-            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
-            _searchParamIds.Add(searchParamId);
-            object distanceMetricParameter = Parameters.AddParameter(VectorSearchConfiguration.SupportedDistanceMetric, includeInHash: false);
-            object queryEmbeddingParameter = Parameters.AddParameter(SqlVectorFormatter.Format(preparedQuery.Embedding), includeInHash: false);
-            object maximumDistanceParameter = Parameters.AddParameter(2 * (1 - preparedQuery.MinimumScore), includeInHash: false);
-
-            StringBuilder.AppendLine("     CROSS APPLY")
-                .AppendLine("     (")
-                .Append("         SELECT TOP (1) VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
-                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
-                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).AppendLine("))) AS SemanticDistance")
-                .Append("         FROM ").Append(VLatest.VectorSearchParam).Append(" AS ").AppendLine(vectorTableAlias)
-                .Append("         WHERE ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).AppendLine()
-                .Append("           AND ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine()
-                .Append("           AND ").Append(VLatest.VectorSearchParam.SearchParamId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true)).AppendLine()
-                .Append("           AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false)).AppendLine()
-                .Append("           AND VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
-                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
-                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append("))) <= ").Append(maximumDistanceParameter).AppendLine()
-                .Append("         ORDER BY VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
-                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
-                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append("))), ")
-                .Append(VLatest.VectorSearchParam.ChunkOrdinal, vectorTableAlias).AppendLine(" ASC")
-                .AppendLine("     ) semantic");
-        }
-
-        // Approximate retrieval ranks only the nearest candidate chunks, so it is used only when a candidate multiplier is
-        // configured and results page in relevance order (no sort, or _score first). Counts and other sorts rank exactly.
-        private static bool UsesApproximateVectorSearch(SqlSearchOptions options, out int candidateMultiplier)
-        {
-            if (options.ApproximateVectorCandidateMultiplier is { } configuredMultiplier
-                && !options.CountOnly
-                && (options.Sort.Count == 0 || IsScoreSort(options)))
-            {
-                candidateMultiplier = configuredMultiplier;
-                return true;
-            }
-
-            candidateMultiplier = 0;
-            return false;
-        }
-
-        // Replaces the per-resource exact scan with a DiskANN candidate search. Structured filters sit inside the
-        // approximate block so that they are applied while the index is searched (iterative filtering) rather than
-        // after a fixed number of nearest neighbors was returned. Chunks are then reduced to the best one per resource.
-        // The outer query keeps every predicate, so this only narrows which candidates the index examines.
-        private void AppendApproximateVectorSearchJoin(SqlSearchOptions options, int candidateMultiplier, SqlRootExpression expression, string resourceTableAlias, string filterCte)
-        {
-            const string candidateAlias = "c";
-            const string vectorTableAlias = "v";
-            const string distanceAlias = "s";
-            const string resourceFilterAlias = "rr";
-            const string cteFilterAlias = "f";
-
-            PreparedVectorSearchQuery preparedQuery = options.PreparedVectorQuery;
-            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
-            _searchParamIds.Add(searchParamId);
-
-            long candidateLimit = Math.Min(((long)options.MaxItemCount + 1) * candidateMultiplier, int.MaxValue);
-            object candidateLimitParameter = Parameters.AddParameter((int)candidateLimit, includeInHash: false);
-            object maximumDistanceParameter = Parameters.AddParameter(2 * (1 - preparedQuery.MinimumScore), includeInHash: false);
-
-            StringBuilder.AppendLine("     JOIN")
-                .AppendLine("     (")
-                .Append("         SELECT ").Append(VLatest.VectorSearchParam.ResourceTypeId, candidateAlias).Append(", ")
-                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, candidateAlias).Append(", MIN(").Append(candidateAlias).AppendLine(".distance) AS SemanticDistance")
-                .AppendLine("         FROM")
-                .AppendLine("         (")
-                .Append("             SELECT TOP (").Append(candidateLimitParameter).Append(") WITH APPROXIMATE ")
-                .Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(", ")
-                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).Append(", ").Append(distanceAlias).AppendLine(".distance")
-                .Append("             FROM VECTOR_SEARCH(TABLE = ").Append(VLatest.VectorSearchParam).Append(" AS ").Append(vectorTableAlias)
-                .Append(", COLUMN = ").Append(VLatest.VectorSearchParam.Embedding.ToString()).Append(", SIMILAR_TO = ").Append(ApproximateQueryVariable)
-                .Append(", METRIC = '").Append(VectorSearchConfiguration.SupportedDistanceMetric).Append("') AS ").AppendLine(distanceAlias);
-
-            bool filtersOnResourceTable = expression.SearchParamTableExpressions.Count == 0 && expression.ResourceTableExpressions.Count > 0;
-            if (filtersOnResourceTable)
-            {
-                StringBuilder.Append("             INNER JOIN ").Append(VLatest.Resource).Append(" AS ").Append(resourceFilterAlias).Append(" ON ")
-                    .Append(VLatest.Resource.ResourceTypeId, resourceFilterAlias).Append(" = ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(" AND ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, resourceFilterAlias).Append(" = ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).AppendLine();
-            }
-
-            StringBuilder.Append("             WHERE ").Append(VLatest.VectorSearchParam.SearchParamId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true)).AppendLine()
-                .Append("               AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false)).AppendLine()
-                .Append("               AND ").Append(distanceAlias).Append(".distance <= ").Append(maximumDistanceParameter).AppendLine();
-
-            if (options.SemanticContinuationToken is { } continuationToken)
-            {
-                // The outer query applies the exact (distance, resource) boundary; this lets the index skip earlier pages.
-                StringBuilder.Append("               AND ").Append(distanceAlias).Append(".distance >= ").Append(Parameters.AddParameter(continuationToken.Distance, includeInHash: false)).AppendLine();
-            }
-
-            if (expression.SearchParamTableExpressions.Count > 0)
-            {
-                StringBuilder.Append("               AND EXISTS (SELECT 1 FROM ").Append(filterCte).Append(" AS ").Append(cteFilterAlias)
-                    .Append(" WHERE ").Append(cteFilterAlias).Append(".T1 = ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias)
-                    .Append(" AND ").Append(cteFilterAlias).Append(".Sid1 = ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).AppendLine(")");
-            }
-
-            if (filtersOnResourceTable)
-            {
-                foreach (Expression resourceTablePredicate in expression.ResourceTableExpressions)
-                {
-                    StringBuilder.Append("               AND ");
-                    resourceTablePredicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(resourceFilterAlias));
-                    StringBuilder.AppendLine();
-                }
-            }
-
-            StringBuilder.Append("             ORDER BY ").Append(distanceAlias).AppendLine(".distance")
-                .Append("         ) AS ").AppendLine(candidateAlias)
-                .Append("         GROUP BY ").Append(VLatest.VectorSearchParam.ResourceTypeId, candidateAlias).Append(", ")
-                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, candidateAlias).AppendLine()
-                .Append("     ) AS semantic ON semantic.").Append(VLatest.VectorSearchParam.ResourceTypeId.ToString()).Append(" = ")
-                .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" AND semantic.").Append(VLatest.VectorSearchParam.ResourceSurrogateId.ToString()).Append(" = ")
-                .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine();
-        }
-
-        // The index lower bound (distance >= boundary) skips earlier pages, but it also hides the best chunk of a resource
-        // that was already returned while leaving its worse chunks visible, which would return the resource again with a
-        // worse distance. A resource whose true best chunk lies before the boundary belongs to an earlier page.
-        private void AppendApproximateContinuationDuplicateGuard(PreparedVectorSearchQuery preparedQuery, string resourceTableAlias, object boundaryDistanceParameter)
-        {
-            const string guardAlias = "b";
-
-            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
-
-            StringBuilder.Append("NOT EXISTS (SELECT 1 FROM ").Append(VLatest.VectorSearchParam).Append(" AS ").Append(guardAlias)
-                .Append(" WHERE ").Append(VLatest.VectorSearchParam.ResourceTypeId, guardAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias)
-                .Append(" AND ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, guardAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias)
-                .Append(" AND ").Append(VLatest.VectorSearchParam.SearchParamId, guardAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true))
-                .Append(" AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, guardAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false))
-                .Append(" AND VECTOR_DISTANCE('").Append(VectorSearchConfiguration.SupportedDistanceMetric).Append("', ")
-                .Append(VLatest.VectorSearchParam.Embedding, guardAlias).Append(", ").Append(ApproximateQueryVariable).Append(") < ").Append(boundaryDistanceParameter).AppendLine(")");
         }
 
         // TODO: Remove when code starts using TokenSearchParamHighCard table
@@ -813,21 +618,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         /// Marks parameters that were added after a specific point in time as SMART scope parameters.
         /// </summary>
         /// <param name="parametersBefore">The set of parameters that existed before the operation.</param>
-        /// <returns>List of new parameters that were added and marked as SMART scope parameters.</returns>
-        private List<SqlParameter> MarkNewParametersAsSmartScopeParameter(HashSet<SqlParameter> parametersBefore)
+        private void MarkNewParametersAsSmartScopeParameter(HashSet<SqlParameter> parametersBefore)
         {
             var parametersAfter = new HashSet<SqlParameter>(Parameters.ParametersToHash);
-            var newParameters = parametersAfter.Except(parametersBefore).ToList();
-
-            if (newParameters.Any())
+            foreach (var parameter in parametersAfter.Except(parametersBefore))
             {
-                foreach (var param in newParameters)
-                {
-                    Parameters.MarkAsSmartScopeParameter(param);
-                }
+                Parameters.MarkAsSmartScopeParameter(parameter);
             }
-
-            return newParameters;
         }
 
         private static string TableExpressionName(int id) => "cte" + id;
@@ -843,9 +640,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 {
                     throw new SearchParameterTooComplexException();
                 }
-
-                const string referenceSourceTableAlias = "refSource";
-                const string referenceTargetResourceTableAlias = "refTarget";
 
                 if (searchParamTableExpression.ChainLevel > 0)
                 {
@@ -881,27 +675,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         break;
 
                     case SearchParamTableExpressionKind.Chain:
-                        HandleTableKindChain(searchParamTableExpression, context, referenceSourceTableAlias, referenceTargetResourceTableAlias);
+                        HandleTableKindChain(searchParamTableExpression, context);
                         break;
 
                     case SearchParamTableExpressionKind.Include:
-                        HandleTableKindInclude(searchParamTableExpression, context, referenceSourceTableAlias, referenceTargetResourceTableAlias);
+                        Includes.AppendInclude(
+                            (IncludeExpression)searchParamTableExpression.Predicate,
+                            context,
+                            _cteMainSelect,
+                            TableExpressionName(_tableExpressionCounter),
+                            TableExpressionName(_tableExpressionCounter + 1),
+                            _smartV2UnionVisited ? TableExpressionName(_smartv2ScopeUnionCTE) : null,
+                            _rootExpression.SmartCompartmentMembership);
                         break;
 
                     case SearchParamTableExpressionKind.IncludeLimit:
-                        HandleTableKindIncludeLimit(context);
+                        Includes.AppendLimit(context, TableExpressionName(_tableExpressionCounter), TableExpressionName(_tableExpressionCounter - 1));
                         break;
 
                     case SearchParamTableExpressionKind.IncludeUnionAll:
-                        HandleTableKindIncludeUnionAll(context);
+                        // The includes operation does not contain matched resources, so no sort value is needed.
+                        Includes.AppendUnionAll(context, _cteMainSelect, !context.IsIncludesOperation && IsSortValueNeeded(context), _semanticMatchesRankedInTop);
                         break;
 
                     case SearchParamTableExpressionKind.Sort:
-                        HandleTableKindSort(searchParamTableExpression, context);
-                        break;
-
                     case SearchParamTableExpressionKind.SortWithFilter:
-                        HandleTableKindSortWithFilter(searchParamTableExpression, context);
+                        HandleTableKindSort(searchParamTableExpression, context);
                         break;
 
                     case SearchParamTableExpressionKind.Union:
@@ -964,11 +763,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 using (var delimited = StringBuilder.BeginDelimitedWhereClause())
                 {
                     // Apply History and Delete clause when querying from Resource table in case of compartment unions
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression, null, specialCaseTableName);
+                    ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression, null, specialCaseTableName);
 
                     if (specialCaseTableName.Equals(VLatest.Resource))
                     {
-                        AppendDeletedClause(delimited, context.ResourceVersionTypes);
+                        ResourceVersionSqlWriter.AppendDeletedClause(delimited, context.ResourceVersionTypes);
                     }
 
                     if (searchParamTableExpression.Predicate != null && !(searchParamTableExpression.Predicate is CompartmentSearchExpression))
@@ -1088,11 +887,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
             {
-                AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression, null, specialCaseTableName);
+                ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression, null, specialCaseTableName);
 
                 if (specialCaseTableName.Equals(VLatest.Resource))
                 {
-                    AppendDeletedClause(delimited, context.ResourceVersionTypes);
+                    ResourceVersionSqlWriter.AppendDeletedClause(delimited, context.ResourceVersionTypes);
                 }
 
                 // For smart request when we have union of all scopes ANDed with their respective search parameters
@@ -1120,46 +919,29 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         {
             int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
 
+            StringBuilder.Append("SELECT ")
+                .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
+                .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
+                .Append("FROM ").AppendLine(VLatest.Resource);
+
             // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
             // where all data is aggregated.
             if (_unionVisited && predecessorIndex > 0 && searchParamTableExpression.ChainLevel == 0)
             {
                 var cte = TableExpressionName(predecessorIndex);
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1") // SELECT and FROM can be on same line only for singe line statements
-                    .Append("FROM ").AppendLine(VLatest.Resource)
-                    .Append(_joinShift).Append("JOIN ").Append(cte)
+                StringBuilder.Append(_joinShift).Append("JOIN ").Append(cte)
                     .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(cte).Append(".T1")
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").Append(cte).AppendLine(".Sid1");
-
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
-                {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes);
-                    AppendDeletedClause(delimited, context.ResourceVersionTypes);
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
-                    }
-                }
             }
-            else
-            {
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
-                    .Append("FROM ").AppendLine(VLatest.Resource);
 
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
+            using (var delimited = StringBuilder.BeginDelimitedWhereClause())
+            {
+                ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes);
+                ResourceVersionSqlWriter.AppendDeletedClause(delimited, context.ResourceVersionTypes);
+                if (searchParamTableExpression.Predicate != null)
                 {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes);
-                    AppendDeletedClause(delimited, context.ResourceVersionTypes);
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
-                    }
+                    delimited.BeginDelimitedElement();
+                    searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
                 }
             }
         }
@@ -1177,7 +959,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append("FROM ").AppendLine(searchParamTableExpression.QueryGenerator.Table);
                 using (var delimited = StringBuilder.BeginDelimitedWhereClause())
                 {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
+                    ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
 
                     delimited.BeginDelimitedElement();
                     searchParamTableExpression.Predicate.AcceptVisitor(searchParamTableExpression.QueryGenerator, GetContext());
@@ -1191,7 +973,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         {
             var tableExpressionName = TableExpressionName(_tableExpressionCounter - 1);
 
-            if (IsIncludesCount(context))
+            if (IncludeSqlWriter.IsIncludesCount(context))
             {
                 // The $includes count covers the whole original search, so the matches must not be truncated, paged or
                 // sorted. The Row column only exists to satisfy the shape of @FilteredData; it is never used for a count.
@@ -1281,8 +1063,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             const string candidateAlias = "p";
 
             var sqlSearchOptions = (SqlSearchOptions)context;
-            bool isApproximate = UsesApproximateVectorSearch(sqlSearchOptions, out int candidateMultiplier);
-            bool rankByDistance = context.Sort.Count == 0 || IsScoreSort(context);
+            int? candidateMultiplier = SemanticSearchSqlWriter.GetCandidateMultiplier(sqlSearchOptions);
+            bool rankByDistance = context.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(context);
 
             StringBuilder.Append("SELECT ROW_NUMBER() OVER (");
             AppendOrderBy();
@@ -1295,20 +1077,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.Append("SELECT TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ")
                     .Append(candidateAlias).Append(".T1, ").Append(candidateAlias).Append(".Sid1, 1 AS IsMatch, 0 AS IsPartial")
                     .Append(sortValueNeeded ? $", {candidateAlias}.SortValue" : string.Empty)
-                    .Append(", semantic.").AppendLine(SemanticDistanceColumnName)
+                    .Append(", semantic.").AppendLine(SemanticSearchSqlWriter.DistanceColumnName)
                     .Append("FROM (SELECT DISTINCT T1, Sid1").Append(sortValueNeeded ? ", SortValue" : string.Empty)
                     .Append(" FROM ").Append(filterCte).Append(") AS ").AppendLine(candidateAlias)
                     .Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(resourceTableAlias).Append(" ON ")
                     .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" = ").Append(candidateAlias).Append(".T1 AND ")
                     .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" = ").Append(candidateAlias).AppendLine(".Sid1");
 
-                AppendSemanticSearch(sqlSearchOptions, isApproximate, candidateMultiplier, _rootExpression, resourceTableAlias, filterCte);
+                SemanticSearchSqlWriter.AppendSearch(GetContext(resourceTableAlias), sqlSearchOptions, candidateMultiplier, _rootExpression, filterCte, _searchParamIds);
 
                 using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
                 {
-                    AppendHistoryClause(delimitedClause, context.ResourceVersionTypes, tableAlias: resourceTableAlias);
-                    AppendDeletedClause(delimitedClause, context.ResourceVersionTypes, resourceTableAlias);
-                    AppendSemanticContinuation(delimitedClause, sqlSearchOptions, isApproximate, resourceTableAlias);
+                    ResourceVersionSqlWriter.AppendHistoryClause(delimitedClause, context.ResourceVersionTypes, tableAlias: resourceTableAlias);
+                    ResourceVersionSqlWriter.AppendDeletedClause(delimitedClause, context.ResourceVersionTypes, resourceTableAlias);
+                    SemanticSearchSqlWriter.AppendContinuation(GetContext(resourceTableAlias), delimitedClause, sqlSearchOptions, candidateMultiplier.HasValue);
                 }
 
                 AppendOrderBy();
@@ -1324,7 +1106,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 if (rankByDistance)
                 {
-                    StringBuilder.Append("ORDER BY ").Append(SemanticDistanceColumnName).Append(" ASC, T1 ASC, Sid1 ASC");
+                    StringBuilder.Append("ORDER BY ").Append(SemanticSearchSqlWriter.DistanceColumnName).Append(" ASC, T1 ASC, Sid1 ASC");
                 }
                 else
                 {
@@ -1335,10 +1117,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindChain(
             SearchParamTableExpression searchParamTableExpression,
-            SearchOptions context,
-            string referenceSourceTableAlias,
-            string referenceTargetResourceTableAlias)
+            SearchOptions context)
         {
+            const string referenceSourceTableAlias = "refSource";
+            const string referenceTargetResourceTableAlias = "refTarget";
+
             var chainedExpression = (SqlChainLinkExpression)searchParamTableExpression.Predicate;
             StringBuilder.Append("SELECT ");
             if (searchParamTableExpression.ChainLevel == 1)
@@ -1395,8 +1178,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.SearchParamId, Model.GetSearchParamId(chainedExpression.ReferenceSearchParameter.Url), true));
 
                 // We should remove IsHistory from ReferenceSearchParam (Source) only but keep on Resource (Target)
-                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, referenceTargetResourceTableAlias);
-                AppendDeletedClause(delimited, context.ResourceVersionTypes, referenceTargetResourceTableAlias);
+                ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, tableAlias: referenceTargetResourceTableAlias);
+                ResourceVersionSqlWriter.AppendDeletedClause(delimited, context.ResourceVersionTypes, referenceTargetResourceTableAlias);
 
                 delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
                     .Append(" IN (")
@@ -1432,636 +1215,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // oracle over out-of-compartment data. Authorize that resource exactly as _include/_revinclude do.
                 if (_rootExpression.SmartCompartmentMembership != null)
                 {
-                    AppendSmartCompartmentCandidatePredicate(
+                    SmartCompartmentPredicateSqlWriter.Append(
                         delimited.BeginDelimitedElement(),
+                        Parameters,
+                        Model,
+                        _rootExpression.SmartCompartmentMembership,
                         chainedExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias,
                         candidateIsResourceTable: !chainedExpression.Reversed);
                 }
             }
         }
 
-        private void HandleTableKindInclude(
-            SearchParamTableExpression searchParamTableExpression,
-            SearchOptions context,
-            string referenceSourceTableAlias,
-            string referenceTargetResourceTableAlias)
-        {
-            var includeExpression = (IncludeExpression)searchParamTableExpression.Predicate;
-            _includeCteIds = _includeCteIds ?? new List<string>();
-            _includeLimitCtesByResourceType = _includeLimitCtesByResourceType ?? new Dictionary<string, List<string>>();
-            _includeFromCteIds = _includeFromCteIds ?? new List<string>();
-
-            StringBuilder.Append("SELECT DISTINCT ");
-
-            // Adding 1 to the include count for detecting a case of truncated "include" resources.
-            // A count must see every included resource, so it is not truncated.
-            if (!IsIncludesCount(context))
-            {
-                StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.IncludeCount + 1, includeInHash: false)).Append(") ");
-            }
-
-            var table = !includeExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias;
-
-            StringBuilder.Append(VLatest.Resource.ResourceTypeId, table).Append(" AS T1, ")
-                .Append(VLatest.Resource.ResourceSurrogateId, table);
-
-            // Always project IsPartial to maintain consistent column count across UNION branches
-            StringBuilder.AppendLine(" AS Sid1, 0 AS IsMatch, 0 AS IsPartial ");
-
-            StringBuilder.Append("FROM ").Append(VLatest.ReferenceSearchParam).Append(' ').AppendLine(referenceSourceTableAlias)
-                .Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(referenceTargetResourceTableAlias)
-                .Append(" ON ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, referenceTargetResourceTableAlias)
-                .Append(" AND ").Append(VLatest.ReferenceSearchParam.ReferenceResourceId, referenceSourceTableAlias).Append(" = ").AppendLine(VLatest.Resource.ResourceId, referenceTargetResourceTableAlias);
-
-            using (var delimited = StringBuilder.BeginDelimitedWhereClause())
-            {
-                if (!includeExpression.WildCard)
-                {
-                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.SearchParamId, referenceSourceTableAlias)
-                        .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.SearchParamId, Model.GetSearchParamId(includeExpression.ReferenceSearchParameter.Url), true));
-
-                    if (includeExpression.TargetResourceType != null)
-                    {
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
-                            .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(includeExpression.TargetResourceType), true));
-                    }
-                    else if (!_smartV2UnionVisited &&
-                            includeExpression.AllowedResourceTypesByScope != null &&
-                            !includeExpression.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All))
-                    {
-                        // AllowedResourceTypesByScope - types allowed by SMART scopes on this request
-                        // If the list contains "All", then we don't add a filter
-                        // Restrict the reference resource types that are returned to the allowed types by scope
-                        // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
-                        // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
-                        // Smart V2 with SP has a special handling for references resources
-                        if (!includeExpression.Reversed)
-                        {
-                            delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
-                                .Append(" IN (")
-                                .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(x), true))))
-                                .Append(")");
-                        }
-                        else
-                        {
-                            // For _revinclude we need to filter on ResourceTypeId (the resource type that contains the reference)
-                            // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
-                            // In this case, we need to filter the resources referring Patient by the allowed types by scope
-                            delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
-                            .Append(" IN (")
-                            .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(x), true))))
-                            .Append(")");
-                        }
-                    }
-                }
-                else if (!_smartV2UnionVisited &&
-                        includeExpression.WildCard &&
-                        includeExpression.AllowedResourceTypesByScope != null &&
-                        !includeExpression.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All))
-                {
-                    // AllowedResourceTypesByScope - types allowed by SMART scopes on this request
-                    // If the list contains "All", then we don't add a filter
-                    // Restrict the reference resource types that are returned to the allowed types by scope
-                    // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
-                    // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
-                    if (!includeExpression.Reversed)
-                    {
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
-                            .Append(" IN (")
-                            .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(x), true))))
-                            .Append(")");
-                    }
-                    else
-                    {
-                        // For _revinclude we need to filter on ResourceTypeId (the resource type that contains the reference)
-                        // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
-                        // In this case, we need to filter the resources referring Patient by the allowed types by scope
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
-                        .Append(" IN (")
-                        .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(x), true))))
-                        .Append(")");
-                    }
-                }
-
-                // We should remove IsHistory from ReferenceSearchParam (Source) only but keep on Resource (Target)
-                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, referenceTargetResourceTableAlias);
-
-                AppendDeletedClause(delimited, context.ResourceVersionTypes, referenceTargetResourceTableAlias);
-
-                table = !includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias;
-
-                // For RevIncludeIterate we expect to have a TargetType specified if the target reference can be of multiple types
-                var resourceTypeIds = includeExpression.ResourceTypes.Select(x => Model.GetResourceTypeId(x)).ToArray();
-                if (includeExpression.Reversed && includeExpression.Iterate)
-                {
-                    if (includeExpression.TargetResourceType != null)
-                    {
-                        resourceTypeIds = new[] { Model.GetResourceTypeId(includeExpression.TargetResourceType) };
-                    }
-                    else if (includeExpression.ReferenceSearchParameter?.TargetResourceTypes?.Count > 0)
-                    {
-                        resourceTypeIds = new[] { Model.GetResourceTypeId(includeExpression.ReferenceSearchParameter.TargetResourceTypes.ToList().First()) };
-                    }
-                }
-
-                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, table)
-                    .Append(" IN (")
-                    .Append(string.Join(", ", resourceTypeIds))
-                    .Append(")");
-
-                // Get FROM ctes
-                List<string> fromCte = new List<string>();
-                fromCte.Add(_cteMainSelect);
-
-                if (includeExpression.Iterate)
-                {
-                    // Include Iterate
-                    if (!includeExpression.Reversed)
-                    {
-                        // _include:iterate may appear without a preceding _include, in case of circular reference
-                        // On that case, the fromCte is _cteMainSelect
-                        if (TryGetIncludeCtes(includeExpression.SourceResourceType, out _includeFromCteIds))
-                        {
-                            fromCte = _includeFromCteIds;
-                        }
-                    }
-
-                    // RevInclude Iterate
-                    else
-                    {
-                        if (includeExpression.TargetResourceType != null)
-                        {
-                            if (TryGetIncludeCtes(includeExpression.TargetResourceType, out _includeFromCteIds))
-                            {
-                                fromCte = _includeFromCteIds;
-                            }
-                        }
-                        else if (includeExpression.ReferenceSearchParameter?.TargetResourceTypes != null)
-                        {
-                            // Assumes TargetResourceTypes is of length 1. Otherwise, a BadRequest would have been thrown earlier for _revinclude:iterate
-                            List<string> fromCtes;
-                            var targetType = includeExpression.ReferenceSearchParameter.TargetResourceTypes[0];
-
-                            if (TryGetIncludeCtes(targetType, out fromCtes))
-                            {
-                                _includeFromCteIds.AddRange(fromCtes);
-                            }
-
-                            _includeFromCteIds = _includeFromCteIds.Distinct().ToList();
-                            fromCte = _includeFromCteIds.Count > 0 ? _includeFromCteIds : fromCte;
-                        }
-                    }
-                }
-
-                if (includeExpression.Reversed && includeExpression.SourceResourceType != "*")
-                {
-                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
-                        .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(includeExpression.SourceResourceType), true));
-                }
-
-                var includesContinuationToken = IncludesContinuationToken.FromString(context.IncludesContinuationToken);
-                if (context.IsIncludesOperation && !IsIncludesCount(context) && includesContinuationToken?.IncludeResourceTypeId != null && includesContinuationToken?.IncludeResourceSurrogateId != null)
-                {
-                    var tableAlias = includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias;
-                    delimited.BeginDelimitedElement()
-                        .Append("(")
-                        .Append(VLatest.Resource.ResourceTypeId, tableAlias)
-                        .Append(" > ")
-                        .Append(includesContinuationToken.IncludeResourceTypeId)
-                        .Append(" OR (")
-                        .Append(VLatest.Resource.ResourceTypeId, tableAlias)
-                        .Append(" = ")
-                        .Append(includesContinuationToken.IncludeResourceTypeId)
-                        .Append(" AND ")
-                        .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, tableAlias)
-                        .Append(" > ")
-                        .Append(includesContinuationToken.IncludeResourceSurrogateId)
-                        .Append("))");
-                }
-
-                var scope = delimited.BeginDelimitedElement();
-                scope.Append("EXISTS (");
-                for (var index = 0; index < fromCte.Count; index++)
-                {
-                    var cte = fromCte[index];
-                    scope.Append("SELECT * FROM ").Append(cte)
-                        .Append(" WHERE ").Append(VLatest.Resource.ResourceTypeId, table).Append(" = T1 AND ")
-                        .Append(VLatest.Resource.ResourceSurrogateId, table).Append(" = Sid1");
-
-                    if (!includeExpression.Iterate && !context.IsIncludesOperation)
-                    {
-                        // Limit the join to the main select CTE.
-                        // The main select will have max+1 items in the result set to account for paging, so we only want to join using the max amount.
-
-                        scope.Append(" AND Row < ").Append(Parameters.AddParameter(context.MaxItemCount + 1, true));
-                    }
-
-                    if (index < fromCte.Count - 1)
-                    {
-                        scope.AppendLine(" UNION ALL ");
-                    }
-                }
-
-                scope.Append(")");
-
-                if (includeExpression.AllowedResourceTypesByScope != null && _smartV2UnionVisited)
-                {
-                    if (!includeExpression.Reversed)
-                    {
-                        var scopeForSmartV2 = delimited.BeginDelimitedElement();
-                        scopeForSmartV2.Append("EXISTS (");
-                        scopeForSmartV2.Append("SELECT * FROM ");
-                        scopeForSmartV2.Append(TableExpressionName(_smartv2ScopeUnionCTE))
-                            .Append(" WHERE ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias).Append(" = T1 AND ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, referenceTargetResourceTableAlias).Append(" = Sid1)");
-                    }
-                    else
-                    {
-                        var scopeForSmartV2 = delimited.BeginDelimitedElement();
-                        scopeForSmartV2.Append("EXISTS (");
-                        scopeForSmartV2.Append("SELECT * FROM ");
-                        scopeForSmartV2.Append(TableExpressionName(_smartv2ScopeUnionCTE))
-                            .Append(" WHERE ").Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias).Append(" = T1 AND ")
-                            .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, referenceSourceTableAlias).Append(" = Sid1)");
-                    }
-                }
-
-                if (_rootExpression.SmartCompartmentMembership != null)
-                {
-                    AppendSmartCompartmentCandidatePredicate(
-                        delimited.BeginDelimitedElement(),
-                        includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias,
-                        candidateIsResourceTable: !includeExpression.Reversed);
-                }
-            }
-
-            if (context.IsIncludesOperation)
-            {
-                if (!IsIncludesCount(context))
-                {
-                    StringBuilder.AppendLine("ORDER BY T1 ASC, Sid1 ASC");
-                }
-
-                _includeCteIds.Add(TableExpressionName(_tableExpressionCounter));
-            }
-
-            if (includeExpression.Reversed)
-            {
-                // mark that this cte is a reverse one, meaning we need to add another items limitation
-                // cte on top of it
-                _cteToLimit.Add(_tableExpressionCounter);
-            }
-
-            // Update target reference cte dictionary
-            // An includes operation has no per-include limit cte, so for a count the include cte itself is what
-            // :iterate expressions read from. Otherwise the cte that follows (the next include) would be referenced.
-            var curLimitCte = TableExpressionName(IsIncludesCount(context) ? _tableExpressionCounter : _tableExpressionCounter + 1);
-
-            // Take the count before AddIncludeLimitCte because _includeFromCteIds?.Count will be incremented differently depending on the resource type.
-            int count = _includeFromCteIds?.Count ?? 0;
-
-            // Add current cte limit to the dictionary
-            if (includeExpression.Reversed)
-            {
-                AddIncludeLimitCte(includeExpression.SourceResourceType, curLimitCte);
-            }
-            else
-            {
-                // Not reversed and a specific target type is provided as the 3rd part of include value
-                if (includeExpression.TargetResourceType != null)
-                {
-                    AddIncludeLimitCte(includeExpression.TargetResourceType, curLimitCte);
-                }
-                else if (includeExpression.ReferenceSearchParameter != null)
-                {
-                    includeExpression.ReferenceSearchParameter.TargetResourceTypes?.ToList().ForEach(t => AddIncludeLimitCte(t, curLimitCte));
-                }
-            }
-
-            if (includeExpression.WildCard)
-            {
-                includeExpression.ReferencedTypes?.ToList().ForEach(t => AddIncludeLimitCte(t, curLimitCte));
-            }
-        }
-
-        private void AppendSmartCompartmentCandidatePredicate(
-            IndentedStringBuilder scope,
-            string candidateTableAlias,
-            bool candidateIsResourceTable)
-        {
-            const string membershipAlias = "smartCompartmentMembership";
-            const string rootAlias = "smartCompartmentRoot";
-
-            SmartCompartmentMembershipContext membership = _rootExpression.SmartCompartmentMembership;
-            var candidateResourceTypeId = candidateIsResourceTable
-                ? VLatest.Resource.ResourceTypeId
-                : VLatest.ReferenceSearchParam.ResourceTypeId;
-            var candidateResourceSurrogateId = candidateIsResourceTable
-                ? VLatest.Resource.ResourceSurrogateId
-                : VLatest.ReferenceSearchParam.ResourceSurrogateId;
-
-            object compartmentResourceTypeId = Parameters.AddParameter(
-                VLatest.Resource.ResourceTypeId,
-                Model.GetResourceTypeId(membership.CompartmentResourceType),
-                true);
-            object compartmentResourceId = Parameters.AddParameter(
-                VLatest.Resource.ResourceId,
-                membership.CompartmentResourceId,
-                true);
-
-            scope.Append("(")
-                .Append("(")
-                .Append(candidateResourceTypeId, candidateTableAlias)
-                .Append(" = ")
-                .Append(compartmentResourceTypeId)
-                .Append(" AND ");
-
-            if (candidateIsResourceTable)
-            {
-                scope.Append(VLatest.Resource.ResourceId, candidateTableAlias)
-                    .Append(" = ")
-                    .Append(compartmentResourceId);
-            }
-            else
-            {
-                scope.Append("EXISTS (SELECT 1 FROM ")
-                    .Append(VLatest.Resource)
-                    .Append(' ')
-                    .Append(rootAlias)
-                    .Append(" WHERE ")
-                    .Append(VLatest.Resource.ResourceTypeId, rootAlias)
-                    .Append(" = ")
-                    .Append(candidateResourceTypeId, candidateTableAlias)
-                    .Append(" AND ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, rootAlias)
-                    .Append(" = ")
-                    .Append(candidateResourceSurrogateId, candidateTableAlias)
-                    .Append(" AND ")
-                    .Append(VLatest.Resource.ResourceId, rootAlias)
-                    .Append(" = ")
-                    .Append(compartmentResourceId)
-                    .Append(")");
-            }
-
-            scope.Append(")");
-
-            if (!membership.SharedResourceTypes.IsDefaultOrEmpty)
-            {
-                scope.Append(" OR ")
-                    .Append(candidateResourceTypeId, candidateTableAlias)
-                    .Append(" IN (")
-                    .Append(string.Join(
-                        ", ",
-                        membership.SharedResourceTypes.Select(resourceType => Parameters.AddParameter(
-                            VLatest.Resource.ResourceTypeId,
-                            Model.GetResourceTypeId(resourceType),
-                            true))))
-                    .Append(")");
-            }
-
-            if (!membership.MembershipRules.IsDefaultOrEmpty)
-            {
-                scope.Append(" OR EXISTS (SELECT 1 FROM ")
-                    .Append(VLatest.ReferenceSearchParam)
-                    .Append(' ')
-                    .Append(membershipAlias)
-                    .Append(" WHERE ")
-                    .Append(VLatest.ReferenceSearchParam.ResourceTypeId, membershipAlias)
-                    .Append(" = ")
-                    .Append(candidateResourceTypeId, candidateTableAlias)
-                    .Append(" AND ")
-                    .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, membershipAlias)
-                    .Append(" = ")
-                    .Append(candidateResourceSurrogateId, candidateTableAlias)
-                    .Append(" AND ")
-                    .Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, membershipAlias)
-                    .Append(" = ")
-                    .Append(compartmentResourceTypeId)
-                    .Append(" AND ")
-                    .Append(VLatest.ReferenceSearchParam.ReferenceResourceId, membershipAlias)
-                    .Append(" = ")
-                    .Append(compartmentResourceId)
-                    .Append(" AND ")
-                    .Append(VLatest.ReferenceSearchParam.BaseUri, membershipAlias)
-                    .Append(" IS NULL AND (");
-
-                for (int ruleIndex = 0; ruleIndex < membership.MembershipRules.Length; ruleIndex++)
-                {
-                    SmartCompartmentMembershipRule rule = membership.MembershipRules[ruleIndex];
-                    if (ruleIndex > 0)
-                    {
-                        scope.Append(" OR ");
-                    }
-
-                    scope.Append("(")
-                        .Append(VLatest.ReferenceSearchParam.ResourceTypeId, membershipAlias)
-                        .Append(" = ")
-                        .Append(Parameters.AddParameter(
-                            VLatest.ReferenceSearchParam.ResourceTypeId,
-                            Model.GetResourceTypeId(rule.ResourceType),
-                            true))
-                        .Append(" AND ")
-                        .Append(VLatest.ReferenceSearchParam.SearchParamId, membershipAlias)
-                        .Append(" IN (")
-                        .Append(string.Join(
-                            ", ",
-                            rule.SearchParameterUrls.Select(url => Parameters.AddParameter(
-                                VLatest.ReferenceSearchParam.SearchParamId,
-                                Model.GetSearchParamId(url),
-                                true))))
-                        .Append("))");
-                }
-
-                scope.Append("))");
-            }
-
-            if (!membership.ConditionalRules.IsDefaultOrEmpty)
-            {
-                // Conditional-visibility legs (for example the SMART Device limits). Each rule authorizes a candidate
-                // of a given resource type that either references the compartment root (own device) or has no
-                // reference at all (unassigned device). Candidates that satisfy neither (for example a device
-                // assigned to a different patient) are excluded, closing the _include/_revinclude and chained/_has leaks. This loop is
-                // generic: the rules are data supplied by SmartCompartmentSearchRewriter.GetConditionalCompartmentRules,
-                // so no resource-type-specific logic lives here.
-                for (int conditionalIndex = 0; conditionalIndex < membership.ConditionalRules.Length; conditionalIndex++)
-                {
-                    SmartCompartmentConditionalMembershipRule rule = membership.ConditionalRules[conditionalIndex];
-
-                    // Defense in depth. Only the two visibilities below authorize anything; anything else (today,
-                    // a Never rule used to fail closed when the restriction cannot be enforced) must not widen the
-                    // predicate. SmartCompartmentMembershipContextFactory already drops those rules, and this guard
-                    // keeps a future visibility value from silently falling into the "EXISTS" branch below.
-                    if (rule.Visibility != SmartCompartmentConditionalVisibility.HasNoReference &&
-                        rule.Visibility != SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot)
-                    {
-                        continue;
-                    }
-
-                    string conditionalAlias = "smartCompartmentConditional" + conditionalIndex.ToString(CultureInfo.InvariantCulture);
-
-                    object ruleResourceTypeId = Parameters.AddParameter(
-                        VLatest.Resource.ResourceTypeId,
-                        Model.GetResourceTypeId(rule.ResourceType),
-                        true);
-                    object ruleSearchParamId = Parameters.AddParameter(
-                        VLatest.ReferenceSearchParam.SearchParamId,
-                        Model.GetSearchParamId(new Uri(rule.ReferenceSearchParameterUrl)),
-                        true);
-
-                    scope.Append(" OR (")
-                        .Append(candidateResourceTypeId, candidateTableAlias)
-                        .Append(" = ")
-                        .Append(ruleResourceTypeId)
-                        .Append(" AND ");
-
-                    scope.Append(rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference ? "NOT EXISTS" : "EXISTS")
-                        .Append(" (SELECT 1 FROM ")
-                        .Append(VLatest.ReferenceSearchParam)
-                        .Append(' ')
-                        .Append(conditionalAlias)
-                        .Append(" WHERE ")
-                        .Append(VLatest.ReferenceSearchParam.ResourceTypeId, conditionalAlias)
-                        .Append(" = ")
-                        .Append(candidateResourceTypeId, candidateTableAlias)
-                        .Append(" AND ")
-                        .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, conditionalAlias)
-                        .Append(" = ")
-                        .Append(candidateResourceSurrogateId, candidateTableAlias)
-                        .Append(" AND ")
-                        .Append(VLatest.ReferenceSearchParam.SearchParamId, conditionalAlias)
-                        .Append(" = ")
-                        .Append(ruleSearchParamId);
-
-                    if (rule.Visibility == SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot)
-                    {
-                        scope.Append(" AND ")
-                            .Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, conditionalAlias)
-                            .Append(" = ")
-                            .Append(compartmentResourceTypeId)
-                            .Append(" AND ")
-                            .Append(VLatest.ReferenceSearchParam.ReferenceResourceId, conditionalAlias)
-                            .Append(" = ")
-                            .Append(compartmentResourceId)
-                            .Append(" AND ")
-                            .Append(VLatest.ReferenceSearchParam.BaseUri, conditionalAlias)
-                            .Append(" IS NULL");
-                    }
-
-                    scope.Append("))");
-                }
-            }
-
-            scope.Append(")");
-        }
-
-        private void HandleTableKindIncludeLimit(SearchOptions context)
-        {
-            if (IsIncludesCount(context))
-            {
-                // A count must not be limited; pass the included resources through unchanged.
-                StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial FROM ").AppendLine(TableExpressionName(_tableExpressionCounter - 1));
-                return;
-            }
-
-            StringBuilder.Append("SELECT DISTINCT TOP (")
-                .Append(Parameters.AddParameter(context.IncludeCount + 1, includeInHash: false))
-                .Append(") T1, Sid1, IsMatch, ");
-
-            StringBuilder.Append("CASE WHEN count_big(*) over() > ")
-                .Append(Parameters.AddParameter(context.IncludeCount, true))
-                .AppendLine(" THEN 1 ELSE 0 END AS IsPartial ");
-
-            StringBuilder.Append("FROM ").AppendLine(TableExpressionName(_tableExpressionCounter - 1));
-            if (!context.IsIncludesOperation)
-            {
-                // the 'original' include cte is not in the union, but this new layer is instead
-                _includeCteIds.Add(TableExpressionName(_tableExpressionCounter));
-            }
-            else
-            {
-                StringBuilder.AppendLine("ORDER BY T1 ASC, Sid1 ASC");
-            }
-        }
-
-        private void HandleTableKindIncludeUnionAll(SearchOptions context)
-        {
-            if (IsIncludesCount(context))
-            {
-                // Each union branch excludes matched resources; the include CTEs themselves do not, so :iterate
-                // can read them before this exclusion. The final count removes duplicates across branches with DISTINCT.
-                for (var index = 0; index < _includeCteIds.Count; index++)
-                {
-                    var includeCte = _includeCteIds[index];
-                    if (index > 0)
-                    {
-                        StringBuilder.AppendLine("UNION ALL");
-                    }
-
-                    StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial FROM ").Append(includeCte)
-                        .Append(" WHERE NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
-                        .Append(" WHERE ").Append(_cteMainSelect).Append(".Sid1 = ").Append(includeCte).Append(".Sid1")
-                        .Append(" AND ").Append(_cteMainSelect).Append(".T1 = ").Append(includeCte).AppendLine(".T1)");
-                }
-
-                return;
-            }
-
-            StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial ");
-
-            bool sortValueNeeded = IsSortValueNeeded(context);
-
-            // The includes operation does not contain matched resources, so no sort value is needed.
-            if (sortValueNeeded && !context.IsIncludesOperation)
-            {
-                StringBuilder.Append(", SortValue");
-            }
-
-            if (_semanticMatchesRankedInTop)
-            {
-                StringBuilder.Append(", ").Append(SemanticDistanceColumnName);
-            }
-
-            StringBuilder.AppendLine();
-
-            // Excluding a cte for matched resources for $includes operation.
-            var rootCte = _cteMainSelect;
-            var skip = 0;
-            if (context.IsIncludesOperation)
-            {
-                rootCte = _includeCteIds.FirstOrDefault();
-                skip = rootCte == null ? 0 : 1;
-            }
-
-            StringBuilder.Append("FROM ").AppendLine(rootCte);
-
-            foreach (var includeCte in _includeCteIds.Skip(skip))
-            {
-                StringBuilder.AppendLine("UNION ALL");
-                StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial");
-                if (sortValueNeeded && !context.IsIncludesOperation)
-                {
-                    StringBuilder.Append(", NULL as SortValue ");
-                }
-
-                if (_semanticMatchesRankedInTop)
-                {
-                    // Included resources are not semantic matches and have no score.
-                    StringBuilder.Append(", NULL AS ").Append(SemanticDistanceColumnName);
-                }
-
-                StringBuilder.AppendLine();
-
-                // Matched results should be excluded from included CTEs
-                StringBuilder.Append("FROM ").Append(includeCte)
-                    .Append(" WHERE NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
-                    .Append(" WHERE ").Append(_cteMainSelect).Append(".Sid1 = ").Append(includeCte).Append(".Sid1")
-                    .Append(" AND ").Append(_cteMainSelect).Append(".T1 = ").Append(includeCte).AppendLine(".T1)");
-            }
-        }
-
         private void HandleTableKindSort(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            if (searchParamTableExpression.ChainLevel != 0)
+            if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Sort && searchParamTableExpression.ChainLevel != 0)
             {
                 throw new InvalidOperationException("Multiple chain level is not possible.");
             }
@@ -2083,56 +1250,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 using (var delimited = StringBuilder.BeginDelimitedWhereClause())
                 {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
-                    AppendMinOrMax(delimited, context);
-
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(searchParamTableExpression.QueryGenerator, GetContext());
-                    }
-
-                    // if continuation token exists, add it to the query
-                    if (sortContext.ContinuationToken != null)
-                    {
-                        var sortOperand = sortContext.SortOrder == SortOrder.Ascending ? ">" : "<";
-
-                        delimited.BeginDelimitedElement();
-                        StringBuilder.Append("((").Append(sortContext.SortColumnName, null).Append(" = ").Append(Parameters.AddParameter(sortContext.SortColumnName, sortContext.SortValue, includeInHash: false));
-                        StringBuilder.Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" > ").Append(Parameters.AddParameter(VLatest.Resource.ResourceSurrogateId, sortContext.ContinuationToken.ResourceSurrogateId, includeInHash: false)).Append(")");
-                        StringBuilder.Append(" OR ").Append(sortContext.SortColumnName, null).Append(" ").Append(sortOperand).Append(" ").Append(Parameters.AddParameter(sortContext.SortColumnName, sortContext.SortValue, includeInHash: false)).AppendLine(")");
-                    }
-
-                    if (!UseAppendWithJoin())
-                    {
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression);
-                    }
-                }
-            }
-
-            _sortVisited = true;
-        }
-
-        private void HandleTableKindSortWithFilter(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
-        {
-            SortContext sortContext = GetSortRelatedDetails(context);
-
-            if (!string.IsNullOrEmpty(sortContext.SortColumnName) && searchParamTableExpression.QueryGenerator != null)
-            {
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).Append(" AS Sid1, ")
-                    .Append(sortContext.SortColumnName, null).AppendLine(" AS SortValue")
-                    .Append("FROM ").AppendLine(searchParamTableExpression.QueryGenerator.Table);
-
-                if (UseAppendWithJoin())
-                {
-                    AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression);
-                }
-
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
-                {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
+                    ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
                     AppendMinOrMax(delimited, context);
 
                     if (searchParamTableExpression.Predicate != null)
@@ -2477,43 +1595,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return FindImpl(_tableExpressionCounter);
         }
 
-        private void AppendDeletedClause(in IndentedStringBuilder.DelimitedScope delimited, ResourceVersionType resourceVersionType, string tableAlias = null)
-        {
-            if (resourceVersionType.HasFlag(ResourceVersionType.Latest) && !resourceVersionType.HasFlag(ResourceVersionType.SoftDeleted))
-            {
-                delimited.BeginDelimitedElement();
-                StringBuilder.Append(VLatest.Resource.IsDeleted, tableAlias).Append(" = 0 ");
-            }
-            else if (resourceVersionType.HasFlag(ResourceVersionType.SoftDeleted) && !resourceVersionType.HasFlag(ResourceVersionType.Latest))
-            {
-                delimited.BeginDelimitedElement();
-                StringBuilder.Append(VLatest.Resource.IsDeleted, tableAlias).Append(" = 1 ");
-            }
-        }
-
-        private void AppendHistoryClause(in IndentedStringBuilder.DelimitedScope delimited, ResourceVersionType resourceVersionType, SearchParamTableExpression expression = null, string tableAlias = null, string specialCaseTableName = null)
-        {
-            if (expression != null &&
-                expression.QueryGenerator.Table.TableName.EndsWith("SearchParam", StringComparison.OrdinalIgnoreCase) &&
-                (string.IsNullOrEmpty(specialCaseTableName) ||
-                 expression.QueryGenerator.Table.TableName.Equals(specialCaseTableName, StringComparison.OrdinalIgnoreCase)))
-            {
-                // History clause is not applicable for search param tables except for the special case table like Resource in case of Compartment search
-                return;
-            }
-
-            if (resourceVersionType.HasFlag(ResourceVersionType.Latest) && !resourceVersionType.HasFlag(ResourceVersionType.History))
-            {
-                delimited.BeginDelimitedElement();
-                StringBuilder.Append(VLatest.Resource.IsHistory, tableAlias).Append(" = 0 ");
-            }
-            else if (resourceVersionType.HasFlag(ResourceVersionType.History) && !resourceVersionType.HasFlag(ResourceVersionType.Latest))
-            {
-                delimited.BeginDelimitedElement();
-                StringBuilder.Append(VLatest.Resource.IsHistory, tableAlias).Append(" = 1 ");
-            }
-        }
-
         private void AppendMinOrMax(in IndentedStringBuilder.DelimitedScope delimited, SearchOptions context)
         {
             if (_schemaInfo.Current < SchemaVersionConstants.AddMinMaxForDateAndStringSearchParamVersion)
@@ -2532,52 +1613,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void AddIncludeLimitCte(string resourceType, string cte)
-        {
-            _includeLimitCtesByResourceType ??= new Dictionary<string, List<string>>();
-            List<string> ctes;
-            if (!_includeLimitCtesByResourceType.TryGetValue(resourceType, out ctes))
-            {
-                ctes = new List<string>();
-                _includeLimitCtesByResourceType.Add(resourceType, ctes);
-            }
-
-            if (!ctes.Contains(cte))
-            {
-                _includeLimitCtesByResourceType[resourceType].Add(cte);
-            }
-        }
-
-        private bool TryGetIncludeCtes(string resourceType, out List<string> ctes)
-        {
-            if (_includeLimitCtesByResourceType == null)
-            {
-                ctes = null;
-                return false;
-            }
-
-            return _includeLimitCtesByResourceType.TryGetValue(resourceType, out ctes);
-        }
-
-        /// <summary>
-        /// A count over an $includes operation counts the distinct included resources of the whole original search.
-        /// It ignores the includes continuation token (match page, include cursor, page sizes), the limits and the sort.
-        /// </summary>
-        private static bool IsIncludesCount(SearchOptions context) => context.CountOnly && context.IsIncludesOperation;
-
         private static bool IsPrimaryKeySort(SearchOptions searchOptions)
         {
             return searchOptions.Sort.All(s => s.searchParameterInfo.Name is SearchParameterNames.ResourceType or SearchParameterNames.LastUpdated);
         }
 
-        private static bool IsScoreSort(SearchOptions searchOptions)
-        {
-            return searchOptions.Sort.Count > 0 && searchOptions.Sort[0].searchParameterInfo.Name == SearchParameterNames.Score;
-        }
-
         internal bool IsSortValueNeeded(SearchOptions context)
         {
-            if (context.Sort.Count == 0 || IsScoreSort(context))
+            if (context.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(context))
             {
                 return false;
             }
