@@ -23,8 +23,9 @@ namespace Microsoft.Health.Internal.Fhir.ShardsManager
                     throw new InvalidOperationException("Configure the Database connection string in App.config.");
                 }
 
-                string script = await LoadScriptAsync(args);
-                return await ExecuteAsync(connectionString, script);
+                bool parallel = args.Length > 0 && string.Equals(args[0], "--parallel", StringComparison.Ordinal);
+                string script = await LoadScriptAsync(parallel ? args[1..] : args);
+                return await ExecuteAsync(connectionString, script, parallel);
             }
             catch (Exception ex)
             {
@@ -50,10 +51,10 @@ namespace Microsoft.Health.Internal.Fhir.ShardsManager
                 return await File.ReadAllTextAsync(args[0]);
             }
 
-            throw new ArgumentException("Usage: ShardsManager <script.sql> | --sql \"<SQL>\".");
+            throw new ArgumentException("Usage: ShardsManager [--parallel] (<script.sql> | --sql \"<SQL>\").");
         }
 
-        internal static async Task<int> ExecuteAsync(string connectionString, string script)
+        internal static async Task<int> ExecuteAsync(string connectionString, string script, bool parallel = false)
         {
             var builder = new SqlConnectionStringBuilder(connectionString);
             if (string.IsNullOrWhiteSpace(builder.InitialCatalog))
@@ -63,11 +64,23 @@ namespace Microsoft.Health.Internal.Fhir.ShardsManager
 
             IReadOnlyList<string> batches = SqlScriptBatches.Parse(script);
             int shardCount = await GetShardCountAsync(connectionString);
-            Task<bool>[] tasks = Enumerable.Range(0, shardCount)
-                .Select(shardId => ExecuteShardAsync(connectionString, builder.InitialCatalog, shardId, batches))
-                .ToArray();
-            bool[] results = await Task.WhenAll(tasks);
-            return results.All(success => success) ? 0 : 1;
+            if (parallel)
+            {
+                Task<bool>[] tasks = Enumerable.Range(0, shardCount)
+                    .Select(shardId => ExecuteShardAsync(connectionString, builder.InitialCatalog, shardId, batches))
+                    .ToArray();
+                bool[] results = await Task.WhenAll(tasks);
+                return results.All(success => success) ? 0 : 1;
+            }
+
+            bool allSucceeded = true;
+            for (int shardId = 0; shardId < shardCount; shardId++)
+            {
+                bool success = await ExecuteShardAsync(connectionString, builder.InitialCatalog, shardId, batches);
+                allSucceeded &= success;
+            }
+
+            return allSucceeded ? 0 : 1;
         }
 
         private static async Task<int> GetShardCountAsync(string connectionString)
@@ -94,12 +107,13 @@ namespace Microsoft.Health.Internal.Fhir.ShardsManager
 
         private static async Task<bool> ExecuteShardAsync(string centralConnectionString, string centralDatabase, int shardId, IReadOnlyList<string> batches)
         {
-            string database = shardId == 0 ? centralDatabase : $"{centralDatabase}_{shardId:D3}";
+            var database = shardId == 0 ? centralDatabase : $"{centralDatabase}_{shardId:D3}";
+            var databaseStr = shardId == 0 ? $"{database}    " : database;
             try
             {
                 var builder = new SqlConnectionStringBuilder(centralConnectionString) { InitialCatalog = database };
                 await using var connection = new SqlConnection(builder.ConnectionString);
-                connection.InfoMessage += (_, e) => WriteLine(database, e.Message);
+                connection.InfoMessage += (_, e) => WriteLine(databaseStr, e.Message);
                 await connection.OpenAsync();
                 for (int i = 0; i < batches.Count; i++)
                 {
@@ -113,22 +127,22 @@ namespace Microsoft.Health.Internal.Fhir.ShardsManager
                     {
                         if (reader.FieldCount > 0)
                         {
-                            ////WriteLine(database, string.Join("\t", Enumerable.Range(0, reader.FieldCount).Select(reader.GetName)));
+                            ////WriteLine(databaseStr, string.Join("\t", Enumerable.Range(0, reader.FieldCount).Select(reader.GetName)));
                             while (await reader.ReadAsync())
                             {
-                                WriteLine(database, string.Join("\t", Enumerable.Range(0, reader.FieldCount).Select(column => reader.IsDBNull(column) ? "NULL" : Convert.ToString(reader.GetValue(column), CultureInfo.InvariantCulture))));
+                                WriteLine(databaseStr, string.Join("\t", Enumerable.Range(0, reader.FieldCount).Select(column => reader.IsDBNull(column) ? "NULL" : Convert.ToString(reader.GetValue(column), CultureInfo.InvariantCulture))));
                             }
                         }
                     }
                     while (await reader.NextResultAsync());
                 }
 
-                ////WriteLine(database, "Completed.");
+                ////WriteLine(databaseStr, "Completed.");
                 return true;
             }
             catch (Exception ex)
             {
-                await Console.Error.WriteLineAsync($"[{database}] Failed: {ex.Message}");
+                await Console.Error.WriteLineAsync($"[{databaseStr}] Failed: {ex.Message}");
                 return false;
             }
         }
