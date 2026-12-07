@@ -185,13 +185,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
         {
             EnsureArg.IsNotNull(value, nameof(value));
 
-            int suffixStart = value.AsSpan().IndexOfAny('?', '#');
-            string path = suffixStart < 0 ? value : value[..suffixStart];
+            ReadOnlySpan<char> pathSpan = value.AsSpan();
+            int suffixStart = pathSpan.IndexOfAny('?', '#');
 
-            if (!ContainsDotSegment(path))
+            if (suffixStart >= 0)
+            {
+                pathSpan = pathSpan[..suffixStart];
+            }
+
+            if (!ContainsDotSegment(pathSpan))
             {
                 return value;
             }
+
+            string path = suffixStart < 0 ? value : pathSpan.ToString();
 
             // Segments are split on "/" only, but Uri treats "\" as a separator too and could resolve what was not validated.
             if (path.Contains('\\', StringComparison.Ordinal))
@@ -253,16 +260,25 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.SearchValues
             }
         }
 
-        private static bool ContainsDotSegment(string value)
+        private static bool ContainsDotSegment(ReadOnlySpan<char> path)
         {
-            EnsureArg.IsNotNull(value, nameof(value));
-
-            foreach (string segment in value.Split('/'))
+            // A dot segment needs a "." or a percent-encoded dot.
+            if (path.IndexOfAny('.', '%') < 0)
             {
-                // Percent-encoded dots are equivalent to plain dots (RFC 3986 section 6.2.2.2).
-                string decoded = segment.Replace("%2e", ".", StringComparison.OrdinalIgnoreCase);
+                return false;
+            }
 
-                if (decoded is "." or "..")
+            foreach (Range range in path.Split('/'))
+            {
+                ReadOnlySpan<char> segment = path[range];
+
+                // Percent-encoded dots are equivalent to plain dots (RFC 3986 section 6.2.2.2).
+                if (segment.SequenceEqual(".")
+                    || segment.SequenceEqual("..")
+                    || segment.Equals("%2e", StringComparison.OrdinalIgnoreCase)
+                    || segment.Equals(".%2e", StringComparison.OrdinalIgnoreCase)
+                    || segment.Equals("%2e.", StringComparison.OrdinalIgnoreCase)
+                    || segment.Equals("%2e%2e", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

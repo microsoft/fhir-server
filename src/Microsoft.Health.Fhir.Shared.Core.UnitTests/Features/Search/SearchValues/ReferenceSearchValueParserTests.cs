@@ -86,6 +86,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchValues
         [InlineData("Patient/./refdot-b", null, "refdot-b")]
         [InlineData("Patient/refdot-a/%2e%2e/refdot-b", null, "refdot-b")]
         [InlineData("Patient/refdot-a/%2E%2e/refdot-b", null, "refdot-b")]
+        [InlineData("Patient/refdot-a/.%2e/refdot-b", null, "refdot-b")]
+        [InlineData("Patient/refdot-a/%2e./refdot-b", null, "refdot-b")]
         [InlineData("Observation/o1/../../Patient/refdot-b", null, "refdot-b")]
         [InlineData("Patient/refdot-a/../refdot-b?q=/../z", null, "refdot-b")]
         [InlineData("Patient/refdot-a/../refdot-b#/../z", null, "refdot-b")]
