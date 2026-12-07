@@ -9,16 +9,12 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
-using Ignixa.Abstractions;
-using Ignixa.FhirPath.Evaluation;
-using Ignixa.Serialization;
-using Ignixa.Serialization.Models;
-using Ignixa.Serialization.SourceNodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
@@ -38,6 +34,7 @@ using Microsoft.Health.Fhir.Core.UnitTests.Features.Search;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Persistence;
 using Microsoft.Health.Fhir.Ignixa.Features.Search;
 using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
 using Microsoft.Health.Fhir.Shared.Core.Features.Operations.Import;
@@ -58,6 +55,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
     [Trait(Traits.Category, Categories.Import)]
     public sealed class ImportFullPipelineParityTests : IAsyncLifetime
     {
+        private static readonly (OpCode[] SingleByte, OpCode[] MultiByte) IlOpCodeTables = BuildOpCodeTables();
+
         private readonly ITestOutputHelper _output;
 
         private SearchParameterDefinitionManager _searchParameterDefinitionManager;
@@ -157,7 +156,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 _codeSystemResolver,
                 _referenceSearchValueParser,
                 modelInfoProvider);
-            var ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceSearchValueParser, modelInfoProvider, _schemaContext);
+            var ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceSearchValueParser, _schemaContext);
             var ignixaIndexer = new IgnixaElementSearchIndexer(
                 supportedSearchParameterDefinitionManager,
                 ignixaConverterManager,
@@ -251,91 +250,302 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         }
 
         [Fact]
-        public void GivenIgnixa0682ElementProbe_WhenInspectingNativeElement_ThenReportExactSemantics()
+        public void GivenIgnixaImportPipelineTypes_WhenInspectingMembersAndMethodBodies_ThenNoFirelyOrNewtonsoftTypesAreReferenced()
         {
-            const string obsJson = """
-                {
-                  "resourceType": "Observation",
-                  "id": "probe-1",
-                  "status": "final",
-                  "code": {
-                    "coding": [{ "system": "http://loinc.org", "code": "29463-7", "display": "Body Weight" }],
-                    "text": "Weight"
-                  },
-                  "effectiveDateTime": "2024-06-15T10:30:00Z",
-                  "valueQuantity": {
-                    "value": 72.5,
-                    "unit": "kg",
-                    "system": "http://unitsofmeasure.org",
-                    "code": "kg"
-                  },
-                  "extension": [{
-                    "url": "http://example.org/ext",
-                    "valueCode": "abc"
-                  }]
-                }
-                """;
-
-            ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(obsJson);
-            IElement root = node.ToElement(_schemaContext.Schema);
-
-            IElement status = root.Children("status").Single();
-            IElement eff = root.Children("effective").FirstOrDefault();
-            IElement effDt = root.Children("effectiveDateTime").FirstOrDefault();
-            IElement valQ = root.Children("value").FirstOrDefault();
-            IElement valQTyped = root.Children("valueQuantity").FirstOrDefault();
-            IElement ext = root.Children("extension").Single();
-            IElement extVal = ext.Children("value").FirstOrDefault();
-            IElement extValCode = ext.Children("valueCode").FirstOrDefault();
-
-            var evalCtx = new global::Ignixa.FhirPath.Evaluation.FhirEvaluationContext
+            var ignixaAssembly = typeof(IgnixaImportResourceParser).Assembly;
+            var seedTypes = new[]
             {
-                Schema = _schemaContext.Schema,
-                Resource = root,
-                RootResource = root,
+                typeof(IgnixaSchemaContext),
+                typeof(IgnixaImportResourceParser),
+                typeof(IgnixaImportErrorSerializer),
+                typeof(IgnixaResourceJsonWriter),
+                typeof(IIgnixaElementSearchIndexer),
+                typeof(IgnixaElementSearchIndexer),
+                typeof(IgnixaElementToSearchValueConverterManager),
+                typeof(IgnixaLightweightReferenceResolver),
             };
-            var evaluator = new FhirPathEvaluator();
-            var parser = new global::Ignixa.FhirPath.Parser.FhirPathParser(preserveTrivia: false);
-            List<IElement> fpValQty = evaluator.Evaluate(root, parser.Parse("Observation.value.ofType(Quantity)"), evalCtx).ToList();
-            List<IElement> fpValAsQty = evaluator.Evaluate(root, parser.Parse("(Observation.value as Quantity)"), evalCtx).ToList();
-            List<IElement> fpEffDt = evaluator.Evaluate(root, parser.Parse("Observation.effective"), evalCtx).ToList();
 
-            _output.WriteLine($"root: Name={root.Name}, InstanceType={root.InstanceType}, Location={root.Location}");
-            _output.WriteLine($"status: Name={status.Name}, InstanceType={status.InstanceType}, Location={status.Location}, Value={status.Value} ({status.Value?.GetType().Name})");
-            _output.WriteLine($"Children('effective')={eff?.Name}/{eff?.InstanceType}/{eff?.Location}/{eff?.Value?.GetType().Name} | Children('effectiveDateTime')={effDt?.Name}/{effDt?.InstanceType}");
-            _output.WriteLine($"Children('value')={valQ?.Name}/{valQ?.InstanceType}/{valQ?.Location} | Children('valueQuantity')={valQTyped?.Name}/{valQTyped?.InstanceType}");
-            if (valQ is not null)
+            var pipelineTypes = new List<Type>(seedTypes);
+            pipelineTypes.AddRange(
+                ignixaAssembly.GetTypes().Where(t =>
+                    t.Namespace != null &&
+                    (t.Namespace.StartsWith("Microsoft.Health.Fhir.Ignixa.Features.Search", StringComparison.Ordinal) ||
+                     t.Namespace.StartsWith("Microsoft.Health.Fhir.Ignixa.Features.Operations.Import", StringComparison.Ordinal) ||
+                     t.Namespace.StartsWith("Microsoft.Health.Fhir.Ignixa.Features.Persistence", StringComparison.Ordinal))));
+
+            var visited = new HashSet<Type>();
+            var violations = new List<string>();
+            int ilMethodsInspected = 0;
+            const BindingFlags AllFlags =
+                BindingFlags.Public |
+                BindingFlags.NonPublic |
+                BindingFlags.Instance |
+                BindingFlags.Static |
+                BindingFlags.DeclaredOnly;
+
+            void InspectType(Type type)
             {
-                IElement qVal = valQ.Children("value").SingleOrDefault();
-                _output.WriteLine($"  valueQuantity.value: Name={qVal?.Name}, InstanceType={qVal?.InstanceType}, Value={qVal?.Value} ({qVal?.Value?.GetType().Name})");
+                if (type == null || !visited.Add(type))
+                {
+                    return;
+                }
+
+                CheckReferencedType(type.FullName, "baseType", type.BaseType, violations);
+                foreach (Type iface in type.GetInterfaces())
+                {
+                    CheckReferencedType(type.FullName, "interface", iface, violations);
+                }
+
+                foreach (FieldInfo field in type.GetFields(AllFlags))
+                {
+                    CheckReferencedType(type.FullName, $"field {field.Name}", field.FieldType, violations);
+                }
+
+                foreach (PropertyInfo prop in type.GetProperties(AllFlags))
+                {
+                    CheckReferencedType(type.FullName, $"property {prop.Name}", prop.PropertyType, violations);
+                }
+
+                foreach (ConstructorInfo ctor in type.GetConstructors(AllFlags))
+                {
+                    foreach (ParameterInfo p in ctor.GetParameters())
+                    {
+                        CheckReferencedType(type.FullName, $".ctor({p.Name})", p.ParameterType, violations);
+                    }
+
+                    if (InspectMethodBody(type, ctor, violations))
+                    {
+                        ilMethodsInspected++;
+                    }
+                }
+
+                foreach (MethodInfo method in type.GetMethods(AllFlags))
+                {
+                    CheckReferencedType(type.FullName, $"{method.Name} return", method.ReturnType, violations);
+                    foreach (ParameterInfo p in method.GetParameters())
+                    {
+                        CheckReferencedType(type.FullName, $"{method.Name}({p.Name})", p.ParameterType, violations);
+                    }
+
+                    if (InspectMethodBody(type, method, violations))
+                    {
+                        ilMethodsInspected++;
+                    }
+                }
+
+                foreach (Type nested in type.GetNestedTypes(AllFlags))
+                {
+                    InspectType(nested);
+                }
             }
 
-            _output.WriteLine($"ext.Children('value')={extVal?.Name}/{extVal?.InstanceType}/{extVal?.Value} | ext.Children('valueCode')={extValCode?.Name}/{extValCode?.InstanceType}");
-            _output.WriteLine($"FP ofType(Quantity) count={fpValQty.Count} ({fpValQty.FirstOrDefault()?.InstanceType}); (value as Quantity) count={fpValAsQty.Count}; effective count={fpEffDt.Count}");
+            foreach (Type type in pipelineTypes)
+            {
+                InspectType(type);
+            }
 
-            const string patJson = """
+            foreach (Type seed in seedTypes)
+            {
+                Assert.Contains(seed, visited);
+            }
+
+            Assert.True(ilMethodsInspected > 50, $"Expected >50 IL method bodies inspected, got {ilMethodsInspected}.");
+            Assert.True(
+                violations.Count == 0,
+                $"Zero-Firely $import pipeline structural violation(s) detected:\n{string.Join("\n", violations)}");
+        }
+
+        private static (OpCode[] SingleByte, OpCode[] MultiByte) BuildOpCodeTables()
+        {
+            var single = new OpCode[256];
+            var multi = new OpCode[256];
+            foreach (FieldInfo fi in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (fi.GetValue(null) is OpCode op)
                 {
-                  "resourceType": "Patient",
-                  "id": "pat-probe",
-                  "meta": { "lastUpdated": "2024-06-15T10:30:00.123+02:00" },
-                  "active": true,
-                  "multipleBirthInteger": 2,
-                  "birthDate": "1985-07"
+                    ushort val = (ushort)op.Value;
+                    if (val < 0x100)
+                    {
+                        single[val] = op;
+                    }
+                    else if ((val & 0xFF00) == 0xFE00)
+                    {
+                        multi[val & 0xFF] = op;
+                    }
                 }
-                """;
-            IElement pat = JsonSourceNodeFactory.Parse<ResourceJsonNode>(patJson).ToElement(_schemaContext.Schema);
-            IElement active = pat.Children("active").Single();
-            IElement mbInt = pat.Children("multipleBirth").Single();
-            IElement bDate = pat.Children("birthDate").Single();
-            IElement lastUpd = pat.Children("meta").Single().Children("lastUpdated").Single();
-            _output.WriteLine($"active={active.Value} ({active.Value?.GetType().Name}) type={active.InstanceType}");
-            _output.WriteLine($"multipleBirth={mbInt.Value} ({mbInt.Value?.GetType().Name}) type={mbInt.InstanceType}");
-            _output.WriteLine($"birthDate={bDate.Value} ({bDate.Value?.GetType().Name}) type={bDate.InstanceType}");
-            _output.WriteLine($"lastUpdated={lastUpd.Value} ({lastUpd.Value?.GetType().Name}) type={lastUpd.InstanceType}");
-            _output.WriteLine($"effectiveDateTime={eff?.Value} ({eff?.Value?.GetType().Name}) type={eff?.InstanceType}");
+            }
 
-            Assert.Equal("Observation", root.InstanceType);
-            Assert.Equal("final", status.Value);
+            return (single, multi);
+        }
+
+        private static bool InspectMethodBody(Type ownerType, MethodBase method, List<string> violations)
+        {
+            MethodBody body = method.GetMethodBody();
+            if (body == null)
+            {
+                return false;
+            }
+
+            string ownerName = ownerType.FullName;
+            foreach (LocalVariableInfo local in body.LocalVariables)
+            {
+                CheckReferencedType(ownerName, $"{method.Name} local[{local.LocalIndex}]", local.LocalType, violations);
+            }
+
+            foreach (ExceptionHandlingClause clause in body.ExceptionHandlingClauses)
+            {
+                if (clause.Flags == ExceptionHandlingClauseOptions.Clause && clause.CatchType != null)
+                {
+                    CheckReferencedType(ownerName, $"{method.Name} catch", clause.CatchType, violations);
+                }
+            }
+
+            byte[] il = body.GetILAsByteArray();
+            if (il == null || il.Length == 0)
+            {
+                return true;
+            }
+
+            Module module = method.Module;
+            Type[] typeGenArgs = ownerType.IsGenericType ? ownerType.GetGenericArguments() : Type.EmptyTypes;
+            Type[] methodGenArgs = method is MethodInfo mi && mi.IsGenericMethod ? mi.GetGenericArguments() : Type.EmptyTypes;
+            (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables;
+
+            int pos = 0;
+            while (pos < il.Length)
+            {
+                byte code = il[pos++];
+                OpCode op = code == 0xFE ? multiByte[il[pos++]] : singleByte[code];
+
+                switch (op.OperandType)
+                {
+                    case OperandType.InlineNone:
+                        break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar:
+                        pos += 1;
+                        break;
+                    case OperandType.InlineVar:
+                        pos += 2;
+                        break;
+                    case OperandType.InlineBrTarget:
+                    case OperandType.InlineI:
+                    case OperandType.ShortInlineR:
+                    case OperandType.InlineString:
+                    case OperandType.InlineSig:
+                        pos += 4;
+                        break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR:
+                        pos += 8;
+                        break;
+                    case OperandType.InlineSwitch:
+                        int count = BitConverter.ToInt32(il, pos);
+                        pos += 4 + (count * 4);
+                        break;
+                    case OperandType.InlineType:
+                    {
+                        int token = BitConverter.ToInt32(il, pos);
+                        pos += 4;
+                        CheckReferencedType(ownerName, $"{method.Name} IL:{op.Name}", module.ResolveType(token, typeGenArgs, methodGenArgs), violations);
+                        break;
+                    }
+
+                    case OperandType.InlineField:
+                    case OperandType.InlineMethod:
+                    case OperandType.InlineTok:
+                    {
+                        int token = BitConverter.ToInt32(il, pos);
+                        pos += 4;
+                        MemberInfo member = module.ResolveMember(token, typeGenArgs, methodGenArgs);
+                        CheckResolvedMember(ownerName, $"{method.Name} IL:{op.Name}", member, violations);
+                        break;
+                    }
+
+                    default:
+                        throw new InvalidOperationException($"Unsupported IL operand type {op.OperandType} in {ownerName}.{method.Name}.");
+                }
+            }
+
+            return true;
+        }
+
+        private static void CheckResolvedMember(string ownerName, string slot, MemberInfo member, List<string> violations)
+        {
+            if (member == null)
+            {
+                return;
+            }
+
+            if (member is Type t)
+            {
+                CheckReferencedType(ownerName, slot, t, violations);
+                return;
+            }
+
+            CheckReferencedType(ownerName, $"{slot}({member.Name}).DeclaringType", member.DeclaringType, violations);
+            switch (member)
+            {
+                case FieldInfo fi:
+                    CheckReferencedType(ownerName, $"{slot}({fi.Name}).FieldType", fi.FieldType, violations);
+                    break;
+                case MethodInfo mi:
+                    CheckReferencedType(ownerName, $"{slot}({mi.Name}).ReturnType", mi.ReturnType, violations);
+                    if (mi.IsGenericMethod)
+                    {
+                        foreach (Type arg in mi.GetGenericArguments())
+                        {
+                            CheckReferencedType(ownerName, $"{slot}({mi.Name})<>", arg, violations);
+                        }
+                    }
+
+                    break;
+                case ConstructorInfo ci:
+                    foreach (ParameterInfo p in ci.GetParameters())
+                    {
+                        CheckReferencedType(ownerName, $"{slot}(.ctor:{p.Name})", p.ParameterType, violations);
+                    }
+
+                    break;
+            }
+        }
+
+        private static void CheckReferencedType(string ownerType, string slot, Type referencedType, List<string> violations)
+        {
+            if (referencedType == null)
+            {
+                return;
+            }
+
+            if (referencedType.IsByRef || referencedType.IsPointer || referencedType.IsArray)
+            {
+                CheckReferencedType(ownerType, slot, referencedType.GetElementType(), violations);
+                return;
+            }
+
+            string fullName = referencedType.FullName ?? referencedType.Name;
+            string assemblyName = referencedType.Assembly.GetName().Name ?? string.Empty;
+
+            if (fullName.StartsWith("Hl7.Fhir.", StringComparison.Ordinal) ||
+                fullName.StartsWith("Newtonsoft.Json", StringComparison.Ordinal) ||
+                fullName.StartsWith("Ignixa.Extensions.FirelySdk", StringComparison.Ordinal) ||
+                assemblyName.StartsWith("Hl7.Fhir.", StringComparison.Ordinal) ||
+                assemblyName.StartsWith("Newtonsoft.Json", StringComparison.Ordinal) ||
+                assemblyName.StartsWith("Ignixa.Extensions.FirelySdk", StringComparison.Ordinal) ||
+                referencedType == typeof(ResourceElement) ||
+                referencedType == typeof(IResourceWrapperFactory))
+            {
+                violations.Add($"{ownerType} -> {slot} references forbidden type '{fullName}' ({assemblyName})");
+            }
+
+            if (referencedType.IsGenericType)
+            {
+                foreach (Type arg in referencedType.GetGenericArguments())
+                {
+                    CheckReferencedType(ownerType, $"{slot}<>", arg, violations);
+                }
+            }
         }
 
         private void AssertImportResourceParity(string caseName, ImportResource firely, ImportResource ignixa, bool allowKnownStu3CapitalizedAsFix = false)
@@ -454,10 +664,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             IReadOnlyCollection<string> firely,
             IReadOnlyCollection<string> ignixa)
         {
-            string[] f = (firely ?? Array.Empty<string>()).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
-            string[] i = (ignixa ?? Array.Empty<string>()).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            string[] f = (firely ?? Array.Empty<string>()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+            string[] i = (ignixa ?? Array.Empty<string>()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
             Assert.True(
-                f.SequenceEqual(i, StringComparer.OrdinalIgnoreCase),
+                f.SequenceEqual(i, StringComparer.Ordinal),
                 $"[{caseName}] Compartment '{compartmentName}' mismatch. Firely=[{string.Join(",", f)}], Ignixa=[{string.Join(",", i)}]");
         }
 

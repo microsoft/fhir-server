@@ -7,7 +7,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using EnsureThat;
 using Ignixa.Abstractions;
 using Ignixa.FhirPath.Evaluation;
@@ -28,12 +27,31 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 {
     /// <summary>
     /// Native Ignixa search indexer that evaluates compiled FHIRPath expressions directly over
-    /// <see cref="IElement"/> and converts results through <see cref="IgnixaElementToSearchValueConverterManager"/>
-    /// with zero Firely SDK or Newtonsoft.Json calls.
+    /// <see cref="IElement"/> and converts results through <see cref="IgnixaElementToSearchValueConverterManager"/>.
     /// </summary>
     public sealed class IgnixaElementSearchIndexer : IIgnixaElementSearchIndexer
     {
-        private const int ExpressionCacheCapacity = 4096;
+        private const int ExpressionCacheCapacity = 8192;
+
+        // Only functions that are strictly empty-preserving (f({}) = {}) may be traversed when
+        // checking whether a top-level union branch is statically empty for the current resource type.
+        // Non-strict functions like empty(), exists(), count(), and hasValue() are intentionally excluded.
+        private static readonly HashSet<string> StrictOnEmptyFunctions = new(StringComparer.Ordinal)
+        {
+            "where",
+            "ofType",
+            "as",
+            "select",
+            "first",
+            "last",
+            "tail",
+            "skip",
+            "take",
+            "single",
+            "distinct",
+            "resolve",
+            "extension",
+        };
 
         private readonly ISupportedSearchParameterDefinitionManager _searchParameterDefinitionManager;
         private readonly IgnixaElementToSearchValueConverterManager _converterManager;
@@ -46,10 +64,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
         private readonly Func<InstanceCreationRequest, IElement> _instanceCreator;
         private readonly Func<string, IElement> _elementResolver;
 
-        private readonly ConcurrentDictionary<string, CompiledExpression> _expressionCache = new(StringComparer.Ordinal);
-        private readonly Queue<string> _expressionEvictionOrder = new();
+        private readonly ConcurrentDictionary<ExpressionCacheKey, CompiledExpression> _expressionCache = new();
+        private readonly Queue<ExpressionCacheKey> _expressionEvictionOrder = new();
         private readonly object _expressionCacheLock = new();
-        private readonly ConcurrentDictionary<string, List<string>> _targetTypesLookup = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaElementSearchIndexer"/> class.
@@ -115,6 +132,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             return entries.Count <= 1 ? entries : Distinct(entries);
         }
 
+        // Deduplicates identical search index entries while keeping the largest OverlongResourceIdLength
+        // when two truncated references collapse to the same key (matching TypedElementSearchIndexer.Distinct).
         private static List<SearchIndexEntry> Distinct(List<SearchIndexEntry> entries)
         {
             var indexes = new Dictionary<SearchIndexEntry, int>(entries.Count);
@@ -137,55 +156,31 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
         private static ISearchValue MergeOverlongResourceIdLength(ISearchValue kept, ISearchValue duplicate)
         {
-            switch (kept)
+            if (kept is ReferenceSearchValue keptReference
+                && duplicate is ReferenceSearchValue duplicateReference
+                && duplicateReference.OverlongResourceIdLength.GetValueOrDefault() > keptReference.OverlongResourceIdLength.GetValueOrDefault())
             {
-                case ReferenceSearchValue keptReference when duplicate is ReferenceSearchValue duplicateReference
-                    && duplicateReference.OverlongResourceIdLength.GetValueOrDefault() > keptReference.OverlongResourceIdLength.GetValueOrDefault():
-                    return new ReferenceSearchValue(keptReference.Kind, keptReference.BaseUri, keptReference.ResourceType, keptReference.ResourceId)
-                    {
-                        OverlongResourceIdLength = duplicateReference.OverlongResourceIdLength,
-                        MaxResourceIdLength = duplicateReference.MaxResourceIdLength,
-                    };
-                case CompositeSearchValue keptComposite when duplicate is CompositeSearchValue duplicateComposite
-                    && keptComposite.Components.Count == duplicateComposite.Components.Count:
-                    bool changed = false;
-                    var components = new List<IReadOnlyList<ISearchValue>>(keptComposite.Components.Count);
-                    for (int i = 0; i < keptComposite.Components.Count; i++)
-                    {
-                        IReadOnlyList<ISearchValue> keptValues = keptComposite.Components[i];
-                        IReadOnlyList<ISearchValue> duplicateValues = duplicateComposite.Components[i];
-                        var values = new List<ISearchValue>(keptValues.Count);
-                        for (int j = 0; j < keptValues.Count; j++)
-                        {
-                            ISearchValue merged = j < duplicateValues.Count ? MergeOverlongResourceIdLength(keptValues[j], duplicateValues[j]) : keptValues[j];
-                            changed |= !ReferenceEquals(merged, keptValues[j]);
-                            values.Add(merged);
-                        }
-
-                        components.Add(values);
-                    }
-
-                    return changed ? new CompositeSearchValue(components) : kept;
-                default:
-                    return kept;
+                return new ReferenceSearchValue(keptReference.Kind, keptReference.BaseUri, keptReference.ResourceType, keptReference.ResourceId)
+                {
+                    OverlongResourceIdLength = duplicateReference.OverlongResourceIdLength,
+                    MaxResourceIdLength = duplicateReference.MaxResourceIdLength,
+                };
             }
+
+            return kept;
         }
 
-        private static Type GetSearchValueTypeForSearchParamType(SearchParamType? searchParamType)
+        private static bool ContainsTargetResourceType(IReadOnlyList<string> targetResourceTypes, string reference)
         {
-            return searchParamType switch
+            for (int i = 0; i < targetResourceTypes.Count; i++)
             {
-                SearchParamType.Number => typeof(NumberSearchValue),
-                SearchParamType.Date => typeof(DateTimeSearchValue),
-                SearchParamType.String => typeof(StringSearchValue),
-                SearchParamType.Token => typeof(TokenSearchValue),
-                SearchParamType.Reference => typeof(ReferenceSearchValue),
-                SearchParamType.Composite => typeof(CompositeSearchValue),
-                SearchParamType.Quantity => typeof(QuantitySearchValue),
-                SearchParamType.Uri => typeof(UriSearchValue),
-                SearchParamType.Special => typeof(StringSearchValue),
-                _ => throw new ArgumentOutOfRangeException(nameof(searchParamType), searchParamType, null),
-            };
+                if (reference.Contains(targetResourceTypes[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private void ProcessCompositeSearchParameter(
@@ -198,73 +193,79 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Debug.Assert(searchParameter?.Type == SearchParamType.Composite, "The search parameter must be composite.");
             Uri searchParameterUrl = EnsureArg.IsNotNull(searchParameter.Url, nameof(searchParameter.Url));
 
-            if (!TryEvaluateFhirPath(
-                searchParameterUrl.ToString(),
+            if (!TryCompileExpression(
                 searchParameterUrl,
-                resource,
+                resource.InstanceType,
                 searchParameter.Expression,
-                context,
-                out IEnumerable<IElement> rootValues))
+                allowMultiBranchDelegates: false,
+                out CompiledExpression compiledRoot))
             {
                 return;
             }
 
-            foreach (IElement rootObject in EnumerateSearchParameterValues(rootValues, searchParameterUrl))
+            IEnumerable<IElement> rootValues = EvaluateCompiled(compiledRoot, resource, context, searchParameterUrl);
+            IEnumerator<IElement> rootEnumerator = GetEnumeratorOrThrow(rootValues, searchParameterUrl);
+            using (rootEnumerator)
             {
-                int numberOfComponents = searchParameter.Component.Count;
-                bool skip = false;
-                var componentValues = new IReadOnlyList<ISearchValue>[numberOfComponents];
-                FhirEvaluationContext componentContext = ReferenceEquals(rootObject, resource)
-                    ? context
-                    : context with { ContextNode = rootObject };
-
-                for (int i = 0; i < numberOfComponents; i++)
+                while (TryMoveNextOrThrow(rootEnumerator, searchParameterUrl, out IElement rootObject))
                 {
-                    SearchParameterComponentInfo component = searchParameter.Component[i];
-                    SearchParameterInfo componentDef = component.ResolvedSearchParameter;
+                    int numberOfComponents = searchParameter.Component.Count;
+                    bool skip = false;
+                    var componentValues = new IReadOnlyList<ISearchValue>[numberOfComponents];
+                    FhirEvaluationContext componentContext = ReferenceEquals(rootObject, resource)
+                        ? context
+                        : context with { ContextNode = rootObject };
 
-                    valueBuffer.Clear();
-                    ExtractSearchValues(
-                        componentDef.Url.ToString(),
-                        componentDef.Type,
-                        componentDef.TargetResourceTypes,
-                        rootObject,
-                        component.Expression,
-                        componentContext,
-                        searchParameterUrl,
-                        valueBuffer);
-
-                    int validCount = 0;
-                    for (int j = 0; j < valueBuffer.Count; j++)
+                    for (int i = 0; i < numberOfComponents; i++)
                     {
-                        if (valueBuffer[j].IsValidAsCompositeComponent)
+                        SearchParameterComponentInfo component = searchParameter.Component[i];
+                        SearchParameterInfo componentDef = component.ResolvedSearchParameter;
+
+                        valueBuffer.Clear();
+                        ExtractSearchValues(
+                            componentDef.Url,
+                            componentDef.Type,
+                            componentDef.TargetResourceTypes,
+                            rootObject,
+                            component.Expression,
+                            componentContext,
+                            searchParameterUrl,
+                            specializeForResourceType: ReferenceEquals(rootObject, resource) ? resource.InstanceType : null,
+                            allowMultiBranchDelegates: false,
+                            valueBuffer);
+
+                        int validCount = 0;
+                        for (int j = 0; j < valueBuffer.Count; j++)
                         {
-                            validCount++;
+                            if (valueBuffer[j].IsValidAsCompositeComponent)
+                            {
+                                validCount++;
+                            }
                         }
-                    }
 
-                    if (validCount == 0)
-                    {
-                        skip = true;
-                        break;
-                    }
-
-                    var filtered = new ISearchValue[validCount];
-                    int writeIndex = 0;
-                    for (int j = 0; j < valueBuffer.Count; j++)
-                    {
-                        if (valueBuffer[j].IsValidAsCompositeComponent)
+                        if (validCount == 0)
                         {
-                            filtered[writeIndex++] = valueBuffer[j];
+                            skip = true;
+                            break;
                         }
+
+                        var filtered = new ISearchValue[validCount];
+                        int writeIndex = 0;
+                        for (int j = 0; j < valueBuffer.Count; j++)
+                        {
+                            if (valueBuffer[j].IsValidAsCompositeComponent)
+                            {
+                                filtered[writeIndex++] = valueBuffer[j];
+                            }
+                        }
+
+                        componentValues[i] = filtered;
                     }
 
-                    componentValues[i] = filtered;
-                }
-
-                if (!skip)
-                {
-                    entries.Add(new SearchIndexEntry(searchParameter, new CompositeSearchValue(componentValues)));
+                    if (!skip)
+                    {
+                        entries.Add(new SearchIndexEntry(searchParameter, new CompositeSearchValue(componentValues)));
+                    }
                 }
             }
         }
@@ -280,13 +281,15 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
             valueBuffer.Clear();
             ExtractSearchValues(
-                searchParameter.Url.ToString(),
+                searchParameter.Url,
                 searchParameter.Type,
                 searchParameter.TargetResourceTypes,
                 resource,
                 searchParameter.Expression,
                 context,
                 searchParameter.Url,
+                specializeForResourceType: resource.InstanceType,
+                allowMultiBranchDelegates: true,
                 valueBuffer);
 
             for (int i = 0; i < valueBuffer.Count; i++)
@@ -304,119 +307,180 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
         }
 
         private void ExtractSearchValues(
-            string searchParameterDefinitionUrl,
+            Uri searchParameterDefinitionUrl,
             SearchParamType? searchParameterType,
             IReadOnlyList<string> allowedReferenceResourceTypes,
             IElement element,
             string fhirPathExpression,
             FhirEvaluationContext context,
             Uri evaluationErrorSearchParameterUrl,
+            string specializeForResourceType,
+            bool allowMultiBranchDelegates,
             List<ISearchValue> results)
         {
             Debug.Assert(searchParameterType != SearchParamType.Composite, "The search parameter must be non-composite.");
 
-            if (!TryEvaluateFhirPath(
+            if (!TryCompileExpression(
                 searchParameterDefinitionUrl,
-                evaluationErrorSearchParameterUrl,
-                element,
+                specializeForResourceType,
                 fhirPathExpression,
-                context,
-                out IEnumerable<IElement> extractedValues))
+                allowMultiBranchDelegates,
+                out CompiledExpression compiled))
             {
                 return;
             }
 
-            Type targetSearchValueType = GetSearchValueTypeForSearchParamType(searchParameterType);
+            if (compiled.IsEmpty)
+            {
+                return;
+            }
+
+            Type targetSearchValueType = TypedElementSearchIndexer.GetSearchValueTypeForSearchParamType(searchParameterType);
             bool filterResourceReferences = searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count > 0;
-            List<string> targetResourceTypes = filterResourceReferences
-                ? _targetTypesLookup.GetOrAdd(searchParameterDefinitionUrl, _ => allowedReferenceResourceTypes.ToList())
-                : null;
             string singleAllowedResourceType = searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count == 1
                 ? allowedReferenceResourceTypes[0]
                 : null;
 
-            foreach (IElement extractedValue in EnumerateSearchParameterValues(extractedValues, evaluationErrorSearchParameterUrl))
+            if (compiled.BranchDelegates is not null)
             {
-                if (extractedValue == null)
+                Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branches = compiled.BranchDelegates;
+                for (int b = 0; b < branches.Length; b++)
                 {
-                    _logger.LogWarning(
-                        "The FHIR element should not be null. Expression: '{FhirPathExpression}', ElementType: '{ElementType}'.",
+                    IEnumerable<IElement> branchValues = InvokeDelegateOrThrow(branches[b], element, context, evaluationErrorSearchParameterUrl);
+                    ConsumeExtractedValues(
+                        branchValues,
                         fhirPathExpression,
-                        element.GetType());
-                    continue;
+                        element,
+                        targetSearchValueType,
+                        filterResourceReferences,
+                        allowedReferenceResourceTypes,
+                        singleAllowedResourceType,
+                        evaluationErrorSearchParameterUrl,
+                        results);
                 }
+            }
+            else
+            {
+                IEnumerable<IElement> extractedValues = EvaluateCompiled(compiled, element, context, evaluationErrorSearchParameterUrl);
+                ConsumeExtractedValues(
+                    extractedValues,
+                    fhirPathExpression,
+                    element,
+                    targetSearchValueType,
+                    filterResourceReferences,
+                    allowedReferenceResourceTypes,
+                    singleAllowedResourceType,
+                    evaluationErrorSearchParameterUrl,
+                    results);
+            }
+        }
 
-                if (filterResourceReferences &&
-                    extractedValue.InstanceType != null &&
-                    extractedValue.InstanceType.Equals("ResourceReference", StringComparison.OrdinalIgnoreCase))
+        private void ConsumeExtractedValues(
+            IEnumerable<IElement> extractedValues,
+            string fhirPathExpression,
+            IElement element,
+            Type targetSearchValueType,
+            bool filterResourceReferences,
+            IReadOnlyList<string> targetResourceTypes,
+            string singleAllowedResourceType,
+            Uri evaluationErrorSearchParameterUrl,
+            List<ISearchValue> results)
+        {
+            IEnumerator<IElement> enumerator = GetEnumeratorOrThrow(extractedValues, evaluationErrorSearchParameterUrl);
+            using (enumerator)
+            {
+                while (TryMoveNextOrThrow(enumerator, evaluationErrorSearchParameterUrl, out IElement extractedValue))
                 {
-                    string rr = extractedValue.GetChildTrimmedString("reference");
-                    if (rr == null || !targetResourceTypes.Any(trt => rr.Contains(trt, StringComparison.Ordinal)))
+                    if (extractedValue == null)
                     {
+                        _logger.LogWarning(
+                            "The FHIR element should not be null. Expression: '{FhirPathExpression}', ElementType: '{ElementType}'.",
+                            fhirPathExpression,
+                            element.GetType());
                         continue;
                     }
-                }
 
-                if (!_converterManager.TryGetConverter(extractedValue.InstanceType, targetSearchValueType, out IElementToSearchValueConverter converter))
-                {
-                    _logger.LogWarning(
-                        "The FHIR element '{ElementType}' is not supported.",
-                        extractedValue.InstanceType);
-                    continue;
-                }
-
-                int startCount = results.Count;
-                converter.AppendSearchValues(extractedValue, results);
-
-                if (singleAllowedResourceType != null)
-                {
-                    for (int i = startCount; i < results.Count; i++)
+                    if (filterResourceReferences &&
+                        extractedValue.InstanceType != null &&
+                        extractedValue.InstanceType.Equals("ResourceReference", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (results[i] is ReferenceSearchValue rsr && string.IsNullOrEmpty(rsr.ResourceType))
+                        string rr = extractedValue.GetChildTrimmedString("reference");
+                        if (rr == null || !ContainsTargetResourceType(targetResourceTypes, rr))
                         {
-                            results[i] = new ReferenceSearchValue(rsr.Kind, rsr.BaseUri, singleAllowedResourceType, rsr.ResourceId)
+                            continue;
+                        }
+                    }
+
+                    if (!_converterManager.TryGetConverter(extractedValue.InstanceType, targetSearchValueType, out IElementToSearchValueConverter converter))
+                    {
+                        _logger.LogWarning(
+                            "The FHIR element '{ElementType}' is not supported.",
+                            extractedValue.InstanceType);
+                        continue;
+                    }
+
+                    int startCount = results.Count;
+                    converter.AppendSearchValues(extractedValue, results);
+
+                    if (singleAllowedResourceType != null)
+                    {
+                        for (int i = startCount; i < results.Count; i++)
+                        {
+                            if (results[i] is ReferenceSearchValue rsr && string.IsNullOrEmpty(rsr.ResourceType))
                             {
-                                OverlongResourceIdLength = rsr.OverlongResourceIdLength,
-                                MaxResourceIdLength = rsr.MaxResourceIdLength,
-                            };
+                                results[i] = new ReferenceSearchValue(rsr.Kind, rsr.BaseUri, singleAllowedResourceType, rsr.ResourceId)
+                                {
+                                    OverlongResourceIdLength = rsr.OverlongResourceIdLength,
+                                    MaxResourceIdLength = rsr.MaxResourceIdLength,
+                                };
+                            }
                         }
                     }
                 }
             }
         }
 
-        private bool TryEvaluateFhirPath(
-            string searchParameterDefinitionUrl,
-            Uri evaluationErrorSearchParameterUrl,
-            IElement element,
+        private bool TryCompileExpression(
+            Uri searchParameterDefinitionUrl,
+            string specializeForResourceType,
             string fhirPathExpression,
-            FhirEvaluationContext context,
-            out IEnumerable<IElement> values)
+            bool allowMultiBranchDelegates,
+            out CompiledExpression compiled)
         {
-            CompiledExpression compiled;
-            try
-            {
-                compiled = GetOrCompileExpression(fhirPathExpression);
-            }
-            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            if (string.IsNullOrWhiteSpace(fhirPathExpression))
             {
                 _logger.LogWarning(
-                    ex,
-                    "Failed to extract search parameter '{SearchParameterDefinitionUrl}' using '{FhirPathExpression}' against '{ElementType}'.",
+                    "Failed to extract search parameter '{SearchParameterDefinitionUrl}' using empty FHIRPath expression against '{ElementType}'.",
                     searchParameterDefinitionUrl,
-                    fhirPathExpression,
-                    element.InstanceType);
+                    specializeForResourceType);
 
-                values = null;
+                compiled = null;
                 return false;
             }
 
+            compiled = GetOrCompileExpression(searchParameterDefinitionUrl, specializeForResourceType, fhirPathExpression, allowMultiBranchDelegates);
+            return !compiled.IsFailed;
+        }
+
+        private IEnumerable<IElement> EvaluateCompiled(
+            CompiledExpression compiled,
+            IElement element,
+            FhirEvaluationContext context,
+            Uri evaluationErrorSearchParameterUrl)
+        {
+            if (compiled.IsEmpty)
+            {
+                return Array.Empty<IElement>();
+            }
+
+            if (compiled.CompiledDelegate is not null)
+            {
+                return InvokeDelegateOrThrow(compiled.CompiledDelegate, element, context, evaluationErrorSearchParameterUrl);
+            }
+
             try
             {
-                values = compiled.CompiledDelegate is null
-                    ? _evaluator.Evaluate(element, compiled.Ast, context)
-                    : compiled.CompiledDelegate(element, context);
-                return true;
+                return _evaluator.Evaluate(element, compiled.Ast, context);
             }
             catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
             {
@@ -424,87 +488,320 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
         }
 
-        private CompiledExpression GetOrCompileExpression(string expression)
+        private static IEnumerable<IElement> InvokeDelegateOrThrow(
+            Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate,
+            IElement element,
+            FhirEvaluationContext context,
+            Uri evaluationErrorSearchParameterUrl)
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(expression);
+            try
+            {
+                return compiledDelegate(element, context);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                throw new SearchParameterEvaluationException(evaluationErrorSearchParameterUrl, ex);
+            }
+        }
 
-            if (_expressionCache.TryGetValue(expression, out CompiledExpression cached))
+        private CompiledExpression GetOrCompileExpression(
+            Uri searchParameterDefinitionUrl,
+            string resourceType,
+            string expression,
+            bool allowMultiBranchDelegates)
+        {
+            var key = new ExpressionCacheKey(resourceType, expression, allowMultiBranchDelegates);
+            if (_expressionCache.TryGetValue(key, out CompiledExpression cached))
             {
                 return cached;
             }
 
             lock (_expressionCacheLock)
             {
-                if (_expressionCache.TryGetValue(expression, out cached))
+                if (_expressionCache.TryGetValue(key, out cached))
                 {
                     return cached;
                 }
 
-                Expression parsed = _parser.Parse(expression);
-                Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate = _delegateCompiler.TryCompile(parsed);
-                cached = new CompiledExpression(parsed, compiledDelegate);
-
-                if (_expressionCache.TryAdd(expression, cached))
+                Expression parsed;
+                try
                 {
-                    _expressionEvictionOrder.Enqueue(expression);
-                    if (_expressionEvictionOrder.Count > ExpressionCacheCapacity)
-                    {
-                        string oldest = _expressionEvictionOrder.Dequeue();
-                        _expressionCache.TryRemove(oldest, out _);
-                    }
+                    parsed = _parser.Parse(expression);
+                }
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Failed to parse search parameter '{SearchParameterDefinitionUrl}' expression '{FhirPathExpression}' for '{ElementType}'.",
+                        searchParameterDefinitionUrl,
+                        expression,
+                        resourceType);
+
+                    cached = CompiledExpression.Failed();
+                    CacheCompiledExpressionLocked(key, cached);
+                    return cached;
                 }
 
+                cached = CompileSpecialized(parsed, resourceType, allowMultiBranchDelegates);
+                CacheCompiledExpressionLocked(key, cached);
                 return cached;
             }
         }
 
-        private static IEnumerable<IElement> EnumerateSearchParameterValues(IEnumerable<IElement> values, Uri searchParameterUrl)
+        private void CacheCompiledExpressionLocked(ExpressionCacheKey key, CompiledExpression compiled)
         {
-            IEnumerator<IElement> enumerator;
+            if (_expressionCache.TryAdd(key, compiled))
+            {
+                _expressionEvictionOrder.Enqueue(key);
+                if (_expressionEvictionOrder.Count > ExpressionCacheCapacity)
+                {
+                    ExpressionCacheKey oldest = _expressionEvictionOrder.Dequeue();
+                    _expressionCache.TryRemove(oldest, out _);
+                }
+            }
+        }
+
+        private CompiledExpression CompileSpecialized(Expression parsed, string resourceType, bool allowMultiBranchDelegates)
+        {
+            if (string.IsNullOrEmpty(resourceType))
+            {
+                return CompiledExpression.Single(parsed, _delegateCompiler.TryCompile(parsed));
+            }
+
+            var branches = new List<Expression>();
+            FlattenTopLevelUnion(parsed, branches);
+
+            List<Expression> surviving = null;
+            for (int i = 0; i < branches.Count; i++)
+            {
+                Expression branch = branches[i];
+                if (IsBranchGuaranteedEmptyForResourceType(branch, resourceType))
+                {
+                    if (surviving is null)
+                    {
+                        surviving = new List<Expression>(branches.Count - 1);
+                        for (int j = 0; j < i; j++)
+                        {
+                            surviving.Add(branches[j]);
+                        }
+                    }
+                }
+                else if (surviving is not null)
+                {
+                    surviving.Add(branch);
+                }
+            }
+
+            List<Expression> activeBranches = surviving ?? branches;
+            if (activeBranches.Count == 0)
+            {
+                return CompiledExpression.Empty();
+            }
+
+            if (activeBranches.Count == 1)
+            {
+                Expression single = activeBranches[0];
+                return CompiledExpression.Single(single, _delegateCompiler.TryCompile(single));
+            }
+
+            // Non-composite search parameters deduplicate across the resource in Distinct(), so evaluating
+            // surviving union branches via individual compiled delegates matches union semantics without
+            // falling back to the interpreter (which is skipped for composites where duplicate root elements
+            // or component counts would alter emitted CompositeSearchValue tuples).
+            if (allowMultiBranchDelegates)
+            {
+                var compiledBranches = new Func<IElement, EvaluationContext, IEnumerable<IElement>>[activeBranches.Count];
+                bool allCompiled = true;
+                for (int i = 0; i < activeBranches.Count; i++)
+                {
+                    Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledBranch = _delegateCompiler.TryCompile(activeBranches[i]);
+                    if (compiledBranch is null)
+                    {
+                        allCompiled = false;
+                        break;
+                    }
+
+                    compiledBranches[i] = compiledBranch;
+                }
+
+                if (allCompiled)
+                {
+                    return CompiledExpression.Branches(compiledBranches);
+                }
+            }
+
+            // Rebuild a smaller union AST containing only the surviving branches.
+            Expression specialized = activeBranches[0];
+            for (int i = 1; i < activeBranches.Count; i++)
+            {
+                specialized = new BinaryExpression("|", specialized, activeBranches[i]);
+            }
+
+            return CompiledExpression.Single(specialized, _delegateCompiler.TryCompile(specialized));
+        }
+
+        private static void FlattenTopLevelUnion(Expression expression, List<Expression> branches)
+        {
+            while (expression is ParenthesizedExpression paren)
+            {
+                expression = paren.InnerExpression;
+            }
+
+            if (expression is BinaryExpression binary && string.Equals(binary.Operator, "|", StringComparison.Ordinal))
+            {
+                FlattenTopLevelUnion(binary.Left, branches);
+                FlattenTopLevelUnion(binary.Right, branches);
+                return;
+            }
+
+            branches.Add(expression);
+        }
+
+        private bool IsBranchGuaranteedEmptyForResourceType(Expression branch, string resourceType)
+        {
+            string leadingIdentifier = TryGetStrictLeadingIdentifier(branch);
+            if (string.IsNullOrEmpty(leadingIdentifier)
+                || string.Equals(leadingIdentifier, resourceType, StringComparison.Ordinal)
+                || leadingIdentifier is "Resource" or "DomainResource")
+            {
+                return false;
+            }
+
+            if (!_schemaContext.IsConcreteResourceType(leadingIdentifier))
+            {
+                return false;
+            }
+
+            // Guard against any hypothetical property on the target resource sharing a concrete resource type name.
+            IType currentResourceType = _schemaContext.Schema.GetTypeDefinition(resourceType);
+            if (currentResourceType is not null)
+            {
+                foreach (IType child in currentResourceType.Children)
+                {
+                    if (string.Equals(child.Info.Name, leadingIdentifier, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static string TryGetStrictLeadingIdentifier(Expression expression)
+        {
+            Expression current = expression;
+            while (current is not null)
+            {
+                switch (current)
+                {
+                    case ParenthesizedExpression paren:
+                        current = paren.InnerExpression;
+                        break;
+                    case BinaryExpression binary when string.Equals(binary.Operator, "as", StringComparison.Ordinal):
+                        current = binary.Left;
+                        break;
+                    case BinaryExpression:
+                        return null;
+                    case IndexerExpression indexer:
+                        current = indexer.Collection;
+                        break;
+                    case ChildExpression child:
+                        current = child.Focus;
+                        break;
+                    case FunctionCallExpression func when func.Focus is not null && StrictOnEmptyFunctions.Contains(func.FunctionName):
+                        current = func.Focus;
+                        break;
+                    case PropertyAccessExpression prop when prop.Focus is null:
+                        return prop.PropertyName;
+                    case PropertyAccessExpression prop:
+                        current = prop.Focus;
+                        break;
+                    default:
+                        return null;
+                }
+            }
+
+            return null;
+        }
+
+        private static IEnumerator<IElement> GetEnumeratorOrThrow(IEnumerable<IElement> values, Uri searchParameterUrl)
+        {
             try
             {
-                enumerator = values.GetEnumerator();
+                return values.GetEnumerator();
             }
             catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
             {
                 throw new SearchParameterEvaluationException(searchParameterUrl, ex);
             }
+        }
 
-            using (enumerator)
+        private static bool TryMoveNextOrThrow(IEnumerator<IElement> enumerator, Uri searchParameterUrl, out IElement current)
+        {
+            try
             {
-                while (true)
+                if (!enumerator.MoveNext())
                 {
-                    IElement current;
-                    try
-                    {
-                        if (!enumerator.MoveNext())
-                        {
-                            yield break;
-                        }
-
-                        current = enumerator.Current;
-                    }
-                    catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
-                    {
-                        throw new SearchParameterEvaluationException(searchParameterUrl, ex);
-                    }
-
-                    yield return current;
+                    current = null;
+                    return false;
                 }
+
+                current = enumerator.Current;
+                return true;
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                throw new SearchParameterEvaluationException(searchParameterUrl, ex);
             }
         }
 
+        private readonly record struct ExpressionCacheKey(string ResourceType, string Expression, bool AllowMultiBranchDelegates);
+
         private sealed class CompiledExpression
         {
-            public CompiledExpression(Expression ast, Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate)
+            private static readonly CompiledExpression EmptyInstance = new(null, null, null, isEmpty: true, isFailed: false);
+            private static readonly CompiledExpression FailedInstance = new(null, null, null, isEmpty: true, isFailed: true);
+
+            private CompiledExpression(
+                Expression ast,
+                Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate,
+                Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branchDelegates,
+                bool isEmpty,
+                bool isFailed)
             {
                 Ast = ast;
                 CompiledDelegate = compiledDelegate;
+                BranchDelegates = branchDelegates;
+                IsEmpty = isEmpty;
+                IsFailed = isFailed;
             }
 
             public Expression Ast { get; }
 
             public Func<IElement, EvaluationContext, IEnumerable<IElement>> CompiledDelegate { get; }
+
+            public Func<IElement, EvaluationContext, IEnumerable<IElement>>[] BranchDelegates { get; }
+
+            public bool IsEmpty { get; }
+
+            public bool IsFailed { get; }
+
+            public static CompiledExpression Empty() => EmptyInstance;
+
+            public static CompiledExpression Failed() => FailedInstance;
+
+            public static CompiledExpression Single(Expression ast, Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate)
+            {
+                EnsureArg.IsNotNull(ast, nameof(ast));
+                return new CompiledExpression(ast, compiledDelegate, null, isEmpty: false, isFailed: false);
+            }
+
+            public static CompiledExpression Branches(Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branchDelegates)
+            {
+                EnsureArg.IsNotNull(branchDelegates, nameof(branchDelegates));
+                return new CompiledExpression(null, null, branchDelegates, isEmpty: false, isFailed: false);
+            }
         }
     }
 }

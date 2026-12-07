@@ -15,7 +15,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
 {
     /// <summary>
-    /// Zero-Firely implementation of <see cref="IImportErrorSerializer"/> that writes FHIR
+    /// Ignixa implementation of <see cref="IImportErrorSerializer"/> that writes FHIR
     /// <c>OperationOutcome</c> JSON directly with <see cref="Utf8JsonWriter"/>.
     /// </summary>
     public sealed class IgnixaImportErrorSerializer : IImportErrorSerializer

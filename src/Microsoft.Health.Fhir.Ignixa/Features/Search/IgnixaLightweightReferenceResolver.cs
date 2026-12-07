@@ -8,47 +8,41 @@ using System.Collections.Generic;
 using EnsureThat;
 using Ignixa.Abstractions;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
-using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 {
     /// <summary>
-    /// Lightweight zero-JSON <see cref="IElement"/> resolver for FHIRPath <c>resolve()</c> expressions
+    /// Lightweight <see cref="IElement"/> resolver for FHIRPath <c>resolve()</c> expressions
     /// such as <c>Encounter.participant.individual.where(resolve() is Practitioner)</c>.
-    /// Mirrors <c>LightweightReferenceToElementResolver</c> without <c>JObject</c> or Firely types.
     /// </summary>
     public sealed class IgnixaLightweightReferenceResolver
     {
         private readonly IReferenceSearchValueParser _referenceParser;
-        private readonly IModelInfoProvider _modelInfoProvider;
-        private readonly IFhirSchemaProvider _schema;
+        private readonly IgnixaSchemaContext _schemaContext;
         private readonly IType _idType;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaLightweightReferenceResolver"/> class.
         /// </summary>
         /// <param name="referenceParser">The reference search value parser.</param>
-        /// <param name="modelInfoProvider">The model info provider for checking known resource types.</param>
         /// <param name="schemaContext">The Ignixa schema context.</param>
         public IgnixaLightweightReferenceResolver(
             IReferenceSearchValueParser referenceParser,
-            IModelInfoProvider modelInfoProvider,
             IgnixaSchemaContext schemaContext)
         {
             EnsureArg.IsNotNull(referenceParser, nameof(referenceParser));
-            EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             EnsureArg.IsNotNull(schemaContext, nameof(schemaContext));
 
             _referenceParser = referenceParser;
-            _modelInfoProvider = modelInfoProvider;
-            _schema = schemaContext.Schema;
-            _idType = _schema.GetTypeDefinition("id");
+            _schemaContext = schemaContext;
+            _idType = _schemaContext.Schema.GetTypeDefinition("id")
+                ?? throw new InvalidOperationException("The active FHIR schema does not define the 'id' type.");
         }
 
         /// <summary>
         /// Resolves a FHIR reference string to a lightweight <see cref="IElement"/> stub carrying
         /// the parsed resource type and resource id, or <c>null</c> when the reference cannot be resolved
-        /// to a known FHIR resource type.
+        /// to a known concrete FHIR resource type.
         /// </summary>
         /// <param name="reference">The reference string.</param>
         /// <returns>A lightweight <see cref="IElement"/> stub, or <c>null</c>.</returns>
@@ -60,12 +54,17 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
 
             ReferenceSearchValue parsed = _referenceParser.Parse(reference);
-            if (parsed?.ResourceType == null || !_modelInfoProvider.IsKnownResource(parsed.ResourceType))
+            if (parsed?.ResourceType == null)
             {
                 return null;
             }
 
-            IType resourceType = _schema.GetTypeDefinition(parsed.ResourceType);
+            IType resourceType = _schemaContext.GetConcreteResourceType(parsed.ResourceType);
+            if (resourceType is null)
+            {
+                return null;
+            }
+
             return new StubResourceElement(parsed.ResourceType, parsed.ResourceId, resourceType, _idType);
         }
 

@@ -10,7 +10,9 @@ using Microsoft.Health.Fhir.Api.Configs;
 using Microsoft.Health.Fhir.Api.Modules;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Search;
+using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
@@ -55,14 +57,32 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
             ServiceDescriptor descriptor = Assert.Single(
                 services, x => x.ServiceType == typeof(IImportResourceParser));
             Assert.Equal("IgnixaImportResourceParser", descriptor.ImplementationType.Name);
+            Assert.Equal(ServiceLifetime.Transient, descriptor.Lifetime);
 
             ServiceDescriptor errorSerializer = Assert.Single(
                 services, x => x.ServiceType == typeof(IImportErrorSerializer));
             Assert.Equal("IgnixaImportErrorSerializer", errorSerializer.ImplementationType.Name);
+            Assert.Equal(ServiceLifetime.Transient, errorSerializer.Lifetime);
 
-            Assert.Contains(
-                services,
-                x => x.ServiceType == typeof(IIgnixaElementSearchIndexer));
+            Assert.Equal(
+                ServiceLifetime.Singleton,
+                Assert.Single(services, x => x.ServiceType == typeof(IgnixaSchemaContext)).Lifetime);
+            Assert.Equal(
+                ServiceLifetime.Singleton,
+                Assert.Single(services, x => x.ServiceType == typeof(IgnixaElementToSearchValueConverterManager)).Lifetime);
+            Assert.Equal(
+                ServiceLifetime.Singleton,
+                Assert.Single(services, x => x.ServiceType == typeof(IgnixaLightweightReferenceResolver)).Lifetime);
+
+            ServiceDescriptor indexerImpl = Assert.Single(
+                services, x => x.ServiceType == typeof(IgnixaElementSearchIndexer));
+            Assert.Equal(typeof(IgnixaElementSearchIndexer), indexerImpl.ImplementationType);
+            Assert.Equal(ServiceLifetime.Singleton, indexerImpl.Lifetime);
+
+            ServiceDescriptor indexer = Assert.Single(
+                services, x => x.ServiceType == typeof(IIgnixaElementSearchIndexer));
+            Assert.NotNull(indexer.ImplementationFactory);
+            Assert.Equal(ServiceLifetime.Singleton, indexer.Lifetime);
         }
 
         [Fact]

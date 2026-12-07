@@ -79,7 +79,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
             _firelyManager = CreateFirelyConverterManager(_codeSystemResolver, _referenceParser);
             _ignixaManager = new IgnixaElementToSearchValueConverterManager(_codeSystemResolver, _referenceParser, _modelInfoProvider);
             _firelyRefResolver = new LightweightReferenceToElementResolver(_referenceParser, _modelInfoProvider);
-            _ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceParser, _modelInfoProvider, _schemaContext);
+            _ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceParser, _schemaContext);
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -478,6 +478,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
                 { "url": "http://example.org/ext/oid", "valueOid": "urn:oid:1.2.3.4.5" },
                 { "url": "http://example.org/ext/str", "valueString": "  hello ext  " },
                 { "url": "http://example.org/ext/bool", "valueBoolean": true },
+                { "url": "http://example.org/ext/num", "valueDecimal": 42.25 },
                 { "url": "http://example.org/ext/qty", "valueQuantity": { "value": 7.5, "system": "http://unitsofmeasure.org", "code": "m" } },
                 { "url": "http://example.org/ext/ref", "valueReference": { "reference": "Organization/org-9" } },
                 { "url": "http://example.org/ext/dt", "valueDateTime": "2024-06-01T12:00:00Z" }
@@ -488,6 +489,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
             AssertParity(patientExtJson, "extension", typeof(UriSearchValue));
             AssertParity(patientExtJson, "extension", typeof(StringSearchValue));
             AssertParity(patientExtJson, "extension", typeof(TokenSearchValue));
+            AssertParity(patientExtJson, "extension", typeof(NumberSearchValue));
             AssertParity(patientExtJson, "extension", typeof(QuantitySearchValue));
             AssertParity(patientExtJson, "extension", typeof(ReferenceSearchValue));
             AssertParity(patientExtJson, "extension", typeof(DateTimeSearchValue));
@@ -507,6 +509,15 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
 #if R5
             AssertParity(patientCanonicalJson, "meta.profile", typeof(ReferenceSearchValue));
             AssertParity(obsRefJson, "id", typeof(ReferenceSearchValue));
+
+            const string patientIdentifierR5Json = """
+            {
+              "resourceType": "Patient",
+              "id": "pat-r5-id",
+              "identifier": [{ "system": "http://example.org/id", "value": "ID-999" }]
+            }
+            """;
+            AssertParity(patientIdentifierR5Json, "identifier", typeof(StringSearchValue));
 
             const string activityR5Json = """
             {
@@ -590,6 +601,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
         [InlineData("Practitioner/123", "Practitioner", "123")]
         [InlineData("https://unittest/Patient/p-42", "Patient", "p-42")]
         [InlineData("https://external.example.org/fhir/Organization/org-1", "Organization", "org-1")]
+        [InlineData("Patient/123/_history/1", "Patient", "123")]
+        [InlineData("Patient?name=foo", null, null)]
+        [InlineData("#contained-1", null, null)]
+        [InlineData("urn:uuid:11111111-2222-3333-4444-555555555555", null, null)]
+        [InlineData("DomainResource/123", null, null)]
         [InlineData("NotAResource/123", null, null)]
         [InlineData("123", null, null)]
         [InlineData("   ", null, null)]
@@ -695,9 +711,60 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.Converters
             Assert.Equal(firelyResults.Count, ignixaResults.Count);
             for (int i = 0; i < firelyResults.Count; i++)
             {
-                Assert.True(
-                    firelyResults[i].Equals(ignixaResults[i]),
-                    $"Mismatch at '{childPath}' ({searchValueType.Name}) index {i}: Firely='{firelyResults[i]}' vs Ignixa='{ignixaResults[i]}'");
+                AssertSearchValueEqual(childPath, searchValueType.Name, i, firelyResults[i], ignixaResults[i]);
+            }
+        }
+
+        private static void AssertSearchValueEqual(string childPath, string typeName, int index, ISearchValue expected, ISearchValue actual)
+        {
+            Assert.Equal(expected.GetType(), actual.GetType());
+            Assert.True(
+                expected.Equals(actual),
+                $"Mismatch at '{childPath}' ({typeName}) index {index}: Firely='{expected}' vs Ignixa='{actual}'");
+
+            switch (expected)
+            {
+                case UriSearchValue eu:
+                    var au = (UriSearchValue)actual;
+                    Assert.Equal(eu.Uri, au.Uri);
+                    Assert.Equal(eu.IsCanonical, au.IsCanonical);
+                    break;
+                case ReferenceSearchValue er:
+                    var ar = (ReferenceSearchValue)actual;
+                    Assert.Equal(er.Kind, ar.Kind);
+                    Assert.Equal(er.BaseUri, ar.BaseUri);
+                    Assert.Equal(er.ResourceType, ar.ResourceType);
+                    Assert.Equal(er.ResourceId, ar.ResourceId);
+                    Assert.Equal(er.OverlongResourceIdLength, ar.OverlongResourceIdLength);
+                    Assert.Equal(er.MaxResourceIdLength, ar.MaxResourceIdLength);
+                    break;
+                case QuantitySearchValue eq:
+                    var aq = (QuantitySearchValue)actual;
+                    Assert.Equal(eq.System, aq.System);
+                    Assert.Equal(eq.Code, aq.Code);
+                    Assert.Equal(eq.Low, aq.Low);
+                    Assert.Equal(eq.High, aq.High);
+                    break;
+                case TokenSearchValue et:
+                    var at = (TokenSearchValue)actual;
+                    Assert.Equal(et.System, at.System);
+                    Assert.Equal(et.Code, at.Code);
+                    Assert.Equal(et.Text, at.Text);
+                    break;
+                case DateTimeSearchValue ed:
+                    var ad = (DateTimeSearchValue)actual;
+                    Assert.Equal(ed.Start, ad.Start);
+                    Assert.Equal(ed.End, ad.End);
+                    break;
+                case NumberSearchValue en:
+                    var an = (NumberSearchValue)actual;
+                    Assert.Equal(en.Low, an.Low);
+                    Assert.Equal(en.High, an.High);
+                    break;
+                case StringSearchValue es:
+                    var @as = (StringSearchValue)actual;
+                    Assert.Equal(es.String, @as.String);
+                    break;
             }
         }
 

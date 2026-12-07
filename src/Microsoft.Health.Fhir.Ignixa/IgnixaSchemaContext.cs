@@ -32,6 +32,26 @@ namespace Microsoft.Health.Fhir.Ignixa
         /// </summary>
         public IFhirSchemaProvider Schema { get; }
 
+        /// <summary>
+        /// Resolves <paramref name="resourceType"/> to its concrete FHIR resource type definition, or <c>null</c>
+        /// when the name is missing, unknown, abstract (<c>Resource</c>, <c>DomainResource</c>), or a datatype.
+        /// </summary>
+        internal IType GetConcreteResourceType(string resourceType)
+        {
+            if (string.IsNullOrEmpty(resourceType))
+            {
+                return null;
+            }
+
+            IType type = Schema.GetTypeDefinition(resourceType);
+            return type is { Info.IsResource: true, Info.IsAbstract: false } ? type : null;
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> when <paramref name="resourceType"/> is a concrete FHIR resource type in the active schema.
+        /// </summary>
+        internal bool IsConcreteResourceType(string resourceType) => GetConcreteResourceType(resourceType) is not null;
+
         private static IFhirSchemaProvider GetSchemaProvider(FhirSpecification version)
         {
             return version switch

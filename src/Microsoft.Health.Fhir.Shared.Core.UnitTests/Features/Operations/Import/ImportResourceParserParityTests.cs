@@ -342,10 +342,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         }
 
         // Regression coverage: a reference field present but not a JSON object at all (schema-invalid) must
-        // not be silently skipped - resource.ToElement(schema) does NOT reject this shape on its own, so the
-        // conditional-reference check is the only place that catches it. Firely's FhirJsonParser (configured
-        // with PermissiveParsing in FhirModule.cs) throws its own StructuralTypeException for this shape, so
-        // both providers are expected to reject it, even though the exact exception type differs.
+        // not be silently skipped. Both providers must reject it even though the exact exception type differs.
         [Fact]
         public void GivenReferenceFieldIsNotAnObject_WhenParsedOnInitialLoad_ThenBothProvidersReject()
         {
@@ -367,8 +364,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         // (Patient.generalPractitioner) expects an array, treating it as a single-element collection. Ignixa
         // must match that leniency rather than rejecting it, and must still detect a conditional reference
         // inside that lone object.
-        [Fact]
-        public void GivenCollectionReferenceFieldAsLoneObject_WhenParsed_ThenBothProvidersAllow()
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public void GivenCollectionReferenceFieldAsLoneObject_WhenParsed_ThenBothProvidersAllow(ImportMode importMode)
         {
             const string json = """
                 {
@@ -378,8 +377,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 }
                 """;
 
-            Assert.Null(Record.Exception(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
-            Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
+            Assert.Null(Record.Exception(() => _firelyParser.Parse(0, 0, json.Length, json, importMode)));
+            Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, importMode)));
         }
 
         [Fact]
@@ -792,6 +791,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         [Theory]
         [InlineData("{")]
         [InlineData("""{"resourceType":"NoSuchResource","id":"x"}""")]
+        [InlineData("""{"resourceType":"DomainResource","id":"x"}""")]
+        [InlineData("""{"resourceType":"Patient","id":"x","meta":42}""")]
+        [InlineData("""{"resourceType":"Patient","id":"x","meta":{"lastUpdated":"not-a-timestamp"}}""")]
+        [InlineData("""{"resourceType":"Patient","id":"x","meta":{"versionId":{"nested":1}}}""")]
         public void GivenInvalidResourceJson_WhenParsed_ThenNeitherProviderReturnsSuccess(string json)
         {
             Exception firely = Record.Exception(
@@ -801,6 +804,149 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             Assert.NotNull(firely);
             Assert.NotNull(ignixa);
+        }
+
+        [Fact]
+        public void GivenNumericMetaVersionId_WhenParsedOnIncrementalLoad_ThenBothProvidersCoerceToString()
+        {
+            const string json = """{"resourceType":"Patient","id":"x","meta":{"versionId":123,"lastUpdated":"2024-06-01T12:00:00Z"}}""";
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+
+            Assert.Equal(firely.KeepVersion, ignixa.KeepVersion);
+            Assert.Equal("123", firely.ResourceWrapper.Version);
+            Assert.Equal("123", ignixa.ResourceWrapper.Version);
+        }
+
+        [Theory]
+        [InlineData(ImportMode.InitialLoad, true)]
+        [InlineData(ImportMode.IncrementalLoad, false)]
+        public void GivenNestedBackboneConditionalReference_WhenParsed_ThenProvidersAgree(ImportMode importMode, bool shouldThrow)
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-link-1",
+                  "link":[{
+                    "other":{"reference":"Patient?identifier=http://example.org|123"},
+                    "type":"seealso"
+                  }]
+                }
+                """;
+
+            Exception firely = Record.Exception(() => _firelyParser.Parse(0, 0, json.Length, json, importMode));
+            Exception ignixa = Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, importMode));
+
+            Assert.Equal(shouldThrow, firely != null);
+            Assert.Equal(shouldThrow, ignixa != null);
+            if (shouldThrow)
+            {
+                Assert.IsType<NotSupportedException>(firely);
+                Assert.IsType<NotSupportedException>(ignixa);
+            }
+        }
+
+        [Fact]
+        public void GivenWhitespacePaddedSoftDeleteUrlWithSiblingExtension_WhenParsed_ThenBothProvidersStripSoftDeleteAndKeepSibling()
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-1",
+                  "meta":{
+                    "extension":[
+                      {
+                        "url":"  {{KnownFhirPaths.AzureSoftDeletedExtensionUrl}}  ",
+                        "valueString":"soft-deleted"
+                      },
+                      {
+                        "url":"http://example.org/other-ext",
+                        "valueString":"keep-me"
+                      }
+                    ]
+                  }
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+
+            Assert.True(firely.IsDeleted);
+            Assert.True(ignixa.IsDeleted);
+            Assert.DoesNotContain(KnownFhirPaths.AzureSoftDeletedExtensionUrl, ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Contains("http://example.org/other-ext", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Contains("http://example.org/other-ext", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Contains("keep-me", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("""{"url":"http://azurehealthcareapis.com/fhir/StructureDefinition/soft-deleted","valueString":"soft-deleted","valueTypo":"bad"}""")]
+        [InlineData("""{"url":"http://azurehealthcareapis.com/fhir/StructureDefinition/soft-deleted","valueString":"soft-deleted","valueBoolean":true}""")]
+        [InlineData("""{"url":"http://azurehealthcareapis.com/fhir/StructureDefinition/soft-deleted","valueBoolean":"not-a-bool"}""")]
+        public void GivenInvalidSoftDeleteExtension_WhenParsed_ThenBothProvidersReject(string badExtensionJson)
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-1",
+                  "meta":{
+                    "extension":[
+                      {{badExtensionJson}},
+                      {
+                        "url":"{{KnownFhirPaths.AzureSoftDeletedExtensionUrl}}",
+                        "valueString":"soft-deleted"
+                      }
+                    ]
+                  }
+                }
+                """;
+
+            Assert.NotNull(Record.Exception(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
+            Assert.NotNull(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
+        }
+
+        [Fact]
+        public void GivenBlankPrimitiveField_WhenParsed_ThenStoredJsonAndSearchIndicesMatchFirely()
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-blank-1",
+                  "meta":{"versionId":"1","lastUpdated":"2024-06-01T12:00:00Z"},
+                  "deceasedDateTime":"   ",
+                  "name":[{"family":"  Smith  "}]
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+
+            Assert.DoesNotContain("deceasedDateTime", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.DoesNotContain("deceasedDateTime", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.DoesNotContain(firely.ResourceWrapper.SearchIndices, e => e.SearchParameter.Code == "death-date" || e.SearchParameter.Code == "deceased");
+            Assert.DoesNotContain(ignixa.ResourceWrapper.SearchIndices, e => e.SearchParameter.Code == "death-date" || e.SearchParameter.Code == "deceased");
+            Assert.Equal(firely.ResourceWrapper.SearchIndices.Count, ignixa.ResourceWrapper.SearchIndices.Count);
+        }
+
+        [Fact]
+        public void GivenDateOnlyMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenProvidersAgree()
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-date-lu",
+                  "meta":{"versionId":"2","lastUpdated":"2020-01-01"}
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+
+            Assert.True(firely.KeepLastUpdated);
+            Assert.True(ignixa.KeepLastUpdated);
+            Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
+            Assert.Equal(firely.ResourceWrapper.Version, ignixa.ResourceWrapper.Version);
         }
 
         [Fact]

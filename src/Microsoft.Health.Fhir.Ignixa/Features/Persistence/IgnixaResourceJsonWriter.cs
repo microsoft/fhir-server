@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -19,7 +20,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 {
     /// <summary>
     /// Writes a FHIR <see cref="ResourceJsonNode"/> to Firely-compatible canonical persistence JSON
-    /// using only Ignixa's generated <see cref="IFhirSchemaProvider"/> and .NET primitives (no Firely SDK calls).
+    /// using Ignixa's generated <see cref="IFhirSchemaProvider"/> and .NET primitives.
     /// </summary>
     internal static class IgnixaResourceJsonWriter
     {
@@ -39,8 +40,18 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             @"\A([01][0-9]|2[0-3]):[0-5][0-9](?::([0-5][0-9]|60)(?:\.[0-9]+)?)?\z",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-        private static readonly ConcurrentDictionary<(IFhirSchemaProvider Schema, string TypeName), FrozenDictionary<string, ChildBinding>> ChildCache = new();
+        private static readonly ConditionalWeakTable<IFhirSchemaProvider, ConcurrentDictionary<string, FrozenDictionary<string, ChildBinding>>> ChildCache = new();
 
+        /// <summary>
+        /// Validates and serializes <paramref name="resource"/> to canonical persistence JSON.
+        /// </summary>
+        /// <param name="resource">The parsed FHIR resource node.</param>
+        /// <param name="schema">The active FHIR version schema.</param>
+        /// <param name="versionIdOverride">Optional value replacing <c>meta.versionId</c> in the serialized output.</param>
+        /// <param name="omitVersionId">When <c>true</c>, omits <c>meta.versionId</c> from the serialized output.</param>
+        /// <param name="initialCapacity">Optional initial output buffer capacity in characters.</param>
+        /// <param name="truncateDateTimeToDate">When <c>true</c>, truncates time components on <c>date</c> primitives to match Firely's parser.</param>
+        /// <returns>The canonical JSON string.</returns>
         public static string Write(
             ResourceJsonNode resource,
             IFhirSchemaProvider schema,
@@ -49,18 +60,64 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             int initialCapacity = 0,
             bool truncateDateTimeToDate = true)
         {
-            var root = (JsonObject)resource.ToSourceNavigator().Meta<JsonNode>();
+            return Write(resource, schema, out _, versionIdOverride, omitVersionId, initialCapacity, truncateDateTimeToDate);
+        }
+
+        /// <summary>
+        /// Validates and serializes <paramref name="resource"/> to canonical persistence JSON and reports
+        /// whether normalization dropped or rewrote nodes relative to the input JSON tree.
+        /// </summary>
+        /// <param name="resource">The parsed FHIR resource node.</param>
+        /// <param name="schema">The active FHIR version schema.</param>
+        /// <param name="normalizedDivergedFromInput">
+        /// <c>true</c> when canonicalization omitted empty/blank elements, trimmed string whitespace,
+        /// truncated a <c>date</c>, or reshaped a permissive collection/singleton so callers indexing the
+        /// resource should re-parse the canonical output to keep stored and indexed views identical.
+        /// </param>
+        /// <param name="versionIdOverride">Optional value replacing <c>meta.versionId</c> in the serialized output.</param>
+        /// <param name="omitVersionId">When <c>true</c>, omits <c>meta.versionId</c> from the serialized output.</param>
+        /// <param name="initialCapacity">Optional initial output buffer capacity in characters.</param>
+        /// <param name="truncateDateTimeToDate">When <c>true</c>, truncates time components on <c>date</c> primitives to match Firely's parser.</param>
+        /// <returns>The canonical JSON string.</returns>
+        internal static string Write(
+            ResourceJsonNode resource,
+            IFhirSchemaProvider schema,
+            out bool normalizedDivergedFromInput,
+            string versionIdOverride = null,
+            bool omitVersionId = false,
+            int initialCapacity = 0,
+            bool truncateDateTimeToDate = true)
+        {
+            if (resource.ToSourceNavigator().Meta<JsonNode>() is not JsonObject root)
+            {
+                throw new FormatException("Expected a FHIR resource JSON object at ''.");
+            }
+
             var writer = new Writer(schema, versionIdOverride, omitVersionId, initialCapacity > 0 ? initialCapacity : 512, truncateDateTimeToDate);
-            writer.WriteObject(root, null, null, root: true);
+            writer.WriteObject(root, null, root: true);
+            normalizedDivergedFromInput = writer.NormalizedDivergedFromInput;
             return writer.Output.ToString();
+        }
+
+        /// <summary>
+        /// Validates a raw <c>Extension</c> JSON object against the active schema using the same rules as
+        /// full resource serialization (rejecting unknown properties, duplicate <c>value[x]</c>, and invalid primitives).
+        /// </summary>
+        internal static void ValidateExtension(JsonObject extension, IFhirSchemaProvider schema, string pathPrefix)
+        {
+            IType extensionType = schema.GetTypeDefinition("Extension")
+                ?? throw new InvalidOperationException("The active FHIR schema does not define 'Extension'.");
+            var writer = new Writer(schema, versionIdOverride: null, omitVersionId: false, initialCapacity: 128, truncateDateTimeToDate: true);
+            writer.ValidateComplexElement(extension, extensionType, pathPrefix);
         }
 
         private static FrozenDictionary<string, ChildBinding> GetChildMap(IFhirSchemaProvider schema, IType parent)
         {
-            return ChildCache.GetOrAdd(
-                (schema, parent.Info.Name),
-                static (key, p) => BuildChildMap(key.Schema, p),
-                parent);
+            ConcurrentDictionary<string, FrozenDictionary<string, ChildBinding>> schemaCache = ChildCache.GetOrCreateValue(schema);
+            return schemaCache.GetOrAdd(
+                parent.Info.Name,
+                static (_, state) => BuildChildMap(state.schema, state.parent),
+                (schema, parent));
         }
 
         private static FrozenDictionary<string, ChildBinding> BuildChildMap(IFhirSchemaProvider schema, IType parent)
@@ -100,7 +157,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                                 state.code.AsSpan(1).CopyTo(span[(state.childName.Length + 1)..]);
                             });
 
-                        map.TryAdd(concreteName, new ChildBinding(metadata, target, IsPrimitive(target)));
+                        bool isPrimitive = IsPrimitive(target);
+                        map.TryAdd(concreteName, new ChildBinding(metadata, target, isPrimitive, isPrimitive ? "_" + concreteName : null));
                     }
                 }
                 else
@@ -108,7 +166,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     IType target = ResolveNonChoiceTarget(schema, parent, childName, metadata);
                     if (target is not null)
                     {
-                        map.TryAdd(childName, new ChildBinding(metadata, target, IsPrimitive(target)));
+                        bool isPrimitive = IsPrimitive(target);
+                        map.TryAdd(childName, new ChildBinding(metadata, target, isPrimitive, isPrimitive ? "_" + childName : null));
                     }
                 }
             }
@@ -159,7 +218,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             {
                 foreach (JsonNode item in arr)
                 {
-                    if (!IsEffectivelyEmpty(item))
+                    if (item is null || !IsEffectivelyEmpty(item))
                     {
                         return false;
                     }
@@ -171,7 +230,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             return false;
         }
 
-        private static bool IsReadableTemporal(string type, string text)
+        private static bool IsReadableTemporal(string type, string text, bool allowDateTimeInDate)
         {
             if (text.Length == 0)
             {
@@ -180,9 +239,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             return type switch
             {
-                "date" => IsValidDateTime(text),
+                "date" => (allowDateTimeInDate || !text.Contains('T', StringComparison.Ordinal)) && IsValidDateTime(text),
                 "dateTime" => IsValidDateTime(text),
-                "instant" => IsValidInstant(text),
                 "time" => TimePattern.IsMatch(text),
                 _ => throw new ArgumentOutOfRangeException(nameof(type)),
             };
@@ -199,7 +257,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             return ValidateCalendarAndTimezone(match);
         }
 
-        private static bool TryParseInstant(string text, out DateTimeOffset parsed)
+        internal static bool TryParseInstant(string text, out DateTimeOffset parsed)
         {
             parsed = default;
             Match match = InstantPattern.Match(text);
@@ -208,10 +266,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 return false;
             }
 
-            return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out parsed);
+            // Match Firely's Instant parsing: date-only literals ("YYYY-MM-DD") default to UTC,
+            // while timezone-less date+time literals ("YYYY-MM-DDTHH:mm:ss") default to local time.
+            DateTimeStyles styles = text.Contains('T', StringComparison.Ordinal)
+                ? DateTimeStyles.AssumeLocal
+                : DateTimeStyles.AssumeUniversal;
+            return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, styles, out parsed);
         }
-
-        private static bool IsValidInstant(string text) => TryParseInstant(text, out _);
 
         private static bool ValidateCalendarAndTimezone(Match match)
         {
@@ -248,7 +309,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             return true;
         }
 
-        private readonly record struct ChildBinding(ITypeExtended Definition, IType Type, bool IsPrimitive);
+        private readonly record struct ChildBinding(ITypeExtended Definition, IType Type, bool IsPrimitive, string CompanionName);
+
+        private readonly record struct PathFrame(string Segment, int Index);
 
         private sealed class Writer
         {
@@ -258,6 +321,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             private readonly bool _truncateDateTimeToDate;
             private readonly IType _metaType;
             private readonly IType _elementType;
+            private readonly List<PathFrame> _path = new(16);
 
             public Writer(IFhirSchemaProvider schema, string versionIdOverride, bool omitVersionId, int initialCapacity, bool truncateDateTimeToDate)
             {
@@ -272,24 +336,39 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             public StringBuilder Output { get; }
 
-            public void WriteObject(JsonObject node, IType type, string path, bool root = false, bool editVersion = false)
+            public bool NormalizedDivergedFromInput { get; private set; }
+
+            public void ValidateComplexElement(JsonObject obj, IType type, string pathPrefix)
+            {
+                _path.Add(new PathFrame(pathPrefix, -1));
+                WriteObject(obj, type);
+                _path.RemoveAt(_path.Count - 1);
+            }
+
+            public void WriteObject(JsonObject node, IType type, bool root = false, bool editVersion = false)
             {
                 bool isResource = root || type.Info.Name is "Resource" or "DomainResource";
                 string resourceType = null;
+                bool pushedRoot = false;
                 if (isResource)
                 {
                     if (node["resourceType"] is not JsonValue discriminator
                         || !discriminator.TryGetValue(out resourceType)
                         || string.IsNullOrEmpty(resourceType))
                     {
-                        throw Invalid(path is null ? "resourceType" : $"{path}.resourceType", "Expected a resource type name");
+                        throw Invalid("Expected a resource type name", "resourceType");
                     }
 
-                    path ??= resourceType;
+                    if (_path.Count == 0)
+                    {
+                        _path.Add(new PathFrame(resourceType, -1));
+                        pushedRoot = true;
+                    }
+
                     type = _schema.GetTypeDefinition(resourceType);
                     if (type is null || !type.Info.IsResource || type.Info.IsAbstract)
                     {
-                        throw Invalid($"{path}.resourceType", $"Unknown resource type '{resourceType}'");
+                        throw Invalid($"Unknown resource type '{resourceType}'", "resourceType");
                     }
                 }
 
@@ -302,8 +381,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 {
                     WritePropertyName("resourceType", start);
                     WriteString(resourceType);
-                    WriteProperty(node, type, children, start, "id", node["id"], $"{path}.id");
-                    WriteMeta(start, node["meta"], $"{path}.meta", editVersion: true);
+                    WriteProperty(node, type, children, start, "id", node["id"]);
+                    WriteMeta(start, node["meta"], editVersion: true);
                 }
 
                 bool replaceVersion = editVersion && _versionIdOverride is not null;
@@ -316,10 +395,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     }
                     else if (!removeVersion)
                     {
-                        WriteRootMetaScalar(node, start, "versionId", "id", path);
+                        WriteRootMetaScalar(node, start, "versionId", "id");
                     }
 
-                    WriteRootMetaScalar(node, start, "lastUpdated", "instant", path);
+                    WriteRootMetaScalar(node, start, "lastUpdated", "instant");
                 }
 
                 HashSet<string> writtenChoices = null;
@@ -338,42 +417,45 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     }
                     else if (isResource && name == "meta")
                     {
-                        WriteMeta(start, value, $"{path}.meta", editVersion: false);
+                        WriteMeta(start, value, editVersion: false);
                     }
                     else
                     {
                         int before = Output.Length;
-                        ITypeExtended definition = WriteProperty(node, type, children, start, name, value, $"{path}.{name}", rootMeta: editVersion);
+                        ITypeExtended definition = WriteProperty(node, type, children, start, name, value, rootMeta: editVersion);
                         if (definition is not null && Output.Length != before && definition.Info.IsChoiceElement && !definition.IsCollection
                             && !(writtenChoices ??= new HashSet<string>(StringComparer.Ordinal)).Add(definition.Info.Name))
                         {
-                            throw Invalid($"{path}.{definition.Info.Name}", "Multiple values for a singleton choice");
+                            throw Invalid("Multiple values for a singleton choice", definition.Info.Name);
                         }
                     }
                 }
 
                 Output.Append('}');
+
+                if (pushedRoot)
+                {
+                    _path.RemoveAt(_path.Count - 1);
+                }
             }
 
-            private void WriteRootMetaScalar(JsonObject meta, int start, string name, string type, string path)
+            private void WriteRootMetaScalar(JsonObject meta, int start, string name, string type)
             {
-                string companionName = "_" + name;
                 bool normalizeInstant = name == "lastUpdated";
                 bool hasValue = meta.TryGetPropertyValue(name, out JsonNode value);
-                string valuePath = $"{path}.{(hasValue ? name : companionName)}";
                 if (normalizeInstant && hasValue && value is null)
                 {
-                    throw Invalid(valuePath, "Expected a FHIR instant or a full date");
+                    throw Invalid("Expected a FHIR instant or a full date", name);
                 }
 
-                if (PrimitiveValue(value, meta[companionName]) is { } scalar)
+                if (TryGetPrimitiveScalar(value, out JsonNode scalar, out bool isString, out string stringLiteral))
                 {
                     WritePropertyName(name, start);
-                    WritePrimitiveValue(scalar, type, valuePath, normalizeInstant);
+                    WritePrimitiveValue(scalar, isString, stringLiteral, type, name, -1, normalizeInstant);
                 }
             }
 
-            private void WriteMeta(int objectStart, JsonNode value, string path, bool editVersion)
+            private void WriteMeta(int objectStart, JsonNode value, bool editVersion)
             {
                 if (value is null)
                 {
@@ -391,16 +473,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (value is not JsonObject meta)
                 {
-                    throw Invalid(path, "Expected a Meta object");
+                    throw Invalid("Expected a Meta object", "meta");
                 }
 
                 int start = Output.Length;
                 WritePropertyName("meta", objectStart);
                 int valueStart = Output.Length;
-                WriteObject(meta, _metaType, path, editVersion: editVersion);
+                _path.Add(new PathFrame("meta", -1));
+                WriteObject(meta, _metaType, editVersion: editVersion);
+                _path.RemoveAt(_path.Count - 1);
                 if (Output.Length == valueStart + 2)
                 {
                     Output.Length = start;
+                    NormalizedDivergedFromInput = true;
                 }
             }
 
@@ -417,7 +502,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 int objectStart,
                 string name,
                 JsonNode value,
-                string path,
                 bool rootMeta = false)
             {
                 bool companion = name.Length > 0 && name[0] == '_';
@@ -430,10 +514,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     // for empty unknown properties while rejecting non-empty unknown elements.
                     if (IsEffectivelyEmpty(value))
                     {
+                        NormalizedDivergedFromInput = true;
                         return null;
                     }
 
-                    throw Invalid(path, "Unknown element");
+                    throw Invalid("Unknown element", name);
                 }
 
                 ITypeExtended definition = binding.Definition;
@@ -445,14 +530,18 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     {
                         bool normalizeInstant = parent.Info.Name == "Meta" && elementName == "lastUpdated";
                         bool metadataOnly = rootMeta && elementName is "versionId" or "lastUpdated";
+                        JsonNode companionNode = companion
+                            ? value
+                            : (node.TryGetPropertyValue(binding.CompanionName, out JsonNode foundCompanion) ? foundCompanion : null);
                         WritePrimitiveProperty(
                             objectStart,
                             elementName,
+                            binding.CompanionName,
+                            name,
                             companion ? null : value,
-                            companion ? value : node["_" + elementName],
+                            companionNode,
                             definition.IsCollection,
                             type.Info.Name,
-                            path,
                             normalizeInstant,
                             metadataOnly);
                     }
@@ -462,6 +551,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (value is null)
                 {
+                    NormalizedDivergedFromInput = true;
                     return definition;
                 }
 
@@ -469,6 +559,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 WritePropertyName(name, objectStart);
                 if (definition.IsCollection)
                 {
+                    if (value is not JsonArray)
+                    {
+                        NormalizedDivergedFromInput = true;
+                    }
+
                     int arrayStart = Output.Length;
                     Output.Append('[');
                     int count = SlotCount(value);
@@ -480,9 +575,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                             Output.Append(',');
                         }
 
-                        if (!WriteComplexValue(Slot(value, i), type, $"{path}[{i}]"))
+                        if (!WriteComplexValue(Slot(value, i), type, name, i))
                         {
                             Output.Length = itemStart;
+                            NormalizedDivergedFromInput = true;
                         }
                     }
 
@@ -493,11 +589,23 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     else
                     {
                         Output.Length = start;
+                        NormalizedDivergedFromInput = true;
                     }
                 }
-                else if (!WriteComplexValue(value is JsonArray { Count: 1 } singleton && singleton[0] is JsonObject item ? item : value, type, path))
+                else
                 {
-                    Output.Length = start;
+                    JsonNode complexNode = value;
+                    if (value is JsonArray { Count: 1 } singleton && singleton[0] is JsonObject item)
+                    {
+                        complexNode = item;
+                        NormalizedDivergedFromInput = true;
+                    }
+
+                    if (!WriteComplexValue(complexNode, type, name, -1))
+                    {
+                        Output.Length = start;
+                        NormalizedDivergedFromInput = true;
+                    }
                 }
 
                 return definition;
@@ -506,43 +614,80 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             private void WritePrimitiveProperty(
                 int objectStart,
                 string name,
+                string companionName,
+                string valueErrorSegment,
                 JsonNode value,
                 JsonNode companion,
                 bool collection,
                 string type,
-                string path,
                 bool normalizeInstant,
                 bool metadataOnly)
             {
-                string companionName = "_" + name;
-                string companionPath = path[..(path.LastIndexOf('.', StringComparison.Ordinal) + 1)] + companionName;
                 if (collection)
                 {
-                    WritePrimitiveArrays(objectStart, name, value, companion, type, path, companionPath);
+                    WritePrimitiveArrays(objectStart, name, companionName, valueErrorSegment, value, companion, type);
                     return;
                 }
 
-                JsonObject metadata = PrimitiveMetadata(value, companion, path, companionPath);
-                if (!metadataOnly && PrimitiveValue(value, companion) is { } scalar)
+                JsonObject metadata = PrimitiveMetadata(value, companion, valueErrorSegment, companionName, -1);
+                if (!metadataOnly && TryGetPrimitiveScalar(value, out JsonNode scalar, out bool isString, out string stringLiteral))
                 {
                     WritePropertyName(name, objectStart);
-                    WritePrimitiveValue(scalar, type, path, normalizeInstant);
+                    WritePrimitiveValue(scalar, isString, stringLiteral, type, valueErrorSegment, -1, normalizeInstant);
                 }
 
                 if (metadata is not null)
                 {
                     int start = Output.Length;
                     WritePropertyName(companionName, objectStart);
-                    if (!WriteComplexValue(metadata, _elementType, companionPath))
+                    if (!WriteComplexValue(metadata, _elementType, companionName, -1))
                     {
                         Output.Length = start;
+                        NormalizedDivergedFromInput = true;
                     }
                 }
             }
 
-            private void WritePrimitiveArrays(int objectStart, string name, JsonNode values, JsonNode companions, string type, string path, string companionPath)
+            private void WritePrimitiveArrays(int objectStart, string name, string companionName, string valueErrorSegment, JsonNode values, JsonNode companions, string type)
             {
+                if ((values is not null && values is not JsonArray) || (companions is not null && companions is not JsonArray))
+                {
+                    NormalizedDivergedFromInput = true;
+                }
+
                 int count = Math.Max(SlotCount(values), SlotCount(companions));
+                if (count == 0)
+                {
+                    if (values is not null || companions is not null)
+                    {
+                        NormalizedDivergedFromInput = true;
+                    }
+
+                    return;
+                }
+
+                // Common fast path: single-item primitive array without companion metadata (e.g., given: ["John"]).
+                if (companions is null && count == 1)
+                {
+                    JsonNode singleInput = Slot(values, 0);
+                    if (singleInput is not JsonObject)
+                    {
+                        if (TryGetPrimitiveScalar(singleInput, out JsonNode singleScalar, out bool singleIsString, out string singleLiteral))
+                        {
+                            WritePropertyName(name, objectStart);
+                            Output.Append('[');
+                            WritePrimitiveValue(singleScalar, singleIsString, singleLiteral, type, valueErrorSegment, 0);
+                            Output.Append(']');
+                        }
+                        else
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
+                        return;
+                    }
+                }
+
                 var slots = new List<PrimitiveSlot>(count);
                 Writer metadataWriter = null;
                 bool hasValues = false;
@@ -550,27 +695,40 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 for (int i = 0; i < count; i++)
                 {
                     JsonNode input = Slot(values, i);
-                    string itemPath = $"{path}[{i}]";
-                    string itemCompanionPath = $"{companionPath}[{i}]";
                     JsonNode companion = Slot(companions, i);
-                    JsonObject metadata = PrimitiveMetadata(input, companion, itemPath, itemCompanionPath);
-                    JsonNode value = PrimitiveValue(input, companion);
+                    JsonObject metadata = PrimitiveMetadata(input, companion, valueErrorSegment, companionName, i);
+                    bool hasScalar = TryGetPrimitiveScalar(input, out JsonNode value, out bool isString, out string stringLiteral);
                     int metadataStart = 0;
                     int metadataLength = 0;
                     if (metadata is not null)
                     {
                         metadataWriter ??= new Writer(_schema, _versionIdOverride, _omitVersionId, 128, _truncateDateTimeToDate);
+                        metadataWriter._path.Clear();
+                        metadataWriter._path.AddRange(_path);
                         metadataStart = metadataWriter.Output.Length;
-                        metadataWriter.WriteComplexValue(metadata, _elementType, itemCompanionPath);
+                        metadataWriter.WriteComplexValue(metadata, _elementType, companionName, i);
                         metadataLength = metadataWriter.Output.Length - metadataStart;
+                        if (metadataLength == 0)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
                     }
 
-                    if (value is not null || metadataLength != 0)
+                    if (hasScalar || metadataLength != 0)
                     {
-                        slots.Add(new PrimitiveSlot(value, itemPath, metadataStart, metadataLength));
-                        hasValues |= value is not null;
+                        slots.Add(new PrimitiveSlot(hasScalar ? value : null, isString, stringLiteral, i, metadataStart, metadataLength));
+                        hasValues |= hasScalar;
                         hasMetadata |= metadataLength != 0;
                     }
+                    else
+                    {
+                        NormalizedDivergedFromInput = true;
+                    }
+                }
+
+                if (metadataWriter is not null && metadataWriter.NormalizedDivergedFromInput)
+                {
+                    NormalizedDivergedFromInput = true;
                 }
 
                 if (hasValues)
@@ -591,7 +749,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         }
                         else
                         {
-                            WritePrimitiveValue(slot.Value, type, slot.Path);
+                            WritePrimitiveValue(slot.Value, slot.IsString, slot.StringLiteral, type, valueErrorSegment, slot.SlotIndex);
                         }
                     }
 
@@ -600,7 +758,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (hasMetadata)
                 {
-                    WritePropertyName("_" + name, objectStart);
+                    WritePropertyName(companionName, objectStart);
                     Output.Append('[');
                     for (int i = 0; i < slots.Count; i++)
                     {
@@ -624,39 +782,79 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 }
             }
 
-            private static JsonObject PrimitiveMetadata(JsonNode value, JsonNode companion, string path, string companionPath)
-                => value is JsonObject ? RequireElement(value, path) : companion is null or JsonValue ? null : RequireElement(companion, companionPath);
-
-            private static JsonNode PrimitiveValue(JsonNode value, JsonNode companion)
+            private JsonObject PrimitiveMetadata(JsonNode value, JsonNode companion, string valueSegment, string companionSegment, int index)
             {
-                JsonNode candidate = value is null or JsonObject ? companion as JsonValue : value;
-                if (candidate is JsonValue scalar && scalar.TryGetValue<string>(out string text) && string.IsNullOrWhiteSpace(text))
+                if (companion is not null)
                 {
-                    return null;
+                    if (value is JsonObject)
+                    {
+                        throw Invalid("Conflicting primitive metadata", companionSegment, index);
+                    }
+
+                    return RequireElement(companion, companionSegment, index);
                 }
 
-                return candidate;
+                if (value is JsonObject)
+                {
+                    NormalizedDivergedFromInput = true;
+                    return RequireElement(value, valueSegment, index);
+                }
+
+                return null;
             }
 
-            private static JsonObject RequireElement(JsonNode value, string path)
+            private bool TryGetPrimitiveScalar(JsonNode value, out JsonNode scalar, out bool isString, out string stringLiteral)
+            {
+                if (value is null or JsonObject)
+                {
+                    scalar = null;
+                    isString = false;
+                    stringLiteral = null;
+                    return false;
+                }
+
+                if (value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out string text))
+                {
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        NormalizedDivergedFromInput = true;
+                        scalar = null;
+                        isString = false;
+                        stringLiteral = null;
+                        return false;
+                    }
+
+                    scalar = value;
+                    isString = true;
+                    stringLiteral = text;
+                    return true;
+                }
+
+                scalar = value;
+                isString = false;
+                stringLiteral = null;
+                return true;
+            }
+
+            private JsonObject RequireElement(JsonNode value, string segment, int index)
             {
                 if (value is not JsonObject element)
                 {
-                    throw Invalid(path, "Expected an Element object");
+                    throw Invalid("Expected an Element object", segment, index);
                 }
 
                 foreach ((string name, _) in element)
                 {
                     if (name is not ("id" or "extension"))
                     {
-                        throw Invalid(path, $"Unexpected primitive metadata property '{name}'");
+                        throw Invalid($"Unexpected primitive metadata property '{name}'", segment, index);
                     }
                 }
 
                 return element;
             }
 
-            private bool WriteComplexValue(JsonNode value, IType type, string path)
+            private bool WriteComplexValue(JsonNode value, IType type, string segment, int index)
             {
                 if (value is null)
                 {
@@ -665,32 +863,40 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (value is not JsonObject obj)
                 {
-                    throw Invalid(path, $"Expected a {type.Info.Name} object");
+                    throw Invalid($"Expected a {type.Info.Name} object", segment, index);
                 }
 
                 int start = Output.Length;
-                WriteObject(obj, type, path);
+                _path.Add(new PathFrame(segment, index));
+                WriteObject(obj, type);
+                _path.RemoveAt(_path.Count - 1);
                 if (Output.Length > start + 2)
                 {
                     return true;
                 }
 
                 Output.Length = start;
+                NormalizedDivergedFromInput = true;
                 return false;
             }
 
-            private void WritePrimitiveValue(JsonNode value, string type, string path, bool normalizeInstant = false)
+            private void WritePrimitiveValue(JsonNode value, bool isString, string literal, string type, string errorSegment, int errorIndex, bool normalizeInstant = false)
             {
                 if (value is not JsonValue scalar)
                 {
-                    throw Invalid(path, $"Expected a {type} primitive");
+                    throw Invalid($"Expected a {type} primitive", errorSegment, errorIndex);
                 }
 
-                bool isString = scalar.TryGetValue<string>(out string literal);
                 string text = isString ? literal : scalar.ToJsonString();
                 if (type != "base64Binary")
                 {
-                    text = text.Trim();
+                    string trimmed = text.Trim();
+                    if (isString && trimmed.Length != text.Length)
+                    {
+                        NormalizedDivergedFromInput = true;
+                    }
+
+                    text = trimmed;
                 }
 
                 if (normalizeInstant || type == "instant")
@@ -698,7 +904,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     if (!isString
                         || !TryParseInstant(text, out DateTimeOffset parsed))
                     {
-                        throw Invalid(path, normalizeInstant ? "Expected a FHIR instant or a full date" : "Invalid instant primitive");
+                        throw Invalid(normalizeInstant ? "Expected a FHIR instant or a full date" : "Invalid instant primitive", errorSegment, errorIndex);
                     }
 
                     WriteString(parsed.ToInstantString());
@@ -708,12 +914,22 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 switch (type)
                 {
                     case "code":
+                        if (!isString)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
                         WriteString(text);
                         return;
                     case "base64Binary" when isString:
-                        WriteBase64(text, path);
+                        WriteBase64(text, errorSegment, errorIndex);
                         return;
                     case "boolean" when text is "true" or "false":
+                        if (isString)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
                         Output.Append(text);
                         return;
                     case "integer":
@@ -723,19 +939,36 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                             && (type != "positiveInt" || number > 0)
                             && (type != "unsignedInt" || number >= 0))
                         {
-                            Output.Append(number.ToString(CultureInfo.InvariantCulture));
+                            string formatted = number.ToString(CultureInfo.InvariantCulture);
+                            if (isString || !string.Equals(formatted, text, StringComparison.Ordinal))
+                            {
+                                NormalizedDivergedFromInput = true;
+                            }
+
+                            Output.Append(formatted);
                             return;
                         }
 
                         break;
                     case "integer64" when long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long wideNumber):
-                        WriteString(wideNumber.ToString(CultureInfo.InvariantCulture));
+                        string formattedWide = wideNumber.ToString(CultureInfo.InvariantCulture);
+                        if (!isString || !string.Equals(formattedWide, text, StringComparison.Ordinal))
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
+                        WriteString(formattedWide);
                         return;
-                    case "decimal" when decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal amount):
-                        Output.Append(DecimalPattern.IsMatch(text) ? text : amount.ToString(CultureInfo.InvariantCulture));
+                    case "decimal" when DecimalPattern.IsMatch(text) && decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out _):
+                        if (isString)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
+                        Output.Append(text);
                         return;
-                    case "date" or "dateTime" or "instant" or "time":
-                        if (IsReadableTemporal(type, text))
+                    case "date" or "dateTime" or "time":
+                        if (IsReadableTemporal(type, text, _truncateDateTimeToDate))
                         {
                             if (type == "date" && _truncateDateTimeToDate)
                             {
@@ -743,6 +976,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                                 if (tIndex > 0)
                                 {
                                     text = text[..tIndex];
+                                    NormalizedDivergedFromInput = true;
                                 }
                             }
 
@@ -758,14 +992,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     case "xhtml" when !isString:
                         break;
                     default:
+                        if (!isString)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
                         WriteString(text);
                         return;
                 }
 
-                throw Invalid(path, $"Invalid {type} primitive");
+                throw Invalid($"Invalid {type} primitive", errorSegment, errorIndex);
             }
 
-            private void WriteBase64(string text, string path)
+            private void WriteBase64(string text, string errorSegment, int errorIndex)
             {
                 string compact = text.Replace(" ", string.Empty, StringComparison.Ordinal)
                     .Replace("\t", string.Empty, StringComparison.Ordinal)
@@ -774,19 +1013,56 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 byte[] bytes = new byte[compact.Length / 4 * 3];
                 if (!Convert.TryFromBase64String(compact, bytes, out int written))
                 {
-                    throw Invalid(path, "Invalid base64Binary primitive");
+                    throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
                 }
 
                 string canonical = Convert.ToBase64String(bytes.AsSpan(0, written));
                 if (canonical != compact)
                 {
-                    throw Invalid(path, "Invalid base64Binary padding bits");
+                    throw Invalid("Invalid base64Binary padding bits", errorSegment, errorIndex);
+                }
+
+                if (!string.Equals(canonical, text, StringComparison.Ordinal))
+                {
+                    NormalizedDivergedFromInput = true;
                 }
 
                 WriteString(canonical);
             }
 
-            private static FormatException Invalid(string path, string message) => new($"{message} at '{path}'.");
+            private FormatException Invalid(string message, string trailingSegment = null, int trailingIndex = -1)
+            {
+                var sb = new StringBuilder(64);
+                for (int i = 0; i < _path.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append('.');
+                    }
+
+                    sb.Append(_path[i].Segment);
+                    if (_path[i].Index >= 0)
+                    {
+                        sb.Append('[').Append(_path[i].Index).Append(']');
+                    }
+                }
+
+                if (trailingSegment is not null)
+                {
+                    if (sb.Length > 0)
+                    {
+                        sb.Append('.');
+                    }
+
+                    sb.Append(trailingSegment);
+                    if (trailingIndex >= 0)
+                    {
+                        sb.Append('[').Append(trailingIndex).Append(']');
+                    }
+                }
+
+                return new FormatException($"{message} at '{sb}'.");
+            }
 
             private static int SlotCount(JsonNode node) => node is JsonArray array ? array.Count : node is null ? 0 : 1;
 
@@ -862,7 +1138,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 Output.Append('"');
             }
 
-            private readonly record struct PrimitiveSlot(JsonNode Value, string Path, int MetadataStart, int MetadataLength);
+            private readonly record struct PrimitiveSlot(JsonNode Value, bool IsString, string StringLiteral, int SlotIndex, int MetadataStart, int MetadataLength);
         }
     }
 }

@@ -85,9 +85,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
             RawResource rawResource = _rawResourceFactory.Create(resource, keepMeta, keepVersion);
             IReadOnlyCollection<SearchIndexEntry> searchIndices = _searchIndexer.Extract(resource);
 
-            if (deleted && searchIndices.Any(x => x.SearchParameter.Code != KnownQueryParameterNames.LastUpdated && x.SearchParameter.Code != KnownQueryParameterNames.Id))
+            if (deleted)
             {
-                searchIndices = searchIndices.Where(x => x.SearchParameter.Code == KnownQueryParameterNames.LastUpdated || x.SearchParameter.Code == KnownQueryParameterNames.Id).ToList();
+                searchIndices = FilterDeletedResourceSearchIndices(searchIndices);
             }
 
             string searchParamHash = _searchParameterDefinitionManager.GetSearchParameterHashForResourceType(resource.InstanceType);
@@ -167,6 +167,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         }
 
         /// <summary>
+        /// Filters search indices for a soft-deleted resource so only <c>_id</c> and <c>_lastUpdated</c> remain.
+        /// </summary>
+        /// <param name="searchIndices">The extracted search indices for the resource.</param>
+        /// <returns>The original collection when already filtered, or a new filtered list.</returns>
+        internal static IReadOnlyCollection<SearchIndexEntry> FilterDeletedResourceSearchIndices(IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        {
+            if (searchIndices.Any(x => x.SearchParameter.Code != KnownQueryParameterNames.LastUpdated && x.SearchParameter.Code != KnownQueryParameterNames.Id))
+            {
+                return searchIndices.Where(x => x.SearchParameter.Code == KnownQueryParameterNames.LastUpdated || x.SearchParameter.Code == KnownQueryParameterNames.Id).ToList();
+            }
+
+            return searchIndices;
+        }
+
+        /// <summary>
         /// Adds a warning to the response of an HTTP request for each search parameter whose reference has a resource id longer
         /// than the maximum resource id length, because such ids are indexed truncated.
         /// Background jobs count these references in their own results instead, because their request context is shared by
@@ -174,7 +189,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         /// </summary>
         /// <param name="fhirRequestContext">The current FHIR request context, if available.</param>
         /// <param name="searchIndices">The extracted search indices for the resource.</param>
-        public static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        internal static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
         {
             if (fhirRequestContext == null || fhirRequestContext.IsBackgroundTask || fhirRequestContext.BundleIssues == null)
             {
@@ -225,7 +240,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         /// Marks the minimum and maximum sortable search values for each search parameter in <paramref name="searchIndices"/>.
         /// </summary>
         /// <param name="searchIndices">The extracted search indices for a resource.</param>
-        public static void ExtractMinAndMaxValues(IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        internal static void ExtractMinAndMaxValues(IReadOnlyCollection<SearchIndexEntry> searchIndices)
         {
             var minValues = new Dictionary<Uri, ISupportSortSearchValue>();
             var maxValues = new Dictionary<Uri, ISupportSortSearchValue>();

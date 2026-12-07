@@ -192,13 +192,71 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Persistence
         [InlineData("""{"resourceType":"Patient","id":"p1","active":"not-a-bool"}""")]
         [InlineData("""{"resourceType":"Patient","id":"p1","multipleBirthInteger":"abc"}""")]
         [InlineData("""{"resourceType":"Patient","id":"p1","unknownNonEmptyField":"bad"}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","unknownNullArray":[null]}""")]
         [InlineData("""{"resourceType":"NoSuchResource","id":"p1"}""")]
         [InlineData("""{"resourceType":"Patient","id":"p1","deceasedBoolean":true,"deceasedDateTime":"2024-01-01"}""")]
         [InlineData("""{"resourceType":"Patient","id":"p1","photo":[{"data":"SGVsbG9="}]}""")] // invalid base64 padding bits
+        [InlineData("""{"resourceType":"Patient","id":"p1","_active":true}""")] // malformed scalar companion
+        [InlineData("""{"resourceType":"Patient","id":"p1","birthDate":"1990-01-01","_birthDate":"bad"}""")] // malformed scalar companion alongside value
+        [InlineData("""{"resourceType":"Patient","id":"p1","birthDate":{"id":"1"},"_birthDate":{"id":"2"}}""")] // conflicting metadata
+        [InlineData("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"x"},"valueQuantity":{"value":"+1e2"}}""")] // leading plus / exponent rejected
         public void GivenInvalidPrimitivesOrStructure_WhenWritten_ThenThrowsFormatException(string json)
         {
             ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(json);
             Assert.Throws<FormatException>(() => IgnixaResourceJsonWriter.Write(node, _schemaContext.Schema));
+        }
+
+        [Fact]
+        public void GivenNestedInvalidElement_WhenWritten_ThenFormatExceptionIncludesElementPath()
+        {
+            const string json = """
+                {
+                  "resourceType": "Patient",
+                  "id": "p1",
+                  "name": [
+                    { "family": "Ok", "given": ["A"] },
+                    { "family": "Ok2", "given": ["B", "C", ["nested"]] }
+                  ]
+                }
+                """;
+
+            ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(json);
+            FormatException ex = Assert.Throws<FormatException>(() => IgnixaResourceJsonWriter.Write(node, _schemaContext.Schema));
+
+            Assert.Contains("Patient.name[1].given[2]", ex.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenDateTimeInDateField_WhenTruncateDateTimeToDateToggled_ThenMatchesFirelyAndSetsDivergedFlag()
+        {
+            const string json = """{"resourceType":"Patient","id":"p1","birthDate":"1990-01-15T10:30:00Z"}""";
+
+            ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(json);
+
+            // When truncation is disabled, both Firely and Ignixa reject a dateTime literal in a date field.
+            var nonTruncatingFirely = new FhirJsonParser(new ParserSettings { PermissiveParsing = true });
+            Assert.NotNull(Record.Exception(() => nonTruncatingFirely.Parse<Resource>(json)));
+            Assert.Throws<FormatException>(() => IgnixaResourceJsonWriter.Write(node, _schemaContext.Schema, truncateDateTimeToDate: false));
+
+            // When truncation is enabled, dateTime is truncated to date and diverged is set.
+            string truncated = IgnixaResourceJsonWriter.Write(node, _schemaContext.Schema, out bool diverged, truncateDateTimeToDate: true);
+            Assert.True(diverged);
+            Assert.Contains("\"birthDate\":\"1990-01-15\"", truncated, StringComparison.Ordinal);
+
+            ResourceJsonNode clean = JsonSourceNodeFactory.Parse<ResourceJsonNode>("""{"resourceType":"Patient","id":"p1","active":true,"birthDate":"1990-01-15"}""");
+            _ = IgnixaResourceJsonWriter.Write(clean, _schemaContext.Schema, out bool cleanDiverged);
+            Assert.False(cleanDiverged);
+        }
+
+        [Fact]
+        public void GivenMissingMetaWithVersionOverride_WhenWritten_ThenSynthesizesMetaVersionId()
+        {
+            ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>("""{"resourceType":"Patient","id":"p1"}""");
+
+            string json = IgnixaResourceJsonWriter.Write(node, _schemaContext.Schema, versionIdOverride: "5");
+
+            JsonObject parsed = JsonNode.Parse(json).AsObject();
+            Assert.Equal("5", parsed["meta"]?["versionId"]?.GetValue<string>());
         }
 
         private static string FindFirstJsonDiff(string path, JsonNode expected, JsonNode actual)

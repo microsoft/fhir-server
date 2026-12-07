@@ -38,7 +38,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
         [Theory]
         [InlineData("Simple error message", 10, 0)]
-        [InlineData("Error with \"quotes\", <tags>, 'apostrophes', +plus & line\nbreak", 42, 1024)]
+        [InlineData("Error with \"quotes\", <tags>, 'apostrophes', +plus & line\nbreak\t\r\\slash", 42, 1024)]
         public void GivenImportProcessError_WhenSerializedByIgnixa_ThenOutputMatchesFirelyExactly(string errorMessage, long index, long offset)
         {
             var firelySerializer = new ImportErrorSerializer(_jsonSerializer);
@@ -48,6 +48,22 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             string ignixaOutput = ignixaSerializer.Serialize(index, new InvalidOperationException(errorMessage), offset);
 
             Assert.Equal(firelyOutput, ignixaOutput);
+        }
+
+        [Fact]
+        public void GivenNullOrEmptyErrorInputs_WhenSerializedByIgnixa_ThenMatchesFirelyGuards()
+        {
+            var firelySerializer = new ImportErrorSerializer(_jsonSerializer);
+            var ignixaSerializer = new IgnixaImportErrorSerializer();
+
+            Assert.Throws<ArgumentNullException>(() => firelySerializer.Serialize(0, (Exception)null, 0));
+            Assert.Throws<ArgumentNullException>(() => ignixaSerializer.Serialize(0, (Exception)null, 0));
+
+            Assert.Throws<ArgumentException>(() => firelySerializer.Serialize(0, string.Empty, 0));
+            Assert.Throws<ArgumentException>(() => ignixaSerializer.Serialize(0, string.Empty, 0));
+
+            Assert.Throws<ArgumentNullException>(() => firelySerializer.Serialize(0, (string)null, 0));
+            Assert.Throws<ArgumentNullException>(() => ignixaSerializer.Serialize(0, (string)null, 0));
         }
     }
 }

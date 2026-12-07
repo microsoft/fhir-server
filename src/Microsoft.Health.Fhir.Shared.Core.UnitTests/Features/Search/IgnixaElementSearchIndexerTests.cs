@@ -1,0 +1,435 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Ignixa.Abstractions;
+using Ignixa.Serialization;
+using Ignixa.Serialization.SourceNodes;
+using Microsoft.Extensions.Logging;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Fhir.Core;
+using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
+using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
+using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
+using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Test.Utilities;
+using NSubstitute;
+using Xunit;
+using SearchParamType = Microsoft.Health.Fhir.ValueSets.SearchParamType;
+
+namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search
+{
+    [Trait(Traits.OwningTeam, OwningTeam.FhirImport)]
+    [Trait(Traits.Category, Categories.Import)]
+    [Trait(Traits.Category, Categories.Search)]
+    public class IgnixaElementSearchIndexerTests
+    {
+        private readonly IgnixaSchemaContext _schemaContext;
+        private readonly IReferenceSearchValueParser _referenceParser;
+        private readonly CodeSystemResolver _codeSystemResolver;
+        private readonly IgnixaElementToSearchValueConverterManager _converterManager;
+        private readonly IgnixaLightweightReferenceResolver _referenceResolver;
+
+        public IgnixaElementSearchIndexerTests()
+        {
+            var modelInfoProvider = new VersionSpecificModelInfoProvider();
+            ModelInfoProvider.SetProvider(modelInfoProvider);
+            _schemaContext = new IgnixaSchemaContext(modelInfoProvider);
+
+            var requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            requestContextAccessor.RequestContext.BaseUri.Returns(new Uri("https://unittest/"));
+            var instanceConfig = Substitute.For<IFhirServerInstanceConfiguration>();
+            instanceConfig.BaseUri.Returns(new Uri("https://unittest/"));
+            _referenceParser = new ReferenceSearchValueParser(requestContextAccessor, instanceConfig, ResourceIdPolicy.Standard);
+
+            _codeSystemResolver = new CodeSystemResolver(modelInfoProvider);
+            _codeSystemResolver.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+            _converterManager = new IgnixaElementToSearchValueConverterManager(
+                _codeSystemResolver,
+                _referenceParser,
+                modelInfoProvider);
+            _referenceResolver = new IgnixaLightweightReferenceResolver(_referenceParser, _schemaContext);
+        }
+
+        [Theory]
+        [InlineData("Observation.code.empty() | Patient.birthDate.empty()", "true")]
+        [InlineData("Observation.code.exists() | Patient.active", "false")]
+        [InlineData("Observation.code.hasValue() | Patient.active", "false")]
+        public void GivenUnionBranchWithNonStrictFunction_WhenExtract_ThenBranchIsNotPruned(string expression, string expectedCode)
+        {
+            var sp = CreateSearchParam("non-strict", SearchParamType.Token, expression);
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p1"}""");
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(patient);
+
+            TokenSearchValue token = Assert.IsType<TokenSearchValue>(Assert.Single(entries).Value);
+            Assert.Equal(expectedCode, token.Code);
+        }
+
+        [Fact]
+        public void GivenUnionBranchWithCountFunction_WhenExtract_ThenCountZeroBranchIsNotPruned()
+        {
+            var sp = CreateSearchParam("count-branch", SearchParamType.Number, "Observation.code.count() | Patient.multipleBirth.ofType(integer)");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p1"}""");
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(patient);
+
+            NumberSearchValue num = Assert.IsType<NumberSearchValue>(Assert.Single(entries).Value);
+            Assert.Equal(0m, num.Low);
+        }
+
+        [Fact]
+        public void GivenParenthesizedUnionWithResourceAndDomainResource_WhenExtract_ThenMatchingAndBaseBranchesSurvive()
+        {
+            var sp = CreateSearchParam(
+                "mixed-union",
+                SearchParamType.Token,
+                "(Practitioner.name.where(use = 'official').family | (Patient.name.where(use = 'official').family | Resource.id))");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p-union","name":[{"use":"official","family":"Ada"},{"use":"nickname","family":"Ignored"}]}""");
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(patient);
+
+            string[] values = entries.Select(e => Assert.IsType<TokenSearchValue>(e.Value).Code).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "Ada", "p-union" }, values);
+        }
+
+        [Fact]
+        public void GivenUnionTargetingOnlyOtherResourceTypes_WhenExtract_ThenAllPrunedShortCircuitsCleanly()
+        {
+            var sp = CreateSearchParam("other-only", SearchParamType.String, "Practitioner.name.family | Organization.name");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p1","name":[{"family":"Smith"}]}""");
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(patient);
+
+            Assert.Empty(entries);
+        }
+
+        [Fact]
+        public void GivenMultiBranchUnionWithCompiledAndInterpreterFallbackBranches_WhenExtract_ThenBothBranchesReturnValues()
+        {
+            // Patient.name.family compiles to a delegate; iif(...) falls back to AST interpreter evaluation.
+            var sp = CreateSearchParam(
+                "mixed-compile",
+                SearchParamType.String,
+                "Patient.name.family | Patient.name.given | iif(Patient.active = true, 'is-active', 'inactive')");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p1","active":true,"name":[{"family":"Lovelace","given":["Ada"]}]}""");
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(patient);
+
+            string[] values = entries.Select(e => Assert.IsType<StringSearchValue>(e.Value).String).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "Ada", "Lovelace", "is-active" }, values);
+        }
+
+        [Fact]
+        public void GivenSharedUnionExpressionAcrossResourceTypes_WhenExtractCalledForBoth_ThenCacheIsIsolatedPerResourceType()
+        {
+            var sp = CreateSearchParam("shared-name", SearchParamType.String, "Patient.name.family | Practitioner.name.family");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            IElement patient = ParseElement("""{"resourceType":"Patient","id":"p1","name":[{"family":"PatientFamily"}]}""");
+            IElement practitioner = ParseElement("""{"resourceType":"Practitioner","id":"pr1","name":[{"family":"PractitionerFamily"}]}""");
+
+            string patientVal = Assert.IsType<StringSearchValue>(Assert.Single(indexer.Extract(patient)).Value).String;
+            string practitionerVal = Assert.IsType<StringSearchValue>(Assert.Single(indexer.Extract(practitioner)).Value).String;
+
+            Assert.Equal("PatientFamily", patientVal);
+            Assert.Equal("PractitionerFamily", practitionerVal);
+        }
+
+        [Fact]
+        public void GivenInvalidFhirPathSyntax_WhenExtractCalledTwice_ThenLogsWarningOnceAndExtractsValidParameters()
+        {
+            var badSp = CreateSearchParam("bad-expr", SearchParamType.String, "Patient.name.where(invalid === )");
+            var goodSp = CreateSearchParam("good-expr", SearchParamType.String, "Patient.name.family");
+            var logger = new RecordingLogger<IgnixaElementSearchIndexer>();
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { badSp, goodSp }, logger: logger);
+
+            IElement p1 = ParseElement("""{"resourceType":"Patient","id":"p1","name":[{"family":"First"}]}""");
+            IElement p2 = ParseElement("""{"resourceType":"Patient","id":"p2","name":[{"family":"Second"}]}""");
+
+            string first = Assert.IsType<StringSearchValue>(Assert.Single(indexer.Extract(p1)).Value).String;
+            string second = Assert.IsType<StringSearchValue>(Assert.Single(indexer.Extract(p2)).Value).String;
+
+            Assert.Equal("First", first);
+            Assert.Equal("Second", second);
+            Assert.Equal(1, logger.WarningCount);
+        }
+
+        [Fact]
+        public void GivenRuntimeEvaluationFailure_WhenExtract_ThenThrowsSearchParameterEvaluationException()
+        {
+            // Compiled path: FHIRPath single() throws InvalidOperationException on a multi-item collection.
+            var compiledSp = CreateSearchParam("eval-err-compiled", SearchParamType.Reference, "Observation.performer.single()");
+            IgnixaElementSearchIndexer compiledIndexer = CreateIndexer(new[] { compiledSp });
+            IElement multiPerformerObs = ParseElement("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"bp"},"performer":[{"reference":"Patient/1"},{"reference":"Patient/2"}]}""");
+
+            SearchParameterEvaluationException compiledEx = Assert.Throws<SearchParameterEvaluationException>(() => compiledIndexer.Extract(multiPerformerObs));
+            Assert.Contains(compiledSp.Url.AbsoluteUri, compiledEx.Message, StringComparison.Ordinal);
+
+            // Interpreter / resolve() path: single() inside an expression using resolve() (which bypasses
+            // delegate compilation) throws InvalidOperationException and wraps in SearchParameterEvaluationException.
+            var interpreterSp = CreateSearchParam("eval-err-interpreter", SearchParamType.Reference, "Observation.performer.where(resolve() is Patient).single()");
+            IgnixaElementSearchIndexer interpreterIndexer = CreateIndexer(new[] { interpreterSp });
+
+            SearchParameterEvaluationException interpreterEx = Assert.Throws<SearchParameterEvaluationException>(() => interpreterIndexer.Extract(multiPerformerObs));
+            Assert.Contains(interpreterSp.Url.AbsoluteUri, interpreterEx.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenOperationCanceledDuringEvaluation_WhenExtract_ThenPropagatesWithoutWrapping()
+        {
+            var sp = CreateSearchParam("cancel-ref", SearchParamType.Reference, "Observation.subject.where(resolve() is Patient)");
+            var throwingParser = Substitute.For<IReferenceSearchValueParser>();
+            throwingParser.Parse(Arg.Any<string>()).Returns(_ => throw new OperationCanceledException("cancelled"));
+            var resolver = new IgnixaLightweightReferenceResolver(throwingParser, _schemaContext);
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp }, referenceResolver: resolver);
+
+            IElement obs = ParseElement("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"bp"},"subject":{"reference":"Patient/1"}}""");
+
+            Assert.Throws<OperationCanceledException>(() => indexer.Extract(obs));
+        }
+
+        [Fact]
+        public void GivenConverterReturningNullSearchValue_WhenExtract_ThenThrowsBadRequestException()
+        {
+            var sp = CreateSearchParam("null-ref", SearchParamType.Reference, "Observation.subject");
+            var nullParser = Substitute.For<IReferenceSearchValueParser>();
+            nullParser.Parse(Arg.Any<string>()).Returns((ReferenceSearchValue)null);
+
+            var manager = new IgnixaElementToSearchValueConverterManager(_codeSystemResolver, nullParser, ModelInfoProvider.Instance);
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp }, converterManager: manager);
+
+            IElement obs = ParseElement("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"bp"},"subject":{"reference":"Patient/1"}}""");
+
+            Assert.Throws<BadRequestException>(() => indexer.Extract(obs));
+        }
+
+        [Fact]
+        public void GivenCompositeWithResourceReferenceAndInvalidComponent_WhenExtract_ThenFiltersInvalidAndSupportsPercentResource()
+        {
+            // Component 1: code from component; Component 2: %resource.status (valid on root).
+            var codeComp = CreateSearchParam("code-comp", SearchParamType.Token, "Observation.code");
+            var statusComp = CreateSearchParam("status-comp", SearchParamType.Token, "Observation.status");
+            var validComposite = new SearchParameterInfo(
+                "comp-valid",
+                "comp-valid",
+                SearchParamType.Composite,
+                new Uri("http://example.org/SearchParameter/comp-valid"),
+                expression: "Observation.component",
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(codeComp.Url, "code") { ResolvedSearchParameter = codeComp },
+                    new SearchParameterComponentInfo(statusComp.Url, "%resource.status") { ResolvedSearchParameter = statusComp },
+                });
+
+            // A token with only Display/Text and no Code or System is invalid as a composite component
+            // (TokenSearchValue.IsValidAsCompositeComponent == false when Code is null/empty).
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { validComposite });
+
+            const string json = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-comp",
+                  "status": "final",
+                  "code": { "coding": [{ "code": "bp" }] },
+                  "component": [
+                    { "code": { "coding": [{ "system": "http://loinc.org", "code": "8480-6" }] } },
+                    { "code": { "text": "text-only-no-code" } }
+                  ]
+                }
+                """;
+
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(ParseElement(json));
+
+            CompositeSearchValue comp = Assert.IsType<CompositeSearchValue>(Assert.Single(entries).Value);
+            Assert.Equal(2, comp.Components.Count);
+            Assert.Equal("8480-6", Assert.IsType<TokenSearchValue>(Assert.Single(comp.Components[0])).Code);
+            Assert.Equal("final", Assert.IsType<TokenSearchValue>(Assert.Single(comp.Components[1])).Code);
+        }
+
+        [Fact]
+        public void GivenSingleAndMultiTargetReferenceParams_WhenExtract_ThenBareReferenceInfersTypeOnlyForSingleTarget()
+        {
+            var singleTargetSp = new SearchParameterInfo(
+                "patient-only",
+                "patient-only",
+                SearchParamType.Reference,
+                new Uri("http://example.org/SearchParameter/patient-only"),
+                expression: "Observation.subject",
+                targetResourceTypes: new[] { "Patient" });
+            var multiTargetSp = new SearchParameterInfo(
+                "pract-or-org",
+                "pract-or-org",
+                SearchParamType.Reference,
+                new Uri("http://example.org/SearchParameter/pract-or-org"),
+                expression: "Observation.subject",
+                targetResourceTypes: new[] { "Practitioner", "Organization" });
+
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { singleTargetSp, multiTargetSp });
+
+            string overlongBareId = new string('a', 65);
+            string json = $$"""
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-bare-ref",
+                  "status": "final",
+                  "code": { "coding": [{ "code": "1" }] },
+                  "subject": { "reference": "{{overlongBareId}}" }
+                }
+                """;
+
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(ParseElement(json));
+
+            // Single allowed target fills in the missing ResourceType while preserving OverlongResourceIdLength.
+            ReferenceSearchValue singleRef = Assert.IsType<ReferenceSearchValue>(
+                Assert.Single(entries, e => e.SearchParameter.Code == "patient-only").Value);
+            Assert.Equal("Patient", singleRef.ResourceType);
+            Assert.Equal(65, singleRef.OverlongResourceIdLength);
+            Assert.Equal(64, singleRef.MaxResourceIdLength);
+
+            // Multi-target param leaves ResourceType empty when the reference string does not specify a type.
+            ReferenceSearchValue multiRef = Assert.IsType<ReferenceSearchValue>(
+                Assert.Single(entries, e => e.SearchParameter.Code == "pract-or-org").Value);
+            Assert.True(string.IsNullOrEmpty(multiRef.ResourceType));
+            Assert.Equal(65, multiRef.OverlongResourceIdLength);
+        }
+
+        [Fact]
+        public void GivenDuplicateTruncatedOverlongReferences_WhenExtract_ThenDistinctKeepsLargestOverlongLength()
+        {
+            var sp = CreateSearchParam("performer", SearchParamType.Reference, "Observation.performer");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            // Standard ResourceIdPolicy max length is 64 chars. Both IDs share the same 64-char prefix so
+            // they collapse into the same SearchIndexEntry key; Distinct must preserve the larger length (75 > 70).
+            string prefix64 = new string('a', 64);
+            string id70 = prefix64 + "123456";
+            string id75 = prefix64 + "12345678901";
+            string json = $$"""
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-long",
+                  "status": "final",
+                  "code": { "coding": [{ "code": "1" }] },
+                  "performer": [
+                    { "reference": "Practitioner/{{id70}}" },
+                    { "reference": "Practitioner/{{id75}}" }
+                  ]
+                }
+                """;
+
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(ParseElement(json));
+
+            ReferenceSearchValue merged = Assert.IsType<ReferenceSearchValue>(Assert.Single(entries).Value);
+            Assert.Equal(prefix64, merged.ResourceId);
+            Assert.Equal(75, merged.OverlongResourceIdLength);
+        }
+
+        [Fact]
+        public async Task GivenConcurrentExtractCalls_WhenSharedIndexerRunsAcrossThreads_ThenResultsAreDeterministic()
+        {
+            var sp = CreateSearchParam("name-or-id", SearchParamType.Token, "Patient.name.family | Practitioner.name.family | Resource.id");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            var errors = new ConcurrentBag<Exception>();
+            Task[] tasks = Enumerable.Range(0, 16).Select(i => Task.Run(() =>
+            {
+                try
+                {
+                    for (int j = 0; j < 25; j++)
+                    {
+                        bool isPatient = (i + j) % 2 == 0;
+                        string json = isPatient
+                            ? $$$"""{"resourceType":"Patient","id":"p-{{{i}}}-{{{j}}}","name":[{"family":"Fam{{{i}}}"}]}"""
+                            : $$$"""{"resourceType":"Practitioner","id":"pr-{{{i}}}-{{{j}}}","name":[{"family":"Doc{{{i}}}"}]}""";
+
+                        IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(ParseElement(json));
+                        string[] values = entries.Select(e => Assert.IsType<TokenSearchValue>(e.Value).Code).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+                        string[] expected = isPatient
+                            ? new[] { $"Fam{i}", $"p-{i}-{j}" }.OrderBy(s => s, StringComparer.Ordinal).ToArray()
+                            : new[] { $"Doc{i}", $"pr-{i}-{j}" }.OrderBy(s => s, StringComparer.Ordinal).ToArray();
+                        Assert.Equal(expected, values);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex);
+                }
+            })).ToArray();
+
+            await Task.WhenAll(tasks);
+            Assert.Empty(errors);
+        }
+
+        private IElement ParseElement(string json)
+        {
+            return JsonSourceNodeFactory.Parse<ResourceJsonNode>(json).ToElement(_schemaContext.Schema);
+        }
+
+        private IgnixaElementSearchIndexer CreateIndexer(
+            IReadOnlyCollection<SearchParameterInfo> parameters,
+            IgnixaElementToSearchValueConverterManager converterManager = null,
+            IgnixaLightweightReferenceResolver referenceResolver = null,
+            ILogger<IgnixaElementSearchIndexer> logger = null)
+        {
+            var defManager = Substitute.For<ISupportedSearchParameterDefinitionManager>();
+            defManager.GetSearchParameters(Arg.Any<string>()).Returns(parameters);
+
+            return new IgnixaElementSearchIndexer(
+                defManager,
+                converterManager ?? _converterManager,
+                referenceResolver ?? _referenceResolver,
+                _schemaContext,
+                logger ?? Substitute.For<ILogger<IgnixaElementSearchIndexer>>());
+        }
+
+        private static SearchParameterInfo CreateSearchParam(string code, SearchParamType type, string expression)
+        {
+            return new SearchParameterInfo(
+                code,
+                code,
+                type,
+                new Uri($"http://example.org/SearchParameter/{code}"),
+                expression: expression);
+        }
+
+        private sealed class RecordingLogger<T> : ILogger<T>
+        {
+            public int WarningCount { get; private set; }
+
+            public IDisposable BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+            {
+                if (logLevel == LogLevel.Warning)
+                {
+                    WarningCount++;
+                }
+            }
+        }
+    }
+}

@@ -12,9 +12,8 @@ using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
 {
     /// <summary>
-    /// Fast direct child-access and primitive-extraction helpers over Ignixa <see cref="IElement"/>.
-    /// Avoids FHIRPath evaluation inside converters and mirrors Firely's <c>TrimWhitespaces = true</c>
-    /// JSON parsing normalization.
+    /// Direct child-access and primitive-extraction helpers over Ignixa <see cref="IElement"/>.
+    /// Avoids FHIRPath evaluation inside converters and trims string primitives to match Firely's JSON parsing.
     /// </summary>
     internal static class IgnixaElementExtensions
     {
