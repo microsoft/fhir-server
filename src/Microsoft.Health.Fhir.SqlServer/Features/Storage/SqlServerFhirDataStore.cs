@@ -16,6 +16,7 @@ using EnsureThat;
 using Hl7.FhirPath.Sprache;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Core.Features.Context;
@@ -36,9 +37,11 @@ using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
 using Microsoft.Health.Fhir.ValueSets;
+using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Features.Client;
 using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.SqlServer.Features.Storage;
@@ -72,6 +75,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly IImportErrorSerializer _importErrorSerializer;
         private readonly IResourceWrapperFactory _resourceWrapperFactory;
+        private readonly IShardRouter _shardRouter;
+        private readonly IShardSqlClientFactory _shardSqlClientFactory;
+        private readonly IShardedMergeCoordinator _shardedMergeCoordinator;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputLastUpdated;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputVersion;
         private static CachedParameter<SqlServerFhirDataStore> _rawResourceDeduping;
@@ -92,7 +98,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             IImportErrorSerializer importErrorSerializer,
             SqlStoreClient storeClient,
-            IResourceWrapperFactory resourceWrapperFactory)
+            IResourceWrapperFactory resourceWrapperFactory,
+            IShardRouter shardRouter = null,
+            IShardSqlClientFactory shardSqlClientFactory = null,
+            IShardedMergeCoordinator shardedMergeCoordinator = null)
         {
             _model = EnsureArg.IsNotNull(model, nameof(model));
             _searchParameterTypeMap = EnsureArg.IsNotNull(searchParameterTypeMap, nameof(searchParameterTypeMap));
@@ -109,6 +118,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
             _importErrorSerializer = EnsureArg.IsNotNull(importErrorSerializer, nameof(importErrorSerializer));
             _resourceWrapperFactory = EnsureArg.IsNotNull(resourceWrapperFactory, nameof(resourceWrapperFactory));
+            _shardRouter = shardRouter;
+            _shardSqlClientFactory = shardSqlClientFactory;
+            _shardedMergeCoordinator = shardedMergeCoordinator;
+
+            if (_shardRouter?.IsEnabled == true)
+            {
+                EnsureArg.IsNotNull(_shardSqlClientFactory, nameof(shardSqlClientFactory));
+                EnsureArg.IsNotNull(_shardedMergeCoordinator, nameof(shardedMergeCoordinator));
+            }
 
             _memoryStreamManager = new RecyclableMemoryStreamManager();
 
@@ -139,7 +157,34 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         internal SqlStoreClient StoreClient => _sqlStoreClient;
 
+        private bool IsShardingEnabled => _shardRouter?.IsEnabled == true;
+
         internal static TimeSpan MergeResourcesTransactionHeartbeatPeriod => TimeSpan.FromSeconds(10);
+
+        private SqlStoreClient GetStoreClientForShard(int shardId)
+        {
+            if (!IsShardingEnabled)
+            {
+                return _sqlStoreClient;
+            }
+
+            if (_shardSqlClientFactory is ShardSqlClientFactory concreteFactory)
+            {
+                return concreteFactory.GetStoreClient(shardId);
+            }
+
+            return new SqlStoreClient(
+                _shardSqlClientFactory.GetSqlRetryService(shardId),
+                NullLogger<SqlStoreClient>.Instance,
+                _schemaInformation);
+        }
+
+        private ISqlRetryService GetSqlRetryServiceForShard(int shardId)
+        {
+            return IsShardingEnabled
+                ? _shardSqlClientFactory.GetSqlRetryService(shardId)
+                : _sqlRetryService;
+        }
 
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
@@ -153,6 +198,71 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken)
         {
+            if (!IsShardingEnabled)
+            {
+                return await MergeWithRetryAsync(resources, mergeOptions, shardMergeContext: null, cancellationToken);
+            }
+
+            if (resources == null || resources.Count == 0)
+            {
+                return MergeOutcome.Empty;
+            }
+
+            IReadOnlyList<ShardBatch<ResourceWrapperOperation>> shardBatches = ShardBatchPartitioner.Partition(
+                resources,
+                r => r.Wrapper.ResourceId,
+                _shardRouter);
+
+            IReadOnlyList<MergeOutcome> shardOutcomes = await _shardedMergeCoordinator.ExecuteAsync(
+                shardBatches,
+                (batch, context, ct) => MergeWithRetryAsync(batch.Items, mergeOptions, context, ct),
+                cancellationToken);
+
+            return CombineMergeOutcomes(shardOutcomes);
+        }
+
+        private static MergeOutcome CombineMergeOutcomes(IReadOnlyList<MergeOutcome> shardOutcomes)
+        {
+            if (shardOutcomes.Count == 0)
+            {
+                return MergeOutcome.Empty;
+            }
+
+            if (shardOutcomes.Count == 1)
+            {
+                return shardOutcomes[0];
+            }
+
+            var combinedResults = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            bool hasFailures = false;
+            bool hasCompleted = false;
+
+            foreach (MergeOutcome outcome in shardOutcomes)
+            {
+                if (outcome.State == MergeOutcomeFinalState.CompletedWithFailures)
+                {
+                    hasFailures = true;
+                }
+                else if (outcome.State == MergeOutcomeFinalState.Completed)
+                {
+                    hasCompleted = true;
+                }
+
+                foreach (KeyValuePair<DataStoreOperationIdentifier, DataStoreOperationOutcome> entry in outcome.Results)
+                {
+                    combinedResults.Add(entry.Key, entry.Value);
+                }
+            }
+
+            MergeOutcomeFinalState finalState = hasFailures
+                ? MergeOutcomeFinalState.CompletedWithFailures
+                : (hasCompleted ? MergeOutcomeFinalState.Completed : MergeOutcomeFinalState.Unchanged);
+
+            return new MergeOutcome(finalState, combinedResults);
+        }
+
+        private async Task<MergeOutcome> MergeWithRetryAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, ShardMergeContext shardMergeContext, CancellationToken cancellationToken)
+        {
             const int maxRetries = 30;
             const int defaultRetryDelayInMilliseconds = 1000;
 
@@ -162,7 +272,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Capture whether this attempt is enlisted in an ambient C# transaction (e.g. a sequential transaction bundle).
-                bool wasEnlistedInAmbientTransaction = mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null;
+                bool wasEnlistedInAmbientTransaction = shardMergeContext != null
+                    ? shardMergeContext.EnlistInAmbientTransaction
+                    : (mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null);
 
                 try
                 {
@@ -170,11 +282,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         resources,
                         keepLastUpdated: false,
                         keepAllDeleted: false,
-                        mergeOptions.EnlistInTransaction,
+                        shardMergeContext != null ? shardMergeContext.EnlistInAmbientTransaction : mergeOptions.EnlistInTransaction,
                         retries == 0,
                         eventualConsistency: false,
                         isBundleTransaction: mergeOptions.IsBundleTransaction,
-                        cancellationToken); // TODO: Pass correct retries value once we start supporting retries
+                        cancellationToken,
+                        addDatabaseMilliseconds: null,
+                        shardMergeContext: shardMergeContext); // TODO: Pass correct retries value once we start supporting retries
                     return results;
                 }
                 catch (Exception e)
@@ -258,7 +372,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             addDatabaseMilliseconds?.Invoke(stopwatch.ElapsedMilliseconds);
         }
 
-        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null)
+        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, ShardMergeContext shardMergeContext = null)
         {
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
             if (resources == null || resources.Count == 0)
@@ -266,18 +380,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return MergeOutcome.Empty;
             }
 
+            SqlStoreClient targetStoreClient = shardMergeContext != null ? GetStoreClientForShard(shardMergeContext.ShardId) : _sqlStoreClient;
+            ISqlRetryService targetSqlRetryService = shardMergeContext != null ? GetSqlRetryServiceForShard(shardMergeContext.ShardId) : _sqlRetryService;
+
             var singleTransaction = enlistInTransaction || !eventualConsistency;
 
             // Ignore input resource version to get latest version from the store.
             // Include invisible records (true parameter), so version is correctly determined in case only invisible is left in store.
-            var existingResources = (await ExecTime(() => GetAsync(resources.Select(r => r.Wrapper.ToResourceKey(true)).Distinct().ToList(), true, useReplicasForReads, cancellationToken), addDatabaseMilliseconds)).ToDictionary(r => r.ToResourceKey(true), r => r);
+            var existingResources = (await ExecTime(() => GetForShardAsync(resources.Select(r => r.Wrapper.ToResourceKey(true)).Distinct().ToList(), true, useReplicasForReads, shardMergeContext, cancellationToken), addDatabaseMilliseconds)).ToDictionary(r => r.ToResourceKey(true), r => r);
 
             // Assume that most likely case is that all resources should be updated.
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
-            (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+            (var transactionId, var minSequenceId) = await ExecTime(() => targetStoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
             using var heartbeatCancellationSource = new CancellationTokenSource();
-            Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
+            Task heartbeatTask = RunTransactionHeartbeatAsync(targetStoreClient, transactionId, heartbeatCancellationSource.Token);
 
             try
             {
@@ -532,7 +649,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         try
                         {
-                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken), addDatabaseMilliseconds);
+                            await ExecTime(() => MergeResourcesWrapperAsync(transactionId, singleTransaction, mergeWrappersWithVersions.Select(_ => _.Wrapper).ToList(), enlistInTransaction, timeoutRetries, pendingStatuses, cancellationToken, targetSqlRetryService, shardMergeContext), addDatabaseMilliseconds);
                             break;
                         }
                         catch (Exception e)
@@ -551,7 +668,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                             if (singleTransaction) // if not single SQL transaction, then let TransactionWatchdog to try rolling forward
                             {
-                                await StoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
+                                await targetStoreClient.MergeResourcesCommitTransactionAsync(transactionId, e.Message, cancellationToken);
                             }
 
                             throw;
@@ -560,7 +677,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
                 else
                 {
-                    await ExecTime(() => StoreClient.MergeResourcesCommitTransactionAsync(transactionId, "0 resources", cancellationToken), addDatabaseMilliseconds);
+                    await ExecTime(() => targetStoreClient.MergeResourcesCommitTransactionAsync(transactionId, "0 resources", cancellationToken), addDatabaseMilliseconds);
                 }
 
                 // If this is not an atomic operations, even if there are unsuccessful results, the operation state will be set as 'Completed'.
@@ -576,7 +693,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         // The heartbeat is best effort: the watchdog only acts after several missed periods, so one failed heartbeat
         // (for example, a timeout under SQL pressure) is logged and retried rather than failing the write.
-        private async Task RunTransactionHeartbeatAsync(long transactionId, CancellationToken cancellationToken)
+        private async Task RunTransactionHeartbeatAsync(SqlStoreClient storeClient, long transactionId, CancellationToken cancellationToken)
         {
             try
             {
@@ -587,7 +704,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 {
                     try
                     {
-                        await _sqlStoreClient.MergeResourcesPutTransactionHeartbeatAsync(transactionId, MergeResourcesTransactionHeartbeatPeriod, cancellationToken);
+                        await storeClient.MergeResourcesPutTransactionHeartbeatAsync(transactionId, MergeResourcesTransactionHeartbeatPeriod, cancellationToken);
                     }
                     catch (Exception e) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -610,6 +727,55 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return (new List<string>(), 0, Array.Empty<OverlongReferenceIdCount>());
             }
 
+            if (!IsShardingEnabled)
+            {
+                return await ImportResourcesForShardAsync(resources, importMode, allowNegativeVersions, eventualConsistency, shardMergeContext: null, cancellationToken);
+            }
+
+            IReadOnlyList<ShardBatch<ImportResource>> shardBatches = ShardBatchPartitioner.Partition(
+                resources,
+                r => r.ResourceWrapper.ResourceId,
+                _shardRouter);
+
+            IReadOnlyList<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)> shardResults =
+                await _shardedMergeCoordinator.ExecuteAsync(
+                    shardBatches,
+                    (batch, context, ct) => ImportResourcesForShardAsync(batch.Items, importMode, allowNegativeVersions, eventualConsistency, context, ct),
+                    cancellationToken);
+
+            if (shardResults.Count == 1)
+            {
+                return shardResults[0];
+            }
+
+            var combinedErrors = new List<string>();
+            var combinedOverlongReferenceIds = new List<OverlongReferenceIdCount>();
+            long? maxDatabaseMilliseconds = 0;
+
+            foreach (var shardResult in shardResults)
+            {
+                combinedErrors.AddRange(shardResult.Errors);
+                OverlongReferenceIdCount.Merge(combinedOverlongReferenceIds, shardResult.OverlongReferenceIds);
+
+                if (maxDatabaseMilliseconds.HasValue)
+                {
+                    if (shardResult.DatabaseMilliseconds.HasValue)
+                    {
+                        maxDatabaseMilliseconds = Math.Max(maxDatabaseMilliseconds.Value, shardResult.DatabaseMilliseconds.Value);
+                    }
+                    else
+                    {
+                        maxDatabaseMilliseconds = null;
+                    }
+                }
+            }
+
+            return (combinedErrors, maxDatabaseMilliseconds, combinedOverlongReferenceIds);
+        }
+
+        private async Task<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)> ImportResourcesForShardAsync(IReadOnlyList<ImportResource> resources, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, ShardMergeContext shardMergeContext, CancellationToken cancellationToken)
+        {
+            SqlStoreClient targetStoreClient = shardMergeContext != null ? GetStoreClientForShard(shardMergeContext.ShardId) : _sqlStoreClient;
             long? databaseMilliseconds = 0;
             var rejectedCollisions = new List<ImportResource>();
             (List<ImportResource> Loaded, List<ImportResource> Conflicts) results;
@@ -703,7 +869,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 if (importMode == ImportMode.InitialLoad)
                 {
                     var inputsDedupped = resources.GroupBy(_ => _.ResourceWrapper.ToResourceKey(true)).Select(_ => _.OrderBy(_ => _.ResourceWrapper.LastModified).First()).ToList();
-                    var current = new HashSet<ResourceKey>((await ExecTime(() => GetAsync(inputsDedupped.Select(_ => _.ResourceWrapper.ToResourceKey(true)).ToList(), cancellationToken), ms => databaseMilliseconds += ms)).Select(_ => _.ToResourceKey(true)));
+                    var current = new HashSet<ResourceKey>((await ExecTime(() => GetForShardAsync(inputsDedupped.Select(_ => _.ResourceWrapper.ToResourceKey(true)).ToList(), false, true, shardMergeContext, cancellationToken), ms => databaseMilliseconds += ms)).Select(_ => _.ToResourceKey(true)));
 
                     loaded.AddRange(inputsDedupped.Where(i => !current.TryGetValue(i.ResourceWrapper.ToResourceKey(true), out _)));
                     await Merge(loaded, false, useReplicasForReads);
@@ -733,7 +899,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                     // Dedup on lastUpdated against database
                     var matchedOnLastUpdated =
-                        (await ExecTime(() => StoreClient.GetResourceVersionsAsync(inputsDedupped.Where(_ => _.KeepLastUpdated).Select(_ => _.ResourceWrapper.ToResourceDateKey(_model.GetResourceTypeId, true)).ToList(), _compressedRawResourceConverter.ReadCompressedRawResource, cancellationToken), ms => databaseMilliseconds += ms))
+                        (await ExecTime(() => targetStoreClient.GetResourceVersionsAsync(inputsDedupped.Where(_ => _.KeepLastUpdated).Select(_ => _.ResourceWrapper.ToResourceDateKey(_model.GetResourceTypeId, true)).ToList(), _compressedRawResourceConverter.ReadCompressedRawResource, cancellationToken), ms => databaseMilliseconds += ms))
                             .Where(_ => _.Key.VersionId == "0")
                             .ToDictionary(_ => new ResourceDateKey(_.Key.ResourceTypeId, _.Key.Id, _.Key.ResourceSurrogateId, null), _ => _);
                     var fullyDedupped = new List<ImportResource>();
@@ -820,7 +986,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     var inputsWithVersion = RemoveVersionOutOfSyncWithLastUpdatedConflicts(inputsWithVersionTemp);
 
                     // Search the db for versions that match the import resources with version so we can filter duplicates from the import.
-                    var versionsInDb = (await ExecTime(() => GetAsync(inputsWithVersion.Select(_ => _.ResourceWrapper.ToResourceKey()).ToList(), cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(), _ => _);
+                    var versionsInDb = (await ExecTime(() => GetForShardAsync(inputsWithVersion.Select(_ => _.ResourceWrapper.ToResourceKey()).ToList(), false, true, shardMergeContext, cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(), _ => _);
 
                     // If resources are identical consider already loaded. We should compare both last updated and raw resource
                     // if dates or raw resource do not match consider as conflict
@@ -840,7 +1006,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     // check whether input last updated and version are in sync with the database. skip for negatives.
                     var loadCandidatesWithIntVersion = loadCandidates.Select(_ => new { Resource = _, IntVersion = int.Parse(_.ResourceWrapper.Version) }).ToList();
                     var toBeLoaded = loadCandidatesWithIntVersion.Where(_ => _.IntVersion < 0).ToList();
-                    var currentInDb = (await ExecTime(() => GetAsync(loadCandidatesWithIntVersion.Where(_ => _.IntVersion > 0).Select(_ => _.Resource.ResourceWrapper.ToResourceKey(true)).Distinct().ToList(), cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(true), _ => new { Resource = _, IntVersion = int.Parse(_.Version) });
+                    var currentInDb = (await ExecTime(() => GetForShardAsync(loadCandidatesWithIntVersion.Where(_ => _.IntVersion > 0).Select(_ => _.Resource.ResourceWrapper.ToResourceKey(true)).Distinct().ToList(), false, true, shardMergeContext, cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(true), _ => new { Resource = _, IntVersion = int.Parse(_.Version) });
                     foreach (var input in loadCandidatesWithIntVersion.Where(_ => _.IntVersion > 0))
                     {
                         if (currentInDb.TryGetValue(input.Resource.ResourceWrapper.ToResourceKey(true), out var inDb)
@@ -865,7 +1031,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 async Task MergeUnversioned(List<ImportResource> inputs, bool keepLastUpdated, bool useReplicasForReads)
                 {
                     // Check curent version in the database.
-                    var currentInDb = (await ExecTime(() => GetAsync(inputs.Select(_ => _.ResourceWrapper.ToResourceKey(true)).Distinct().ToList(), cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(true), _ => _);
+                    var currentInDb = (await ExecTime(() => GetForShardAsync(inputs.Select(_ => _.ResourceWrapper.ToResourceKey(true)).Distinct().ToList(), false, true, shardMergeContext, cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => _.ToResourceKey(true), _ => _);
 
                     // If last updated on input resource is below current, then need to check the "fit".
                     var inputsNoVersionForCheck = new List<ImportResource>();
@@ -880,7 +1046,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                     // Ensure that the imported resources can "fit" in the db. We want to keep versionId alinged to lastUpdated and sequential if possible.
                     // Note: surrogate id is populated from last updated by ToResourceDateKey(), therefore we can trust this value as part of dictionary key.
-                    var versionSlots = (await ExecTime(() => StoreClient.GetResourceVersionsAsync(inputsNoVersionForCheck.Select(_ => _.ResourceWrapper.ToResourceDateKey(_model.GetResourceTypeId, true)).ToList(), _compressedRawResourceConverter.ReadCompressedRawResource, cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => new ResourceDateKey(_.Key.ResourceTypeId, _.Key.Id, _.Key.ResourceSurrogateId, null), _ => _);
+                    var versionSlots = (await ExecTime(() => targetStoreClient.GetResourceVersionsAsync(inputsNoVersionForCheck.Select(_ => _.ResourceWrapper.ToResourceDateKey(_model.GetResourceTypeId, true)).ToList(), _compressedRawResourceConverter.ReadCompressedRawResource, cancellationToken), ms => databaseMilliseconds += ms)).ToDictionary(_ => new ResourceDateKey(_.Key.ResourceTypeId, _.Key.Id, _.Key.ResourceSurrogateId, null), _ => _);
                     foreach (var input in inputsNoVersionForCheck.OrderBy(_ => _.ResourceWrapper.ToResourceKey(true)).ThenByDescending(_ => _.ResourceWrapper.LastModified))
                     {
                         var resourceDateKey = input.ResourceWrapper.ToResourceDateKey(_model.GetResourceTypeId, true);
@@ -942,7 +1108,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 var inputResources = resources.ToList();
                 var input = inputResources.Select(_ => new ResourceWrapperOperation(_.ResourceWrapper, true, true, null, false, _.KeepVersion, null)).ToList();
-                MergeOutcome outcome = await MergeInternalAsync(input, keepLastUpdated, true, false, useReplicasForReads, eventualConsistency, false, cancellationToken, elapsed => databaseMilliseconds += elapsed);
+                MergeOutcome outcome = await MergeInternalAsync(input, keepLastUpdated, true, false, useReplicasForReads, eventualConsistency, false, cancellationToken, elapsed => databaseMilliseconds += elapsed, shardMergeContext);
 
                 // Current versions whose URI search values can't be told apart by the index are rejected by the merge.
                 for (int i = 0; i < input.Count; i++)
@@ -955,7 +1121,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken)
+        internal async Task MergeResourcesWrapperAsync(long transactionId, bool singleTransaction, IReadOnlyList<MergeResourceWrapper> mergeWrappers, bool enlistInTransaction, int timeoutRetries, IReadOnlyList<ResourceSearchParameterStatus> pendingStatuses, CancellationToken cancellationToken, ISqlRetryService shardSqlRetryService = null, ShardMergeContext shardMergeContext = null)
         {
             try
             {
@@ -1005,7 +1171,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 var commandTimeout = 300 + (int)(3600.0 / 10000 * (timeoutRetries + 1) * mergeWrappers.Count);
                 cmd.CommandTimeout = commandTimeout;
 
-                if (enlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+                ISqlRetryService effectiveSqlRetryService = shardSqlRetryService ?? _sqlRetryService;
+
+                if (shardMergeContext != null)
+                {
+                    if (shardMergeContext.EnlistInAmbientTransaction)
+                    {
+                        ISqlConnectionBuilder shardConnectionBuilder = _shardSqlClientFactory.GetConnectionBuilder(shardMergeContext.ShardId);
+                        await using SqlConnection shardConnection = await shardConnectionBuilder.GetSqlConnectionAsync(false, MergeApplicationName);
+                        shardConnection.RetryLogicProvider = null;
+                        await shardConnection.OpenAsync(cancellationToken);
+                        cmd.Connection = shardConnection;
+                        await cmd.ExecuteNonQueryAsync(cancellationToken);
+                    }
+                    else
+                    {
+                        await cmd.ExecuteNonQueryAsync(effectiveSqlRetryService, _logger, cancellationToken, disableRetries: true, applicationName: MergeApplicationName);
+                    }
+                }
+                else if (enlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
                 {
                     using var conn = await _sqlConnectionWrapperFactory.ObtainSqlConnectionWrapperAsync(cancellationToken, enlistInTransaction);
                     cmd.Connection = conn.SqlConnection;
@@ -1014,7 +1198,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
                 else
                 {
-                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken, disableRetries: true, applicationName: MergeApplicationName);
+                    await cmd.ExecuteNonQueryAsync(effectiveSqlRetryService, _logger, cancellationToken, disableRetries: true, applicationName: MergeApplicationName);
                 }
 
                 _logger.LogInformation($"MergeResourcesWrapperAsync: resources={mergeWrappers.Count}, searchParams={pendingStatuses?.Count ?? 0} transactionId={transactionId}, singleTransaction={singleTransaction}, enlistInTran={enlistInTransaction}, commandTimeout={commandTimeout}, elapsed={sw.Elapsed.TotalMilliseconds} ms.");
@@ -1085,7 +1269,53 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, bool includeInvisible, bool isReadOnly, CancellationToken cancellationToken)
         {
-            return await _sqlStoreClient.GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            if (!IsShardingEnabled)
+            {
+                return await _sqlStoreClient.GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            }
+
+            if (keys == null || keys.Count == 0)
+            {
+                return Array.Empty<ResourceWrapper>();
+            }
+
+            if (keys.Count == 1)
+            {
+                int singleShardId = _shardRouter.GetShardId(keys[0].Id);
+                return await GetStoreClientForShard(singleShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            }
+
+            IReadOnlyList<ShardBatch<ResourceKey>> shardBatches = ShardBatchPartitioner.Partition(keys, k => k.Id, _shardRouter);
+            if (shardBatches.Count == 1)
+            {
+                return await GetStoreClientForShard(shardBatches[0].ShardId).GetAsync(shardBatches[0].Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            }
+
+            Task<IReadOnlyList<ResourceWrapper>>[] tasks = new Task<IReadOnlyList<ResourceWrapper>>[shardBatches.Count];
+            for (int i = 0; i < shardBatches.Count; i++)
+            {
+                ShardBatch<ResourceKey> batch = shardBatches[i];
+                tasks[i] = GetStoreClientForShard(batch.ShardId).GetAsync(batch.Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            }
+
+            IReadOnlyList<ResourceWrapper>[] shardResults = await Task.WhenAll(tasks);
+            var combined = new List<ResourceWrapper>();
+            foreach (IReadOnlyList<ResourceWrapper> shardResult in shardResults)
+            {
+                combined.AddRange(shardResult);
+            }
+
+            return combined;
+        }
+
+        private async Task<IReadOnlyList<ResourceWrapper>> GetForShardAsync(IReadOnlyList<ResourceKey> keys, bool includeInvisible, bool isReadOnly, ShardMergeContext shardMergeContext, CancellationToken cancellationToken)
+        {
+            if (shardMergeContext == null)
+            {
+                return await GetAsync(keys, includeInvisible, isReadOnly, cancellationToken);
+            }
+
+            return await GetStoreClientForShard(shardMergeContext.ShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
         }
 
         public async Task<ResourceWrapper> GetAsync(ResourceKey key, CancellationToken cancellationToken)
@@ -1096,7 +1326,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken)
         {
-            await _sqlStoreClient.HardDeleteAsync(_model.GetResourceTypeId(key.ResourceType), key.Id, keepCurrentVersion, _coreFeatures.SupportsResourceChangeCapture, cancellationToken);
+            SqlStoreClient targetStoreClient = IsShardingEnabled
+                ? GetStoreClientForShard(_shardRouter.GetShardId(key.Id))
+                : _sqlStoreClient;
+
+            await targetStoreClient.HardDeleteAsync(_model.GetResourceTypeId(key.ResourceType), key.Id, keepCurrentVersion, _coreFeatures.SupportsResourceChangeCapture, cancellationToken);
         }
 
         public async Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken)

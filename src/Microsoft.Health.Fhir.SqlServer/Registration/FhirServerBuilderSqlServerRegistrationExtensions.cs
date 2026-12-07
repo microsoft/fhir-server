@@ -38,6 +38,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding;
 using Microsoft.Health.Fhir.SqlServer.Features.Watchdogs;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.JobManagement;
@@ -251,6 +252,17 @@ namespace Microsoft.Extensions.DependencyInjection
             // services.AddSingleton(x => new SqlRetryServiceDelegateOptions() { CustomIsExceptionRetriable = ex => false }); // This is an example how to add custom retry test method.
             services.AddSingleton(x => new SqlRetryServiceDelegateOptions());
             services.AddSingleton<ISqlRetryService, SqlRetryService>();
+
+            // Sharding (disabled by default via SqlServer:Sharding:Enabled = false)
+            services.AddOptions<SqlServerShardingConfiguration>()
+                .Configure<IServiceProvider>((config, provider) =>
+                {
+                    provider.GetService<IConfiguration>()?.GetSection(SqlServerShardingConfiguration.SectionName).Bind(config);
+                });
+
+            services.AddSingleton<IShardRouter, Sha256ShardRouter>();
+            services.AddSingleton<IShardSqlClientFactory, ShardSqlClientFactory>();
+            services.AddSingleton<IShardedMergeCoordinator, ParallelIndependentShardMergeCoordinator>();
 
             IEnumerable<TypeRegistrationBuilder> jobs = services.TypesInSameAssemblyAs<ImportOrchestratorJob>()
                 .AssignableTo<IJob>()
