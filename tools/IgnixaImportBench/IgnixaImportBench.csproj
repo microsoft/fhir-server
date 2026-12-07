@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>IgnixaImportBench</AssemblyName>
+    <RootNamespace>IgnixaImportBench</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <CodeAnalysisRuleSet>$(MSBuildThisFileDirectory)../../CustomAnalysisRules.Test.ruleset</CodeAnalysisRuleSet>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Microsoft.Health.Fhir.Core\Microsoft.Health.Fhir.Core.csproj" />
+    <ProjectReference Include="..\..\src\Microsoft.Health.Fhir.R4.Core\Microsoft.Health.Fhir.R4.Core.csproj" />
+    <ProjectReference Include="..\..\src\Microsoft.Health.Fhir.R4.FirelySdk\Microsoft.Health.Fhir.R4.FirelySdk.csproj" />
+    <ProjectReference Include="..\..\src\Microsoft.Health.Fhir.Ignixa\Microsoft.Health.Fhir.Ignixa.csproj" />
+  </ItemGroup>
+
+</Project>
