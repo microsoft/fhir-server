@@ -1,23 +1,50 @@
 # Branch 1 — Elastic 2PC (Cross-Shard `TransactionScope`)
 
-This branch builds on Branch 0 and adds atomic cross-shard writes using .NET `TransactionScope` (Azure SQL Elastic Transactions / 2PC) so we can measure the exact 2PC write penalty.
+This branch builds on Branch 0 and adds atomic cross-shard writes using .NET `TransactionScope` (Azure SQL Elastic Transactions / 2PC) so we can measure the real cost of C# distributed transactions across shards.
 
-When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is enabled, `TransactionMode` defaults to `None` (Branch 0 behavior) so the same binary can run A/B benchmarks against `Elastic2PC`.
+When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is enabled, `TransactionMode` defaults to `None` (Branch 0 behavior) so the same binary can run A/B comparisons against `Elastic2PC`.
 
 ## What Changed
 
-- **`ShardTransactionMode` & `SqlServerShardingConfiguration`** — Adds `TransactionMode` (`None` or `Elastic2PC`) and `ElasticTransactionTimeout` (default 5 minutes).
-- **`ElasticTransactionShardMergeCoordinator`** — New `IShardedMergeCoordinator` selected when `Enabled = true` and `TransactionMode = "Elastic2PC"`.
+- **`ShardTransactionMode`, `Elastic2PCShardExecutionMode` & `SqlServerShardingConfiguration`** — Adds:
+  - `TransactionMode`: `None` (default) or `Elastic2PC`.
+  - `Elastic2PCShardExecution`: `Sequential` (default) or `Parallel`.
+  - `ElasticTransactionTimeout`: default 5 minutes. Validated against `System.Transactions.TransactionManager.MaximumTimeout` (10-minute .NET default) so misconfigured larger timeouts fail fast instead of being silently capped.
+- **`ElasticTransactionShardMergeCoordinator`** — Selected when `Enabled = true` and `TransactionMode = "Elastic2PC"`.
+  - Lazily verifies once (and caches) that every shard has the Branch 1 SQL patch applied by checking `dbo.Parameters` (`Id = 'Sharding.Elastic2PCPatch'`, `Number >= 1`) outside any ambient transaction. Throws a clear `InvalidOperationException` naming the missing shard if not patched.
+  - Supports both `Sequential` execution and `Parallel` execution (via `Transaction.Current.DependentClone(DependentCloneOption.BlockCommitUntilComplete)` per shard task).
+  - Runs registered abort cleanups *after* `TransactionScope.Dispose()` completes when a 2PC aborts.
 - **`ShardSqlClientFactory` & `SqlRetryService`** — Ensures shard connections open with `Enlist=true`, disables inner SQL retries and read-replica routing while an ambient `TransactionScope` is active, and suppresses the ambient scope in `TryLogEvent` so logging to the Control DB never enlists it in a shard 2PC transaction.
-- **`SqlServerFhirDataStore` & `SqlStoreClient`** — Reuses the same shard connection pool key (`Application Name=MergeResources`) for reads, begin, merge, and commit inside a `TransactionScope`, skips the background transaction heartbeat and `CATCH` commit call when enlisted, fails fast on 50409/50424 inside an enlisted shard, and retries rolled-back multi-shard `$import` batches outside the scope.
-- **SQL stored procedures** — Updated 6 merge sprocs in `src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/` (`MergeResourcesBeginTransaction`, `MergeResources`, `MergeResourcesCommitTransaction`, `MergeResourcesAndSearchParams`, `MergeSearchParams`, `MergeResourcesAdvanceTransactionVisibility`) so they work inside an outer transaction without throwing on `@@trancount > 0` or running `ROLLBACK` / error `dbo.LogEvent` (which rolls back internally) from a `CATCH` block.
-- **Standalone V122 SQL patch** — Added `docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql` (`CREATE OR ALTER PROCEDURE`, safe to re-run) to patch existing V122 shards directly without a schema version bump.
+- **`SqlServerFhirDataStore` & `SqlStoreClient`** —
+  - Runs `MergeResourcesBeginTransaction` *outside* the ambient `TransactionScope` (`TransactionScopeOption.Suppress`) so the `dbo.Transactions` row (`IsCompleted = 0`) commits immediately and `MergeResourcesAdvanceTransactionVisibility` cannot skip past it under RCSI.
+  - Registers an abort cleanup callback on `ShardMergeContext` so if the 2PC aborts, every shard that allocated a transaction has `MergeResourcesCommitTransaction` called with `@FailureReason` outside the scope right away instead of stalling the visibility watermark until watchdog timeout.
+  - Reuses the same shard connection pool key (`Application Name=MergeResources`) for reads, merge, and commit inside a `TransactionScope`, skips the background heartbeat (whose separate connection would block on the `dbo.Transactions` X-lock held until 2PC commit), fails fast on 50409/50424 inside an enlisted shard, and runs the outer `$import` batch retry *only* when `TransactionMode` is `Elastic2PC` (never in `None`).
+- **Patch-only SQL updates (main V122 schema untouched)** — The shared schema under `src/Microsoft.Health.Fhir.SqlServer/Features/Schema/` is unchanged so non-sharded customers and schema upgrade tests are unaffected. Only shard databases apply `docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql`, which updates 4 sprocs (`MergeResources`, `MergeResourcesCommitTransaction`, `MergeResourcesAndSearchParams`, `MergeSearchParams`) and upserts the `Sharding.Elastic2PCPatch` marker row in `dbo.Parameters`:
+  - `MergeResourcesBeginTransaction` and `MergeResourcesAdvanceTransactionVisibility` do not need patching because neither runs inside a merge `TransactionScope`.
+  - `MergeResourcesAndSearchParams` and `MergeSearchParams` keep `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` unconditional (it is proc-scoped in SQL Server) so range locks for 50001/50002 checks stay intact; only `BEGIN`/`COMMIT`/`ROLLBACK` and CATCH `LogEvent` are guarded by initial `@@trancount`.
+  - Patched shards skip `dbo.LogEvent` inside `CATCH` when `@@trancount > 0` (to avoid `LogEvent`'s internal `ROLLBACK TRANSACTION`), so errors inside enlisted 2PC calls are logged by the app rather than `dbo.EventLog`. Non-sharded databases are unaffected.
 
 ## How 2PC Behaves
 
 - **Single-shard batch (1 touched shard):** Skips `TransactionScope` completely (`EnlistInAmbientTransaction = false`). Runs as a normal local SQL transaction with zero 2PC overhead.
-- **Multi-shard batch (happy path):** Opens one `TransactionScope` (`Required`, `ReadCommitted`, `AsyncFlowEnabled`) and runs the touched shards sequentially in ascending shard order with `EnlistInAmbientTransaction = true`. Sequential execution avoids `SqlClient` / `System.Transactions` concurrent-enlistment errors on a single `TransactionScope`. Once every shard finishes, `scope.Complete()` triggers the two-phase commit across all touched shards.
-- **Multi-shard batch (failure / conflict):** If any shard throws (including SQL 50409/50424), the shard fails fast without inner retries, `scope.Complete()` is skipped, and disposing the `TransactionScope` aborts and rolls back every earlier shard. For `MergeAsync`, a 50409 returns `ResourceConflictException` (HTTP 409) to the caller. For `$import`, the whole batch retries outside the scope in a fresh `TransactionScope`.
+- **Multi-shard batch (`Sequential`, default):** Opens one `TransactionScope` (`Required`, `ReadCommitted`, `AsyncFlowEnabled`) and runs touched shards one by one in ascending shard-ID order. Total write latency is roughly the sum of all touched shards plus DTC/Elastic promotion and 2PC prepare/commit round-trips, and earlier shards hold their row/index and `dbo.Transactions` locks until the last shard finishes and 2PC commits.
+- **Multi-shard batch (`Parallel`):** Opens the root `TransactionScope` and runs each touched shard concurrently on its own `DependentTransaction` (`Transaction.Current.DependentClone(DependentCloneOption.BlockCommitUntilComplete)`), each inside its own `TransactionScope`, completing each clone when done and aborting the root transaction on any failure. This avoids artificial serialization so benchmarks measure intrinsic 2PC overhead rather than sequential client dispatch.
+- **Multi-shard batch (failure / conflict):** Any shard error (including SQL 50409/50424) fails fast without inner retries. Disposing the `TransactionScope` rolls back every shard, then the coordinator marks every allocated `dbo.Transactions` row failed (`MergeResourcesCommitTransaction` with `@FailureReason`) outside the scope so visibility watermarks keep moving. For `MergeAsync`, a 50409 returns HTTP 409 (`ResourceConflictException`). For `$import`, the whole batch retries outside the scope in a fresh `TransactionScope` (only in `Elastic2PC` mode).
+
+## What to Benchmark
+
+Following Sergey's guidance, test `$import` throughput scaling on the standard hospital dataset starting with **1 shard vs 2 shards first** before scaling out to 4 → 32 shards (if 1 → 2 shards isn't close to ~2×, higher shard counts will only get worse).
+
+Compare all three configurations on the same build:
+1. Branch 0 baseline: `TransactionMode = "None"`
+2. Branch 1 sequential: `TransactionMode = "Elastic2PC"`, `Elastic2PCShardExecution = "Sequential"`
+3. Branch 1 parallel: `TransactionMode = "Elastic2PC"`, `Elastic2PCShardExecution = "Parallel"`
+
+Track:
+- Sustained `$import` throughput (resources/sec) at 1, 2, 4, ... shards
+- Batch write latency (p50 / p95 / p99) and time spent in `TransactionScope.Dispose()` (prepare/commit)
+- SQL lock wait time / `dbo.Transactions` watermark lag
+- 2PC abort, timeout, and 50409 conflict/retry rates
 
 ## Setup (SQL Patch + Config)
 
@@ -27,7 +54,7 @@ When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is 
    sqlcmd -S myserver.database.windows.net -d shard_000 -G -i docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql
    ```
 
-   Repeat for each shard (`shard_001`, ..., `shard_NNN`).
+   Repeat for each shard (`shard_001`, ..., `shard_NNN`). On the first multi-shard Elastic 2PC write, the app verifies the `Sharding.Elastic2PCPatch` marker across all shards and fails fast if any shard was missed.
 
 2. Turn on `Elastic2PC` in configuration (set `TransactionMode` to `"None"` to run Branch 0 baseline on the same build):
 
@@ -39,6 +66,7 @@ When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is 
          "Enabled": true,
          "ShardCount": 2,
          "TransactionMode": "Elastic2PC",
+         "Elastic2PCShardExecution": "Sequential",
          "ElasticTransactionTimeout": "00:05:00",
          "ShardConnectionStringTemplate": "Server=myserver.database.windows.net;Database=shard_{0:D3};Authentication=Active Directory Managed Identity;Encrypt=True;"
        }
@@ -50,4 +78,5 @@ When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is 
 
 - Application-level cross-shard transactions / saga compensation (Branch 2).
 - Cross-shard search, `$export`, `$reindex`, or multi-shard transaction visibility coordination.
-- Schema version bump past V122 (use the patch script for existing V122 shards).
+- Schema version bump past V122 (use the shard-only patch script on V122 shards).
+- Live Azure SQL integration tests (automated tests in this branch are mock-based xUnit unit tests covering coordinator wiring, `DependentClone` concurrency, patch-marker verification, Begin-outside-scope + abort cleanup, outer retry gating, and timeout validation).

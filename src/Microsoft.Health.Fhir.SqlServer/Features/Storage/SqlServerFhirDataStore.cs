@@ -524,6 +524,34 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             addDatabaseMilliseconds?.Invoke(stopwatch.ElapsedMilliseconds);
         }
 
+        private static async Task<(long TransactionId, int Sequence)> BeginTransactionSuppressedAsync(
+            SqlStoreClient storeClient,
+            int resourceVersionCount,
+            CancellationToken cancellationToken)
+        {
+            using var suppressedScope = new TransactionScope(
+                TransactionScopeOption.Suppress,
+                TransactionScopeAsyncFlowOption.Enabled);
+
+            return await storeClient.MergeResourcesBeginTransactionAsync(resourceVersionCount, cancellationToken);
+        }
+
+        private static async Task AbortTransactionSuppressedAsync(
+            SqlStoreClient storeClient,
+            long transactionId,
+            Exception failure)
+        {
+            using var suppressedScope = new TransactionScope(
+                TransactionScopeOption.Suppress,
+                TransactionScopeAsyncFlowOption.Enabled);
+
+            string failureReason = failure != null
+                ? $"Elastic2PC aborted: {failure.Message}"
+                : "Elastic2PC aborted";
+
+            await storeClient.MergeResourcesCommitTransactionAsync(transactionId, failureReason, CancellationToken.None);
+        }
+
         private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, ShardMergeContext shardMergeContext = null)
         {
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
@@ -546,17 +574,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // Assume that most likely case is that all resources should be updated.
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
+            // When enlisted in an ambient cross-shard TransactionScope (Elastic 2PC), run MergeResourcesBeginTransaction
+            // OUTSIDE the ambient transaction (Suppressed) so the dbo.Transactions row (IsCompleted=0) commits immediately
+            // and MergeResourcesAdvanceTransactionVisibility cannot advance past it under RCSI.
             (var transactionId, var minSequenceId) = await ExecTime(
-                () => targetStoreClient.MergeResourcesBeginTransactionAsync(
-                    resources.Count,
-                    cancellationToken,
-                    disableRetries: isEnlistedInAmbientShardTransaction,
-                    applicationName: ambientApplicationName),
+                () => isEnlistedInAmbientShardTransaction
+                    ? BeginTransactionSuppressedAsync(targetStoreClient, resources.Count, cancellationToken)
+                    : targetStoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken),
                 addDatabaseMilliseconds);
+
+            if (isEnlistedInAmbientShardTransaction)
+            {
+                shardMergeContext.RegisterAbortCleanup(failure =>
+                    AbortTransactionSuppressedAsync(targetStoreClient, transactionId, failure));
+            }
+
             using var heartbeatCancellationSource = new CancellationTokenSource();
 
-            // Skip the background heartbeat when enlisted in an ambient TransactionScope: a separate connection
-            // would block on the uncommitted dbo.Transactions row or fail to enlist alongside the active scope.
+            // Skip the background heartbeat when enlisted in an ambient TransactionScope: once MergeResources runs
+            // MergeResourcesCommitTransaction inside the 2PC scope, the ambient transaction holds an X-lock on the
+            // dbo.Transactions row until 2PC commit, so a separate heartbeat connection would block on it.
             Task heartbeatTask = isEnlistedInAmbientShardTransaction
                 ? Task.CompletedTask
                 : RunTransactionHeartbeatAsync(targetStoreClient, transactionId, heartbeatCancellationSource.Token);
@@ -768,6 +805,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 // Instead, the errors should be reported and ensure the operation is atomic.
                 if (isBundleTransaction && results.Where(r => !r.Value.IsOperationSuccessful).Any())
                 {
+                    if (isEnlistedInAmbientShardTransaction)
+                    {
+                        await ExecTime(
+                            () => targetStoreClient.MergeResourcesCommitTransactionAsync(
+                                transactionId,
+                                "Validation failed",
+                                cancellationToken,
+                                disableRetries: true,
+                                applicationName: ambientApplicationName),
+                            addDatabaseMilliseconds);
+                    }
+
                     return new MergeOutcome(MergeOutcomeFinalState.CompletedWithFailures, results);
                 }
 
@@ -945,7 +994,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                             string.Join(",", ex.Failures.Keys.Order()));
                         ExceptionDispatchInfo.Throw(ex.InnerException);
                     }
-                    catch (Exception e) when (shardBatches.Count > 1 && Transaction.Current == null)
+                    catch (Exception e) when (_shardedMergeCoordinator.UsesAmbientTransaction && shardBatches.Count > 1 && Transaction.Current == null)
                     {
                         var sqlEx = (e is SqlException ? e : e.InnerException) as SqlException;
                         if (sqlEx != null && sqlEx.Number == FhirSqlErrorCodes.MergeResourcesConcurrentCallsIsAboveOptimal)

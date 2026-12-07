@@ -3,7 +3,9 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Threading;
+using System.Threading.Tasks;
 using EnsureThat;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
@@ -15,6 +17,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     /// </summary>
     public sealed class ShardMergeContext
     {
+        private readonly Action<Func<Exception, Task>> _registerAbortCleanup;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="ShardMergeContext"/> class.
         /// </summary>
@@ -22,7 +26,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="externalTransactionId">Optional coordinator-allocated global transaction ID (<c>null</c> when each shard allocates its own transaction).</param>
         /// <param name="enlistInAmbientTransaction">Whether the shard write should enlist in an ambient transaction scope.</param>
         /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
-        public ShardMergeContext(int shardId, long? externalTransactionId = null, bool enlistInAmbientTransaction = false, CancellationToken retryCancellationToken = default)
+        /// <param name="registerAbortCleanup">Optional coordinator callback used to register post-abort cleanup actions (such as marking independently committed <c>dbo.Transactions</c> rows failed after a 2PC rollback).</param>
+        public ShardMergeContext(
+            int shardId,
+            long? externalTransactionId = null,
+            bool enlistInAmbientTransaction = false,
+            CancellationToken retryCancellationToken = default,
+            Action<Func<Exception, Task>> registerAbortCleanup = null)
         {
             EnsureArg.IsGte(shardId, 0, nameof(shardId));
 
@@ -30,6 +40,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             ExternalTransactionId = externalTransactionId;
             EnlistInAmbientTransaction = enlistInAmbientTransaction;
             RetryCancellationToken = retryCancellationToken;
+            _registerAbortCleanup = registerAbortCleanup;
         }
 
         /// <summary>
@@ -53,5 +64,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// left half-written by a cancellation.
         /// </summary>
         public CancellationToken RetryCancellationToken { get; }
+
+        /// <summary>
+        /// Registers an asynchronous cleanup action to execute after the ambient cross-shard transaction aborts and disposes.
+        /// No-op when the coordinator does not manage an ambient cross-shard transaction.
+        /// </summary>
+        /// <param name="cleanupAction">The cleanup delegate receiving the aborting exception (or <c>null</c>).</param>
+        public void RegisterAbortCleanup(Func<Exception, Task> cleanupAction)
+        {
+            EnsureArg.IsNotNull(cleanupAction, nameof(cleanupAction));
+            _registerAbortCleanup?.Invoke(cleanupAction);
+        }
     }
 }

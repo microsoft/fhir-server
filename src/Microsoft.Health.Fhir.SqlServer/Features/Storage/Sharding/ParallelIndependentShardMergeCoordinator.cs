@@ -21,6 +21,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     public sealed class ParallelIndependentShardMergeCoordinator : IShardedMergeCoordinator
     {
         /// <inheritdoc />
+        public bool UsesAmbientTransaction => false;
+
+        /// <inheritdoc />
         public async Task<IReadOnlyList<TResult>> ExecuteAsync<TItem, TResult>(
             IReadOnlyList<ShardBatch<TItem>> shardBatches,
             Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,

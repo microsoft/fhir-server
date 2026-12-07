@@ -45,8 +45,7 @@ END TRY
 BEGIN CATCH
   IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
   IF error_number() = 1750 THROW -- Real error is before 1750, cannot trap in SQL.
-  IF @InitialTranCount = 0
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
   THROW
 END CATCH
 GO

@@ -4,11 +4,15 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
 using EnsureThat;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -20,21 +24,38 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     /// Single-shard batches execute locally without creating a <see cref="TransactionScope"/> so they incur
     /// zero distributed transaction promotion overhead.
     /// </summary>
-    public sealed class ElasticTransactionShardMergeCoordinator : IShardedMergeCoordinator
+    public sealed class ElasticTransactionShardMergeCoordinator : IShardedMergeCoordinator, IDisposable
     {
+        /// <summary>
+        /// The <c>dbo.Parameters.Id</c> written by <c>docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql</c>.
+        /// </summary>
+        public const string PatchMarkerParameterId = "Sharding.Elastic2PCPatch";
+
+        /// <summary>
+        /// Minimum <c>dbo.Parameters.Number</c> version required for <see cref="PatchMarkerParameterId"/>.
+        /// </summary>
+        public const int RequiredPatchVersion = 1;
+
+        private readonly IShardSqlClientFactory _shardSqlClientFactory;
         private readonly TimeSpan _transactionTimeout;
+        private readonly Elastic2PCShardExecutionMode _shardExecutionMode;
         private readonly ILogger<ElasticTransactionShardMergeCoordinator> _logger;
+        private readonly SemaphoreSlim _patchVerificationLock = new SemaphoreSlim(1, 1);
+        private volatile bool _allShardsPatchVerified;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ElasticTransactionShardMergeCoordinator"/> class.
         /// </summary>
-        /// <param name="shardingConfiguration">The sharding configuration specifying the elastic transaction timeout.</param>
+        /// <param name="shardingConfiguration">The sharding configuration specifying the elastic transaction timeout and shard execution mode.</param>
+        /// <param name="shardSqlClientFactory">The shard SQL client factory used to verify the Branch 1 SQL patch marker on every shard.</param>
         /// <param name="logger">The logger.</param>
         public ElasticTransactionShardMergeCoordinator(
             IOptions<SqlServerShardingConfiguration> shardingConfiguration,
+            IShardSqlClientFactory shardSqlClientFactory,
             ILogger<ElasticTransactionShardMergeCoordinator> logger)
         {
             SqlServerShardingConfiguration config = EnsureArg.IsNotNull(shardingConfiguration?.Value, nameof(shardingConfiguration));
+            _shardSqlClientFactory = EnsureArg.IsNotNull(shardSqlClientFactory, nameof(shardSqlClientFactory));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
 
             if (config.ElasticTransactionTimeout <= TimeSpan.Zero)
@@ -45,8 +66,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                     "ElasticTransactionTimeout must be greater than zero.");
             }
 
+            if (config.ElasticTransactionTimeout > TransactionManager.MaximumTimeout)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(shardingConfiguration),
+                    config.ElasticTransactionTimeout,
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ElasticTransactionTimeout ({0}) exceeds System.Transactions.TransactionManager.MaximumTimeout ({1}).",
+                        config.ElasticTransactionTimeout,
+                        TransactionManager.MaximumTimeout));
+            }
+
+            if (!Enum.IsDefined(config.Elastic2PCShardExecution))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(shardingConfiguration),
+                    config.Elastic2PCShardExecution,
+                    "Elastic2PCShardExecution is not a valid Elastic2PCShardExecutionMode value.");
+            }
+
             _transactionTimeout = config.ElasticTransactionTimeout;
+            _shardExecutionMode = config.Elastic2PCShardExecution;
         }
+
+        /// <inheritdoc />
+        public bool UsesAmbientTransaction => true;
 
         /// <inheritdoc />
         public async Task<IReadOnlyList<TResult>> ExecuteAsync<TItem, TResult>(
@@ -74,22 +119,155 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 return new[] { singleResult };
             }
 
+            // Lazily verify once that every shard has docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql applied.
+            await EnsureAllShardsPatchedAsync(cancellationToken);
+
             var transactionOptions = new TransactionOptions
             {
-                IsolationLevel = IsolationLevel.ReadCommitted,
+                IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted,
                 Timeout = _transactionTimeout,
             };
 
-            // Execute shards sequentially in deterministic ascending ShardId order inside a single TransactionScope:
-            // Microsoft.Data.SqlClient does not support concurrent enlistment on the same ambient Transaction.Current,
-            // and consistent shard ordering avoids cross-shard deadlocks.
-            using var scope = new TransactionScope(
-                TransactionScopeOption.Required,
-                transactionOptions,
-                TransactionScopeAsyncFlowOption.Enabled);
+            var abortCleanupActions = new ConcurrentQueue<Func<Exception, Task>>();
+            TResult[] results;
+            bool committed = false;
+            Exception failure = null;
 
+            try
+            {
+                using (var scope = new TransactionScope(
+                    TransactionScopeOption.Required,
+                    transactionOptions,
+                    TransactionScopeAsyncFlowOption.Enabled))
+                {
+                    if (_shardExecutionMode == Elastic2PCShardExecutionMode.Parallel)
+                    {
+                        results = await ExecuteShardsInParallelAsync(
+                            shardBatches,
+                            shardOperation,
+                            abortCleanupActions.Enqueue,
+                            cancellationToken);
+                    }
+                    else
+                    {
+                        results = await ExecuteShardsSequentiallyAsync(
+                            shardBatches,
+                            shardOperation,
+                            abortCleanupActions.Enqueue,
+                            cancellationToken);
+                    }
+
+                    scope.Complete();
+                }
+
+                committed = true;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+                throw;
+            }
+            finally
+            {
+                // Run abort cleanups AFTER TransactionScope.Dispose() completes so 2PC rollback has released
+                // any locks on dbo.Transactions across every touched shard.
+                if (!committed && !abortCleanupActions.IsEmpty)
+                {
+                    await RunAbortCleanupAsync(abortCleanupActions, failure);
+                }
+            }
+
+            _logger.LogDebug(
+                "Completed Elastic 2PC transaction across {ShardCount} shards (mode={ExecutionMode}).",
+                shardBatches.Count,
+                _shardExecutionMode);
+
+            return results;
+        }
+
+        /// <inheritdoc />
+        public void Dispose()
+        {
+            _patchVerificationLock.Dispose();
+        }
+
+        private async Task EnsureAllShardsPatchedAsync(CancellationToken cancellationToken)
+        {
+            if (_allShardsPatchVerified)
+            {
+                return;
+            }
+
+            await _patchVerificationLock.WaitAsync(cancellationToken);
+            try
+            {
+                if (_allShardsPatchVerified)
+                {
+                    return;
+                }
+
+                // Suppress any outer ambient transaction so verifying dbo.Parameters never enlists a shard.
+                using var suppressedScope = new TransactionScope(
+                    TransactionScopeOption.Suppress,
+                    TransactionScopeAsyncFlowOption.Enabled);
+
+                int shardCount = _shardSqlClientFactory.ShardCount;
+                for (int shardId = 0; shardId < shardCount; shardId++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    ISqlRetryService retryService = _shardSqlClientFactory.GetSqlRetryService(shardId);
+                    await using var cmd = new SqlCommand("SELECT Number FROM dbo.Parameters WHERE Id = @Id")
+                    {
+                        CommandType = CommandType.Text,
+                    };
+                    cmd.Parameters.AddWithValue("@Id", PatchMarkerParameterId);
+
+                    IReadOnlyList<double?> values = await retryService.ExecuteReaderAsync(
+                        cmd,
+                        reader => reader.IsDBNull(0) ? (double?)null : Convert.ToDouble(reader.GetValue(0), CultureInfo.InvariantCulture),
+                        _logger,
+                        logMessage: null,
+                        cancellationToken,
+                        isReadOnly: false);
+
+                    double? patchVersion = values is { Count: > 0 } ? values[0] : null;
+                    if (!patchVersion.HasValue || patchVersion.Value < RequiredPatchVersion)
+                    {
+                        string databaseName = _shardSqlClientFactory.GetConnectionBuilder(shardId)?.DefaultDatabase ?? "<unknown>";
+                        throw new InvalidOperationException(
+                            string.Format(
+                                CultureInfo.InvariantCulture,
+                                "Shard {0} (database '{1}') is missing the required Branch 1 Elastic 2PC SQL patch (dbo.Parameters Id='{2}', Number >= {3}). Apply docs/sharding-poc/sql/branch-1-elastic-2pc-patch.sql to every shard database before running Elastic2PC multi-shard writes.",
+                                shardId,
+                                databaseName,
+                                PatchMarkerParameterId,
+                                RequiredPatchVersion));
+                    }
+                }
+
+                _allShardsPatchVerified = true;
+                _logger.LogInformation(
+                    "Verified Branch 1 Elastic 2PC SQL patch marker ('{MarkerId}' >= {RequiredVersion}) across all {ShardCount} shards.",
+                    PatchMarkerParameterId,
+                    RequiredPatchVersion,
+                    shardCount);
+            }
+            finally
+            {
+                _patchVerificationLock.Release();
+            }
+        }
+
+        private static async Task<TResult[]> ExecuteShardsSequentiallyAsync<TItem, TResult>(
+            IReadOnlyList<ShardBatch<TItem>> shardBatches,
+            Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
+            Action<Func<Exception, Task>> registerAbortCleanup,
+            CancellationToken cancellationToken)
+        {
             var results = new TResult[shardBatches.Count];
 
+            // Execute shards sequentially in deterministic ascending ShardId order inside the root TransactionScope.
             for (int i = 0; i < shardBatches.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -97,17 +275,147 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 ShardBatch<TItem> batch = shardBatches[i];
                 results[i] = await shardOperation(
                     batch,
-                    new ShardMergeContext(batch.ShardId, externalTransactionId: null, enlistInAmbientTransaction: true),
+                    new ShardMergeContext(
+                        batch.ShardId,
+                        externalTransactionId: null,
+                        enlistInAmbientTransaction: true,
+                        registerAbortCleanup: registerAbortCleanup),
                     cancellationToken);
             }
 
-            scope.Complete();
-
-            _logger.LogDebug(
-                "Completed Elastic 2PC transaction across {ShardCount} shards.",
-                shardBatches.Count);
-
             return results;
+        }
+
+        private static async Task<TResult[]> ExecuteShardsInParallelAsync<TItem, TResult>(
+            IReadOnlyList<ShardBatch<TItem>> shardBatches,
+            Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
+            Action<Func<Exception, Task>> registerAbortCleanup,
+            CancellationToken cancellationToken)
+        {
+            Transaction rootTransaction = Transaction.Current
+                ?? throw new InvalidOperationException("Expected an active ambient TransactionScope when executing shards in Parallel Elastic 2PC mode.");
+
+            var dependentClones = new DependentTransaction[shardBatches.Count];
+            int createdClones = 0;
+            try
+            {
+                for (int i = 0; i < shardBatches.Count; i++)
+                {
+                    dependentClones[i] = rootTransaction.DependentClone(DependentCloneOption.BlockCommitUntilComplete);
+                    createdClones++;
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < createdClones; i++)
+                {
+                    dependentClones[i]?.Dispose();
+                }
+
+                throw;
+            }
+
+            var tasks = new Task<TResult>[shardBatches.Count];
+            for (int i = 0; i < shardBatches.Count; i++)
+            {
+                ShardBatch<TItem> batch = shardBatches[i];
+                DependentTransaction clone = dependentClones[i];
+                tasks[i] = Task.Run(
+                    () => ExecuteShardOnDependentCloneAsync(
+                        batch,
+                        clone,
+                        registerAbortCleanup,
+                        shardOperation,
+                        cancellationToken),
+                    CancellationToken.None);
+            }
+
+            return await Task.WhenAll(tasks);
+        }
+
+        private static async Task<TResult> ExecuteShardOnDependentCloneAsync<TItem, TResult>(
+            ShardBatch<TItem> batch,
+            DependentTransaction dependentClone,
+            Action<Func<Exception, Task>> registerAbortCleanup,
+            Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
+            CancellationToken cancellationToken)
+        {
+            using (dependentClone)
+            {
+                bool operationSucceeded = false;
+                try
+                {
+                    using (var workerScope = new TransactionScope(dependentClone, TransactionScopeAsyncFlowOption.Enabled))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        TResult result = await shardOperation(
+                            batch,
+                            new ShardMergeContext(
+                                batch.ShardId,
+                                externalTransactionId: null,
+                                enlistInAmbientTransaction: true,
+                                registerAbortCleanup: registerAbortCleanup),
+                            cancellationToken);
+
+                        workerScope.Complete();
+                        operationSucceeded = true;
+                        return result;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        dependentClone.Rollback(ex);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Transaction already disposed/aborted by another shard or timeout.
+                    }
+                    catch (TransactionException)
+                    {
+                        // Transaction already aborted or completed.
+                    }
+
+                    throw;
+                }
+                finally
+                {
+                    if (operationSucceeded)
+                    {
+                        try
+                        {
+                            dependentClone.Complete();
+                        }
+                        catch (TransactionAbortedException)
+                        {
+                            // Another shard or timeout already aborted the root transaction; let the original failure surface.
+                        }
+                    }
+                }
+            }
+        }
+
+        private async Task RunAbortCleanupAsync(ConcurrentQueue<Func<Exception, Task>> abortCleanupActions, Exception failure)
+        {
+            using var suppressedScope = new TransactionScope(
+                TransactionScopeOption.Suppress,
+                TransactionScopeAsyncFlowOption.Enabled);
+
+            while (abortCleanupActions.TryDequeue(out Func<Exception, Task> cleanupAction))
+            {
+                try
+                {
+                    await cleanupAction(failure);
+                }
+                catch (Exception cleanupEx)
+                {
+                    _logger.LogWarning(
+                        cleanupEx,
+                        "Failed to mark an allocated shard transaction failed after Elastic 2PC abort; TransactionWatchdog will clean it up after timeout.");
+                }
+            }
         }
     }
 }

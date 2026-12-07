@@ -265,7 +265,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (long)transactionIdParam.Value;
         }
 
-        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null, bool disableRetries = false, string applicationName = null)
+        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null)
         {
             await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesBeginTransaction", CommandType = CommandType.StoredProcedure };
             cmd.Parameters.AddWithValue("@Count", resourceVersionCount);
@@ -293,7 +293,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken, disableRetries: disableRetries, applicationName: applicationName);
+                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
                     return ((long)transactionIdParam.Value, (int)sequenceParam.Value);
                 }
                 catch (Exception e)
@@ -304,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         throw new RequestRateExceededException(null); // Let the retryAfter header be set to default
                     }
 
-                    if (!disableRetries && e.IsExecutionTimeout() && timeoutRetries++ < 3)
+                    if (e.IsExecutionTimeout() && timeoutRetries++ < 3)
                     {
                         _logger.LogWarning(e, $"Error on {nameof(MergeResourcesBeginTransactionAsync)}: timeoutRetries={{TimeoutRetries}}", timeoutRetries);
                         await TryLogEvent(nameof(MergeResourcesBeginTransactionAsync), "Warn", $"timeout retries={timeoutRetries}", start, cancellationToken);

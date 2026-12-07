@@ -499,7 +499,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
-        public async Task GivenElastic2PCCoordinator_WhenMergingMultiShardBatch_ThenEnlistsAllShardCommandsWithoutRetriesOrHeartbeat()
+        public async Task GivenElastic2PCCoordinator_WhenMergingMultiShardBatch_ThenBeginsOutsideScopeAndEnlistsMergeWithoutRetriesOrHeartbeat()
         {
             // Arrange
             const int shardCount = 3;
@@ -510,14 +510,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 TransactionMode = ShardTransactionMode.Elastic2PC,
             };
             var router = new Sha256ShardRouter(Options.Create(shardingConfig));
-            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
 
             ISqlRetryService controlRetry = CreateMockRetryService();
             var observedCalls = new List<(int ShardId, string CommandText, bool HasAmbientTx, bool IsReadOnly, bool DisableRetries, string ApplicationName)>();
 
             ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
             {
-                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                ISqlRetryService retry = CreatePatchedMockRetryService();
                 retry.ExecuteSql(
                         Arg.Any<SqlCommand>(),
                         Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
@@ -550,6 +549,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             }).ToArray();
 
             IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            using var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), shardFactory, NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
             SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
 
             List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
@@ -562,7 +562,20 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
             Assert.Equal(shardCount, outcome.Count);
             Assert.Equal(shardCount * 3, observedCalls.Count);
-            Assert.All(observedCalls, call =>
+
+            var beginCalls = observedCalls.Where(c => c.CommandText == "dbo.MergeResourcesBeginTransaction").ToList();
+            var enlistedCalls = observedCalls.Where(c => c.CommandText != "dbo.MergeResourcesBeginTransaction").ToList();
+
+            Assert.Equal(shardCount, beginCalls.Count);
+            Assert.All(beginCalls, call =>
+            {
+                Assert.False(call.HasAmbientTx);
+                Assert.False(call.DisableRetries);
+                Assert.Null(call.ApplicationName);
+            });
+
+            Assert.Equal(shardCount * 2, enlistedCalls.Count);
+            Assert.All(enlistedCalls, call =>
             {
                 Assert.True(call.HasAmbientTx);
                 Assert.False(call.IsReadOnly);
@@ -573,7 +586,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
-        public async Task GivenElastic2PCCoordinator_WhenSecondShardHitsSqlConflict_ThenFailsFastWithoutInnerRetryOrCommitAndRollsBackFirstShard()
+        public async Task GivenElastic2PCCoordinator_WhenSecondShardHitsSqlConflict_ThenRollsBackFirstShardAndMarksAllAllocatedTransactionsFailedOutsideScope()
         {
             // Arrange
             const int shardCount = 2;
@@ -584,15 +597,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 TransactionMode = ShardTransactionMode.Elastic2PC,
             };
             var router = new Sha256ShardRouter(Options.Create(shardingConfig));
-            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
 
             ISqlRetryService controlRetry = CreateMockRetryService();
             var shard0Enlistment = new TrackingEnlistment();
             int shard1MergeCalls = 0;
+            var abortCommits = new List<(int ShardId, long TransactionId, string FailureReason, bool HasAmbientTx, bool Shard0RolledBackBeforeCleanup)>();
 
             ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
             {
-                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                ISqlRetryService retry = CreatePatchedMockRetryService();
                 retry.ExecuteSql(
                         Arg.Any<SqlCommand>(),
                         Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
@@ -607,17 +620,31 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                         SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
                         if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
                         {
+                            Assert.Null(Transaction.Current);
                             cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 100000L;
                             cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
-                            if (shardId == 0 && Transaction.Current != null)
+                        }
+                        else if (cmd.CommandText == "dbo.MergeResources")
+                        {
+                            if (shardId == 0)
                             {
+                                Assert.NotNull(Transaction.Current);
                                 Transaction.Current.EnlistVolatile(shard0Enlistment, EnlistmentOptions.None);
                             }
+                            else if (shardId == 1)
+                            {
+                                shard1MergeCalls++;
+                                return Task.FromException(SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
+                            }
                         }
-                        else if (shardId == 1 && cmd.CommandText == "dbo.MergeResources")
+                        else if (cmd.CommandText == "dbo.MergeResourcesCommitTransaction")
                         {
-                            shard1MergeCalls++;
-                            return Task.FromException(SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
+                            abortCommits.Add((
+                                shardId,
+                                (long)cmd.Parameters["@TransactionId"].Value,
+                                cmd.Parameters.Contains("@FailureReason") ? cmd.Parameters["@FailureReason"].Value?.ToString() : null,
+                                Transaction.Current != null,
+                                shard0Enlistment.RolledBack));
                         }
 
                         return Task.CompletedTask;
@@ -626,6 +653,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             }).ToArray();
 
             IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            using var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), shardFactory, NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
             SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
 
             List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
@@ -638,16 +666,17 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.True(shard0Enlistment.RolledBack);
             Assert.False(shard0Enlistment.Committed);
 
-            // Must NOT attempt MergeResourcesCommitTransaction in CATCH while enlisted in a failing ambient 2PC transaction.
-            await shardRetries[1].DidNotReceive().ExecuteSql(
-                Arg.Is<SqlCommand>(c => c.CommandText == "dbo.MergeResourcesCommitTransaction"),
-                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
-                Arg.Any<ILogger>(),
-                Arg.Any<string>(),
-                Arg.Any<CancellationToken>(),
-                Arg.Any<bool>(),
-                Arg.Any<bool>(),
-                Arg.Any<string>());
+            // Both shard 0 and shard 1 had dbo.Transactions rows allocated outside the 2PC scope, so both must
+            // be marked failed outside the scope AFTER the 2PC rollback finishes.
+            Assert.Equal(2, abortCommits.Count);
+            Assert.Equal(new[] { (0, 100000L), (1, 200000L) }, abortCommits.Select(c => (c.ShardId, c.TransactionId)).ToArray());
+            Assert.All(abortCommits, c =>
+            {
+                Assert.False(c.HasAmbientTx);
+                Assert.True(c.Shard0RolledBackBeforeCleanup);
+                Assert.NotNull(c.FailureReason);
+                Assert.Contains("Elastic2PC aborted", c.FailureReason);
+            });
         }
 
         [Fact]
@@ -662,7 +691,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 TransactionMode = ShardTransactionMode.Elastic2PC,
             };
             var router = new Sha256ShardRouter(Options.Create(shardingConfig));
-            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
 
             ISqlRetryService controlRetry = CreateMockRetryService();
             bool sawAmbientTransaction = false;
@@ -699,6 +727,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             }).ToArray();
 
             IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            using var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), shardFactory, NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
             SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
 
             var operations = new[] { CreateResourceWrapperOperation("single-shard-patient") };
@@ -712,7 +741,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
-        public async Task GivenElastic2PCCoordinator_WhenImportHitsConflictOnSecondShard_ThenRollsBackAndRetriesWholeBatchInFreshScope()
+        public async Task GivenElastic2PCCoordinator_WhenImportHitsConflictOnSecondShard_ThenRollsBackCleansUpAndRetriesWholeBatchInFreshScope()
         {
             // Arrange
             const int shardCount = 2;
@@ -723,16 +752,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 TransactionMode = ShardTransactionMode.Elastic2PC,
             };
             var router = new Sha256ShardRouter(Options.Create(shardingConfig));
-            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
 
             ISqlRetryService controlRetry = CreateMockRetryService();
             var shard0Enlistments = new List<TrackingEnlistment>();
             var observedSingleTransactionFlags = new List<bool>();
+            var abortCommits = new List<(int ShardId, bool HasAmbientTx)>();
             int shard1MergeAttempts = 0;
 
             ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
             {
-                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                ISqlRetryService retry = CreatePatchedMockRetryService();
                 retry.ExecuteSql(
                         Arg.Any<SqlCommand>(),
                         Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
@@ -747,22 +776,28 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                         SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
                         if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
                         {
+                            Assert.Null(Transaction.Current);
                             cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 200000L;
                             cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                        }
+                        else if (cmd.CommandText == "dbo.MergeResources")
+                        {
+                            observedSingleTransactionFlags.Add((bool)cmd.Parameters["@SingleTransaction"].Value);
                             if (shardId == 0 && Transaction.Current != null)
                             {
                                 var enlistment = new TrackingEnlistment();
                                 Transaction.Current.EnlistVolatile(enlistment, EnlistmentOptions.None);
                                 shard0Enlistments.Add(enlistment);
                             }
-                        }
-                        else if (cmd.CommandText == "dbo.MergeResources")
-                        {
-                            observedSingleTransactionFlags.Add((bool)cmd.Parameters["@SingleTransaction"].Value);
+
                             if (shardId == 1 && ++shard1MergeAttempts == 1)
                             {
                                 return Task.FromException(SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
                             }
+                        }
+                        else if (cmd.CommandText == "dbo.MergeResourcesCommitTransaction")
+                        {
+                            abortCommits.Add((shardId, Transaction.Current != null));
                         }
 
                         return Task.CompletedTask;
@@ -771,6 +806,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             }).ToArray();
 
             IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            using var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), shardFactory, NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
             SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
 
             List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
@@ -793,6 +829,52 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.True(shard0Enlistments[1].Committed);
             Assert.False(shard0Enlistments[1].RolledBack);
             Assert.All(observedSingleTransactionFlags, flag => Assert.True(flag));
+            Assert.Equal(2, abortCommits.Count);
+            Assert.All(abortCommits, c => Assert.False(c.HasAmbientTx));
+        }
+
+        [Fact]
+        public async Task GivenNonAmbientCoordinator_WhenImportMultiShardBatchThrowsSqlConflict_ThenDoesNotRetryOuterBatch()
+        {
+            // Arrange
+            const int shardCount = 2;
+            var shardingConfig = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.None,
+            };
+            var router = new Sha256ShardRouter(Options.Create(shardingConfig));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+
+            int coordinatorCalls = 0;
+            IShardedMergeCoordinator nonAmbientCoordinator = Substitute.For<IShardedMergeCoordinator>();
+            nonAmbientCoordinator.UsesAmbientTransaction.Returns(false);
+            nonAmbientCoordinator.ExecuteAsync(
+                    Arg.Any<IReadOnlyList<ShardBatch<ImportResource>>>(),
+                    Arg.Any<Func<ShardBatch<ImportResource>, ShardMergeContext, CancellationToken, Task<(IReadOnlyList<string>, long?, IReadOnlyList<OverlongReferenceIdCount>)>>>(),
+                    Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    coordinatorCalls++;
+                    return Task.FromException<IReadOnlyList<(IReadOnlyList<string>, long?, IReadOnlyList<OverlongReferenceIdCount>)>>(
+                        SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
+                });
+
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, nonAmbientCoordinator);
+
+            List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
+            List<ImportResource> importResources = resourceIds
+                .Select((id, idx) => new ImportResource(idx, idx * 100, 100, keepLastUpdated: false, keepVersion: false, isDeleted: false, CreateResourceWrapper(id)))
+                .ToList();
+
+            // Act & Assert
+            await Assert.ThrowsAsync<SqlException>(() =>
+                dataStore.ImportResourcesAsync(importResources, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: true, CancellationToken.None));
+
+            Assert.Equal(1, coordinatorCalls);
         }
 
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
@@ -846,6 +928,20 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         {
             return retryService.ReceivedCalls()
                 .Count(call => call.GetArguments().OfType<SqlCommand>().Any(cmd => cmd.CommandText == commandText));
+        }
+
+        private static ISqlRetryService CreatePatchedMockRetryService()
+        {
+            ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+            retry.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, double?>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>())
+                .Returns(Task.FromResult<IReadOnlyList<double?>>(new double?[] { ElasticTransactionShardMergeCoordinator.RequiredPatchVersion }));
+            return retry;
         }
 
         private static ISqlRetryService CreateMockRetryService(long baseTransactionId = 10000L, Exception mergeResourcesFailure = null)

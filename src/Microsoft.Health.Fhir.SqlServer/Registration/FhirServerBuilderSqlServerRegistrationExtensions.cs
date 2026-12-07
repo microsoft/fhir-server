@@ -272,6 +272,7 @@ namespace Microsoft.Extensions.DependencyInjection
                 {
                     return new ElasticTransactionShardMergeCoordinator(
                         shardingOptions,
+                        provider.GetRequiredService<IShardSqlClientFactory>(),
                         provider.GetRequiredService<ILogger<ElasticTransactionShardMergeCoordinator>>());
                 }
 

@@ -5,67 +5,21 @@
 -- after V122 schema initialization so merge stored procedures can execute
 -- safely inside an ambient .NET TransactionScope (Azure SQL Elastic 2PC).
 --
--- Safe to re-run (uses CREATE OR ALTER PROCEDURE).
+-- Note:
+--   * Only shard databases need this patch; the main V122 schema stays untouched.
+--   * MergeResourcesBeginTransaction runs outside TransactionScope (Suppressed)
+--     so dbo.Transactions rows commit immediately and keep visibility watermarks
+--     accurate; it does NOT need patching.
+--   * MergeResourcesAdvanceTransactionVisibility only runs from TransactionWatchdog
+--     outside merge TransactionScopes; it does NOT need patching.
+--   * At the end, this script upserts dbo.Parameters Id='Sharding.Elastic2PCPatch'
+--     (Number=1) so the app can verify every shard is patched before 2PC writes.
+--
+-- Safe to re-run (uses CREATE OR ALTER PROCEDURE and an idempotent upsert).
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeResourcesBeginTransaction.sql
--- -----------------------------------------------------------------------------
-CREATE OR ALTER PROCEDURE dbo.MergeResourcesBeginTransaction @Count int, @TransactionId bigint OUT, @SequenceRangeFirstValue int = NULL OUT, @HeartbeatDate datetime = NULL, @EnableThrottling bit = 0
-AS
-set nocount on
-DECLARE @SP varchar(100) = 'MergeResourcesBeginTransaction'
-       ,@Mode varchar(200) = 'Cnt='+convert(varchar,@Count)+' HB='+isnull(convert(varchar,@HeartbeatDate,121),'NULL')+' ET='+convert(varchar,@EnableThrottling)
-       ,@st datetime = getUTCdate()
-       ,@FirstValueVar sql_variant
-       ,@LastValueVar sql_variant
-       -- Optimal concurrency slowly increases with transaction size growth. For single resource transactions optimal value is ~64.
-       -- For large transactions (1000 resources) typical for $import it is ~256. 
-       -- Transaction size is hard to get in efficient way, so I choose 256 as default.
-       ,@OptimalConcurrency int = isnull((SELECT Number FROM Parameters WHERE Id = 'MergeResources.OptimalConcurrentCalls'), 256)
-       ,@CurrentConcurrency int
-       ,@InitialTranCount int = @@trancount
-       ,@msg varchar(1000)
-
-BEGIN TRY
-  SET @TransactionId = NULL
-
-  IF @EnableThrottling = 1
-  BEGIN
-    SET @CurrentConcurrency = (SELECT count(*) FROM sys.dm_exec_sessions WHERE status <> 'sleeping' AND program_name = 'MergeResources')
-    IF @CurrentConcurrency > @OptimalConcurrency
-    BEGIN
-      SET @msg = 'Number of concurrent MergeResources calls = '+convert(varchar,@CurrentConcurrency)+' is above optimal = '+convert(varchar,@OptimalConcurrency)+'.';
-      THROW 50410, @msg, 1 
-    END
-  END 
-
-  SET @FirstValueVar = NULL
-  WHILE @FirstValueVar IS NULL
-  BEGIN
-    EXECUTE sys.sp_sequence_get_range @sequence_name = 'dbo.ResourceSurrogateIdUniquifierSequence', @range_size = @Count, @range_first_value = @FirstValueVar OUT, @range_last_value = @LastValueVar OUT
-    SET @SequenceRangeFirstValue = convert(int,@FirstValueVar)
-    IF @SequenceRangeFirstValue > convert(int,@LastValueVar)
-      SET @FirstValueVar = NULL
-  END
-
-  SET @TransactionId = datediff_big(millisecond,'0001-01-01',sysUTCdatetime()) * 80000 + @SequenceRangeFirstValue
-
-  INSERT INTO dbo.Transactions
-         (  SurrogateIdRangeFirstValue,   SurrogateIdRangeLastValue,                      HeartbeatDate )
-    SELECT              @TransactionId, @TransactionId + @Count - 1, isnull(@HeartbeatDate,getUTCdate() )
-END TRY
-BEGIN CATCH
-  IF error_number() = 1750 THROW -- Real error is before 1750, cannot trap in SQL.
-  IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
-  IF @InitialTranCount = 0
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
-  THROW
-END CATCH
-GO
-
--- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeResources.sql
+-- Patched procedure: dbo.MergeResources (based on V122)
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER PROCEDURE dbo.MergeResources
 -- This stored procedure can be used for:
@@ -510,7 +464,7 @@ END CATCH
 GO
 
 -- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeResourcesCommitTransaction.sql
+-- Patched procedure: dbo.MergeResourcesCommitTransaction (based on V122)
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER PROCEDURE dbo.MergeResourcesCommitTransaction @TransactionId bigint, @FailureReason varchar(max) = NULL, @OverrideIsControlledByClientCheck bit = 0
 AS
@@ -564,7 +518,7 @@ END CATCH
 GO
 
 -- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeResourcesAndSearchParams.sql
+-- Patched procedure: dbo.MergeResourcesAndSearchParams (based on V122)
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER PROCEDURE dbo.MergeResourcesAndSearchParams 
      @SearchParams dbo.SearchParamList READONLY
@@ -597,12 +551,12 @@ DECLARE @SP varchar(100) = object_name(@@procid)
        ,@Rows int = 0
 
 BEGIN TRY
-  IF @InitialTranCount = 0
-  BEGIN
-    SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  -- Keep SERIALIZABLE unconditional (it is proc-scoped in SQL Server and restores on exit)
+  -- so range locks protecting 50001/50002 checks remain active inside an ambient TransactionScope.
+  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
 
+  IF @InitialTranCount = 0
     BEGIN TRANSACTION
-  END
   
   EXECUTE dbo.MergeSearchParams @SearchParams, @ReindexId
 
@@ -647,7 +601,7 @@ END CATCH
 GO
 
 -- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeSearchParams.sql
+-- Patched procedure: dbo.MergeSearchParams (based on V122)
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER PROCEDURE dbo.MergeSearchParams @SearchParams dbo.SearchParamList READONLY, @ReindexId bigint = NULL
 -- @ReindexId IS NULL - not reindex. @ReindexId IS NOT NULL - reindex.
@@ -679,12 +633,12 @@ BEGIN TRY
     DELETE FROM @SearchParamsCopy WHERE Uri = @Uri
   END
 
-  IF @InputTrancount = 0 -- transaction can start in MergeResourcesAndSearchParams
-  BEGIN 
-    SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  -- Keep SERIALIZABLE unconditional (proc-scoped in SQL Server) so 50001/50002 range locks
+  -- remain active even when invoked inside MergeResourcesAndSearchParams or an ambient TransactionScope.
+  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
 
+  IF @InputTrancount = 0 -- transaction can start in MergeResourcesAndSearchParams or an ambient TransactionScope
     BEGIN TRANSACTION
-  END
 
   -- check if job id is valid
   IF @ReindexId IS NOT NULL AND @ReindexId <> 0 -- TODO: remove AND @ReindexId <> 0 after deployment
@@ -734,52 +688,18 @@ END CATCH
 GO
 
 -- -----------------------------------------------------------------------------
--- Source: src/Microsoft.Health.Fhir.SqlServer/Features/Schema/Sql/Sprocs/MergeResourcesAdvanceTransactionVisibility.sql
+-- Patch marker recorded in dbo.Parameters for startup/lazy shard verification
 -- -----------------------------------------------------------------------------
-CREATE OR ALTER PROCEDURE dbo.MergeResourcesAdvanceTransactionVisibility @AffectedRows int = 0 OUT
-AS
-set nocount on
-DECLARE @SP varchar(100) = object_name(@@procid)
-       ,@Mode varchar(100) = ''
-       ,@st datetime = getUTCdate()
-       ,@msg varchar(1000)
-       ,@MaxTransactionId bigint
-       ,@MinTransactionId bigint
-       ,@MinNotCompletedTransactionId bigint
-       ,@CurrentTransactionId bigint
-       ,@InitialTranCount int = @@trancount
-
-SET @AffectedRows = 0
-
-BEGIN TRY
-  EXECUTE dbo.MergeResourcesGetTransactionVisibility @MinTransactionId OUT
-  SET @MinTransactionId += 1
-
-  SET @CurrentTransactionId = (SELECT TOP 1 SurrogateIdRangeFirstValue FROM dbo.Transactions ORDER BY SurrogateIdRangeFirstValue DESC)
-
-  SET @MinNotCompletedTransactionId = isnull((SELECT TOP 1 SurrogateIdRangeFirstValue FROM dbo.Transactions WHERE IsCompleted = 0 AND SurrogateIdRangeFirstValue BETWEEN @MinTransactionId AND @CurrentTransactionId ORDER BY SurrogateIdRangeFirstValue),@CurrentTransactionId + 1)
-
-  SET @MaxTransactionId = (SELECT TOP 1 SurrogateIdRangeFirstValue FROM dbo.Transactions WHERE IsCompleted = 1 AND SurrogateIdRangeFirstValue BETWEEN @MinTransactionId AND @CurrentTransactionId AND SurrogateIdRangeFirstValue < @MinNotCompletedTransactionId ORDER BY SurrogateIdRangeFirstValue DESC)
-
-  IF @MaxTransactionId >= @MinTransactionId
-  BEGIN
-    UPDATE A
-      SET IsVisible = 1
-         ,VisibleDate = getUTCdate()
-      FROM dbo.Transactions A WITH (INDEX = 1)
-      WHERE SurrogateIdRangeFirstValue BETWEEN @MinTransactionId AND @CurrentTransactionId 
-        AND SurrogateIdRangeFirstValue <= @MaxTransactionId
-    SET @AffectedRows += @@rowcount
-  END
-
-  SET @msg = 'Min='+convert(varchar,@MinTransactionId)+' C='+convert(varchar,@CurrentTransactionId)+' MinNC='+convert(varchar,@MinNotCompletedTransactionId)+' Max='+convert(varchar,@MaxTransactionId)
-  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@AffectedRows,@Text=@msg
-END TRY
-BEGIN CATCH
-  IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
-  IF @InitialTranCount = 0
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
-  THROW
-END CATCH
+IF EXISTS (SELECT 1 FROM dbo.Parameters WHERE Id = 'Sharding.Elastic2PCPatch')
+  UPDATE dbo.Parameters
+    SET Number = 1
+       ,Bigint = 1
+       ,Char = 'Branch 1 Elastic 2PC patch'
+       ,UpdatedDate = getUTCdate()
+       ,UpdatedBy = left(system_user, 255)
+    WHERE Id = 'Sharding.Elastic2PCPatch'
+ELSE
+  INSERT INTO dbo.Parameters (Id, Number, Bigint, Char, UpdatedDate, UpdatedBy)
+  VALUES ('Sharding.Elastic2PCPatch', 1, 1, 'Branch 1 Elastic 2PC patch', getUTCdate(), left(system_user, 255))
 GO
 

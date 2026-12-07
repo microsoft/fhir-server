@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Transactions;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
 {
@@ -49,8 +50,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <summary>
         /// Gets or sets the timeout applied to ambient <see cref="System.Transactions.TransactionScope"/> instances
         /// when <see cref="TransactionMode"/> is <see cref="ShardTransactionMode.Elastic2PC"/>. Defaults to 5 minutes.
+        /// Must not exceed <see cref="TransactionManager.MaximumTimeout"/>.
         /// </summary>
         public TimeSpan ElasticTransactionTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Gets or sets whether shard merges inside an Elastic 2PC <see cref="TransactionScope"/> execute
+        /// sequentially or concurrently via <see cref="Transaction.DependentClone(DependentCloneOption)"/>.
+        /// Defaults to <see cref="Elastic2PCShardExecutionMode.Sequential"/>.
+        /// </summary>
+        public Elastic2PCShardExecutionMode Elastic2PCShardExecution { get; set; } = Elastic2PCShardExecutionMode.Sequential;
 
         /// <summary>
         /// Gets the active shard count (<see cref="ShardCount"/> when <see cref="Enabled"/> is true; otherwise <c>1</c>).
@@ -93,14 +102,38 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                         TransactionMode));
             }
 
-            if (TransactionMode == ShardTransactionMode.Elastic2PC && ElasticTransactionTimeout <= TimeSpan.Zero)
+            if (!Enum.IsDefined(Elastic2PCShardExecution))
             {
                 throw new InvalidOperationException(
                     string.Format(
                         CultureInfo.InvariantCulture,
-                        "{0}:ElasticTransactionTimeout must be greater than zero when TransactionMode is Elastic2PC, but was {1}.",
+                        "{0}:Elastic2PCShardExecution value '{1}' is not valid.",
                         SectionName,
-                        ElasticTransactionTimeout));
+                        Elastic2PCShardExecution));
+            }
+
+            if (TransactionMode == ShardTransactionMode.Elastic2PC)
+            {
+                if (ElasticTransactionTimeout <= TimeSpan.Zero)
+                {
+                    throw new InvalidOperationException(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}:ElasticTransactionTimeout must be greater than zero when TransactionMode is Elastic2PC, but was {1}.",
+                            SectionName,
+                            ElasticTransactionTimeout));
+                }
+
+                if (ElasticTransactionTimeout > TransactionManager.MaximumTimeout)
+                {
+                    throw new InvalidOperationException(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}:ElasticTransactionTimeout ({1}) exceeds System.Transactions.TransactionManager.MaximumTimeout ({2}), which would silently cap the scope timeout.",
+                            SectionName,
+                            ElasticTransactionTimeout,
+                            TransactionManager.MaximumTimeout));
+                }
             }
 
             if (ShardConnectionStrings.Count > 0)

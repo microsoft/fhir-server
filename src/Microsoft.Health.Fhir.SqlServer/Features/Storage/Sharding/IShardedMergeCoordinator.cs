@@ -16,6 +16,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     public interface IShardedMergeCoordinator
     {
         /// <summary>
+        /// Gets a value indicating whether multi-shard writes run inside an atomic ambient cross-shard transaction
+        /// (meaning partial failures roll back all shards and an outer whole-batch retry is safe).
+        /// </summary>
+        bool UsesAmbientTransaction { get; }
+
+        /// <summary>
         /// Executes <paramref name="shardOperation"/> for each shard batch and returns the per-shard results
         /// in the same order as <paramref name="shardBatches"/>.
         /// </summary>

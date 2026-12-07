@@ -11,7 +11,6 @@ DECLARE @SP varchar(100) = object_name(@@procid)
        ,@MinTransactionId bigint
        ,@MinNotCompletedTransactionId bigint
        ,@CurrentTransactionId bigint
-       ,@InitialTranCount int = @@trancount
 
 SET @AffectedRows = 0
 
@@ -40,9 +39,8 @@ BEGIN TRY
   EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@AffectedRows,@Text=@msg
 END TRY
 BEGIN CATCH
-  IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
-  IF @InitialTranCount = 0
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
+  IF @@trancount > 0 ROLLBACK TRANSACTION
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
   THROW
 END CATCH
 GO

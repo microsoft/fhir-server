@@ -25,16 +25,12 @@ set nocount on
 DECLARE @SP varchar(100) = object_name(@@procid)
        ,@Mode varchar(200) = 'R='+convert(varchar,(SELECT count(*) FROM @Resources))+' SP='+convert(varchar,(SELECT count(*) FROM @SearchParams))
        ,@st datetime = getUTCdate()
-       ,@InitialTranCount int = @@trancount
        ,@Rows int = 0
 
 BEGIN TRY
-  IF @InitialTranCount = 0
-  BEGIN
-    SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
 
-    BEGIN TRANSACTION
-  END
+  BEGIN TRANSACTION
   
   EXECUTE dbo.MergeSearchParams @SearchParams, @ReindexId
 
@@ -66,14 +62,13 @@ BEGIN TRY
     IF @TransactionId IS NOT NULL
       EXECUTE dbo.MergeResourcesCommitTransaction @TransactionId
 
-  IF @InitialTranCount = 0 AND @@trancount > 0 COMMIT TRANSACTION
+  COMMIT TRANSACTION
 
   EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Action='Merge',@Rows=@Rows
 END TRY
 BEGIN CATCH
-  IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION;
-  IF @InitialTranCount = 0
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
+  IF @@trancount > 0 ROLLBACK TRANSACTION;
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
   THROW
 END CATCH
 GO
