@@ -502,10 +502,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 service._isShardSearch = true;
                 service.StoredProcedureLayerIsEnabled = false;
                 service._sqlRetryService = shardId == 0 ? retryService : retryService.ForShard(shardId);
-                var shardOptions = new SqlSearchOptions(searchOptions)
-                {
-                    Sort = new[] { (_fakeLastUpdate, sortOrder) },
-                };
+                var shardOptions = new SqlSearchOptions(searchOptions);
                 tasks[shardId] = service.SearchAsync(shardOptions, cancellationToken);
             }
 
