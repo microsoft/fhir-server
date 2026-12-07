@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
@@ -34,6 +35,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         private static readonly SearchParameterInfo CodeValueQuantity = new SearchParameterInfo("code-value-quantity", "code-value-quantity", SearchParamType.Composite, new Uri("http://hl7.org/fhir/SearchParameter/Observation-code-value-quantity"));
 
         private readonly CapturingLogger _logger = new CapturingLogger();
+
+        public static TheoryData<string, int, bool> NonAsciiBaseUriSegments => new TheoryData<string, int, bool>
+        {
+            // "https://example.org/" + segment + "/" is 21 characters plus the segment's UTF-16 length.
+            { "é", 107, false },
+            { "é", 108, true },
+            { "€", 107, false },
+            { "€", 108, true },
+            { "Ω", 107, false },
+            { "\U0001F600", 53, false },
+            { "\U0001F600", 54, true },
+        };
 
         [Fact]
         public void GivenSystemsOf255And256Characters_WhenWrittenOnTheFullLengthSchema_ThenNothingIsLogged()
@@ -102,6 +115,36 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
             // Assert
             Assert.Equal(128, baseUri.ToString().Length);
             Assert.Empty(_logger.Messages);
+        }
+
+        [Theory]
+        [MemberData(nameof(NonAsciiBaseUriSegments))]
+        public void GivenANonAsciiReferenceBaseUri_WhenWritten_ThenItIsLoggedExactlyWhenItCanExceedTheStoredBytes(string character, int repeat, bool expectLogged)
+        {
+            // Arrange
+            var baseUri = new Uri("https://example.org/" + string.Concat(Enumerable.Repeat(character, repeat)) + "/");
+            string stored = baseUri.ToString();
+            var resources = Wrap(false, new SearchIndexEntry(Subject, new ReferenceSearchValue(ReferenceKind.InternalOrExternal, baseUri, "Patient", "p1")));
+
+            // Act
+            TruncatedSearchValueLogger.Log(resources, 256, _logger);
+
+            // Assert: the value reaches SQL unescaped and is far over 128 bytes in UTF-8, but BaseUri is stored in code page 1252,
+            // where it never takes more bytes than UTF-16 code units, so values that are not logged always fit.
+            Assert.Contains(character, stored, StringComparison.Ordinal);
+            Assert.True(Encoding.UTF8.GetByteCount(stored) > 128);
+            Assert.Equal(expectLogged, stored.Length > 128);
+            if (expectLogged)
+            {
+                string message = Assert.Single(_logger.Messages);
+                Assert.Contains("ValueKind=ReferenceBaseUri", message, StringComparison.Ordinal);
+                Assert.DoesNotContain(character, message, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.Empty(_logger.Messages);
+                Assert.True(CodePagesEncodingProvider.Instance.GetEncoding(1252).GetByteCount(stored) <= 128);
+            }
         }
 
         [Fact]

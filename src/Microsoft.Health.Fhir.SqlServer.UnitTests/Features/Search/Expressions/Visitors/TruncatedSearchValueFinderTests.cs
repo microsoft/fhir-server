@@ -5,8 +5,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Data;
+using System.Linq;
+using System.Text;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -62,6 +66,49 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
             else
             {
                 Assert.Null(codes);
+            }
+        }
+
+        [Theory]
+        [InlineData("é", 127, false)]
+        [InlineData("é", 128, true)]
+        [InlineData("€", 127, false)]
+        [InlineData("€", 128, true)]
+        [InlineData("\U0001F600", 63, false)]
+        [InlineData("\U0001F600", 64, true)]
+        public void GivenANonAsciiReferenceBaseUri_WhenVisited_ThenItIsFoundExactlyWhenItCanReachTheComparedBytes(string character, int repeat, bool expected)
+        {
+            // Arrange
+            string value = string.Concat(Enumerable.Repeat(character, repeat));
+            Expression expression = Expression.SearchParameter(Subject, Expression.StringEquals(FieldName.ReferenceBaseUri, null, value, false));
+
+            // Act
+            IReadOnlyCollection<string> codes = expression.AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+            // Assert: each value exceeds 128 bytes in UTF-8, but BaseUri is stored in code page 1252, where it never takes
+            // more bytes than UTF-16 code units, so a value that is not found cannot reach the compared width.
+            Assert.True(Encoding.UTF8.GetByteCount(value) > 128);
+            if (expected)
+            {
+                Assert.Equal(new[] { Subject.Code }, codes);
+            }
+            else
+            {
+                Assert.Null(codes);
+                Assert.True(CodePagesEncodingProvider.Instance.GetEncoding(1252).GetByteCount(value) < 128);
+            }
+        }
+
+        [Fact]
+        public void GivenTheReferenceBaseUriColumns_ThenTheyAreSingleByteVarCharOfTheComparedWidth()
+        {
+            // The base URI checks count UTF-16 code units as an upper bound on stored bytes, which holds only for a
+            // non-Unicode varchar in a single-byte (non-UTF8) collation. If this fails, those checks must measure bytes.
+            foreach (var column in new[] { VLatest.ReferenceSearchParam.BaseUri, VLatest.ReferenceTokenCompositeSearchParam.BaseUri1 })
+            {
+                Assert.Equal(SqlDbType.VarChar, column.Metadata.SqlDbType);
+                Assert.Equal(TruncatedSearchValueFinder.BaseUriComparedBytes, column.Metadata.MaxLength);
+                Assert.Equal("Latin1_General_100_CS_AS", column.Collation);
             }
         }
 
