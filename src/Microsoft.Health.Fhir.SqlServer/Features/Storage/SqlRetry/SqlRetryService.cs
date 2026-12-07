@@ -460,7 +460,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             try
             {
-                var connStr = _eventLogHandler.GetEventLogConnectionString(_sqlConnectionBuilder);
+                var connStr = _eventLogHandler.GetEventLogConnectionString(_sqlConnectionBuilder, _maxPoolSize);
                 await using var cmd = CreateEventLogCommand(connStr, databaseTarget);
 
                 cmd.Parameters.AddWithValue("@Process", process);
@@ -503,6 +503,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 #pragma warning disable CA2100 // The resolver emits only parsed, safely quoted SQL identifiers.
             return new SqlCommand { CommandType = CommandType.StoredProcedure, CommandText = procedureName };
 #pragma warning restore CA2100
+        }
+
+        /// <summary>
+        /// Applies the configured maximum pool size to a connection that has not been opened yet. SqlClient keys connection pools by
+        /// connection string, so every connection created by this service must receive the same value to share a pool.
+        /// </summary>
+        /// <param name="connection">Connection that has not been opened.</param>
+        /// <param name="maxPoolSize">Configured maximum pool size. When null, the connection string is left unchanged.</param>
+        internal static void ApplyMaxPoolSize(SqlConnection connection, int? maxPoolSize)
+        {
+            if (!maxPoolSize.HasValue)
+            {
+                return;
+            }
+
+            var builder = new SqlConnectionStringBuilder(connection.ConnectionString)
+            {
+                MaxPoolSize = maxPoolSize.Value,
+            };
+
+            connection.ConnectionString = builder.ConnectionString;
         }
 
         private static void InitReplicaHandler(CoreFeatureConfiguration coreFeatureConfiguration)

@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -107,7 +108,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             var failure = SqlExceptionFactory.GetSqlException(18456, "Login failed.");
             _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>())
                 .Returns(Task.FromException<SqlConnection>(failure));
-            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, maxRetries: 1);
+            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, _fhirRequestContextAccessor, maxRetries: 1);
             using var command = new SqlCommand("SELECT 1");
 
             // Act
@@ -139,7 +140,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 _sqlServerDataStoreConfiguration,
                 Options.Create(options),
                 new SqlRetryServiceDelegateOptions(),
-                _coreFeatureConfiguration);
+                _coreFeatureConfiguration,
+                _fhirRequestContextAccessor);
             using var command = new SqlCommand("SELECT 1");
 
             // Act
@@ -164,7 +166,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             var failure = SqlExceptionFactory.GetSqlException(errorCode, "Customer managed key is inaccessible.");
             _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>())
                 .Returns(Task.FromException<SqlConnection>(failure));
-            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, maxRetries: 1);
+            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, _fhirRequestContextAccessor, maxRetries: 1);
             using var command = new SqlCommand("SELECT 1");
 
             // Act
@@ -187,7 +189,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             var failure = SqlExceptionFactory.GetSqlException(SqlErrorCodes.TooManyParameters, "Too many SQL parameters.");
             _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>())
                 .Returns(Task.FromException<SqlConnection>(failure));
-            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, maxRetries: 1);
+            var service = SqlRetryService.GetInstance(_sqlConnectionBuilder, _fhirRequestContextAccessor, maxRetries: 1);
             using var command = new SqlCommand("SELECT 1");
 
             // Act
@@ -600,7 +602,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 configuration,
                 Options.Create(new SqlRetryServiceOptions()),
                 new SqlRetryServiceDelegateOptions(),
-                _coreFeatureConfiguration));
+                _coreFeatureConfiguration,
+                _fhirRequestContextAccessor));
         }
 
         [Fact]
@@ -615,7 +618,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 configuration,
                 Options.Create(new SqlRetryServiceOptions()),
                 new SqlRetryServiceDelegateOptions(),
-                _coreFeatureConfiguration);
+                _coreFeatureConfiguration,
+                _fhirRequestContextAccessor);
 
             // Assert
             Assert.Equal(SqlRetryService.MinimumMaxPoolSize, GetPrivateFieldValue<int?>(service, "_maxPoolSize"));
@@ -633,7 +637,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 configuration,
                 Options.Create(new SqlRetryServiceOptions { MaxRetries = 1 }),
                 new SqlRetryServiceDelegateOptions(),
-                _coreFeatureConfiguration);
+                _coreFeatureConfiguration,
+                _fhirRequestContextAccessor);
             using var cancellationTokenSource = new CancellationTokenSource();
             await cancellationTokenSource.CancelAsync();
 

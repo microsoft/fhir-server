@@ -21,6 +21,7 @@ using Microsoft.Health.Core;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -572,15 +573,28 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                 Expression expression = Expression.And(
                     Parse(url),
                     _parser.Parse(resources, "_type", string.Join(',', resources)));
+
                 var configuration = new FhirSqlServerConfiguration
                 {
                     EnableInstantDateTimeRewriter = instant,
                     EnableFhirDateContainment = containment,
                     EnableScalarTemporalEqualityRewriter = scalar,
                 };
+
                 var compartment = new SqlCompartmentSearchRewriter(
                     new Lazy<ICompartmentDefinitionManager>(() => Substitute.For<ICompartmentDefinitionManager>()),
                     new Lazy<ISearchParameterDefinitionManager>(() => Definitions));
+
+                var requestContextAccessor = new FhirRequestContextAccessor();
+
+                var parameters = new ScopedCache<DatabaseParameters>(
+                    Substitute.For<DatabaseParameterCache>(),
+                    requestContextAccessor);
+
+                var queries = new ScopedCache<CustomQueryProcedures>(
+                    Substitute.For<CustomQueryCache>(),
+                    requestContextAccessor);
+
                 var service = new SqlServerSearchService(
                     Substitute.For<ISearchOptionsFactory>(),
                     Substitute.For<IFhirDataStore>(),
@@ -597,10 +611,12 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     Options.Create(new SqlServerDataStoreConfiguration()),
                     configuration,
                     _schema,
-                    new FhirRequestContextAccessor(),
+                    requestContextAccessor,
                     Substitute.For<ICompressedRawResourceConverter>(),
                     Substitute.For<ISqlQueryHashCalculator>(),
                     Substitute.For<IQueryPlanReuseChecker>(),
+                    queries,
+                    parameters,
                     Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = _classificationEnabled }),
                     NullLogger<SqlServerSearchService>.Instance);
                 var method = typeof(SqlServerSearchService).GetMethod("CreateDefaultSearchExpression", BindingFlags.Instance | BindingFlags.NonPublic);

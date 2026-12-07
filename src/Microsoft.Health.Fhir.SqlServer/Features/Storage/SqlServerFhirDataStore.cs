@@ -375,7 +375,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         if (!resource.IsDeleted && !existingResource.IsDeleted)
                         {
                             // check if the new resource data is same as existing resource data
-                            if (ExistingRawResourceIsEqualToInput(resource.RawResource, existingResource.RawResource, resourceExt.KeepVersion))
+                            if (ExistingRawResourceIsEqualToInput(resource.RawResource, existingResource.RawResource, resourceExt.KeepVersion, parameters))
                             {
                                 _logger.LogInformation("Update operation resulted in no changes for resource {ResourceType}/{ResourceId}.", resource.ResourceTypeName, resource.ResourceId);
                                 if (resources.Count == 1)
@@ -428,7 +428,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     }
 
                     long surrId;
-                    if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
+                    if (!keepLastUpdated || parameters.IsEnabled(IgnoreInputLastUpdatedParameterId, defaultValue: false))
                     {
                         surrId = transactionId + index;
                         resource.LastModified = surrId.ToLastUpdated();

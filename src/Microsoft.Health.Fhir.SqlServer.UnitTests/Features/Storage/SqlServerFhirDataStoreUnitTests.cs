@@ -734,7 +734,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 procedureName);
         }
 
-        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null)
+        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlServerFhirDataStore> logger = null)
         {
             sqlTransactionHandler ??= new SqlTransactionHandler();
 
@@ -821,7 +821,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 requestContextAccessor,
                 Substitute.For<IImportErrorSerializer>(),
                 storeClient,
-                Substitute.For<IResourceWrapperFactory>()),
+                Substitute.For<IResourceWrapperFactory>(),
                 new ScopedCache<DatabaseParameters>(TestPartitionCache<DatabaseParameters>.Returning(DatabaseParameters.Empty), requestContextAccessor));
 
             return dataStore;
