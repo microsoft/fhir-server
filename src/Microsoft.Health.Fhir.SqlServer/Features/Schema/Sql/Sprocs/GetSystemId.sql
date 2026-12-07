@@ -1,6 +1,6 @@
 GO
 CREATE PROCEDURE dbo.GetSystemId
-    @stringValue nvarchar(255)
+    @stringValue nvarchar(256)
 AS
 
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
