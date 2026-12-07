@@ -38,6 +38,9 @@ using Microsoft.Health.Fhir.Core.UnitTests.Features.Search;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
+using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
+using Microsoft.Health.Fhir.Shared.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -63,9 +66,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         private CodeSystemResolver _codeSystemResolver;
         private ResourceWrapperFactory _firelyWrapperFactory;
         private IImportResourceParser _firelyParser;
+        private IImportResourceParser _firelyWithIgnixaFhirPathParser;
         private IImportResourceParser _ignixaParser;
         private IgnixaSchemaContext _schemaContext;
         private FhirJsonParser _firelyJsonParser;
+        private IModelInfoProvider _modelInfoProvider;
 
         public ImportFullPipelineParityTests(ITestOutputHelper output)
         {
@@ -74,7 +79,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
         public async ValueTask InitializeAsync()
         {
-            var modelInfoProvider = new VersionSpecificModelInfoProvider();
+            _modelInfoProvider = new VersionSpecificModelInfoProvider();
+            var modelInfoProvider = _modelInfoProvider;
             _schemaContext = new IgnixaSchemaContext(modelInfoProvider);
             _firelyJsonParser = new FhirJsonParser(new ParserSettings { PermissiveParsing = true });
 
@@ -125,9 +131,47 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 _firelyWrapperFactory,
                 ResourceIdPolicy.Standard);
 
-            _ignixaParser = new IgnixaImportResourceParser(
-                _firelyWrapperFactory,
+            var firelyWithIgnixaFhirPathIndexer = new TypedElementSearchIndexer(
+                supportedSearchParameterDefinitionManager,
+                converterManager,
+                refResolver,
+                modelInfoProvider,
+                new IgnixaFhirPathProvider(_schemaContext),
+                NullLogger<TypedElementSearchIndexer>.Instance);
+
+            var firelyWithIgnixaFhirPathWrapperFactory = new ResourceWrapperFactory(
+                new RawResourceFactory(new FhirJsonSerializer()),
+                requestContextAccessor,
+                firelyWithIgnixaFhirPathIndexer,
+                claimsExtractor,
+                _compartmentIndexer,
+                _searchParameterDefinitionManager,
+                Deserializers.ResourceDeserializer);
+
+            _firelyWithIgnixaFhirPathParser = new FirelyImportResourceParser(
+                new FhirJsonParser(new ParserSettings { PermissiveParsing = true }),
+                firelyWithIgnixaFhirPathWrapperFactory,
+                ResourceIdPolicy.Standard);
+
+            var ignixaConverterManager = new IgnixaElementToSearchValueConverterManager(
+                _codeSystemResolver,
+                _referenceSearchValueParser,
+                modelInfoProvider);
+            var ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceSearchValueParser, modelInfoProvider, _schemaContext);
+            var ignixaIndexer = new IgnixaElementSearchIndexer(
+                supportedSearchParameterDefinitionManager,
+                ignixaConverterManager,
+                ignixaRefResolver,
                 _schemaContext,
+                NullLogger<IgnixaElementSearchIndexer>.Instance);
+
+            _ignixaParser = new IgnixaImportResourceParser(
+                _schemaContext,
+                ignixaIndexer,
+                _compartmentIndexer,
+                _searchParameterDefinitionManager,
+                requestContextAccessor,
+                claimsExtractor,
                 ResourceIdPolicy.Standard);
         }
 
@@ -150,7 +194,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                     ImportResource firely = _firelyParser.Parse(1, 0, json.Length, json, ImportMode.IncrementalLoad);
                     ImportResource ignixa = _ignixaParser.Parse(1, 0, json.Length, json, ImportMode.IncrementalLoad);
 
-                    AssertImportResourceParity(name, firely, ignixa);
+                    AssertImportResourceParity(name, firely, ignixa, allowKnownStu3CapitalizedAsFix: true);
+
+                    if (_modelInfoProvider.Version == FhirSpecification.Stu3)
+                    {
+                        ImportResource firelyIgnixaFp = _firelyWithIgnixaFhirPathParser.Parse(1, 0, json.Length, json, ImportMode.IncrementalLoad);
+                        AssertImportResourceParity(name + "[vs-L1-IgnixaFhirPath]", firelyIgnixaFp, ignixa, allowKnownStu3CapitalizedAsFix: false);
+                    }
+
                     totalIndicesCompared += firely.ResourceWrapper.SearchIndices.Count;
                     totalCompartmentsCompared += CountCompartmentIds(firely.ResourceWrapper.CompartmentIndices);
                 });
@@ -183,7 +234,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 ImportResource firely = _firelyParser.Parse(7, 128, json.Length, json, mode);
                 ImportResource ignixa = _ignixaParser.Parse(7, 128, json.Length, json, mode);
 
-                AssertImportResourceParity(name, firely, ignixa);
+                AssertImportResourceParity(name, firely, ignixa, allowKnownStu3CapitalizedAsFix: true);
+
+                if (_modelInfoProvider.Version == FhirSpecification.Stu3)
+                {
+                    ImportResource firelyIgnixaFp = _firelyWithIgnixaFhirPathParser.Parse(7, 128, json.Length, json, mode);
+                    AssertImportResourceParity(name + "[vs-L1-IgnixaFhirPath]", firelyIgnixaFp, ignixa, allowKnownStu3CapitalizedAsFix: false);
+                }
+
                 totalIndicesCompared += firely.ResourceWrapper.SearchIndices.Count;
             }
 
@@ -280,7 +338,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Equal("final", status.Value);
         }
 
-        private void AssertImportResourceParity(string caseName, ImportResource firely, ImportResource ignixa)
+        private void AssertImportResourceParity(string caseName, ImportResource firely, ImportResource ignixa, bool allowKnownStu3CapitalizedAsFix = false)
         {
             Assert.Equal(firely.Index, ignixa.Index);
             Assert.Equal(firely.Offset, ignixa.Offset);
@@ -332,14 +390,53 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             {
                 List<string> onlyFirely = SubtractMultiset(firelyKeys, ignixaKeys);
                 List<string> onlyIgnixa = SubtractMultiset(ignixaKeys, firelyKeys);
-                Assert.Fail(
-                    $"[{caseName}] SearchIndices mismatch (Firely={firelyKeys.Count}, Ignixa={ignixaKeys.Count}).\n" +
-                    $"Only in Firely ({onlyFirely.Count}):\n  {string.Join("\n  ", onlyFirely.Take(20))}\n" +
-                    $"Only in Ignixa ({onlyIgnixa.Count}):\n  {string.Join("\n  ", onlyIgnixa.Take(20))}");
+
+                // In STU3, HL7's search-parameters.json contains capitalized primitive casts such as
+                // Patient.deceased.as(DateTime) and Observation.value.as(String) (fixed to lowercase in R4+).
+                // Firely 5.x Hl7.FhirPath evaluates those case-sensitively and returns empty, whereas
+                // Ignixa.FhirPath (both L1 FhirSdkProvider:FhirPath=Ignixa and our native indexer) matches
+                // the FHIR primitive type as intended. Verify: (1) zero missing Firely entries, (2) every
+                // extra Ignixa entry belongs to such an STU3 capitalized .as(...) SearchParameter, and
+                // (3) exact 0-diff parity against FirelyImportResourceParser + L1 IgnixaFhirPathProvider.
+                bool allowedStu3FhirPathFix =
+                    allowKnownStu3CapitalizedAsFix &&
+                    _modelInfoProvider.Version == FhirSpecification.Stu3 &&
+                    onlyFirely.Count == 0 &&
+                    onlyIgnixa.Count > 0 &&
+                    onlyIgnixa.All(IsKnownStu3CapitalizedAsExpressionEntry);
+
+                if (!allowedStu3FhirPathFix)
+                {
+                    Assert.Fail(
+                        $"[{caseName}] SearchIndices mismatch (Firely={firelyKeys.Count}, Ignixa={ignixaKeys.Count}).\n" +
+                        $"Only in Firely ({onlyFirely.Count}):\n  {string.Join("\n  ", onlyFirely.Take(20))}\n" +
+                        $"Only in Ignixa ({onlyIgnixa.Count}):\n  {string.Join("\n  ", onlyIgnixa.Take(20))}");
+                }
             }
 
             // Compartment indices parity.
             AssertCompartmentParity(caseName, fw.CompartmentIndices, iw.CompartmentIndices);
+        }
+
+        private bool IsKnownStu3CapitalizedAsExpressionEntry(string formattedKey)
+        {
+            int pipeIndex = formattedKey.IndexOf('|', StringComparison.Ordinal);
+            if (pipeIndex <= 0)
+            {
+                return false;
+            }
+
+            string url = formattedKey[..pipeIndex];
+            if (!_searchParameterDefinitionManager.TryGetSearchParameter(url, out SearchParameterInfo sp) ||
+                string.IsNullOrEmpty(sp.Expression))
+            {
+                return false;
+            }
+
+            return sp.Expression.Contains(".as(String)", StringComparison.Ordinal) ||
+                sp.Expression.Contains(".as(DateTime)", StringComparison.Ordinal) ||
+                sp.Expression.Contains(".as(Date)", StringComparison.Ordinal) ||
+                sp.Expression.Contains(".as(Uri)", StringComparison.Ordinal);
         }
 
         private static void AssertCompartmentParity(string caseName, CompartmentIndices firely, CompartmentIndices ignixa)

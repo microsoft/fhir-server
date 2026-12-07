@@ -19,7 +19,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
     /// Resolves native Ignixa <see cref="IElement"/> search-value converters by FHIR element type and target search value type.
     /// Mirrors <c>FhirTypedElementToSearchValueConverterManager</c> and <c>SearchModule</c> version gating without Firely dependencies.
     /// </summary>
-    internal sealed class IgnixaElementToSearchValueConverterManager
+    public sealed class IgnixaElementToSearchValueConverterManager
     {
         private readonly FrozenDictionary<(string FhirType, Type SearchValueType), IElementToSearchValueConverter> _converters;
 
@@ -124,7 +124,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
         /// <param name="searchValueType">The target <see cref="ISearchValue"/> CLR type.</param>
         /// <param name="converter">When found, the matching converter.</param>
         /// <returns><c>true</c> if a converter is registered; otherwise <c>false</c>.</returns>
-        public bool TryGetConverter(string fhirType, Type searchValueType, out IElementToSearchValueConverter converter)
+        internal bool TryGetConverter(string fhirType, Type searchValueType, out IElementToSearchValueConverter converter)
         {
             EnsureArg.IsNotNull(fhirType, nameof(fhirType));
             EnsureArg.IsNotNull(searchValueType, nameof(searchValueType));

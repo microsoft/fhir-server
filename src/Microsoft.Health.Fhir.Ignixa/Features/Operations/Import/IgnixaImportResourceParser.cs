@@ -4,50 +4,75 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EnsureThat;
 using Ignixa.Abstractions;
-using Ignixa.Extensions.FirelySdk;
-using Ignixa.FhirPath.Evaluation;
 using Ignixa.Serialization;
-using Ignixa.Serialization.Extensions;
 using Ignixa.Serialization.Models;
 using Ignixa.Serialization.SourceNodes;
 using Microsoft.Health.Core.Extensions;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features;
+using Microsoft.Health.Fhir.Core.Features.Compartment;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa.Features.Persistence;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
 {
     /// <summary>
-    /// Ignixa based implementation of <see cref="IImportResourceParser"/> that parses raw NDJSON
-    /// resource content into <see cref="ImportResource"/> instances for the $import operation.
+    /// Zero-Firely Ignixa implementation of <see cref="IImportResourceParser"/> that parses raw NDJSON
+    /// resource content, extracts search and compartment indices natively over <see cref="IElement"/>,
+    /// and serializes canonical persistence JSON without invoking Firely SDK or Newtonsoft.Json.
     /// </summary>
     public sealed class IgnixaImportResourceParser : IImportResourceParser
     {
         private const int MaxSoftDeleteExtensionRemovals = 1000;
 
-        private readonly IResourceWrapperFactory _resourceFactory;
         private readonly IgnixaSchemaContext _schemaContext;
+        private readonly IIgnixaElementSearchIndexer _searchIndexer;
+        private readonly ICompartmentIndexer _compartmentIndexer;
+        private readonly ISearchParameterDefinitionManager _searchParameterDefinitionManager;
+        private readonly RequestContextAccessor<IFhirRequestContext> _fhirRequestContextAccessor;
+        private readonly IClaimsExtractor _claimsExtractor;
         private readonly ResourceIdPolicy _resourceIdPolicy;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaImportResourceParser"/> class.
         /// </summary>
-        /// <param name="resourceFactory">The factory used to create resource wrappers.</param>
         /// <param name="schemaContext">The Ignixa generated schema for the current FHIR version.</param>
+        /// <param name="searchIndexer">The native Ignixa element search indexer.</param>
+        /// <param name="compartmentIndexer">The compartment indexer.</param>
+        /// <param name="searchParameterDefinitionManager">The search parameter definition manager.</param>
+        /// <param name="fhirRequestContextAccessor">The FHIR request context accessor.</param>
+        /// <param name="claimsExtractor">The claims extractor.</param>
         /// <param name="resourceIdPolicy">The resource id policy.</param>
-        public IgnixaImportResourceParser(IResourceWrapperFactory resourceFactory, IgnixaSchemaContext schemaContext, ResourceIdPolicy resourceIdPolicy)
+        public IgnixaImportResourceParser(
+            IgnixaSchemaContext schemaContext,
+            IIgnixaElementSearchIndexer searchIndexer,
+            ICompartmentIndexer compartmentIndexer,
+            ISearchParameterDefinitionManager searchParameterDefinitionManager,
+            RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
+            IClaimsExtractor claimsExtractor,
+            ResourceIdPolicy resourceIdPolicy)
         {
-            EnsureArg.IsNotNull(resourceFactory, nameof(resourceFactory));
-            EnsureArg.IsNotNull(schemaContext, nameof(schemaContext));
-
-            _resourceFactory = resourceFactory;
-            _schemaContext = schemaContext;
+            _schemaContext = EnsureArg.IsNotNull(schemaContext, nameof(schemaContext));
+            _searchIndexer = EnsureArg.IsNotNull(searchIndexer, nameof(searchIndexer));
+            _compartmentIndexer = EnsureArg.IsNotNull(compartmentIndexer, nameof(compartmentIndexer));
+            _searchParameterDefinitionManager = EnsureArg.IsNotNull(searchParameterDefinitionManager, nameof(searchParameterDefinitionManager));
+            _fhirRequestContextAccessor = EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
+            _claimsExtractor = EnsureArg.IsNotNull(claimsExtractor, nameof(claimsExtractor));
             _resourceIdPolicy = EnsureArg.IsNotNull(resourceIdPolicy, nameof(resourceIdPolicy));
         }
 
@@ -56,13 +81,20 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         {
             ResourceJsonNode resource = ParseResourceJson(rawResource);
 
+            if (string.IsNullOrEmpty(resource.ResourceType) ||
+                _schemaContext.Schema.GetTypeDefinition(resource.ResourceType) is null)
+            {
+                throw new FormatException($"Unknown or missing FHIR resourceType '{resource.ResourceType}'.");
+            }
+
             ImportResourceIdValidator.Validate(resource.Id, _resourceIdPolicy);
             CheckConditionalReferenceInResource(resource, importMode);
 
             var lastUpdatedIsNull = importMode == ImportMode.InitialLoad || resource.Meta.LastUpdatedOffset == null;
             var lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : resource.Meta.LastUpdatedOffset.Value;
-            resource.Meta.LastUpdatedOffset = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
-            if (!lastUpdatedIsNull && resource.Meta.LastUpdatedOffset.Value > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
+            var truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
+            resource.Meta.LastUpdatedOffset = truncatedLastUpdated;
+            if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
             {
                 throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
             }
@@ -74,39 +106,48 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 keepVersion = false;
             }
 
-            var element = resource.ToElement(_schemaContext.Schema);
-            var isDeleted = IsSoftDeleted(element);
+            var isDeleted = IsSoftDeletedAndStrip(resource);
 
-            if (isDeleted)
+            string serializedJson = IgnixaResourceJsonWriter.Write(
+                resource,
+                _schemaContext.Schema,
+                initialCapacity: rawResource.Length + 64);
+
+            var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
+
+            IElement element = resource.ToElement(_schemaContext.Schema);
+            IReadOnlyCollection<SearchIndexEntry> searchIndices = _searchIndexer.Extract(element);
+
+            if (isDeleted && searchIndices.Any(x => x.SearchParameter.Code != KnownQueryParameterNames.LastUpdated && x.SearchParameter.Code != KnownQueryParameterNames.Id))
             {
-                // SourceNodeExtensions.RemoveExtension only removes one matching extension per call - loop
-                // until none remain, mirroring Firely's Meta.RemoveExtension (which removes every extension
-                // matching the URL, regardless of value). Each call rescans the (shrinking) extension array
-                // from the start, so this is O(n^2) in the number of matching extensions; MaxSoftDeleteExtensionRemovals
-                // bounds the cost against a resource crafted with a pathological number of duplicates.
-                var softDeleteExtensionsRemoved = 0;
-                while (SourceNodeExtensions.RemoveExtension(resource.Meta, KnownFhirPaths.AzureSoftDeletedExtensionUrl))
-                {
-                    if (++softDeleteExtensionsRemoved > MaxSoftDeleteExtensionRemovals)
-                    {
-                        throw new FormatException(
-                            $"Resource has more than {MaxSoftDeleteExtensionRemovals} extensions matching the soft-deleted URL.");
-                    }
-                }
-
-                // ResourceJsonNode caches its converted IElement internally (per node instance); InvalidateCaches()
-                // clears that cache so the next ToElement() call reflects the mutation above instead of silently
-                // returning the stale pre-mutation element.
-                resource.InvalidateCaches();
-                element = resource.ToElement(_schemaContext.Schema);
+                searchIndices = searchIndices
+                    .Where(x => x.SearchParameter.Code == KnownQueryParameterNames.LastUpdated || x.SearchParameter.Code == KnownQueryParameterNames.Id)
+                    .ToList();
             }
 
-            // The one-argument ResourceElement constructor leaves ResourceInstance unset, so RawResourceFactory
-            // cannot use the native ResourceJsonNode and falls back to a Firely POCO rebuild and serialization.
-            // A future native persistence-codec seam must carry the node through the two-argument constructor
-            // and consume it in IRawResourceFactory in the same change.
-            var resourceElement = new ResourceElement(element.ToTypedElement());
-            var resourceWrapper = _resourceFactory.Create(resourceElement, isDeleted, true, keepVersion);
+            string searchParamHash = _searchParameterDefinitionManager.GetSearchParameterHashForResourceType(resource.ResourceType);
+            ResourceWrapperFactory.ExtractMinAndMaxValues(searchIndices);
+
+            IFhirRequestContext fhirRequestContext = _fhirRequestContextAccessor.RequestContext;
+            if (!isDeleted && fhirRequestContext.ExecutingBatchOrTransaction)
+            {
+                fhirRequestContext.Properties[ResourceWrapperFactory.SearchIndexValuesPropertyName] = searchIndices.Count;
+            }
+
+            ResourceWrapperFactory.AddLongReferenceIdIssues(fhirRequestContext, searchIndices);
+
+            var resourceWrapper = new ResourceWrapper(
+                resource.Id,
+                resource.Meta.VersionId,
+                resource.ResourceType,
+                raw,
+                new ResourceRequest(fhirRequestContext.Method, fhirRequestContext.Uri),
+                truncatedLastUpdated,
+                isDeleted,
+                searchIndices,
+                _compartmentIndexer.Extract(resource.ResourceType, searchIndices),
+                _claimsExtractor.Extract(),
+                searchParamHash);
 
             return new ImportResource(index, offset, length, !lastUpdatedIsNull, keepVersion, isDeleted, resourceWrapper);
         }
@@ -201,14 +242,98 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         }
 
         /// <summary>
-        /// Evaluates the same soft-delete predicate the Firely parser uses via <c>ResourceElement.IsSoftDeleted()</c>
-        /// (<see cref="KnownFhirPaths.IsSoftDeletedExtension"/>), but directly against the native Ignixa element
-        /// through Ignixa's own FHIRPath engine - no Firely adapter involved for this check.
+        /// Checks <c>meta.extension</c> directly in the JSON tree for the canonical Azure soft-deleted
+        /// extension (<see cref="KnownFhirPaths.AzureSoftDeletedExtensionUrl"/> with a primitive string
+        /// <c>value[x]</c> of <c>"soft-deleted"</c>), removing all extensions with that URL in a single
+        /// pass when matched.
         /// </summary>
-        private static bool IsSoftDeleted(IElement element)
+        private static bool IsSoftDeletedAndStrip(ResourceJsonNode resource)
         {
-            var context = new EvaluationContext { Resource = element, RootResource = element };
-            return element.Predicate(KnownFhirPaths.IsSoftDeletedExtension, context);
+            if (resource.ToSourceNavigator().Meta<JsonNode>() is not JsonObject root ||
+                root["meta"] is not JsonObject meta ||
+                !meta.TryGetPropertyValue("extension", out JsonNode extensionNode) ||
+                extensionNode is null)
+            {
+                return false;
+            }
+
+            if (extensionNode is JsonArray array)
+            {
+                bool isDeleted = false;
+                for (int i = 0; i < array.Count; i++)
+                {
+                    if (array[i] is JsonObject ext && IsCanonicalSoftDeleteExtension(ext))
+                    {
+                        isDeleted = true;
+                        break;
+                    }
+                }
+
+                if (!isDeleted)
+                {
+                    return false;
+                }
+
+                int removed = 0;
+                for (int i = array.Count - 1; i >= 0; i--)
+                {
+                    if (array[i] is JsonObject ext && HasSoftDeleteUrl(ext))
+                    {
+                        if (++removed > MaxSoftDeleteExtensionRemovals)
+                        {
+                            throw new FormatException(
+                                $"Resource has more than {MaxSoftDeleteExtensionRemovals} extensions matching the soft-deleted URL.");
+                        }
+
+                        array.RemoveAt(i);
+                    }
+                }
+
+                if (array.Count == 0)
+                {
+                    meta.Remove("extension");
+                }
+
+                return true;
+            }
+
+            if (extensionNode is JsonObject singleExtension && IsCanonicalSoftDeleteExtension(singleExtension))
+            {
+                meta.Remove("extension");
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool HasSoftDeleteUrl(JsonObject extension)
+        {
+            return extension.TryGetPropertyValue("url", out JsonNode urlNode) &&
+                urlNode is JsonValue urlValue &&
+                urlValue.TryGetValue<string>(out string url) &&
+                string.Equals(url, KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
+        }
+
+        private static bool IsCanonicalSoftDeleteExtension(JsonObject extension)
+        {
+            if (!HasSoftDeleteUrl(extension))
+            {
+                return false;
+            }
+
+            foreach (KeyValuePair<string, JsonNode> property in extension)
+            {
+                if (property.Key.Length > 5 &&
+                    property.Key.StartsWith("value", StringComparison.Ordinal) &&
+                    property.Value is JsonValue val &&
+                    val.TryGetValue<string>(out string str) &&
+                    str.AsSpan().Trim().Equals("soft-deleted", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 }

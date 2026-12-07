@@ -10,6 +10,7 @@ using Microsoft.Health.Fhir.Api.Configs;
 using Microsoft.Health.Fhir.Api.Modules;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
@@ -31,6 +32,11 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
             ServiceDescriptor descriptor = Assert.Single(
                 services, x => x.ServiceType == typeof(IImportResourceParser));
             Assert.Equal("FirelyImportResourceParser", descriptor.ImplementationType.Name);
+
+            ServiceDescriptor errorSerializer = Assert.Single(
+                services, x => x.ServiceType == typeof(IImportErrorSerializer));
+            Assert.Equal("ImportErrorSerializer", errorSerializer.ImplementationType.Name);
+
             Assert.Contains(
                 services,
                 x => x.ServiceType == typeof(IHostedService) &&
@@ -49,6 +55,14 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
             ServiceDescriptor descriptor = Assert.Single(
                 services, x => x.ServiceType == typeof(IImportResourceParser));
             Assert.Equal("IgnixaImportResourceParser", descriptor.ImplementationType.Name);
+
+            ServiceDescriptor errorSerializer = Assert.Single(
+                services, x => x.ServiceType == typeof(IImportErrorSerializer));
+            Assert.Equal("IgnixaImportErrorSerializer", errorSerializer.ImplementationType.Name);
+
+            Assert.Contains(
+                services,
+                x => x.ServiceType == typeof(IIgnixaElementSearchIndexer));
         }
 
         [Fact]

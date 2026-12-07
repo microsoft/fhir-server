@@ -37,6 +37,8 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
+using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
 
 namespace IgnixaImportBench
 {
@@ -315,9 +317,25 @@ namespace IgnixaImportBench
                 wrapperFactory,
                 ResourceIdPolicy.Standard);
 
-            var ignixaParser = new IgnixaImportResourceParser(
-                wrapperFactory,
+            var ignixaConverterManager = new IgnixaElementToSearchValueConverterManager(
+                codeSystemResolver,
+                referenceParser,
+                modelInfoProvider);
+            var ignixaRefResolver = new IgnixaLightweightReferenceResolver(referenceParser, modelInfoProvider, schemaContext);
+            var ignixaIndexer = new IgnixaElementSearchIndexer(
+                supportedDefManager,
+                ignixaConverterManager,
+                ignixaRefResolver,
                 schemaContext,
+                NullLogger<IgnixaElementSearchIndexer>.Instance);
+
+            var ignixaParser = new IgnixaImportResourceParser(
+                schemaContext,
+                ignixaIndexer,
+                compartmentIndexer,
+                definitionManager,
+                requestContextAccessor,
+                claimsExtractor,
                 ResourceIdPolicy.Standard);
 
             return new Pipeline(firelyParser, ignixaParser);

@@ -6,6 +6,7 @@
 using System;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
+using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 using Microsoft.Health.Fhir.Shared.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
@@ -33,6 +34,20 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Equal(OperationOutcome.IssueSeverity.Error, operationOutcome.Issue[0].Severity);
             Assert.Equal($"Failed to process resource at line: {10} with stream start offset: {0}", operationOutcome.Issue[0].Diagnostics);
             Assert.Equal(errorMessage, operationOutcome.Issue[0].Details.Text);
+        }
+
+        [Theory]
+        [InlineData("Simple error message", 10, 0)]
+        [InlineData("Error with \"quotes\", <tags>, 'apostrophes', +plus & line\nbreak", 42, 1024)]
+        public void GivenImportProcessError_WhenSerializedByIgnixa_ThenOutputMatchesFirelyExactly(string errorMessage, long index, long offset)
+        {
+            var firelySerializer = new ImportErrorSerializer(_jsonSerializer);
+            var ignixaSerializer = new IgnixaImportErrorSerializer();
+
+            string firelyOutput = firelySerializer.Serialize(index, new InvalidOperationException(errorMessage), offset);
+            string ignixaOutput = ignixaSerializer.Serialize(index, new InvalidOperationException(errorMessage), offset);
+
+            Assert.Equal(firelyOutput, ignixaOutput);
         }
     }
 }

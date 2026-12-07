@@ -22,6 +22,7 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -40,26 +41,41 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         private readonly IImportResourceParser _firelyParser;
         private readonly IImportResourceParser _ignixaParser;
         private readonly ResourceWrapperFactory _wrapperFactory;
+        private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
+        private readonly IIgnixaElementSearchIndexer _ignixaSearchIndexer;
+        private readonly ICompartmentIndexer _compartmentIndexer;
+        private readonly ISearchParameterDefinitionManager _searchParameterDefinitionManager;
+        private readonly IClaimsExtractor _claimsExtractor;
 
         public ImportResourceParserParityTests()
         {
-            var requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
-            requestContextAccessor.RequestContext.Method.Returns("PUT");
-            requestContextAccessor.RequestContext.Uri.Returns(new Uri("https://unittest/Patient/123"));
+            _requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            _requestContextAccessor.RequestContext.Method.Returns("PUT");
+            _requestContextAccessor.RequestContext.Uri.Returns(new Uri("https://unittest/Patient/123"));
+
+            _ignixaSearchIndexer = Substitute.For<IIgnixaElementSearchIndexer>();
+            _ignixaSearchIndexer.Extract(Arg.Any<global::Ignixa.Abstractions.IElement>()).Returns(Array.Empty<SearchIndexEntry>());
+            _compartmentIndexer = Substitute.For<ICompartmentIndexer>();
+            _searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
+            _claimsExtractor = Substitute.For<IClaimsExtractor>();
 
             _wrapperFactory = new ResourceWrapperFactory(
                 new RawResourceFactory(new FhirJsonSerializer()),
-                requestContextAccessor,
+                _requestContextAccessor,
                 Substitute.For<ISearchIndexer>(),
-                Substitute.For<IClaimsExtractor>(),
-                Substitute.For<ICompartmentIndexer>(),
-                Substitute.For<ISearchParameterDefinitionManager>(),
+                _claimsExtractor,
+                _compartmentIndexer,
+                _searchParameterDefinitionManager,
                 Deserializers.ResourceDeserializer);
 
             _firelyParser = new FirelyImportResourceParser(new FhirJsonParser(), _wrapperFactory, ResourceIdPolicy.Standard);
             _ignixaParser = new IgnixaImportResourceParser(
-                _wrapperFactory,
                 new IgnixaSchemaContext(new VersionSpecificModelInfoProvider()),
+                _ignixaSearchIndexer,
+                _compartmentIndexer,
+                _searchParameterDefinitionManager,
+                _requestContextAccessor,
+                _claimsExtractor,
                 ResourceIdPolicy.Standard);
         }
 
@@ -137,7 +153,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             // Arrange
             var policy = ResourceIdPolicy.From(useLongResourceIds);
             var firelyParser = new FirelyImportResourceParser(new FhirJsonParser(), _wrapperFactory, policy);
-            var ignixaParser = new IgnixaImportResourceParser(_wrapperFactory, new IgnixaSchemaContext(new VersionSpecificModelInfoProvider()), policy);
+            var ignixaParser = new IgnixaImportResourceParser(
+                new IgnixaSchemaContext(new VersionSpecificModelInfoProvider()),
+                _ignixaSearchIndexer,
+                _compartmentIndexer,
+                _searchParameterDefinitionManager,
+                _requestContextAccessor,
+                _claimsExtractor,
+                policy);
             string id = new string('a', length);
             string json = $$"""{"resourceType":"Patient","id":"{{id}}"}""";
 

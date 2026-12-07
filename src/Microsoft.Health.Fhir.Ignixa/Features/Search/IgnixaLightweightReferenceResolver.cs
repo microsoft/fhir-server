@@ -17,7 +17,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
     /// such as <c>Encounter.participant.individual.where(resolve() is Practitioner)</c>.
     /// Mirrors <c>LightweightReferenceToElementResolver</c> without <c>JObject</c> or Firely types.
     /// </summary>
-    internal sealed class IgnixaLightweightReferenceResolver
+    public sealed class IgnixaLightweightReferenceResolver
     {
         private readonly IReferenceSearchValueParser _referenceParser;
         private readonly IModelInfoProvider _modelInfoProvider;
