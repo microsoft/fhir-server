@@ -14,6 +14,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
     public class ExportTaskMetricsNotification : IMetricsNotification
     {
         public ExportTaskMetricsNotification(ExportJobRecord exportJobRecord)
+            : this(exportJobRecord, GetTotalDataSize(exportJobRecord))
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="ExportTaskMetricsNotification"/> class.
+        /// </summary>
+        /// <param name="exportJobRecord">The export job record.</param>
+        /// <param name="dataSize">The number of bytes to report for this notification.</param>
+        public ExportTaskMetricsNotification(ExportJobRecord exportJobRecord, long dataSize)
         {
             FhirOperation = AuditEventSubType.Export;
             ResourceType = null;
@@ -22,7 +32,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             Status = exportJobRecord.Status.ToString();
             QueuedTime = exportJobRecord.QueuedTime;
             EndTime = exportJobRecord.EndTime;
-            DataSize = exportJobRecord.Output?.Values.Sum(fileList => fileList.Sum(job => job?.CommittedBytes ?? 0)) ?? 0;
+            DataSize = dataSize;
             IsAnonymizedExport = !string.IsNullOrEmpty(exportJobRecord.AnonymizationConfigurationLocation);
             IsAcrMode = !string.IsNullOrEmpty(exportJobRecord.AnonymizationConfigurationCollectionReference);
         }
@@ -44,5 +54,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         public bool IsAnonymizedExport { get; }
 
         public bool IsAcrMode { get; }
+
+        /// <summary>
+        /// Gets the total number of bytes written across all output files of the export job record.
+        /// </summary>
+        /// <param name="exportJobRecord">The export job record.</param>
+        /// <returns>The total committed bytes.</returns>
+        public static long GetTotalDataSize(ExportJobRecord exportJobRecord)
+        {
+            return exportJobRecord?.Output?.Values.Sum(fileList => fileList.Sum(job => job?.CommittedBytes ?? 0)) ?? 0;
+        }
     }
 }

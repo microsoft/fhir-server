@@ -19,6 +19,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <summary>
+        /// Gets or sets the number of output bytes of the export job record that were already reported
+        /// in a completed metrics notification. Only bytes written beyond this value are reported when the task completes.
+        /// </summary>
+        long PreviouslyReportedDataSize
+        {
+            get; set;
+        }
+
+        /// <summary>
         /// Executes the export job task.
         /// </summary>
         /// <param name="exportJobRecord">The export job record.</param>

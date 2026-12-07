@@ -118,6 +118,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <inheritdoc />
+        public long PreviouslyReportedDataSize
+        {
+            get; set;
+        }
+
+        /// <inheritdoc />
         public async Task ExecuteAsync(ExportJobRecord exportJobRecord, WeakETag weakETag, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(exportJobRecord, nameof(exportJobRecord));
@@ -368,21 +374,26 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             string status = _exportJobRecord.Status.ToString();
             string queuedTime = _exportJobRecord.QueuedTime.ToString("u") ?? string.Empty;
             string endTime = _exportJobRecord.EndTime?.ToString("u") ?? string.Empty;
-            long dataSize = _exportJobRecord.Output?.Values.Sum(fileList => fileList.Sum(job => job?.CommittedBytes ?? 0)) ?? 0;
+            long totalDataSize = ExportTaskMetricsNotification.GetTotalDataSize(_exportJobRecord);
+
+            // A processing job can run several tasks over the same record (for example, after an OOM range split),
+            // so only report the bytes that were not already reported by an earlier task.
+            long dataSize = Math.Max(0, totalDataSize - PreviouslyReportedDataSize);
             bool isAnonymizedExport = IsAnonymizedExportJob();
 
             _logger.LogInformation(
-                "Export job completed. Id: {JobId}, Status {Status}, Queued Time: {QueuedTime}, End Time: {EndTime}, DataSize: {DataSize}, IsAnonymizedExport: {IsAnonymizedExport}",
+                "Export job completed. Id: {JobId}, Status {Status}, Queued Time: {QueuedTime}, End Time: {EndTime}, DataSize: {DataSize}, IsAnonymizedExport: {IsAnonymizedExport}, TotalDataSize: {TotalDataSize}",
                 id,
                 status,
                 queuedTime,
                 endTime,
                 dataSize,
-                isAnonymizedExport);
+                isAnonymizedExport,
+                totalDataSize);
 
             try
             {
-                await _mediator.PublishAsync(new ExportTaskMetricsNotification(_exportJobRecord), cancellationToken);
+                await _mediator.PublishAsync(new ExportTaskMetricsNotification(_exportJobRecord, dataSize), cancellationToken);
             }
             catch (ObjectDisposedException ode)
             {

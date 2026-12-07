@@ -15,6 +15,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Scoping;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -508,6 +509,108 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(startId, capturedStartIds[0]);
             Assert.Equal(endId, capturedEndIds[0]);
             Assert.Equal(10u, capturedBatchSize);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSqlExportJob_WhenOomSplitsRange_ThenSubRangesStartCleanAndEachByteIsReportedOnce(bool secondSubRangeFails)
+        {
+            // Arrange
+            const int bytesWrittenBeforeOom = 1000;
+            var bytesWrittenPerSubRange = new[] { 10, 20, 30 };
+            var previouslyReportedDataSizes = new List<long>();
+            var progressAtSubRangeStart = new List<ExportJobProgress>();
+            var dataSizeAtSubRangeStart = new List<long>();
+            long billedDataSize = 0;
+            int callCount = 0;
+
+            IExportJobTask MakeMockJobThatWritesDataThenOoms()
+            {
+                var mockJob = Substitute.For<IExportJobTask>();
+                mockJob.ExecuteAsync(Arg.Any<ExportJobRecord>(), Arg.Any<WeakETag>(), Arg.Any<CancellationToken>()).Returns(async x =>
+                {
+                    callCount++;
+                    var record = x.ArgAt<ExportJobRecord>(0);
+
+                    if (callCount == 1)
+                    {
+                        // The failed attempt writes data and leaves a bookmark for the patient in progress.
+                        AddOutputBytes(record, bytesWrittenBeforeOom);
+                        record.Progress = new ExportJobProgress(null, 0);
+                        record.Progress.NewSubSearch("patient-in-progress");
+                        throw new OutOfMemoryException("Simulated OOM after writing data");
+                    }
+
+                    progressAtSubRangeStart.Add(record.Progress);
+                    dataSizeAtSubRangeStart.Add(ExportTaskMetricsNotification.GetTotalDataSize(record));
+                    previouslyReportedDataSizes.Add(mockJob.PreviouslyReportedDataSize);
+
+                    AddOutputBytes(record, bytesWrittenPerSubRange[callCount - 2]);
+                    record.Progress = new ExportJobProgress(null, 1);
+                    record.Status = secondSubRangeFails && callCount == 3 ? OperationStatus.Failed : OperationStatus.Completed;
+
+                    // Mirror ExportJobTask: only completed notifications are billed, and only bytes beyond the previous report.
+                    if (record.Status == OperationStatus.Completed)
+                    {
+                        billedDataSize += ExportTaskMetricsNotification.GetTotalDataSize(record) - mockJob.PreviouslyReportedDataSize;
+                    }
+
+                    await mockJob.UpdateExportJob(record, x.ArgAt<WeakETag>(1), x.ArgAt<CancellationToken>(2));
+                });
+
+                return mockJob;
+            }
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.GetSurrogateIdRanges(
+                Arg.Any<string>(),
+                Arg.Any<long>(),
+                Arg.Any<long>(),
+                Arg.Any<int>(),
+                Arg.Any<int>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()).Returns(new List<(long StartId, long EndId, int Count)>
+                {
+                    (100, 133, 10),
+                    (134, 166, 10),
+                    (167, 200, 10),
+                });
+
+            var scoped = Substitute.For<IScoped<ISearchService>>();
+            scoped.Value.Returns(searchService);
+            IScopeProvider<ISearchService> factory = scoped.CreateMockScopeProviderFromScoped();
+
+            var processingJob = new ExportProcessingJob(MakeMockJobThatWritesDataThenOoms, factory, new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var jobRecord = GenerateJobRecord(OperationStatus.Completed, exportJobType: ExportJobType.Patient, startSurrogateId: "100", endSurrogateId: "200");
+
+            // Act
+            string result = await processingJob.ExecuteAsync(GenerateJobInfo(jobRecord), CancellationToken.None);
+
+            // Assert
+            Assert.All(progressAtSubRangeStart, progress => Assert.Null(progress));
+            Assert.Equal(new long[] { 0, 10, 30 }, dataSizeAtSubRangeStart);
+
+            long[] expectedPreviouslyReported = secondSubRangeFails
+                ? new long[] { 0, 10, 10 }
+                : new long[] { 0, 10, 30 };
+            Assert.Equal(expectedPreviouslyReported, previouslyReportedDataSizes);
+            Assert.Equal(60, billedDataSize);
+            Assert.Equal(60, ExportTaskMetricsNotification.GetTotalDataSize(JsonConvert.DeserializeObject<ExportJobRecord>(result)));
+        }
+
+        private static void AddOutputBytes(ExportJobRecord record, int numberOfBytes)
+        {
+            if (!record.Output.TryGetValue(KnownResourceTypes.Patient, out List<ExportFileInfo> files))
+            {
+                files = new List<ExportFileInfo>();
+                record.Output.Add(KnownResourceTypes.Patient, files);
+            }
+
+            var file = new ExportFileInfo(KnownResourceTypes.Patient, new Uri($"Patient-{files.Count + 1}.ndjson", UriKind.Relative), files.Count + 1);
+            file.IncrementCount(numberOfBytes);
+            files.Add(file);
         }
     }
 }

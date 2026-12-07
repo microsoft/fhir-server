@@ -97,6 +97,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 initialEndId,
                 _effectiveBatchSize);
 
+            // Every sub-range reuses the same record, so its Output is cumulative.
+            // Track what was already reported so each sub-range reports only the bytes it adds.
+            long reportedDataSize = 0;
+
             while (rangeQueue.Count > 0 && !cancellationToken.IsCancellationRequested)
             {
                 var workItem = rangeQueue.Dequeue();
@@ -106,6 +110,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 record.EndSurrogateId = workItem.EndId.ToString();
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
 
+                // Sub-ranges created by an OOM split must start clean. Progress left by another range (for example,
+                // the patient that was in progress when the OOM occurred) would make this range skip resources,
+                // because the ranged search does not guarantee result order.
+                if (workItem.OomReductionCount > 0)
+                {
+                    record.Progress = null;
+                }
+
+                string outputBeforeAttempt = JsonConvert.SerializeObject(record.Output);
+
                 // Declared outside try so we can null it before GC on OOM, ensuring the
                 // failed task's internal state (partial SearchResult, blob streams, etc.) is reclaimable.
                 IExportJobTask exportJobTask = null;
@@ -113,13 +127,24 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     exportJobTask = _exportJobTaskFactory();
                     exportJobTask.UpdateExportJob = CreateUpdateExportJobCallback(jobInfo);
+                    exportJobTask.PreviouslyReportedDataSize = reportedDataSize;
                     await exportJobTask.ExecuteAsync(record, WeakETag.FromVersionId("0"), cancellationToken);
                 }
                 catch (OutOfMemoryException oomEx)
                 {
                     exportJobTask = null;
+
+                    // The sub-ranges export this range again from the start, so drop the files written by the failed attempt.
+                    // Otherwise the manifest would list those resources twice.
+                    RestoreOutput(record, outputBeforeAttempt);
                     await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
                     continue;
+                }
+
+                // Only completed notifications are billed, so bytes from a failed or canceled sub-range stay unreported.
+                if (record.Status == OperationStatus.Completed)
+                {
+                    reportedDataSize = ExportTaskMetricsNotification.GetTotalDataSize(record);
                 }
 
                 _logger.LogJobInformation(
@@ -132,6 +157,27 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     jobInfo.Data = record.Output.Values.Sum(infos => infos.Sum(info => info.Count));
                 }
+            }
+        }
+
+        private static void RestoreOutput(ExportJobRecord record, string serializedOutput)
+        {
+            if (record.Output == null)
+            {
+                return;
+            }
+
+            var output = JsonConvert.DeserializeObject<Dictionary<string, List<ExportFileInfo>>>(serializedOutput);
+
+            record.Output.Clear();
+            if (output == null)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<string, List<ExportFileInfo>> files in output)
+            {
+                record.Output.Add(files.Key, files.Value);
             }
         }
 
