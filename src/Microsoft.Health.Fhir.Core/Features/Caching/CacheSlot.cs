@@ -20,6 +20,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "SemaphoreSlim needs disposal only when AvailableWaitHandle is used, which it never is here.")]
     internal sealed class CacheSlot<T>
     {
+        /// <summary>
+        /// In background mode, the longest a failed load waits before it is tried again (the expiry, if that is shorter).
+        /// </summary>
+        internal static readonly TimeSpan FailedLoadRetryDelay = TimeSpan.FromMinutes(5);
+
         private readonly SemaphoreSlim _loadLock = new(1, 1);
         private readonly Func<bool, CancellationToken, ValueTask<T>> _load;
         private readonly Action<Exception> _onRefreshFailed;
@@ -38,8 +43,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="timeProvider">The time provider.</param>
         /// <param name="refreshInBackground">
         /// Whether reads after the first never wait for a load: an expired value is returned while one background load
-        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) until the next
-        /// attempt one expiry later. Requires an expiry.
+        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) and is tried again
+        /// after <see cref="FailedLoadRetryDelay"/> or the expiry, whichever is shorter. Requires an expiry.
         /// </param>
         public CacheSlot(Func<bool, CancellationToken, ValueTask<T>> load, Action<Exception> onRefreshFailed, TimeSpan? expiry, TimeProvider timeProvider, bool refreshInBackground = false)
         {
@@ -116,6 +121,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
             return false;
         }
 
+        // Backdates a failed load so it expires after the retry delay rather than after the full expiry.
+        private DateTimeOffset GetFailedLoadTime() =>
+            _timeProvider.GetUtcNow() - (_expiry.Value > FailedLoadRetryDelay ? _expiry.Value - FailedLoadRetryDelay : TimeSpan.Zero);
+
         private bool IsExpired(Entry entry) => _expiry.HasValue && _timeProvider.GetUtcNow() - entry.LoadedAt >= _expiry.Value;
 
         // Returns whether the caller can use the expired entry: true in background mode, where at most one load runs.
@@ -145,7 +154,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
             }
             catch (Exception ex)
             {
-                Volatile.Write(ref _entry, current with { LoadedAt = _timeProvider.GetUtcNow() });
+                Volatile.Write(ref _entry, current with { LoadedAt = GetFailedLoadTime() });
                 _onRefreshFailed(ex);
             }
             finally
@@ -175,8 +184,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
             }
             catch (Exception ex) when (_refreshInBackground && !cancellationToken.IsCancellationRequested)
             {
-                // Nothing loaded yet: readers get the default until the next attempt one expiry later, in the background.
-                Volatile.Write(ref _entry, new Entry(default, _timeProvider.GetUtcNow()));
+                // Nothing loaded yet: readers get the default until the next attempt, which runs in the background.
+                Volatile.Write(ref _entry, new Entry(default, GetFailedLoadTime()));
                 _onRefreshFailed(ex);
                 return default;
             }

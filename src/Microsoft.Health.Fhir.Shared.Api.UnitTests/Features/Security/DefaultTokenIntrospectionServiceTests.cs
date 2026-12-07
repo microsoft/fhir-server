@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
-using System.Net.Http;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,23 +15,16 @@ using Microsoft.Health.Fhir.Api.Features.Security;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
-using NSubstitute;
 using Xunit;
 
 namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 {
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Security)]
-    public class DefaultTokenIntrospectionServiceTests : IDisposable
+    public class DefaultTokenIntrospectionServiceTests
     {
         private const string ExpectedClientId = "ef0c25fd-8da1-47d5-9c85-7ece2c7c1779";
         private const string UserSubject = "9di8U8daZj2Gfq8XmjWGYC3qBanXsnRG8eS7tvH3lcM";
-        private readonly HttpClient _httpClient = new HttpClient();
-
-        public void Dispose()
-        {
-            _httpClient.Dispose();
-        }
 
         [Theory]
         [InlineData("appid")]
@@ -85,11 +77,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
         private StubTokenIntrospectionService CreateService(params Claim[] claims)
         {
-            var httpClientFactory = Substitute.For<IHttpClientFactory>();
-            httpClientFactory
-                .CreateClient(DefaultTokenIntrospectionService.OidcConfigurationHttpClientName)
-                .Returns(_httpClient);
-
             var securityConfiguration = new SecurityConfiguration
             {
                 Authentication = new AuthenticationConfiguration
@@ -100,10 +87,12 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
             };
 
             var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, "Test"));
-            return new StubTokenIntrospectionService(
+            var signingKeys = new SigningKeyCache(
+                TestOidcEndpointsCache.Create(securityConfiguration),
+                StubHttpMessageHandler.NotFound.ToFactory(),
                 Options.Create(securityConfiguration),
-                httpClientFactory,
-                principal);
+                NullLogger<SigningKeyCache>.Instance);
+            return new StubTokenIntrospectionService(Options.Create(securityConfiguration), signingKeys, principal);
         }
 
         private sealed class StubTokenIntrospectionService : DefaultTokenIntrospectionService
@@ -112,12 +101,12 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
             public StubTokenIntrospectionService(
                 IOptions<SecurityConfiguration> securityConfiguration,
-                IHttpClientFactory httpClientFactory,
+                SigningKeyCache signingKeys,
                 ClaimsPrincipal principal)
                 : base(
                     securityConfiguration,
                     NullLogger<DefaultTokenIntrospectionService>.Instance,
-                    httpClientFactory)
+                    signingKeys)
             {
                 _principal = principal;
             }

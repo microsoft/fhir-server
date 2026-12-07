@@ -31,7 +31,7 @@ Built-in and FHIR service caches use `GlobalCache<T>`; partition caches use `Par
 |---|---|---|---|---|---|---|---|
 | 1 | Spec search parameters | Search parameters defined by the FHIR specification | App startup | Never | Built-in | Medium | 2 |
 | 2 | Built-in reference data | Compartments, code system map, compiled FHIRPath, FHIR spec package | Startup or first use | Never (spec package re-read every 4 h) | Built-in | Medium | 2 |
-| 3 | App configuration caches | RBAC roles, identity provider endpoints and keys, container registry tokens | Startup or first use | Roles never; endpoints, keys and tokens on expiry | FHIR service | Low | 1 |
+| 3 | App configuration caches | RBAC roles, identity provider endpoints and keys, container registry tokens | Startup | Roles never; endpoints 24 h, signing keys 12 h, registry tokens 30 min | FHIR service | Low | 1 |
 | 4 | Customer-managed key health | Whether the customer-managed encryption key is healthy | First health check | Set by the shared package | FHIR service | Low | 1 |
 | 5 | Custom and Microsoft default search parameters, and statuses | Search parameters that can change per database, and the status of every parameter | Startup | Every 20 s, and before any SearchParameter write | Partition | High | 2 |
 | 6 | SQL ID maps | Maps resource types, search parameters, claim and compartment types to SQL IDs | Startup | On schema upgrade; new search parameter IDs added by #5 | Partition | High | 2 |
@@ -57,7 +57,7 @@ Each phase is one PR. Phases are ordered by dependency, so each PR can merge on 
 | Phase | Caches | Why together |
 |---|---|---|
 | 1a | Cache classes + #13 Custom query procedures, #15 `dbo.Parameters` values (search and merge), roles from #3 | Adds `GlobalCache<T>`, `PartitionCache<T>`, `ScopedCache<T>`, `SqlPartitionCache<T>` and the `CacheInitializer`, with at least one real user of each. Low risk; sets the pattern. |
-| 1b | #14 SQL statistics list, rest of #15, #16 Skewed search parameters | Moves the remaining small, mostly independent partition caches onto the agreed classes, and adds background refresh for slow loads. The rest of #3 and #4 are per FHIR service and already correct; their planned moves are in their entries (#4 needs a shared-package change first). |
+| 1b | Rest of #3 App configuration caches, #14 SQL statistics list, rest of #15, #16 Skewed search parameters | Moves the remaining small, mostly independent caches onto the agreed classes, and adds background refresh for slow loads. #4 is per FHIR service and already correct; it moves once the shared package makes its key check public (see its entry). |
 | 2 | #1 Spec search parameters, #2 Built-in reference data (except the FHIR spec package), #5 Custom and Microsoft default search parameters, #6 SQL ID maps, #7 Code system and unit IDs, #8 Schema version, #17 Change feed resource type names, #18 Search helper lookups | Tightly linked: they load together at startup, the search parameter refresh feeds the SQL ID maps, and the helper lookups are built from search parameters. Splits shared spec parameters from per-partition ones. Largest PR; can be split further if needed. #8 depends on the shared-package schema work. |
 | 3 | #9 Capability statement, #10 Metadata document, #11 Profiles, #12 Profile validator, FHIR spec package from #2 | Built on top of phase 2: the capability statement and metadata document use search parameters and profiles, and the validator uses profiles and the spec package. |
 
@@ -97,13 +97,15 @@ Caches are loaded at startup and refreshed in the background, so most reads are 
 ### 3. App configuration caches
 - **What it does:** RBAC roles, identity provider endpoints and signing keys, container registry tokens and templates.
 - **Loads from:** App settings (`roles.json`), identity provider, Azure Container Registry.
-- **When:** Roles at startup; endpoints, keys and tokens on first use.
-- **Refresh:** Roles never; endpoints after 24 hours; keys and tokens on expiry.
-- **Code:** Roles: `RoleCache : GlobalCache<IReadOnlyDictionary<string, Role>>` (Core), roles keyed by name. Registered as a required cache, so it loads while the app starts and an invalid `roles.json` still stops startup; `RoleBasedFhirAuthorizationService` reads it directly (previously `RoleLoader` copied roles into `AuthorizationConfiguration.Roles`). Others: `OidcDiscoveryService`, `DefaultTokenIntrospectionService`, `ContainerRegistryTemplateProvider`, `DefaultTemplateProvider`, `AnonymizationConfigurationArtifactProvider`.
-- **Refactor effort:** Low – roles done. The rest are per FHIR service, not per partition, so they are already correct with partitions and stay as they are for now:
-  - Identity provider endpoints (`OidcDiscoveryService`) and introspection signing keys (`DefaultTokenIntrospectionService`): planned move to one `OpenIdConfigurationCache : GlobalCache<T>` holding the OpenID configuration of the configured authorities (Authentication and SMART), refreshed in the background every 24 hours. That also removes the duplicate discovery document fetch. Only those one or two authorities are ever looked up.
-  - Container registry tokens and template providers (`ContainerRegistryTemplateProvider`, `AnonymizationConfigurationArtifactProvider`): not planned. They are keyed by the registry and template in each request, tokens expire individually, and the template library caches image layers in the same `MemoryCache`. `AnonymizationConfigurationArtifactProvider` is transient, so its token cache is not reused between calls.
-
+- **When:** Startup: roles while the app starts; the others are preloaded after it starts.
+- **Refresh:** Roles never. Endpoints every 24 hours and registry tokens every 30 minutes, in the background. Signing keys every 12 hours, as IdentityModel's `ConfigurationManager` did.
+- **Code:**
+  - Roles: `RoleCache : GlobalCache<IReadOnlyDictionary<string, Role>>` (Core), roles keyed by name. Registered as a required cache, so it loads while the app starts and an invalid `roles.json` still stops startup; `RoleBasedFhirAuthorizationService` reads it directly (previously `RoleLoader` copied roles into `AuthorizationConfiguration.Roles`).
+  - Identity provider endpoints: `OidcEndpointsCache : GlobalCache<IReadOnlyDictionary<string, OidcEndpoints>>` (Core), the discovery result for the authentication authority and, if set, the SMART authority, falling back to the Entra ID URL pattern. Read by `SecurityProvider` (`/metadata`) and `GetSmartConfigurationHandler`. Replaces `OidcDiscoveryService`, which cached any authority it was asked for.
+  - Signing keys: `SigningKeyCache : GlobalCache<IReadOnlyCollection<SecurityKey>>` (Api), loaded from the `jwks_uri` that `OidcEndpointsCache` discovered, so the discovery document is fetched once. Read by `DefaultTokenIntrospectionService`, replacing its own `ConfigurationManager`.
+  - Registry tokens: `ContainerRegistryTokenCache` (Core), a token per registry in `ConvertData.ContainerRegistryServers`, used by `$convert-data` (`ContainerRegistryTemplateProvider`) and anonymized export (`AnonymizationConfigurationArtifactProvider`). A token past its own expiry, or for a registry that isn't configured or failed to load, is fetched directly. If the registry rejects a token, the call is retried once with a new one, as dropping the token did before. Replaces a token `MemoryCache` in each provider; the anonymization provider's was never reused because the provider is transient.
+- **Not moved:** `ContainerRegistryTemplateProvider` still caches template providers by the template reference in each request (5 minutes), and the template library caches image layers in its own `MemoryCache`. Both are keyed by request input and the second is owned by the library. `DefaultTemplateProvider` caches the built-in templates.
+- **Refactor effort:** Low – done, except the template caches above.
 ### 4. Customer-managed key health
 - **What it does:** Whether the customer-managed encryption key is healthy, so health checks do not hit the database every time.
 - **Loads from:** Database / Key Vault check in the shared package.
@@ -211,7 +213,7 @@ Caches are loaded at startup and refreshed in the background, so most reads are 
 - **What it does:** Search parameters with very uneven data, for which SQL should not reuse a cached query plan.
 - **Loads from:** SQL statistics (via `dbo.GetResourceSearchParamStatsProperties`) and `dbo.SearchParam`.
 - **When:** Preloaded at startup for each partition; otherwise on the first search that reuses query plans. Off by default (`EnableQueryPlanReuseChecker`); while off, it loads nothing.
-- **Refresh:** Every `QueryPlanReuseCheckerRefreshPeriod` (1 hour), in the background: the statistics procedure reads every statistic's histogram (about 3.5 seconds for 1,948 statistics locally), so searches keep using the current list while it reloads. A failed load keeps the current list until the next attempt; until a partition's first load succeeds, its searches reuse query plans.
+- **Refresh:** Every `QueryPlanReuseCheckerRefreshPeriod` (1 hour), in the background: the statistics procedure reads every statistic's histogram (about 3.5 seconds for 1,948 statistics locally), so searches keep using the current list while it reloads. A failed load keeps the current list and is tried again after 5 minutes; until a partition's first load succeeds, its searches reuse query plans.
 - **Code:** `SkewedSearchParameterCache : SqlPartitionCache<SkewedSearchParameters>` (SqlServer), read by `SqlServerSearchService` through `ScopedCache<SkewedSearchParameters>` before the search opens its connection. Moved; previously `QueryPlanReuseChecker`, a background service with a timer that read the default database. Its refresh read the `smallint` search parameter ID as a string, so it failed whenever a skewed statistic existed and never reported one.
 - **Refactor effort:** Low – done.
 

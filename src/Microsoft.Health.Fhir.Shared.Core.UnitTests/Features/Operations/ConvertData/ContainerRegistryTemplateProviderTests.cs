@@ -64,7 +64,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Conver
             convertDataConfig.ContainerRegistryServers.Add("test.azurecr.io");
 
             var config = Options.Create(convertDataConfig);
-            return new ContainerRegistryTemplateProvider(tokenProvider, config, new NullLogger<ContainerRegistryTemplateProvider>());
+            return new ContainerRegistryTemplateProvider(new ContainerRegistryTokenCache(tokenProvider, config, NullLogger<ContainerRegistryTokenCache>.Instance), config, new NullLogger<ContainerRegistryTemplateProvider>());
         }
 
         private ConvertDataRequest GetRequestWithTemplateReference(string templateReference)

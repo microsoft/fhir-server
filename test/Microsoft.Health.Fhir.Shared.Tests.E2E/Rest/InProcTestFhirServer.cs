@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Azure.Cosmos;
 using Microsoft.Data.SqlClient;
@@ -151,15 +152,17 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                 {
                     // Ensure that HttpClients
                     // Use a message handler for the test server
+                    // Resolved from DI rather than the Server property: caches preload while the TestServer constructor
+                    // is still running, before Server is assigned.
                     serviceCollection
                         .AddHttpClient(Options.DefaultName)
-                        .ConfigurePrimaryHttpMessageHandler(() => new DispatchingHandler(Server.CreateHandler(), inProcEndpoint))
+                        .ConfigurePrimaryHttpMessageHandler(sp => new DispatchingHandler(((TestServer)sp.GetRequiredService<IServer>()).CreateHandler(), inProcEndpoint))
                         .SetHandlerLifetime(Timeout.InfiniteTimeSpan); // So that it is not disposed after 2 minutes;
 
-                    // Configure named HttpClient for OIDC configuration retrieval (used by token introspection)
+                    // Configure named HttpClient for signing key retrieval (used by token introspection)
                     serviceCollection
-                        .AddHttpClient(DefaultTokenIntrospectionService.OidcConfigurationHttpClientName)
-                        .ConfigurePrimaryHttpMessageHandler(() => new DispatchingHandler(Server.CreateHandler(), inProcEndpoint))
+                        .AddHttpClient(SigningKeyCache.HttpClientName)
+                        .ConfigurePrimaryHttpMessageHandler(sp => new DispatchingHandler(((TestServer)sp.GetRequiredService<IServer>()).CreateHandler(), inProcEndpoint))
                         .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
 
                     serviceCollection.PostConfigure<JwtBearerOptions>(

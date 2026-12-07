@@ -25,14 +25,14 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
     {
         private readonly SecurityConfiguration _securityConfiguration;
         private readonly ILogger<SecurityConfiguration> _logger;
-        private readonly IOidcDiscoveryService _oidcDiscoveryService;
+        private readonly OidcEndpointsCache _oidcEndpoints;
         private readonly IUrlResolver _urlResolver;
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly SmartIdentityProviderConfiguration _smartIdentityProviderConfiguration;
 
         public SecurityProvider(
             IOptions<SecurityConfiguration> securityConfiguration,
-            IOidcDiscoveryService oidcDiscoveryService,
+            OidcEndpointsCache oidcEndpoints,
             ILogger<SecurityConfiguration> logger,
             IUrlResolver urlResolver,
             IModelInfoProvider modelInfoProvider,
@@ -40,7 +40,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
         {
             EnsureArg.IsNotNull(securityConfiguration, nameof(securityConfiguration));
             EnsureArg.IsNotNull(securityConfiguration.Value.Authentication.Authority, nameof(securityConfiguration.Value.Authentication.Authority));
-            EnsureArg.IsNotNull(oidcDiscoveryService, nameof(oidcDiscoveryService));
+            EnsureArg.IsNotNull(oidcEndpoints, nameof(oidcEndpoints));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(urlResolver, nameof(urlResolver));
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
@@ -48,7 +48,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
 
             _securityConfiguration = securityConfiguration.Value;
             _logger = logger;
-            _oidcDiscoveryService = oidcDiscoveryService;
+            _oidcEndpoints = oidcEndpoints;
             _urlResolver = urlResolver;
             _modelInfoProvider = modelInfoProvider;
             _smartIdentityProviderConfiguration = smartIdentityProviderConfiguration.Value;
@@ -69,13 +69,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
                     }
                     else
                     {
-                        var (authorizationEndpoint, tokenEndpoint, _, _) = await _oidcDiscoveryService.ResolveEndpointsAsync(
-                            _securityConfiguration.Authentication.Authority,
-                            cancellationToken);
+                        OidcEndpoints endpoints = await _oidcEndpoints.GetEndpointsAsync(_securityConfiguration.Authentication.Authority, cancellationToken);
 
                         builder.Apply(statement =>
                         {
-                            AddOAuthSecurityService(statement, authorizationEndpoint.AbsoluteUri, tokenEndpoint.AbsoluteUri);
+                            AddOAuthSecurityService(statement, endpoints.AuthorizationEndpoint.AbsoluteUri, endpoints.TokenEndpoint.AbsoluteUri);
                         });
                     }
                 }

@@ -42,7 +42,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="refreshInBackground">
         /// Whether reads after a partition's first never wait for a load: an expired value is returned while one
         /// background load replaces it. A failed load keeps the current value (the type's default if nothing has loaded)
-        /// until the next attempt one expiry later. Requires an expiry.
+        /// and is tried again after 5 minutes, or after the expiry if that is shorter. Requires an expiry.
         /// </param>
         protected PartitionCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
         {

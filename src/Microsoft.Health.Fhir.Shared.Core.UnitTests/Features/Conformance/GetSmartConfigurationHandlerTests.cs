@@ -18,7 +18,6 @@ using Microsoft.Health.Fhir.Core.Messages.Get;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
-using NSubstitute;
 using Xunit;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
@@ -37,26 +36,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
         private static readonly List<string> ExpectedThirdPartyCapabilities = new List<string>(
             ExpectedBaseCapabilities.Concat(Constants.SmartCapabilityThirdPartyContexts));
 
+        // Discovery returns 404, so each authority uses the Entra ID URL pattern.
         private static GetSmartConfigurationHandler CreateHandler(
             SecurityConfiguration securityConfiguration,
-            SmartIdentityProviderConfiguration smartIdpConfig = null,
-            IOidcDiscoveryService oidcDiscoveryService = null)
+            SmartIdentityProviderConfiguration smartIdpConfig = null)
         {
-            if (oidcDiscoveryService == null)
-            {
-                oidcDiscoveryService = Substitute.For<IOidcDiscoveryService>();
-                oidcDiscoveryService.ResolveEndpointsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
-                    .Returns(callInfo =>
-                    {
-                        string authority = callInfo.ArgAt<string>(0).TrimEnd('/');
-                        return (new Uri(authority + "/oauth2/v2.0/authorize"), new Uri(authority + "/oauth2/v2.0/token"), authority + "/v2.0", authority + "/discovery/v2.0/keys");
-                    });
-            }
-
+            smartIdpConfig ??= new SmartIdentityProviderConfiguration();
             return new GetSmartConfigurationHandler(
                 Options.Create(securityConfiguration),
-                Options.Create(smartIdpConfig ?? new SmartIdentityProviderConfiguration()),
-                oidcDiscoveryService);
+                Options.Create(smartIdpConfig),
+                TestOidcEndpointsCache.Create(securityConfiguration, smartIdpConfig));
         }
 
         [Fact]
@@ -119,12 +108,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
             securityConfiguration.Authorization.Enabled = true;
             securityConfiguration.Authentication.Authority = baseEndpoint;
 
-            // Make the discovery service throw UriFormatException for invalid authorities
-            var oidcService = Substitute.For<IOidcDiscoveryService>();
-            oidcService.ResolveEndpointsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
-                .Returns<(Uri, Uri, string, string)>(x => throw new UriFormatException("Invalid URI"));
-
-            var handler = CreateHandler(securityConfiguration, oidcDiscoveryService: oidcService);
+            var handler = CreateHandler(securityConfiguration);
 
             OperationFailedException exception = await Assert.ThrowsAsync<OperationFailedException>(() => handler.HandleAsync(request, CancellationToken.None));
             Assert.Equal(HttpStatusCode.BadRequest, exception.ResponseStatusCode);

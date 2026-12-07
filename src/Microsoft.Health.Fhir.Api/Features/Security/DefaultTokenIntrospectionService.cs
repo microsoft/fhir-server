@@ -7,7 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.Linq;
-using System.Net.Http;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,8 +14,6 @@ using EnsureThat;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
-using Microsoft.IdentityModel.Protocols;
-using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 
 namespace Microsoft.Health.Fhir.Api.Features.Security
@@ -26,42 +23,26 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
     /// </summary>
     public class DefaultTokenIntrospectionService : ITokenIntrospectionService
     {
-        /// <summary>
-        /// Named HttpClient for retrieving OIDC configuration documents.
-        /// </summary>
-        public const string OidcConfigurationHttpClientName = "OidcConfiguration";
-
         private static readonly List<string> ClientIdClaimNames = new List<string> { "client_id", "appid", "azp", "sub" };
         private static readonly List<string> DefaultScopeClaimNames = new List<string> { "scp" };
 
         private readonly SecurityConfiguration _securityConfiguration;
         private readonly JwtSecurityTokenHandler _tokenHandler;
         private readonly ILogger<DefaultTokenIntrospectionService> _logger;
-        private readonly ConfigurationManager<OpenIdConnectConfiguration> _configurationManager;
+        private readonly SigningKeyCache _signingKeys;
 
         public DefaultTokenIntrospectionService(
             IOptions<SecurityConfiguration> securityConfiguration,
             ILogger<DefaultTokenIntrospectionService> logger,
-            IHttpClientFactory httpClientFactory)
+            SigningKeyCache signingKeys)
         {
             EnsureArg.IsNotNull(securityConfiguration, nameof(securityConfiguration));
             EnsureArg.IsNotNull(logger, nameof(logger));
-            EnsureArg.IsNotNull(httpClientFactory, nameof(httpClientFactory));
 
             _securityConfiguration = securityConfiguration.Value;
             _tokenHandler = new JwtSecurityTokenHandler();
             _logger = logger;
-
-            // Initialize configuration manager with named HttpClient
-            // Named HttpClient is designed for long-lived use and is managed by IHttpClientFactory
-            var authority = _securityConfiguration.Authentication.Authority.TrimEnd('/');
-            var httpClient = httpClientFactory.CreateClient(OidcConfigurationHttpClientName);
-
-            // TODO: Read the signing keys from the planned OpenIdConfigurationCache instead (see OidcDiscoveryService, ADR 2611 catalogue #3).
-            _configurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
-                $"{authority}/.well-known/openid-configuration",
-                new OpenIdConnectConfigurationRetriever(),
-                new HttpDocumentRetriever(httpClient));
+            _signingKeys = EnsureArg.IsNotNull(signingKeys, nameof(signingKeys));
         }
 
         /// <summary>
@@ -159,8 +140,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
             // Normalize authority to ensure consistent JWKS endpoint
             var normalizedAuthority = authority.TrimEnd('/');
 
-            // Pre-fetch the OpenID Connect configuration
-            var config = await _configurationManager.GetConfigurationAsync(cancellationToken);
+            IReadOnlyCollection<SecurityKey> signingKeys = await _signingKeys.GetAsync(cancellationToken);
 
             return new TokenValidationParameters
             {
@@ -172,7 +152,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
                 ValidAudience = audience,
                 ValidateLifetime = true,
                 ValidateIssuerSigningKey = true,
-                IssuerSigningKeys = config.SigningKeys,
+                IssuerSigningKeys = signingKeys,
                 ClockSkew = TimeSpan.FromMinutes(5), // Allow 5 minutes clock skew
             };
         }

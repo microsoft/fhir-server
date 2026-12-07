@@ -34,8 +34,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
         /// <param name="refreshInBackground">
         /// Whether reads after the first never wait for a load: an expired value is returned while one background load
-        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) until the next
-        /// attempt one expiry later. Requires an expiry.
+        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) and is tried
+        /// again after 5 minutes, or after the expiry if that is shorter. Requires an expiry.
         /// </param>
         protected GlobalCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
         {

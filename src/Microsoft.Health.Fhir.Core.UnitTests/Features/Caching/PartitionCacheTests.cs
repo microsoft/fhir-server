@@ -245,6 +245,30 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Equal(2, cache.Loads.Count);
         }
 
+        [Fact]
+        public async Task GivenBackgroundRefreshWithALongExpiry_WhenALoadFails_ThenItIsTriedAgainAfterFiveMinutes()
+        {
+            var time = new FakeTimeProvider();
+            int calls = 0;
+            var cache = new TestPartitionCache<string>(
+                (_, _, _) => ++calls == 1 ? throw new InvalidOperationException("load failed") : new ValueTask<string>("loaded"),
+                TimeSpan.FromHours(1),
+                time,
+                refreshInBackground: true);
+
+            Assert.Null(await cache.GetAsync(PartitionA));
+
+            // Not before five minutes. A retry would start in the background, so give it time to show.
+            time.Advance(TimeSpan.FromMinutes(4));
+            Assert.Null(await cache.GetAsync(PartitionA));
+            await Task.Delay(200);
+            Assert.Single(cache.Loads);
+
+            time.Advance(TimeSpan.FromMinutes(1));
+            Assert.Null(await cache.GetAsync(PartitionA));
+            await WaitUntilAsync(() => cache.Get(PartitionA) == "loaded");
+        }
+
         private static async Task WaitUntilAsync(Func<bool> condition)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
