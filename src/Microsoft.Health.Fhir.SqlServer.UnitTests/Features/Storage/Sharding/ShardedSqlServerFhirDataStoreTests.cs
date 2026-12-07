@@ -515,11 +515,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
 
             IGlobalTransactionStore globalTxStore = Substitute.For<IGlobalTransactionStore>();
-            globalTxStore.BeginTransactionAsync(Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
-                .Returns(Task.FromResult(globalTxId));
+            IShardTransactionFinalizer finalizer = Substitute.For<IShardTransactionFinalizer>();
+            IAppLevelTxPatchVerifier patchVerifier = Substitute.For<IAppLevelTxPatchVerifier>();
+            globalTxStore.BeginTransactionAsync(Arg.Any<int>(), Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(new GlobalTransactionAllocation(globalTxId, 1)));
+            globalTxStore.CommitTransactionAsync(globalTxId, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(true));
 
             var coordinator = new AppLevelTransactionShardMergeCoordinator(
                 globalTxStore,
+                finalizer,
+                patchVerifier,
+                shardFactory,
                 Options.Create(config),
                 NullLogger<AppLevelTransactionShardMergeCoordinator>.Instance);
 
@@ -533,16 +540,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
 
             // Assert
             Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
-            await globalTxStore.Received(1).BeginTransactionAsync(shardCount, Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+            await globalTxStore.Received(1).BeginTransactionAsync(shardCount, Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
             await globalTxStore.Received(1).CommitTransactionAsync(globalTxId, Arg.Any<CancellationToken>());
 
             for (int shardId = 0; shardId < shardCount; shardId++)
             {
                 await shardRetries[shardId].Received(1).ExecuteSql(
                     Arg.Is<SqlCommand>(c =>
-                        c.CommandText == "dbo.MergeResources" &&
-                        c.Parameters.Contains("@ExternalTransactionId") &&
-                        Equals(c.Parameters["@ExternalTransactionId"].Value, globalTxId)),
+                        c.CommandText == "dbo.MergeResourcesBeginExternalTransaction" &&
+                        c.Parameters.Contains("@TransactionId") &&
+                        Equals(c.Parameters["@TransactionId"].Value, globalTxId)),
                     Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
                     Arg.Any<ILogger>(),
                     Arg.Any<string>(),
@@ -550,6 +557,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                     Arg.Any<bool>(),
                     Arg.Any<bool>(),
                     Arg.Any<string>());
+
+                await shardRetries[shardId].Received(1).ExecuteSql(
+                    Arg.Is<SqlCommand>(c =>
+                        c.CommandText == "dbo.MergeResources" &&
+                        c.Parameters.Contains("@IsAppLevelTx") &&
+                        Equals(c.Parameters["@IsAppLevelTx"].Value, true)),
+                    Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<string>());
+
+                await finalizer.Received(1).FinalizeShardTransactionAsync(shardId, globalTxId, committed: true, CancellationToken.None);
             }
         }
 

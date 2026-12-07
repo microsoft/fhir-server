@@ -22,14 +22,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="externalTransactionId">Optional coordinator-allocated global transaction ID (<c>null</c> when each shard allocates its own transaction).</param>
         /// <param name="enlistInAmbientTransaction">Whether the shard write should enlist in an ambient transaction scope.</param>
         /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
-        public ShardMergeContext(int shardId, long? externalTransactionId = null, bool enlistInAmbientTransaction = false, CancellationToken retryCancellationToken = default)
+        /// <param name="surrogateIdOffset">Zero-based offset within the global transaction's reserved surrogate ID range assigned to this shard batch.</param>
+        /// <param name="globalResourceCount">Total number of resources reserved across all shards for <paramref name="externalTransactionId"/>.</param>
+        public ShardMergeContext(
+            int shardId,
+            long? externalTransactionId = null,
+            bool enlistInAmbientTransaction = false,
+            CancellationToken retryCancellationToken = default,
+            int surrogateIdOffset = 0,
+            int globalResourceCount = 0)
         {
             EnsureArg.IsGte(shardId, 0, nameof(shardId));
+            EnsureArg.IsGte(surrogateIdOffset, 0, nameof(surrogateIdOffset));
+            EnsureArg.IsGte(globalResourceCount, 0, nameof(globalResourceCount));
 
             ShardId = shardId;
             ExternalTransactionId = externalTransactionId;
             EnlistInAmbientTransaction = enlistInAmbientTransaction;
             RetryCancellationToken = retryCancellationToken;
+            SurrogateIdOffset = surrogateIdOffset;
+            GlobalResourceCount = globalResourceCount;
         }
 
         /// <summary>
@@ -53,5 +65,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// left half-written by a cancellation.
         /// </summary>
         public CancellationToken RetryCancellationToken { get; }
+
+        /// <summary>
+        /// Gets the zero-based offset within the global transaction's reserved surrogate ID range assigned to this shard batch.
+        /// </summary>
+        public int SurrogateIdOffset { get; }
+
+        /// <summary>
+        /// Gets the total number of resources reserved across all shards for <see cref="ExternalTransactionId"/>.
+        /// </summary>
+        public int GlobalResourceCount { get; }
     }
 }

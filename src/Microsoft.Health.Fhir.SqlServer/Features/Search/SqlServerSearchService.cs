@@ -615,7 +615,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         var exportTimeTravel = clonedSearchOptions.QueryHints != null && ContainsStartSurrogateId(clonedSearchOptions);
                         if (exportTimeTravel)
                         {
-                            PopulateSqlCommandFromQueryHints(clonedSearchOptions, sqlCommand);
+                            PopulateSqlCommandFromQueryHints(clonedSearchOptions, sqlCommand, appLevelTxVisibility?.BoundaryTransactionId);
                             sqlCommand.CommandTimeout = 1200; // set to 20 minutes, as dataset is usually large
                         }
                         else if (clonedSearchOptions.PreparedVectorQuery == null &&
@@ -641,7 +641,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
                                 logger: _logger,
-                                appLevelTxVisibility: appLevelTxVisibility);
+                                appLevelTxVisibility: appLevelTxVisibility,
+                                appLevelTxSearchRewriteMode: _shardingConfiguration.AppLevelTxSearchRewriteMode);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
                             isSortValueNeeded = queryGenerator.IsSortValueNeeded(clonedSearchOptions);
@@ -978,7 +979,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return hints.Any(x => string.Equals(KnownQueryParameterNames.StartSurrogateId, x.Param, StringComparison.OrdinalIgnoreCase));
         }
 
-        private void PopulateSqlCommandFromQueryHints(SqlSearchOptions options, SqlCommand command)
+        private void PopulateSqlCommandFromQueryHints(SqlSearchOptions options, SqlCommand command, long? visibilityBoundary = null)
         {
             IReadOnlyList<(string Param, string Value)> hints = options.QueryHints;
 
@@ -988,10 +989,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             var globalStr = hints.FirstOrDefault(x => x.Param == KnownQueryParameterNames.GlobalEndSurrogateId).Value;
             var globalEndId = string.IsNullOrEmpty(globalStr) ? null : (long?)long.Parse(globalStr);
 
-            PopulateSqlCommandFromQueryHints(command, resourceTypeId, startId, endId, globalEndId, options.ResourceVersionTypes.HasFlag(ResourceVersionType.History), options.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted));
+            PopulateSqlCommandFromQueryHints(command, resourceTypeId, startId, endId, globalEndId, options.ResourceVersionTypes.HasFlag(ResourceVersionType.History), options.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted), _shardingConfiguration.IsAppLevelTxActive ? visibilityBoundary : null);
         }
 
-        private static void PopulateSqlCommandFromQueryHints(SqlCommand command, short resourceTypeId, long startId, long endId, long? globalEndId, bool? includeHistory, bool? includeDeleted)
+        private static void PopulateSqlCommandFromQueryHints(SqlCommand command, short resourceTypeId, long startId, long endId, long? globalEndId, bool? includeHistory, bool? includeDeleted, long? visibilityBoundary = null)
         {
             command.CommandType = CommandType.StoredProcedure;
             command.CommandText = "dbo.GetResourcesByTypeAndSurrogateIdRange";
@@ -1005,6 +1006,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             command.Parameters.AddWithValue("@IncludeHistory", includeHistory);
             command.Parameters.AddWithValue("@IncludeDeleted", includeDeleted);
+
+            // Only pass @VisibilityBoundary when AppLevelTx is active so unpatched databases keep calling the original V122 proc signature.
+            if (visibilityBoundary.HasValue)
+            {
+                command.Parameters.AddWithValue("@VisibilityBoundary", visibilityBoundary.Value);
+            }
         }
 
         public override Task<SearchResult> SearchBySurrogateIdRange(string resourceType, long startId, long endId, CancellationToken cancellationToken)
@@ -1026,10 +1033,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// <returns>All resources with surrogate ids greater than or equal to startId and less than or equal to endId. If windowEndId is set it will return the most recent version of a resource that was created before windowEndId that is within the range of startId to endId.</returns>
         public async Task<SearchResult> SearchBySurrogateIdRange(string resourceType, long startId, long endId, long? windowStartId, long? windowEndId, CancellationToken cancellationToken, bool includeHistory = false, bool includeDeleted = false)
         {
+            long? visibilityBoundary = null;
+            if (_shardingConfiguration.IsAppLevelTxActive)
+            {
+                GlobalTransactionVisibilitySnapshot snapshot = _globalTransactionVisibilityProvider != null
+                    ? await _globalTransactionVisibilityProvider.GetVisibilityAsync(cancellationToken)
+                    : new GlobalTransactionVisibilitySnapshot(_shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue);
+                visibilityBoundary = snapshot.BoundaryTransactionId;
+            }
+
             var resourceTypeId = _model.GetResourceTypeId(resourceType);
             using var sqlCommand = new SqlCommand();
             sqlCommand.CommandTimeout = GetSurrogateIdRangeCommandTimeout();
-            PopulateSqlCommandFromQueryHints(sqlCommand, resourceTypeId, startId, endId, windowEndId, includeHistory, includeDeleted);
+            PopulateSqlCommandFromQueryHints(sqlCommand, resourceTypeId, startId, endId, windowEndId, includeHistory, includeDeleted, visibilityBoundary);
             LogSqlCommand(sqlCommand);
             List<SearchResultEntry> resources = null;
             await _sqlRetryService.ExecuteSql(
@@ -2212,7 +2228,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         var exportTimeTravel = clonedSearchOptions.QueryHints != null && ContainsStartSurrogateId(clonedSearchOptions);
                         if (exportTimeTravel)
                         {
-                            PopulateSqlCommandFromQueryHints(clonedSearchOptions, sqlCommand);
+                            PopulateSqlCommandFromQueryHints(clonedSearchOptions, sqlCommand, appLevelTxVisibility?.BoundaryTransactionId);
                             sqlCommand.CommandTimeout = 1200; // set to 20 minutes, as dataset is usually large
                         }
                         else
@@ -2232,7 +2248,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
                                 logger: _logger,
-                                appLevelTxVisibility: appLevelTxVisibility);
+                                appLevelTxVisibility: appLevelTxVisibility,
+                                appLevelTxSearchRewriteMode: _shardingConfiguration.AppLevelTxSearchRewriteMode);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
 
@@ -2424,9 +2441,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         private async Task<GlobalTransactionVisibilitySnapshot> TryGetAppLevelTxVisibilityAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
         {
-            if (!_shardingConfiguration.IsAppLevelTxSearchRewriteEnabled ||
-                !searchOptions.ResourceVersionTypes.HasFlag(ResourceVersionType.Latest) ||
-                searchOptions.ResourceVersionTypes.HasFlag(ResourceVersionType.History))
+            if (!_shardingConfiguration.IsAppLevelTxSearchRewriteEnabled)
             {
                 return null;
             }
@@ -2436,9 +2451,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return await _globalTransactionVisibilityProvider.GetVisibilityAsync(cancellationToken);
             }
 
-            return new GlobalTransactionVisibilitySnapshot(
-                _shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue,
-                Array.Empty<long>());
+            return new GlobalTransactionVisibilitySnapshot(_shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue);
         }
 
         private SqlRootExpression CreateDefaultSearchExpression(Expression rootExpression, SqlSearchOptions searchOptions)

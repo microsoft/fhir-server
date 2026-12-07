@@ -58,12 +58,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
         }
 
-        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, Func<string, short> getResourceTypeId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false)
+        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, Func<string, short> getResourceTypeId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false, long? visibilityBoundary = null)
         {
-            return await GetAsync(keys.Select(_ => new ResourceDateKey(getResourceTypeId(_.ResourceType), _.Id, 0, _.VersionId)).ToList(), decompress, getResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            return await GetAsync(keys.Select(_ => new ResourceDateKey(getResourceTypeId(_.ResourceType), _.Id, 0, _.VersionId)).ToList(), decompress, getResourceTypeName, isReadOnly, cancellationToken, includeInvisible, visibilityBoundary);
         }
 
-        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false)
+        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false, long? visibilityBoundary = null)
         {
             if (keys == null || keys.Count == 0)
             {
@@ -73,6 +73,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             using var cmd = new SqlCommand() { CommandText = "dbo.GetResources", CommandType = CommandType.StoredProcedure, CommandTimeout = 180 + (int)(2400.0 / 10000 * keys.Count) };
             var tvpRows = keys.Select(_ => new ResourceKeyListRow(_.ResourceTypeId, _.Id, _.VersionId == null ? null : int.TryParse(_.VersionId, out var version) ? version : int.MinValue));
             new ResourceKeyListTableValuedParameterDefinition("@ResourceKeys").AddParameter(cmd.Parameters, tvpRows);
+
+            // Only pass @VisibilityBoundary when AppLevelTx is active so unpatched databases keep calling the original V122 proc signature.
+            if (visibilityBoundary.HasValue)
+            {
+                cmd.Parameters.AddWithValue("@VisibilityBoundary", visibilityBoundary.Value);
+            }
+
             var start = DateTime.UtcNow;
             var timeoutRetries = 0;
             while (true)
@@ -258,6 +265,40 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         _logger.LogWarning(e, $"Error on {nameof(MergeResourcesBeginTransactionAsync)}: timeoutRetries={{TimeoutRetries}}", timeoutRetries);
                         await TryLogEvent(nameof(MergeResourcesBeginTransactionAsync), "Warn", $"timeout retries={timeoutRetries}", start, cancellationToken);
+                        await Task.Delay(5000, cancellationToken);
+                        continue;
+                    }
+
+                    throw;
+                }
+            }
+        }
+
+        internal async Task MergeResourcesBeginExternalTransactionAsync(long transactionId, int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null)
+        {
+            var start = DateTime.UtcNow;
+            var timeoutRetries = 0;
+            while (true)
+            {
+                try
+                {
+                    await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesBeginExternalTransaction", CommandType = CommandType.StoredProcedure };
+                    cmd.Parameters.AddWithValue("@TransactionId", transactionId);
+                    cmd.Parameters.AddWithValue("@Count", resourceVersionCount);
+                    if (heartbeatDate.HasValue)
+                    {
+                        cmd.Parameters.AddWithValue("@HeartbeatDate", heartbeatDate.Value);
+                    }
+
+                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+                    return;
+                }
+                catch (Exception e)
+                {
+                    if (e.IsExecutionTimeout() && timeoutRetries++ < 3)
+                    {
+                        _logger.LogWarning(e, $"Error on {nameof(MergeResourcesBeginExternalTransactionAsync)} timeoutRetries={{TimeoutRetries}}", timeoutRetries);
+                        await TryLogEvent(nameof(MergeResourcesBeginExternalTransactionAsync), "Warn", $"timeout retries={timeoutRetries}", start, cancellationToken);
                         await Task.Delay(5000, cancellationToken);
                         continue;
                     }

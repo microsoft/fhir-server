@@ -56,6 +56,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         public bool? EnableAppLevelTxSearchRewrite { get; set; }
 
         /// <summary>
+        /// Gets or sets the search query rewrite strategy used when <see cref="IsAppLevelTxSearchRewriteEnabled"/> is <c>true</c>.
+        /// Defaults to <see cref="AppLevelTxSearchRewriteMode.FullDedup"/> (baseline rewrite with deferred <c>TOP</c>).
+        /// </summary>
+        public AppLevelTxSearchRewriteMode AppLevelTxSearchRewriteMode { get; set; } = AppLevelTxSearchRewriteMode.FullDedup;
+
+        /// <summary>
         /// Gets or sets the in-memory cache TTL (in milliseconds) for the Control DB global visibility watermark.
         /// Defaults to <c>1000</c> ms. Set to <c>0</c> to query the Control DB on every search.
         /// </summary>
@@ -68,16 +74,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         public int GlobalTransactionLeaseSeconds { get; set; } = 300;
 
         /// <summary>
+        /// Gets or sets how many minutes <c>Finalized</c> rows are retained in <c>dbo.GlobalTransactions</c> before being purged by the sweeper.
+        /// Defaults to <c>60</c> minutes.
+        /// </summary>
+        public int FinalizedTransactionRetentionMinutes { get; set; } = 60;
+
+        /// <summary>
         /// Gets or sets an optional static visibility boundary used instead of querying the Control DB.
         /// Useful for single-shard SQL plan A/B benchmarking without deploying <c>dbo.GlobalTransactions</c>.
         /// </summary>
         public long? StaticVisibilityBoundary { get; set; }
 
         /// <summary>
+        /// Gets a value indicating whether full application-level cross-shard transaction mode is active.
+        /// </summary>
+        public bool IsAppLevelTxActive => Enabled && TransactionMode == ShardTransactionMode.AppLevelTx;
+
+        /// <summary>
         /// Gets a value indicating whether the Branch 2 search query rewrite is currently active.
         /// </summary>
         public bool IsAppLevelTxSearchRewriteEnabled =>
-            EnableAppLevelTxSearchRewrite ?? (Enabled && TransactionMode == ShardTransactionMode.AppLevelTx);
+            EnableAppLevelTxSearchRewrite ?? IsAppLevelTxActive;
 
         /// <summary>
         /// Gets the active shard count (<see cref="ShardCount"/> when <see cref="Enabled"/> is true; otherwise <c>1</c>).
@@ -113,6 +130,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                         "{0}:GlobalTransactionLeaseSeconds must be at least 1, but was {1}.",
                         SectionName,
                         GlobalTransactionLeaseSeconds));
+            }
+
+            if (FinalizedTransactionRetentionMinutes < 0)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}:FinalizedTransactionRetentionMinutes must be greater than or equal to 0, but was {1}.",
+                        SectionName,
+                        FinalizedTransactionRetentionMinutes));
             }
 
             if (!Enabled)

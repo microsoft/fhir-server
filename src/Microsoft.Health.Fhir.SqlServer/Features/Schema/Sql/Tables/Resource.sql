@@ -51,9 +51,7 @@ CREATE UNIQUE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId_Version O
 )
 ON PartitionScheme_ResourceTypeId(ResourceTypeId)
 
--- Branch 2 (App-Level Tx): Relaxed from UNIQUE to NONCLUSTERED so concurrent/uncommitted
--- app-level transactions can coexist on a shard while search queries deduplicate by ResourceSurrogateId DESC.
-CREATE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource
+CREATE UNIQUE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource
 (
     ResourceTypeId,
     ResourceId

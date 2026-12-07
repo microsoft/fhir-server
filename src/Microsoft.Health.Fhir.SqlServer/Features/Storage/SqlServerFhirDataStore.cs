@@ -87,6 +87,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly IShardRouter _shardRouter;
         private readonly IShardSqlClientFactory _shardSqlClientFactory;
         private readonly IShardedMergeCoordinator _shardedMergeCoordinator;
+        private readonly SqlServerShardingConfiguration _shardingConfiguration;
+        private readonly IGlobalTransactionVisibilityProvider _globalTransactionVisibilityProvider;
+        private readonly IAppLevelTxPatchVerifier _appLevelTxPatchVerifier;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputLastUpdated;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputVersion;
         private static CachedParameter<SqlServerFhirDataStore> _rawResourceDeduping;
@@ -110,7 +113,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             IResourceWrapperFactory resourceWrapperFactory,
             IShardRouter shardRouter = null,
             IShardSqlClientFactory shardSqlClientFactory = null,
-            IShardedMergeCoordinator shardedMergeCoordinator = null)
+            IShardedMergeCoordinator shardedMergeCoordinator = null,
+            IOptions<SqlServerShardingConfiguration> shardingConfiguration = null,
+            IGlobalTransactionVisibilityProvider globalTransactionVisibilityProvider = null,
+            IAppLevelTxPatchVerifier appLevelTxPatchVerifier = null)
         {
             _model = EnsureArg.IsNotNull(model, nameof(model));
             _searchParameterTypeMap = EnsureArg.IsNotNull(searchParameterTypeMap, nameof(searchParameterTypeMap));
@@ -130,6 +136,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _shardRouter = shardRouter;
             _shardSqlClientFactory = shardSqlClientFactory;
             _shardedMergeCoordinator = shardedMergeCoordinator;
+            _shardingConfiguration = shardingConfiguration?.Value;
+            _globalTransactionVisibilityProvider = globalTransactionVisibilityProvider;
+            _appLevelTxPatchVerifier = appLevelTxPatchVerifier;
 
             if (_shardRouter?.IsEnabled == true)
             {
@@ -453,10 +462,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                         if (sqlEx.Number == SqlErrorCodes.Conflict)
                         {
-                            if (wasEnlistedInAmbientTransaction)
+                            if (wasEnlistedInAmbientTransaction || shardMergeContext?.ExternalTransactionId != null)
                             {
-                                // The ambient SqlTransaction is now zombied by this conflict; retrying within it is futile. Fail fast with a 409 so the client can retry the whole transaction bundle.
-                                _logger.LogWarning(e, "Conflict: ResourceConcurrentUpdateConflict in ambient transaction; failing fast (SQL error {SqlErrorNumber}).", sqlEx.Number);
+                                // The ambient SqlTransaction is now zombied (or an AppLevelTx global transaction must abort and compensate cleanly); fail fast with 409.
+                                _logger.LogWarning(e, "Conflict: ResourceConcurrentUpdateConflict in ambient or AppLevelTx transaction; failing fast (SQL error {SqlErrorNumber}).", sqlEx.Number);
                                 throw new ResourceConflictException(Resources.ResourceConcurrentUpdateConflict);
                             }
 
@@ -543,7 +552,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // Assume that most likely case is that all resources should be updated.
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
-            (var transactionId, var minSequenceId) = await ExecTime(() => targetStoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+            long transactionId;
+            int minSequenceId;
+            int surrogateIdOffset = shardMergeContext?.SurrogateIdOffset ?? 0;
+            if (shardMergeContext?.ExternalTransactionId != null)
+            {
+                transactionId = shardMergeContext.ExternalTransactionId.Value;
+                minSequenceId = (int)(transactionId % 80000);
+                int reservedCount = Math.Max(resources.Count, shardMergeContext.GlobalResourceCount);
+                await ExecTime(() => targetStoreClient.MergeResourcesBeginExternalTransactionAsync(transactionId, reservedCount, cancellationToken), addDatabaseMilliseconds);
+                singleTransaction = true;
+            }
+            else
+            {
+                (transactionId, minSequenceId) = await ExecTime(() => targetStoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+            }
+
             using var heartbeatCancellationSource = new CancellationTokenSource();
             Task heartbeatTask = RunTransactionHeartbeatAsync(targetStoreClient, transactionId, heartbeatCancellationSource.Token);
 
@@ -717,14 +741,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     long surrId;
                     if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
                     {
-                        surrId = transactionId + index;
+                        surrId = transactionId + surrogateIdOffset + index;
                         resource.LastModified = surrId.ToLastUpdated();
                         SyncVersionIdAndLastUpdatedInMeta(resource);
                     }
                     else
                     {
                         var surrIdBase = resource.LastModified.ToSurrogateId();
-                        surrId = surrIdBase + minSequenceId + index;
+                        surrId = surrIdBase + minSequenceId + surrogateIdOffset + index;
                         SyncVersionIdInMeta(resource);
                         singleTransaction = true; // There is no way to rollback until TransactionId is added to Resource table
                     }
@@ -1319,9 +1343,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 cmd.Parameters.AddWithValue("@IsResourceChangeCaptureEnabled", _coreFeatures.SupportsResourceChangeCapture);
                 cmd.Parameters.AddWithValue("@TransactionId", transactionId);
 
+                // Only pass @IsAppLevelTx when AppLevelTx is active so unpatched databases keep calling the original V122 proc signature.
                 if (shardMergeContext?.ExternalTransactionId != null)
                 {
-                    cmd.Parameters.AddWithValue("@ExternalTransactionId", shardMergeContext.ExternalTransactionId.Value);
+                    cmd.Parameters.AddWithValue("@IsAppLevelTx", true);
                 }
 
                 new ResourceListTableValuedParameterDefinition("@Resources").AddParameter(cmd.Parameters, new ResourceListRowGenerator(_model, _compressedRawResourceConverter).GenerateRows(mergeWrappers));
@@ -1451,7 +1476,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             if (!IsShardingEnabled)
             {
-                return await _sqlStoreClient.GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                long? singleDbBoundary = await TryGetVisibilityBoundaryForReadAsync(shardId: null, cancellationToken);
+                return await _sqlStoreClient.GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible, singleDbBoundary);
             }
 
             if (keys == null || keys.Count == 0)
@@ -1461,14 +1487,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             if (keys.Count == 1)
             {
-                return await GetStoreClientForKey(keys[0]).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                if (IsPinnedToControlDb(keys[0].ResourceType))
+                {
+                    return await _sqlStoreClient.GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                }
+
+                int singleShardId = _shardRouter.GetShardId(keys[0].Id);
+                long? visibilityBoundary = await TryGetVisibilityBoundaryForReadAsync(singleShardId, cancellationToken);
+                return await GetStoreClientForShard(singleShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible, visibilityBoundary);
             }
 
             (IReadOnlyList<ResourceKey> controlKeys, IReadOnlyList<ResourceKey> shardKeys) = SplitControlDbPinned(keys, k => k.ResourceType);
             IReadOnlyList<ShardBatch<ResourceKey>> shardBatches = ShardBatchPartitioner.Partition(shardKeys, k => k.Id, _shardRouter);
             if (shardBatches.Count == 1 && controlKeys.Count == 0)
             {
-                return await GetStoreClientForShard(shardBatches[0].ShardId).GetAsync(shardBatches[0].Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                long? visibilityBoundary = await TryGetVisibilityBoundaryForReadAsync(shardBatches[0].ShardId, cancellationToken);
+                return await GetStoreClientForShard(shardBatches[0].ShardId).GetAsync(shardBatches[0].Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible, visibilityBoundary);
             }
 
             var tasks = new List<Task<IReadOnlyList<ResourceWrapper>>>(shardBatches.Count + 1);
@@ -1477,9 +1511,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 tasks.Add(_sqlStoreClient.GetAsync(controlKeys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible));
             }
 
-            foreach (ShardBatch<ResourceKey> batch in shardBatches)
+            if (shardBatches.Count > 0)
             {
-                tasks.Add(GetStoreClientForShard(batch.ShardId).GetAsync(batch.Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible));
+                long? sharedBoundary = await TryGetVisibilityBoundaryForReadAsync(shardBatches.Select(b => b.ShardId), cancellationToken);
+                foreach (ShardBatch<ResourceKey> batch in shardBatches)
+                {
+                    tasks.Add(GetStoreClientForShard(batch.ShardId).GetAsync(batch.Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible, sharedBoundary));
+                }
             }
 
             IReadOnlyList<ResourceWrapper>[] shardResults = await Task.WhenAll(tasks);
@@ -1499,7 +1537,53 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return await GetAsync(keys, includeInvisible, isReadOnly, cancellationToken);
             }
 
-            return await GetStoreClientForShard(shardMergeContext.ShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            long? visibilityBoundary = await TryGetVisibilityBoundaryForReadAsync(shardMergeContext.ShardId, cancellationToken);
+            return await GetStoreClientForShard(shardMergeContext.ShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible, visibilityBoundary);
+        }
+
+        private async Task<long?> TryGetVisibilityBoundaryForReadAsync(int? shardId, CancellationToken cancellationToken)
+        {
+            if (_shardingConfiguration?.IsAppLevelTxActive != true)
+            {
+                return null;
+            }
+
+            if (shardId.HasValue && _appLevelTxPatchVerifier != null)
+            {
+                await _appLevelTxPatchVerifier.EnsureShardPatchedAsync(shardId.Value, cancellationToken);
+            }
+
+            if (_globalTransactionVisibilityProvider != null)
+            {
+                GlobalTransactionVisibilitySnapshot snapshot = await _globalTransactionVisibilityProvider.GetVisibilityAsync(cancellationToken);
+                return snapshot.BoundaryTransactionId;
+            }
+
+            return _shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue;
+        }
+
+        private async Task<long?> TryGetVisibilityBoundaryForReadAsync(IEnumerable<int> shardIds, CancellationToken cancellationToken)
+        {
+            if (_shardingConfiguration?.IsAppLevelTxActive != true)
+            {
+                return null;
+            }
+
+            if (_appLevelTxPatchVerifier != null)
+            {
+                foreach (int shardId in shardIds)
+                {
+                    await _appLevelTxPatchVerifier.EnsureShardPatchedAsync(shardId, cancellationToken);
+                }
+            }
+
+            if (_globalTransactionVisibilityProvider != null)
+            {
+                GlobalTransactionVisibilitySnapshot snapshot = await _globalTransactionVisibilityProvider.GetVisibilityAsync(cancellationToken);
+                return snapshot.BoundaryTransactionId;
+            }
+
+            return _shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue;
         }
 
         public async Task<ResourceWrapper> GetAsync(ResourceKey key, CancellationToken cancellationToken)

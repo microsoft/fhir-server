@@ -3,8 +3,13 @@
 -- =============================================================================
 -- Apply Part 1 to the Control DB.
 -- Apply Part 2 to every Shard DB (V122 Hyperscale DBs).
--- For single-DB testing, you can apply both Part 1 and Part 2 to the same DB.
+-- For single-DB testing, you can apply both Part 1 and Part 2 to the same DB
+-- (each part writes a distinct marker in dbo.Parameters).
 -- Safe to re-run (idempotent).
+--
+-- IMPORTANT: Shipped schema files under Features/Schema/Sql/** are NOT altered.
+-- The app verifies the dbo.Parameters patch markers once per DB (cached) before
+-- enabling AppLevelTx writes or search rewrites.
 -- =============================================================================
 
 
@@ -12,13 +17,43 @@
 -- PART 1: CONTROL DB DDL (Global Transaction Registry + Visibility Watermark)
 -- =============================================================================
 
-IF NOT EXISTS (SELECT 1 FROM sys.sequences WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactionIdSeq'))
+IF OBJECT_ID(N'dbo.Parameters', N'U') IS NULL
 BEGIN
-    CREATE SEQUENCE dbo.GlobalTransactionIdSeq
-        AS bigint
-        START WITH 1
+    CREATE TABLE dbo.Parameters
+    (
+        Id     varchar(100)   NOT NULL,
+        Date   datetime       NULL,
+        Number float          NULL,
+        Bigint bigint         NULL,
+        Char   varchar(4000)  NULL,
+        Binary varbinary(max) NULL,
+
+        CONSTRAINT PKC_Parameters_Id PRIMARY KEY CLUSTERED (Id) WITH (IGNORE_DUP_KEY = ON)
+    );
+END
+GO
+
+-- Same 0..79999 cyclic uniquifier range as dbo.ResourceSurrogateIdUniquifierSequence
+-- so Control DB global transaction IDs match MergeResourcesBeginTransaction's
+-- datediff_big(millisecond, '0001-01-01', sysUTCdatetime()) * 80000 + uniquifier format.
+IF NOT EXISTS (SELECT 1 FROM sys.sequences WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactionUniquifierSequence'))
+BEGIN
+    CREATE SEQUENCE dbo.GlobalTransactionUniquifierSequence
+        AS int
+        START WITH 0
         INCREMENT BY 1
-        CACHE 1000;
+        MINVALUE 0
+        MAXVALUE 79999
+        CYCLE
+        CACHE 1000000;
+END
+GO
+
+-- Drop obsolete v1 singleton state table if upgrading from an earlier POC patch
+-- (boundary is computed directly from dbo.GlobalTransactions via filtered index seek).
+IF OBJECT_ID(N'dbo.GlobalTransactionState', N'U') IS NOT NULL
+BEGIN
+    DROP TABLE dbo.GlobalTransactionState;
 END
 GO
 
@@ -27,34 +62,47 @@ BEGIN
     CREATE TABLE dbo.GlobalTransactions
     (
         TransactionId    bigint          NOT NULL,
-        State            tinyint         NOT NULL, -- 0 = InProgress, 1 = Committed, 2 = Aborted
+        ResourceCount    int             NOT NULL CONSTRAINT DF_GlobalTransactions_ResourceCount DEFAULT (1),
+        State            tinyint         NOT NULL, -- 0 = InProgress, 1 = Committed (unfinalized), 2 = Aborted (unfinalized), 3 = Finalized
         ShardCount       int             NOT NULL CONSTRAINT DF_GlobalTransactions_ShardCount DEFAULT (1),
+        ShardIds         varchar(1000)   NULL,     -- Comma-separated zero-based shard IDs touched by this transaction
         CreatedUtc       datetime2(7)    NOT NULL CONSTRAINT DF_GlobalTransactions_CreatedUtc DEFAULT (sysutcdatetime()),
         LeaseExpiresUtc  datetime2(7)    NOT NULL,
         CompletedUtc     datetime2(7)    NULL,
+        FinalizedUtc     datetime2(7)    NULL,
         FailureReason    nvarchar(1000)  NULL,
 
         CONSTRAINT PK_GlobalTransactions PRIMARY KEY CLUSTERED (TransactionId)
     );
 END
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_InProgress')
+ELSE
 BEGIN
-    CREATE NONCLUSTERED INDEX IX_GlobalTransactions_InProgress
-        ON dbo.GlobalTransactions (TransactionId)
-        WHERE State = 0;
+    IF COL_LENGTH(N'dbo.GlobalTransactions', N'ResourceCount') IS NULL
+        ALTER TABLE dbo.GlobalTransactions ADD ResourceCount int NOT NULL CONSTRAINT DF_GlobalTransactions_ResourceCount DEFAULT (1);
+    IF COL_LENGTH(N'dbo.GlobalTransactions', N'ShardIds') IS NULL
+        ALTER TABLE dbo.GlobalTransactions ADD ShardIds varchar(1000) NULL;
+    IF COL_LENGTH(N'dbo.GlobalTransactions', N'FinalizedUtc') IS NULL
+        ALTER TABLE dbo.GlobalTransactions ADD FinalizedUtc datetime2(7) NULL;
 END
 GO
 
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_Aborted')
+-- Drop obsolete v1 indexes if present.
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_InProgress')
+    DROP INDEX IX_GlobalTransactions_InProgress ON dbo.GlobalTransactions;
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_Aborted')
+    DROP INDEX IX_GlobalTransactions_Aborted ON dbo.GlobalTransactions;
+GO
+
+-- Single-row seek for MIN(TransactionId) among visibility-blocking transactions (InProgress or Aborted-not-yet-finalized).
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_Blocking')
 BEGIN
-    CREATE NONCLUSTERED INDEX IX_GlobalTransactions_Aborted
+    CREATE NONCLUSTERED INDEX IX_GlobalTransactions_Blocking
         ON dbo.GlobalTransactions (TransactionId)
-        WHERE State = 2;
+        WHERE State IN (0, 2);
 END
 GO
 
+-- Fast lease-expiry scan for stale InProgress transactions.
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_LeaseExpires')
 BEGIN
     CREATE NONCLUSTERED INDEX IX_GlobalTransactions_LeaseExpires
@@ -63,151 +111,486 @@ BEGIN
 END
 GO
 
-IF OBJECT_ID(N'dbo.GlobalTransactionState', N'U') IS NULL
+-- Fast crash-recovery sweeper lookup for Committed/Aborted transactions awaiting shard finalization.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_Unfinalized')
 BEGIN
-    CREATE TABLE dbo.GlobalTransactionState
-    (
-        Id                    tinyint      NOT NULL CONSTRAINT PK_GlobalTransactionState PRIMARY KEY CLUSTERED,
-        BoundaryTransactionId bigint       NOT NULL,
-        UpdatedUtc            datetime2(7) NOT NULL CONSTRAINT DF_GlobalTransactionState_UpdatedUtc DEFAULT (sysutcdatetime()),
-
-        CONSTRAINT CK_GlobalTransactionState_Singleton CHECK (Id = 1)
-    );
-
-    INSERT INTO dbo.GlobalTransactionState (Id, BoundaryTransactionId) VALUES (1, 0);
+    CREATE NONCLUSTERED INDEX IX_GlobalTransactions_Unfinalized
+        ON dbo.GlobalTransactions (State, TransactionId)
+        INCLUDE (ShardIds)
+        WHERE State IN (1, 2);
 END
 GO
 
+-- Fast retention cleanup of Finalized rows.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.GlobalTransactions') AND name = N'IX_GlobalTransactions_FinalizedRetention')
+BEGIN
+    CREATE NONCLUSTERED INDEX IX_GlobalTransactions_FinalizedRetention
+        ON dbo.GlobalTransactions (FinalizedUtc, TransactionId)
+        WHERE State = 3;
+END
+GO
+
+-- Atomically allocates a global TransactionId using the same timestamp*80000+uniquifier
+-- scheme as MergeResourcesBeginTransaction and inserts the InProgress row under a
+-- Shared applock so GetGlobalTransactionVisibility (Exclusive applock) can never
+-- observe a gap between ID allocation and row visibility.
 CREATE OR ALTER PROCEDURE dbo.BeginGlobalTransaction
-    @ShardCount int = 1,
-    @LeaseSeconds int = 300,
-    @TransactionId bigint OUTPUT
+    @Count                   int           = 1,
+    @ShardCount              int           = 1,
+    @ShardIds                varchar(1000) = NULL,
+    @LeaseSeconds            int           = 300,
+    @TransactionId           bigint        OUTPUT,
+    @SequenceRangeFirstValue int           = NULL OUTPUT
 AS
-SET NOCOUNT ON;
+BEGIN
+    SET NOCOUNT ON;
 
-IF @ShardCount IS NULL OR @ShardCount < 1
-    SET @ShardCount = 1;
+    IF @Count < 1 OR @Count > 79999
+        THROW 50400, 'Count must be between 1 and 79999.', 1;
 
-IF @LeaseSeconds IS NULL OR @LeaseSeconds < 1
-    SET @LeaseSeconds = 300;
+    IF @ShardCount < 1
+        THROW 50400, 'ShardCount must be >= 1.', 1;
 
-DECLARE @Now datetime2(7) = sysutcdatetime();
-SET @TransactionId = NEXT VALUE FOR dbo.GlobalTransactionIdSeq;
+    IF @LeaseSeconds < 1
+        THROW 50400, 'LeaseSeconds must be >= 1.', 1;
 
-INSERT INTO dbo.GlobalTransactions (TransactionId, State, ShardCount, CreatedUtc, LeaseExpiresUtc)
-VALUES (@TransactionId, 0, @ShardCount, @Now, DATEADD(second, @LeaseSeconds, @Now));
+    DECLARE @LockResult int;
+    DECLARE @FirstValueVar sql_variant;
+    DECLARE @LastValueVar sql_variant;
+    DECLARE @Now datetime2(7);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC @LockResult = sp_getapplock
+            @Resource = N'GlobalTxBoundary',
+            @LockMode = 'Shared',
+            @LockOwner = 'Transaction',
+            @LockTimeout = 30000;
+
+        IF @LockResult < 0
+            THROW 50409, 'Failed to acquire GlobalTxBoundary shared lock.', 1;
+
+        SET @FirstValueVar = NULL;
+        WHILE @FirstValueVar IS NULL
+        BEGIN
+            EXECUTE sys.sp_sequence_get_range
+                @sequence_name = N'dbo.GlobalTransactionUniquifierSequence',
+                @range_size = @Count,
+                @range_first_value = @FirstValueVar OUTPUT,
+                @range_last_value = @LastValueVar OUTPUT;
+
+            SET @SequenceRangeFirstValue = CONVERT(int, @FirstValueVar);
+            IF @SequenceRangeFirstValue > CONVERT(int, @LastValueVar)
+                SET @FirstValueVar = NULL;
+        END
+
+        SET @Now = sysutcdatetime();
+        SET @TransactionId = DATEDIFF_BIG(millisecond, '0001-01-01', @Now) * 80000 + @SequenceRangeFirstValue;
+
+        INSERT INTO dbo.GlobalTransactions (TransactionId, ResourceCount, State, ShardCount, ShardIds, CreatedUtc, LeaseExpiresUtc)
+        VALUES (@TransactionId, @Count, 0, @ShardCount, @ShardIds, @Now, DATEADD(second, @LeaseSeconds, @Now));
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+END
 GO
 
-CREATE OR ALTER PROCEDURE dbo.CompleteGlobalTransaction
+-- Renews the lease on an active InProgress transaction (heartbeat for long shard writes).
+-- Throws 50409 if the transaction is no longer InProgress (e.g., already expired/aborted).
+CREATE OR ALTER PROCEDURE dbo.RenewGlobalTransactionLease
     @TransactionId bigint,
-    @State tinyint,
-    @FailureReason nvarchar(1000) = NULL
+    @LeaseSeconds  int = 300
 AS
-SET NOCOUNT ON;
+BEGIN
+    SET NOCOUNT ON;
 
-IF @State NOT IN (1, 2)
-    THROW 50001, 'Invalid global transaction completion state. Expected 1 (Committed) or 2 (Aborted).', 1;
+    IF @LeaseSeconds < 1
+        THROW 50400, 'LeaseSeconds must be >= 1.', 1;
 
-DECLARE @Now datetime2(7) = sysutcdatetime();
+    UPDATE dbo.GlobalTransactions
+    SET LeaseExpiresUtc = DATEADD(second, @LeaseSeconds, sysutcdatetime())
+    WHERE TransactionId = @TransactionId
+      AND State = 0;
 
-UPDATE dbo.GlobalTransactions
-SET State = @State,
-    CompletedUtc = @Now,
-    FailureReason = @FailureReason
-WHERE TransactionId = @TransactionId
-  AND State = 0;
-
--- Advance persisted visibility watermark whenever no older InProgress transaction blocks it.
-DECLARE @MinInProgress bigint = (SELECT MIN(TransactionId) FROM dbo.GlobalTransactions WHERE State = 0);
-DECLARE @MaxTxId bigint = (SELECT MAX(TransactionId) FROM dbo.GlobalTransactions);
-DECLARE @NewBoundary bigint = ISNULL(@MinInProgress - 1, ISNULL(@MaxTxId, 0));
-
-UPDATE dbo.GlobalTransactionState
-SET BoundaryTransactionId = @NewBoundary,
-    UpdatedUtc = @Now
-WHERE Id = 1
-  AND BoundaryTransactionId < @NewBoundary;
+    IF @@ROWCOUNT = 0
+        THROW 50409, 'Global transaction lease could not be renewed because the transaction is no longer InProgress.', 1;
+END
 GO
 
+-- Marks a global transaction Committed (1) or Aborted (2).
+-- Fails with 50409 if attempting to commit an already-aborted/expired transaction
+-- or abort an already-committed transaction.
+-- Sets @CanFinalizeNow = 1 when shard finalization can proceed immediately:
+--   * For Aborted (2): always 1 (compensate shards right away to unblock boundary).
+--   * For Committed (1): 1 only when no older InProgress/Aborted tx keeps boundary < @TransactionId.
+CREATE OR ALTER PROCEDURE dbo.CompleteGlobalTransaction
+    @TransactionId  bigint,
+    @State          tinyint,        -- 1 = Committed, 2 = Aborted
+    @FailureReason  nvarchar(1000) = NULL,
+    @CanFinalizeNow bit            = 0 OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @State NOT IN (1, 2)
+        THROW 50400, 'Invalid State. Expected 1 (Committed) or 2 (Aborted).', 1;
+
+    DECLARE @Now datetime2(7) = sysutcdatetime();
+    DECLARE @CurrentState tinyint;
+
+    SET @CanFinalizeNow = 0;
+
+    UPDATE dbo.GlobalTransactions
+    SET State = @State,
+        CompletedUtc = @Now,
+        FailureReason = CASE WHEN @State = 2 THEN ISNULL(@FailureReason, FailureReason) ELSE NULL END
+    WHERE TransactionId = @TransactionId
+      AND State = 0;
+
+    IF @@ROWCOUNT = 0
+    BEGIN
+        SELECT @CurrentState = State
+        FROM dbo.GlobalTransactions
+        WHERE TransactionId = @TransactionId;
+
+        IF @CurrentState IS NULL
+            THROW 50404, 'Global transaction not found.', 1;
+
+        IF @State = 1 AND @CurrentState = 2
+            THROW 50409, 'Global transaction was already aborted (e.g., lease expired) and cannot be committed.', 1;
+
+        IF @State = 2 AND @CurrentState IN (1, 3)
+            THROW 50409, 'Global transaction was already committed and cannot be aborted.', 1;
+
+        -- Idempotent repeat of the same terminal transition:
+        IF @CurrentState = 3
+        BEGIN
+            SET @CanFinalizeNow = 0;
+            RETURN;
+        END
+    END
+
+    IF @State = 2
+    BEGIN
+        SET @CanFinalizeNow = 1;
+    END
+    ELSE
+    BEGIN
+        -- Committed: only flip prior IsHistory = 0 rows immediately if no older blocking tx exists;
+        -- otherwise leave old rows intact so readers at the older boundary still see them until the sweeper runs.
+        SET @CanFinalizeNow = CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM dbo.GlobalTransactions
+                WHERE State IN (0, 2)
+                  AND TransactionId < @TransactionId
+            )
+            THEN 0
+            ELSE 1
+        END;
+    END
+END
+GO
+
+-- Marks a Committed (1) or Aborted (2) transaction as Finalized (3) once all touched shards
+-- have completed cleanup/compensation. Finalized transactions no longer block visibility
+-- and become eligible for retention purging.
+CREATE OR ALTER PROCEDURE dbo.MarkGlobalTransactionFinalized
+    @TransactionId bigint
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    UPDATE dbo.GlobalTransactions
+    SET State = 3,
+        FinalizedUtc = sysutcdatetime()
+    WHERE TransactionId = @TransactionId
+      AND State IN (1, 2);
+END
+GO
+
+-- Returns a single scalar visibility boundary:
+--   BoundaryTransactionId = MIN(TransactionId WHERE State IN (0, 2)) - 1
+--   or 9223372036854775807 (long.MaxValue) when no InProgress or unfinalized Aborted tx exists.
+-- Acquires an Exclusive applock on 'GlobalTxBoundary' so no BeginGlobalTransaction call
+-- can be mid-allocation between sequence reservation and row insert.
 CREATE OR ALTER PROCEDURE dbo.GetGlobalTransactionVisibility
 AS
-SET NOCOUNT ON;
-
-DECLARE @Now datetime2(7) = sysutcdatetime();
-
--- Expire timed-out InProgress leases so crashed writers cannot stall the watermark indefinitely.
-UPDATE dbo.GlobalTransactions
-SET State = 2,
-    CompletedUtc = @Now,
-    FailureReason = N'Lease expired'
-WHERE State = 0
-  AND LeaseExpiresUtc < @Now;
-
-DECLARE @MaxTxId bigint = (SELECT MAX(TransactionId) FROM dbo.GlobalTransactions);
-
-IF @MaxTxId IS NULL
 BEGIN
-    -- No global transactions have been allocated yet; return BIGINT max so pre-populated V122 shards remain fully visible for A/B search tests.
-    SELECT CAST(9223372036854775807 AS bigint) AS BoundaryTransactionId;
-    SELECT CAST(0 AS bigint) AS TransactionId WHERE 1 = 0;
-    RETURN;
+    SET NOCOUNT ON;
+
+    DECLARE @Now datetime2(7) = sysutcdatetime();
+    DECLARE @LockResult int;
+    DECLARE @MinBlocking bigint;
+    DECLARE @BoundaryTransactionId bigint;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC @LockResult = sp_getapplock
+            @Resource = N'GlobalTxBoundary',
+            @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction',
+            @LockTimeout = 30000;
+
+        IF @LockResult < 0
+            THROW 50409, 'Failed to acquire GlobalTxBoundary exclusive lock.', 1;
+
+        -- Expire any InProgress transactions whose lease has elapsed.
+        -- They transition to State = 2 (Aborted, unfinalized) and continue blocking
+        -- the boundary until the sweeper compensates their shard writes and marks them Finalized (3).
+        UPDATE dbo.GlobalTransactions
+        SET State = 2,
+            CompletedUtc = @Now,
+            FailureReason = ISNULL(FailureReason, N'Lease expired')
+        WHERE State = 0
+          AND LeaseExpiresUtc < @Now;
+
+        SELECT @MinBlocking = MIN(TransactionId)
+        FROM dbo.GlobalTransactions
+        WHERE State IN (0, 2);
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+
+    SET @BoundaryTransactionId = ISNULL(@MinBlocking - 1, CAST(9223372036854775807 AS bigint));
+
+    SELECT @BoundaryTransactionId AS BoundaryTransactionId;
 END
+GO
 
-DECLARE @MinInProgress bigint = (SELECT MIN(TransactionId) FROM dbo.GlobalTransactions WHERE State = 0);
-DECLARE @BoundaryTransactionId bigint = ISNULL(@MinInProgress - 1, @MaxTxId);
+-- Returns transactions ready for shard finalization (crash recovery / deferred cleanup):
+--   * All Aborted (State = 2) transactions (highest priority — unblocks visibility boundary).
+--   * Committed (State = 1) transactions whose TransactionId <= current boundary.
+CREATE OR ALTER PROCEDURE dbo.GetUnfinalizedGlobalTransactions
+    @MaxCount int = 100
+AS
+BEGIN
+    SET NOCOUNT ON;
 
-UPDATE dbo.GlobalTransactionState
-SET BoundaryTransactionId = @BoundaryTransactionId,
-    UpdatedUtc = @Now
-WHERE Id = 1
-  AND BoundaryTransactionId < @BoundaryTransactionId;
+    IF @MaxCount < 1
+        THROW 50400, 'MaxCount must be >= 1.', 1;
 
-SELECT @BoundaryTransactionId AS BoundaryTransactionId;
+    DECLARE @Now datetime2(7) = sysutcdatetime();
+    DECLARE @LockResult int;
+    DECLARE @MinBlocking bigint;
+    DECLARE @Boundary bigint;
 
-SELECT TransactionId
-FROM dbo.GlobalTransactions
-WHERE State = 2
-  AND TransactionId <= @BoundaryTransactionId
-ORDER BY TransactionId ASC;
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC @LockResult = sp_getapplock
+            @Resource = N'GlobalTxBoundary',
+            @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction',
+            @LockTimeout = 30000;
+
+        IF @LockResult < 0
+            THROW 50409, 'Failed to acquire GlobalTxBoundary exclusive lock.', 1;
+
+        UPDATE dbo.GlobalTransactions
+        SET State = 2,
+            CompletedUtc = @Now,
+            FailureReason = ISNULL(FailureReason, N'Lease expired')
+        WHERE State = 0
+          AND LeaseExpiresUtc < @Now;
+
+        SELECT @MinBlocking = MIN(TransactionId)
+        FROM dbo.GlobalTransactions
+        WHERE State IN (0, 2);
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+
+    SET @Boundary = ISNULL(@MinBlocking - 1, CAST(9223372036854775807 AS bigint));
+
+    SELECT TOP (@MaxCount)
+        TransactionId,
+        State,
+        ShardIds
+    FROM dbo.GlobalTransactions
+    WHERE State = 2
+       OR (State = 1 AND TransactionId <= @Boundary)
+    ORDER BY
+        CASE WHEN State = 2 THEN 0 ELSE 1 END,
+        TransactionId ASC;
+END
+GO
+
+-- Retention cleanup for Finalized (State = 3) rows to prevent unbounded table growth.
+CREATE OR ALTER PROCEDURE dbo.PurgeFinalizedGlobalTransactions
+    @RetentionMinutes int = 60,
+    @BatchSize        int = 10000,
+    @DeletedCount     int = 0 OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @RetentionMinutes < 0
+        THROW 50400, 'RetentionMinutes must be >= 0.', 1;
+
+    IF @BatchSize < 1
+        THROW 50400, 'BatchSize must be >= 1.', 1;
+
+    DECLARE @Cutoff datetime2(7) = DATEADD(minute, -@RetentionMinutes, sysutcdatetime());
+
+    DELETE TOP (@BatchSize)
+    FROM dbo.GlobalTransactions
+    WHERE State = 3
+      AND FinalizedUtc < @Cutoff;
+
+    SET @DeletedCount = @@ROWCOUNT;
+END
+GO
+
+-- Record Control DB patch marker (verified once per DB by AppLevelTxPatchVerifier).
+IF EXISTS (SELECT 1 FROM dbo.Parameters WHERE Id = 'Sharding.AppLevelTxPatch.Control')
+    UPDATE dbo.Parameters
+    SET Number = 2,
+        Char = 'Branch2-AppLevelTx-Control-v2',
+        Date = getUTCdate()
+    WHERE Id = 'Sharding.AppLevelTxPatch.Control';
+ELSE
+    INSERT INTO dbo.Parameters (Id, Number, Char, Date)
+    VALUES ('Sharding.AppLevelTxPatch.Control', 2, 'Branch2-AppLevelTx-Control-v2', getUTCdate());
 GO
 
 
 -- =============================================================================
--- PART 2: SHARD DB DDL (Relaxed Unique Index + MergeResources + GetResources)
+-- PART 2: SHARD DB DDL (Apply to every V122 Shard DB)
 -- =============================================================================
 
+-- 2.1 Relax IX_Resource_ResourceTypeId_ResourceId from UNIQUE to NON-UNIQUE
+--     and include TransactionId so visibility filters & key-only dedup stay covered.
 IF EXISTS (
     SELECT 1
-    FROM sys.indexes
-    WHERE object_id = OBJECT_ID(N'dbo.Resource')
-      AND name = N'IX_Resource_ResourceTypeId_ResourceId'
-      AND is_unique = 1
+    FROM sys.indexes i
+    WHERE i.object_id = OBJECT_ID(N'dbo.Resource')
+      AND i.name = N'IX_Resource_ResourceTypeId_ResourceId'
+      AND (
+          i.is_unique = 1
+          OR NOT EXISTS (
+              SELECT 1
+              FROM sys.index_columns ic
+              JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+              WHERE ic.object_id = i.object_id
+                AND ic.index_id = i.index_id
+                AND ic.is_included_column = 1
+                AND c.name = N'TransactionId'
+          )
+      )
 )
 BEGIN
     DROP INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource;
 
-    CREATE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource
-    (
-        ResourceTypeId,
-        ResourceId
-    )
-    INCLUDE
-    (
-        Version,
-        IsDeleted
-    )
-    WHERE IsHistory = 0
-    ON PartitionScheme_ResourceTypeId(ResourceTypeId);
+    IF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = N'PartitionScheme_ResourceTypeId')
+    BEGIN
+        CREATE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource
+        (
+            ResourceTypeId,
+            ResourceId
+        )
+        INCLUDE
+        (
+            Version,
+            IsDeleted,
+            TransactionId
+        )
+        WHERE IsHistory = 0
+        ON PartitionScheme_ResourceTypeId(ResourceTypeId);
+    END
+    ELSE
+    BEGIN
+        CREATE NONCLUSTERED INDEX IX_Resource_ResourceTypeId_ResourceId ON dbo.Resource
+        (
+            ResourceTypeId,
+            ResourceId
+        )
+        INCLUDE
+        (
+            Version,
+            IsDeleted,
+            TransactionId
+        )
+        WHERE IsHistory = 0;
+    END
 END
 GO
 
+-- 2.2 Shard-side tracking table for deferred commit cleanup and abort compensation.
+IF OBJECT_ID(N'dbo.GlobalTransactionWrites', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.GlobalTransactionWrites
+    (
+        TransactionId                  bigint       NOT NULL,
+        ResourceTypeId                 smallint     NOT NULL,
+        ResourceId                     varchar(128) COLLATE Latin1_General_100_CS_AS NOT NULL,
+        ResourceSurrogateId            bigint       NOT NULL,
+        Version                        int          NOT NULL,
+        IsHistory                      bit          NOT NULL,
+        IsDeleted                      bit          NOT NULL,
+        KeepHistory                    bit          NOT NULL,
+        HasVersionToCompare            bit          NOT NULL,
+        IsResourceChangeCaptureEnabled bit          NOT NULL,
+
+        CONSTRAINT PK_GlobalTransactionWrites PRIMARY KEY CLUSTERED (TransactionId, ResourceTypeId, ResourceSurrogateId)
+    );
+END
+GO
+
+-- 2.3 Register a Control-DB-allocated global TransactionId in the shard's dbo.Transactions
+--     table so TransactionWatchdog, MergeResourcesCommitTransaction, HistoryTransactionId,
+--     and GetResourcesByTransactionId continue to work natively.
+CREATE OR ALTER PROCEDURE dbo.MergeResourcesBeginExternalTransaction
+    @TransactionId bigint,
+    @Count         int,
+    @HeartbeatDate datetime = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @Count < 1
+        THROW 50400, 'Count must be >= 1.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Transactions WHERE SurrogateIdRangeFirstValue = @TransactionId)
+    BEGIN
+        INSERT INTO dbo.Transactions
+               ( SurrogateIdRangeFirstValue,    SurrogateIdRangeLastValue,                        HeartbeatDate )
+        VALUES ( @TransactionId,                @TransactionId + @Count - 1, ISNULL(@HeartbeatDate, getUTCdate()) );
+    END
+END
+GO
+
+-- 2.4 Patch dbo.MergeResources:
+--     * Tolerates multiple IsHistory = 0 rows via OUTER APPLY TOP 1 ORDER BY ResourceSurrogateId DESC.
+--     * When @IsAppLevelTx = 0 (default): behaves identically to V122 MergeResources.
+--     * When @IsAppLevelTx = 1 (AppLevelTx mode):
+--         - Leaves prior IsHistory = 0 rows and their search params intact during the write
+--           (coexisting until dbo.FinalizeGlobalTransaction runs on commit).
+--         - Records written keys in dbo.GlobalTransactionWrites so FinalizeGlobalTransaction
+--           can either flip prior rows on commit or delete the new rows on abort.
+--         - Defers ResourceChangeData capture until commit finalization so aborted writes
+--           never leak change-feed entries.
 CREATE OR ALTER PROCEDURE dbo.MergeResources
     @AffectedRows int = 0 OUT
    ,@RaiseExceptionOnConflict bit = 1
    ,@IsResourceChangeCaptureEnabled bit = 0
    ,@TransactionId bigint = NULL
    ,@SingleTransaction bit = 1
-   ,@ExternalTransactionId bigint = NULL
+   ,@IsAppLevelTx bit = 0
    ,@Resources dbo.ResourceList READONLY
    ,@ResourceWriteClaims dbo.ResourceWriteClaimList READONLY
    ,@ReferenceSearchParams dbo.ReferenceSearchParamList READONLY
@@ -232,14 +615,16 @@ DECLARE @st datetime = getUTCdate()
        ,@DummyTop bigint = 9223372036854775807
        ,@InitialTranCount int = @@trancount
        ,@IsRetry bit = 0
-       ,@EffectiveResourceTransactionId bigint = isnull(@ExternalTransactionId, @TransactionId)
 
 DECLARE @Mode varchar(200) = isnull((SELECT 'RT=['+convert(varchar,min(ResourceTypeId))+','+convert(varchar,max(ResourceTypeId))+'] Sur=['+convert(varchar,min(ResourceSurrogateId))+','+convert(varchar,max(ResourceSurrogateId))+'] V='+convert(varchar,max(Version))+' Rows='+convert(varchar,count(*)) FROM @Resources),'Input=Empty')
-SET @Mode += ' E='+convert(varchar,@RaiseExceptionOnConflict)+' CC='+convert(varchar,@IsResourceChangeCaptureEnabled)+' IT='+convert(varchar,@InitialTranCount)+' T='+isnull(convert(varchar,@TransactionId),'NULL')+' ET='+isnull(convert(varchar,@ExternalTransactionId),'NULL')+' ST='+convert(varchar,@SingleTransaction)
+SET @Mode += ' E='+convert(varchar,@RaiseExceptionOnConflict)+' CC='+convert(varchar,@IsResourceChangeCaptureEnabled)+' IT='+convert(varchar,@InitialTranCount)+' T='+isnull(convert(varchar,@TransactionId),'NULL')+' ST='+convert(varchar,@SingleTransaction)+' AT='+convert(varchar,@IsAppLevelTx)
 
 SET @AffectedRows = 0
 
 BEGIN TRY
+  IF @IsAppLevelTx = 1 AND @TransactionId IS NULL
+    THROW 50400, '@TransactionId is required when @IsAppLevelTx = 1.', 1;
+
   DECLARE @Existing AS TABLE (ResourceTypeId smallint NOT NULL, SurrogateId bigint NOT NULL PRIMARY KEY (ResourceTypeId, SurrogateId))
 
   DECLARE @ResourceInfos AS TABLE
@@ -256,6 +641,7 @@ BEGIN TRY
 
   DECLARE @PreviousSurrogateIds AS TABLE (TypeId smallint NOT NULL, SurrogateId bigint NOT NULL PRIMARY KEY (TypeId, SurrogateId), KeepHistory bit)
 
+  -- perform retry check in transaction to hold locks
   IF @InitialTranCount = 0
   BEGIN
     IF EXISTS (SELECT *
@@ -304,73 +690,84 @@ BEGIN TRY
     IF @RaiseExceptionOnConflict = 1 AND EXISTS (SELECT * FROM @ResourceInfos WHERE (PreviousVersion IS NOT NULL AND Version <= PreviousVersion) OR (PreviousSurrogateId IS NOT NULL AND SurrogateId <= PreviousSurrogateId))
       THROW 50409, 'Resource has been recently updated or added, please compare the resource content in code for any duplicate updates', 1
 
-    INSERT INTO @PreviousSurrogateIds (TypeId, SurrogateId, KeepHistory)
-      SELECT B.ResourceTypeId, B.ResourceSurrogateId, convert(bit, max(convert(tinyint, A.KeepHistory)))
-        FROM @Resources A
-             JOIN dbo.Resource B
-               ON B.ResourceTypeId = A.ResourceTypeId
-              AND B.ResourceId = A.ResourceId
-              AND B.IsHistory = 0
-        WHERE A.HasVersionToCompare = 1
-        GROUP BY B.ResourceTypeId, B.ResourceSurrogateId
-
-    IF @@rowcount > 0
+    IF @IsAppLevelTx = 0
     BEGIN
-      UPDATE dbo.Resource
-        SET IsHistory = 1
-        WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 1)
-      SET @AffectedRows += @@rowcount
+      INSERT INTO @PreviousSurrogateIds (TypeId, SurrogateId, KeepHistory)
+        SELECT B.ResourceTypeId, B.ResourceSurrogateId, convert(bit, max(convert(tinyint, A.KeepHistory)))
+          FROM @Resources A
+               JOIN dbo.Resource B
+                 ON B.ResourceTypeId = A.ResourceTypeId
+                AND B.ResourceId = A.ResourceId
+                AND B.IsHistory = 0
+          WHERE A.HasVersionToCompare = 1
+          GROUP BY B.ResourceTypeId, B.ResourceSurrogateId
 
-      IF @IsResourceChangeCaptureEnabled = 1 AND NOT EXISTS (SELECT * FROM dbo.Parameters WHERE Id = 'InvisibleHistory.IsEnabled' AND Number = 0)
+      IF @@rowcount > 0
+      BEGIN
         UPDATE dbo.Resource
           SET IsHistory = 1
-             ,RawResource = 0xF
-             ,SearchParamHash = NULL
-             ,HistoryTransactionId = @EffectiveResourceTransactionId
-          WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
-      ELSE
-        DELETE FROM dbo.Resource WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
-      SET @AffectedRows += @@rowcount
+          WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 1)
+        SET @AffectedRows += @@rowcount
 
-      DELETE FROM dbo.ResourceWriteClaim WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.ReferenceSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenText WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.StringSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.UriSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.NumberSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.QuantitySearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.DateTimeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.VectorSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.ReferenceTokenCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenTokenCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenDateTimeCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenQuantityCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenStringCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
-      DELETE FROM dbo.TokenNumberNumberCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
-      SET @AffectedRows += @@rowcount
+        IF @IsResourceChangeCaptureEnabled = 1 AND NOT EXISTS (SELECT * FROM dbo.Parameters WHERE Id = 'InvisibleHistory.IsEnabled' AND Number = 0)
+          UPDATE dbo.Resource
+            SET IsHistory = 1
+               ,RawResource = 0xF
+               ,SearchParamHash = NULL
+               ,HistoryTransactionId = @TransactionId
+            WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
+        ELSE
+          DELETE FROM dbo.Resource WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
+        SET @AffectedRows += @@rowcount
+
+        DELETE FROM dbo.ResourceWriteClaim WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.ReferenceSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenText WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.StringSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.UriSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.NumberSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.QuantitySearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.DateTimeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.VectorSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.ReferenceTokenCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenTokenCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenDateTimeCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenQuantityCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenStringCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+        DELETE FROM dbo.TokenNumberNumberCompositeSearchParam WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId)
+        SET @AffectedRows += @@rowcount
+      END
     END
 
     INSERT INTO dbo.Resource
            ( ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, TransactionId )
-      SELECT ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, @EffectiveResourceTransactionId
+      SELECT ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, @TransactionId
         FROM @Resources
     SET @AffectedRows += @@rowcount
+
+    IF @IsAppLevelTx = 1
+    BEGIN
+      INSERT INTO dbo.GlobalTransactionWrites
+             ( TransactionId,  ResourceTypeId, ResourceId, ResourceSurrogateId, Version, IsHistory, IsDeleted, KeepHistory, HasVersionToCompare, IsResourceChangeCaptureEnabled )
+        SELECT @TransactionId, ResourceTypeId, ResourceId, ResourceSurrogateId, Version, IsHistory, IsDeleted, KeepHistory, HasVersionToCompare, @IsResourceChangeCaptureEnabled
+          FROM @Resources;
+    END
 
     INSERT INTO dbo.ResourceWriteClaim
            ( ResourceSurrogateId, ClaimTypeId, ClaimValue )
@@ -615,7 +1012,7 @@ BEGIN TRY
     SET @AffectedRows += @@rowcount
   END
 
-  IF @IsResourceChangeCaptureEnabled = 1
+  IF @IsResourceChangeCaptureEnabled = 1 AND @IsAppLevelTx = 0
     EXECUTE dbo.CaptureResourceIdsForChanges @Resources
 
   IF @TransactionId IS NOT NULL
@@ -645,12 +1042,13 @@ BEGIN CATCH
 END CATCH
 GO
 
+-- 2.5 Patch dbo.MergeResourcesAndSearchParams to accept and forward @IsAppLevelTx.
 CREATE OR ALTER PROCEDURE dbo.MergeResourcesAndSearchParams
-    @AffectedRows int = 0 OUT
-    ,@RaiseExceptionOnConflict bit = 1
+     @SearchParams dbo.SearchParamList READONLY
+    ,@ReindexId bigint = NULL
     ,@IsResourceChangeCaptureEnabled bit = 0
     ,@TransactionId bigint = NULL
-    ,@ExternalTransactionId bigint = NULL
+    ,@IsAppLevelTx bit = 0
     ,@Resources dbo.ResourceList READONLY
     ,@ResourceWriteClaims dbo.ResourceWriteClaimList READONLY
     ,@ReferenceSearchParams dbo.ReferenceSearchParamList READONLY
@@ -668,27 +1066,28 @@ CREATE OR ALTER PROCEDURE dbo.MergeResourcesAndSearchParams
     ,@TokenQuantityCompositeSearchParams dbo.TokenQuantityCompositeSearchParamList READONLY
     ,@TokenStringCompositeSearchParams dbo.TokenStringCompositeSearchParamList READONLY
     ,@TokenNumberNumberCompositeSearchParams dbo.TokenNumberNumberCompositeSearchParamList READONLY
-    ,@SearchParams dbo.SearchParamList READONLY
 AS
-SET NOCOUNT ON
+set nocount on
 DECLARE @SP varchar(100) = object_name(@@procid)
-       ,@Mode varchar(200) = ''
+       ,@Mode varchar(200) = 'R='+convert(varchar,(SELECT count(*) FROM @Resources))+' SP='+convert(varchar,(SELECT count(*) FROM @SearchParams))+' AT='+convert(varchar,@IsAppLevelTx)
        ,@st datetime = getUTCdate()
-       ,@MergeAffectedRows int = 0
-       ,@SearchParamAffectedRows int = 0
-
-SET @AffectedRows = 0
+       ,@Rows int = 0
 
 BEGIN TRY
-    BEGIN TRANSACTION
+  SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
 
-        EXECUTE dbo.MergeResources
-            @AffectedRows = @MergeAffectedRows OUT
-            ,@RaiseExceptionOnConflict = @RaiseExceptionOnConflict
+  BEGIN TRANSACTION
+
+  EXECUTE dbo.MergeSearchParams @SearchParams, @ReindexId
+
+  IF EXISTS (SELECT * FROM @Resources)
+    EXECUTE dbo.MergeResources
+             @AffectedRows = @Rows OUTPUT
+            ,@RaiseExceptionOnConflict = 1
             ,@IsResourceChangeCaptureEnabled = @IsResourceChangeCaptureEnabled
             ,@TransactionId = @TransactionId
             ,@SingleTransaction = 1
-            ,@ExternalTransactionId = @ExternalTransactionId
+            ,@IsAppLevelTx = @IsAppLevelTx
             ,@Resources = @Resources
             ,@ResourceWriteClaims = @ResourceWriteClaims
             ,@ReferenceSearchParams = @ReferenceSearchParams
@@ -705,60 +1104,279 @@ BEGIN TRY
             ,@TokenDateTimeCompositeSearchParams = @TokenDateTimeCompositeSearchParams
             ,@TokenQuantityCompositeSearchParams = @TokenQuantityCompositeSearchParams
             ,@TokenStringCompositeSearchParams = @TokenStringCompositeSearchParams
-            ,@TokenNumberNumberCompositeSearchParams = @TokenNumberNumberCompositeSearchParams
+            ,@TokenNumberNumberCompositeSearchParams = @TokenNumberNumberCompositeSearchParams;
+  ELSE
+    IF @TransactionId IS NOT NULL
+      EXECUTE dbo.MergeResourcesCommitTransaction @TransactionId
 
-        EXECUTE dbo.MergeSearchParams
-            @SearchParams = @SearchParams
+  COMMIT TRANSACTION
 
-        SET @SearchParamAffectedRows = @@rowcount
-        SET @AffectedRows = @MergeAffectedRows + @SearchParamAffectedRows
-
-    COMMIT TRANSACTION
-
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@AffectedRows
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Action='Merge',@Rows=@Rows
 END TRY
 BEGIN CATCH
-    IF @@trancount > 0 ROLLBACK TRANSACTION
-    IF error_number() = 1750 THROW
-    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
-    THROW
+  IF @@trancount > 0 ROLLBACK TRANSACTION;
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
+  THROW
 END CATCH
 GO
 
-CREATE OR ALTER PROCEDURE dbo.GetResources @ResourceKeys dbo.ResourceKeyList READONLY
+-- 2.6 Shard finalization sproc (idempotent commit cleanup or abort compensation):
+--     * @Committed = 1: flips older IsHistory = 0 rows of updated resources to history
+--       (respecting KeepHistory & InvisibleHistory), deletes their search params,
+--       captures deferred ResourceChangeData entries, and removes tracking rows.
+--     * @Committed = 0: compensates an aborted global transaction by deleting the newly
+--       inserted rows and all their search params, removing tracking rows, and marking
+--       the shard's dbo.Transactions row failed.
+CREATE OR ALTER PROCEDURE dbo.FinalizeGlobalTransaction
+    @TransactionId bigint,
+    @Committed     bit,
+    @AffectedRows  int = 0 OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @st datetime = getUTCdate();
+    DECLARE @SP varchar(100) = object_name(@@procid);
+    DECLARE @Mode varchar(100) = 'T=' + CONVERT(varchar, @TransactionId) + ' C=' + CONVERT(varchar, @Committed);
+
+    SET @AffectedRows = 0;
+
+    DECLARE @TargetSurrogateIds TABLE
+    (
+        TypeId                         smallint NOT NULL,
+        SurrogateId                    bigint   NOT NULL,
+        KeepHistory                    bit      NOT NULL,
+        IsResourceChangeCaptureEnabled bit      NOT NULL,
+
+        PRIMARY KEY (TypeId, SurrogateId)
+    );
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @Committed = 1
+        BEGIN
+            INSERT INTO @TargetSurrogateIds (TypeId, SurrogateId, KeepHistory, IsResourceChangeCaptureEnabled)
+            SELECT R.ResourceTypeId,
+                   R.ResourceSurrogateId,
+                   CONVERT(bit, MAX(CONVERT(tinyint, W.KeepHistory))),
+                   CONVERT(bit, MAX(CONVERT(tinyint, W.IsResourceChangeCaptureEnabled)))
+            FROM dbo.GlobalTransactionWrites W
+            JOIN dbo.Resource R
+              ON R.ResourceTypeId = W.ResourceTypeId
+             AND R.ResourceId = W.ResourceId
+             AND R.IsHistory = 0
+             AND R.ResourceSurrogateId < W.ResourceSurrogateId
+             AND ISNULL(R.TransactionId, -1) <> @TransactionId
+            WHERE W.TransactionId = @TransactionId
+              AND W.IsHistory = 0
+              AND W.HasVersionToCompare = 1
+            GROUP BY R.ResourceTypeId, R.ResourceSurrogateId;
+
+            IF @@ROWCOUNT > 0
+            BEGIN
+                UPDATE dbo.Resource
+                SET IsHistory = 1
+                WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId AND T.KeepHistory = 1);
+                SET @AffectedRows += @@ROWCOUNT;
+
+                IF NOT EXISTS (SELECT 1 FROM dbo.Parameters WHERE Id = 'InvisibleHistory.IsEnabled' AND Number = 0)
+                BEGIN
+                    UPDATE dbo.Resource
+                    SET IsHistory = 1,
+                        RawResource = 0xF,
+                        SearchParamHash = NULL,
+                        HistoryTransactionId = @TransactionId
+                    WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId AND T.KeepHistory = 0 AND T.IsResourceChangeCaptureEnabled = 1);
+                    SET @AffectedRows += @@ROWCOUNT;
+
+                    DELETE FROM dbo.Resource
+                    WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId AND T.KeepHistory = 0 AND T.IsResourceChangeCaptureEnabled = 0);
+                    SET @AffectedRows += @@ROWCOUNT;
+                END
+                ELSE
+                BEGIN
+                    DELETE FROM dbo.Resource
+                    WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId AND T.KeepHistory = 0);
+                    SET @AffectedRows += @@ROWCOUNT;
+                END
+
+                DELETE FROM dbo.ResourceWriteClaim WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.ReferenceSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenText WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.StringSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.UriSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.NumberSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.QuantitySearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.DateTimeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.VectorSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.ReferenceTokenCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenTokenCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenDateTimeCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenQuantityCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenStringCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenNumberNumberCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+            END
+
+            -- Emit deferred change-feed entries only upon commit finalization.
+            IF EXISTS (SELECT 1 FROM dbo.GlobalTransactionWrites WHERE TransactionId = @TransactionId AND IsResourceChangeCaptureEnabled = 1 AND IsHistory = 0)
+            BEGIN
+                INSERT INTO dbo.ResourceChangeData (ResourceId, ResourceTypeId, ResourceVersion, ResourceChangeTypeId)
+                SELECT ResourceId,
+                       ResourceTypeId,
+                       Version,
+                       CASE WHEN IsDeleted = 1 THEN 2 WHEN Version > 1 THEN 1 ELSE 0 END
+                FROM dbo.GlobalTransactionWrites
+                WHERE TransactionId = @TransactionId
+                  AND IsResourceChangeCaptureEnabled = 1
+                  AND IsHistory = 0;
+            END
+
+            DELETE FROM dbo.GlobalTransactionWrites
+            WHERE TransactionId = @TransactionId;
+        END
+        ELSE
+        BEGIN
+            -- Abort compensation: delete every row written by @TransactionId and its search params.
+            INSERT INTO @TargetSurrogateIds (TypeId, SurrogateId, KeepHistory, IsResourceChangeCaptureEnabled)
+            SELECT ResourceTypeId, ResourceSurrogateId, 0, 0
+            FROM dbo.GlobalTransactionWrites
+            WHERE TransactionId = @TransactionId;
+
+            IF @@ROWCOUNT > 0
+            BEGIN
+                DELETE FROM dbo.ResourceWriteClaim WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.ReferenceSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenText WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.StringSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.UriSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.NumberSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.QuantitySearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.DateTimeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.VectorSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.ReferenceTokenCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenTokenCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenDateTimeCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenQuantityCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenStringCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+                DELETE FROM dbo.TokenNumberNumberCompositeSearchParam WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+
+                DELETE FROM dbo.Resource
+                WHERE EXISTS (SELECT 1 FROM @TargetSurrogateIds T WHERE T.TypeId = ResourceTypeId AND T.SurrogateId = ResourceSurrogateId);
+                SET @AffectedRows += @@ROWCOUNT;
+            END
+
+            DELETE FROM dbo.GlobalTransactionWrites
+            WHERE TransactionId = @TransactionId;
+
+            UPDATE dbo.Transactions
+            SET IsCompleted = 1,
+                EndDate = ISNULL(EndDate, getUTCdate()),
+                IsSuccess = 0,
+                FailureReason = ISNULL(FailureReason, 'Global transaction aborted')
+            WHERE SurrogateIdRangeFirstValue = @TransactionId;
+        END
+
+        COMMIT TRANSACTION;
+
+        EXECUTE dbo.LogEvent @Process=@SP, @Mode=@Mode, @Status='End', @Start=@st, @Rows=@AffectedRows;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        IF error_number() = 1750 THROW;
+        EXECUTE dbo.LogEvent @Process=@SP, @Mode=@Mode, @Status='Error', @Start=@st;
+        THROW;
+    END CATCH
+END
+GO
+
+-- 2.7 Patch dbo.GetResources:
+--     * Tolerates multiple IsHistory = 0 rows via CROSS APPLY TOP 1 ORDER BY ResourceSurrogateId DESC.
+--     * Accepts optional @VisibilityBoundary bigint = NULL (passed only when AppLevelTx is active)
+--       so point reads, vreads, and If-Match precondition lookups agree with search visibility.
+CREATE OR ALTER PROCEDURE dbo.GetResources
+    @ResourceKeys       dbo.ResourceKeyList READONLY,
+    @VisibilityBoundary bigint = NULL
 AS
 set nocount on
 DECLARE @st datetime = getUTCdate()
-       ,@SP varchar(100) = object_name(@@procid)
+       ,@SP varchar(100) = 'GetResources'
        ,@InputRows int
        ,@DummyTop bigint = 9223372036854775807
-       ,@NotNullVersions int
+       ,@NotNullVersionExists bit
+       ,@NullVersionExists bit
+       ,@MinRT smallint
+       ,@MaxRT smallint
 
-SELECT @InputRows = count(*), @NotNullVersions = count(Version) FROM @ResourceKeys
+SELECT @MinRT = min(ResourceTypeId), @MaxRT = max(ResourceTypeId), @InputRows = count(*), @NotNullVersionExists = max(CASE WHEN Version IS NOT NULL THEN 1 ELSE 0 END), @NullVersionExists = max(CASE WHEN Version IS NULL THEN 1 ELSE 0 END) FROM @ResourceKeys
+
+DECLARE @Mode varchar(150) = 'RT=['+convert(varchar,@MinRT)+','+convert(varchar,@MaxRT)+'] Cnt='+convert(varchar,@InputRows)+' NNVE='+convert(varchar,@NotNullVersionExists)+' NVE='+convert(varchar,@NullVersionExists)+' VB='+isnull(convert(varchar,@VisibilityBoundary),'NULL')
 
 BEGIN TRY
-  IF @NotNullVersions > 0
-    SELECT ResourceTypeId
-          ,ResourceId
-          ,ResourceSurrogateId
-          ,Version
-          ,IsDeleted
-          ,IsHistory
-          ,RawResource
-          ,IsRawResourceMetaSet
-          ,SearchParamHash
-      FROM (SELECT B.ResourceTypeId
-                  ,B.ResourceId
-                  ,ResourceSurrogateId
-                  ,B.Version
-                  ,IsDeleted
-                  ,IsHistory
-                  ,RawResource
-                  ,IsRawResourceMetaSet
-                  ,SearchParamHash
-              FROM (SELECT TOP (@DummyTop) * FROM @ResourceKeys WHERE Version IS NOT NULL) A
-                   JOIN dbo.Resource B WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId_Version) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId AND B.Version = A.Version
-            UNION ALL
+  IF @NotNullVersionExists = 1
+    IF @NullVersionExists = 0
+      SELECT B.ResourceTypeId
+            ,B.ResourceId
+            ,ResourceSurrogateId
+            ,B.Version
+            ,IsDeleted
+            ,IsHistory
+            ,RawResource
+            ,IsRawResourceMetaSet
+            ,SearchParamHash
+        FROM (SELECT TOP (@DummyTop) * FROM @ResourceKeys) A
+             JOIN dbo.Resource B WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId_Version) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId AND B.Version = A.Version
+        WHERE (@VisibilityBoundary IS NULL OR B.TransactionId IS NULL OR B.TransactionId <= @VisibilityBoundary)
+        OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
+    ELSE
+      SELECT *
+        FROM (SELECT B.ResourceTypeId
+                    ,B.ResourceId
+                    ,ResourceSurrogateId
+                    ,B.Version
+                    ,IsDeleted
+                    ,IsHistory
+                    ,RawResource
+                    ,IsRawResourceMetaSet
+                    ,SearchParamHash
+                FROM (SELECT TOP (@DummyTop) * FROM @ResourceKeys WHERE Version IS NOT NULL) A
+                     JOIN dbo.Resource B WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId_Version) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId AND B.Version = A.Version
+                WHERE (@VisibilityBoundary IS NULL OR B.TransactionId IS NULL OR B.TransactionId <= @VisibilityBoundary)
+              UNION ALL
               SELECT B.ResourceTypeId
                     ,B.ResourceId
                     ,B.ResourceSurrogateId
@@ -784,6 +1402,7 @@ BEGIN TRY
                          WHERE R.ResourceTypeId = A.ResourceTypeId
                            AND R.ResourceId = A.ResourceId
                            AND R.IsHistory = 0
+                           AND (@VisibilityBoundary IS NULL OR R.TransactionId IS NULL OR R.TransactionId <= @VisibilityBoundary)
                          ORDER BY R.ResourceSurrogateId DESC
                      ) B
              ) A
@@ -814,15 +1433,133 @@ BEGIN TRY
                WHERE R.ResourceTypeId = A.ResourceTypeId
                  AND R.ResourceId = A.ResourceId
                  AND R.IsHistory = 0
+                 AND (@VisibilityBoundary IS NULL OR R.TransactionId IS NULL OR R.TransactionId <= @VisibilityBoundary)
                ORDER BY R.ResourceSurrogateId DESC
            ) B
       OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
 
-  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@InputRows,@Status='End',@Start=@st,@Rows=@@rowcount
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@@rowcount
 END TRY
 BEGIN CATCH
   IF error_number() = 1750 THROW
-  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@InputRows,@Status='Error',@Start=@st;
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
   THROW
 END CATCH
+GO
+
+-- 2.8 Patch dbo.GetResourcesByTypeAndSurrogateIdRange to accept optional @VisibilityBoundary
+--     and deduplicate coexisting IsHistory = 0 rows when @IncludeHistory = 0.
+CREATE OR ALTER PROCEDURE dbo.GetResourcesByTypeAndSurrogateIdRange
+    @ResourceTypeId     smallint,
+    @StartId            bigint,
+    @EndId              bigint,
+    @GlobalEndId        bigint = NULL,
+    @IncludeHistory     bit    = 0,
+    @IncludeDeleted     bit    = 0,
+    @VisibilityBoundary bigint = NULL
+AS
+set nocount on
+DECLARE @SP varchar(100) = 'GetResourcesByTypeAndSurrogateIdRange'
+       ,@Mode varchar(150) = 'RT='+isnull(convert(varchar,@ResourceTypeId),'NULL')
+                           +' S='+isnull(convert(varchar,@StartId),'NULL')
+                           +' E='+isnull(convert(varchar,@EndId),'NULL')
+                           +' GE='+isnull(convert(varchar,@GlobalEndId),'NULL')
+                           +' HI='+isnull(convert(varchar,@IncludeHistory),'NULL')
+                           +' DE='+isnull(convert(varchar,@IncludeDeleted),'NULL')
+                           +' VB='+isnull(convert(varchar,@VisibilityBoundary),'NULL')
+       ,@st datetime = getUTCdate()
+       ,@DummyTop bigint = 9223372036854775807
+
+BEGIN TRY
+  DECLARE @ResourceIds TABLE (ResourceId varchar(128) COLLATE Latin1_General_100_CS_AS PRIMARY KEY)
+  DECLARE @SurrogateIds TABLE (MaxSurrogateId bigint PRIMARY KEY)
+
+  IF @GlobalEndId IS NOT NULL AND @IncludeHistory = 0 -- snapshot view
+  BEGIN
+    INSERT INTO @ResourceIds
+      SELECT DISTINCT ResourceId
+        FROM dbo.Resource
+        WHERE ResourceTypeId = @ResourceTypeId
+          AND ResourceSurrogateId BETWEEN @StartId AND @EndId
+          AND IsHistory = 1
+          AND (IsDeleted = 0 OR @IncludeDeleted = 1)
+          AND (@VisibilityBoundary IS NULL OR TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+        OPTION (MAXDOP 1)
+
+    IF @@rowcount > 0
+      INSERT INTO @SurrogateIds
+        SELECT ResourceSurrogateId
+          FROM (SELECT ResourceId, ResourceSurrogateId, RowId = row_number() OVER (PARTITION BY ResourceId ORDER BY ResourceSurrogateId DESC)
+                  FROM dbo.Resource WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId_Version)
+                  WHERE ResourceTypeId = @ResourceTypeId
+                    AND ResourceId IN (SELECT TOP (@DummyTop) ResourceId FROM @ResourceIds)
+                    AND ResourceSurrogateId BETWEEN @StartId AND @GlobalEndId
+                    AND (@VisibilityBoundary IS NULL OR TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+               ) A
+          WHERE RowId = 1
+            AND ResourceSurrogateId BETWEEN @StartId AND @EndId
+          OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
+  END
+
+  IF @VisibilityBoundary IS NOT NULL AND @IncludeHistory = 0
+  BEGIN
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory
+      FROM (
+        SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory,
+               ROW_NUMBER() OVER (PARTITION BY ResourceId ORDER BY ResourceSurrogateId DESC) AS RowNum
+          FROM dbo.Resource
+          WHERE ResourceTypeId = @ResourceTypeId
+            AND ResourceSurrogateId BETWEEN @StartId AND @EndId
+            AND IsHistory = 0
+            AND (IsDeleted = 0 OR @IncludeDeleted = 1)
+            AND (TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+      ) D
+      WHERE D.RowNum = 1
+    UNION ALL
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory
+      FROM @SurrogateIds
+           INNER LOOP JOIN dbo.Resource WITH (FORCESEEK (PKC_Resource (ResourceTypeId, ResourceSurrogateId))) ON ResourceTypeId = @ResourceTypeId AND ResourceSurrogateId = MaxSurrogateId
+      WHERE IsHistory = 1
+        AND (IsDeleted = 0 OR @IncludeDeleted = 1)
+        AND (TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+      OPTION (MAXDOP 1)
+  END
+  ELSE
+  BEGIN
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory
+      FROM dbo.Resource
+      WHERE ResourceTypeId = @ResourceTypeId
+        AND ResourceSurrogateId BETWEEN @StartId AND @EndId
+        AND (IsHistory = 0 OR @IncludeHistory = 1)
+        AND (IsDeleted = 0 OR @IncludeDeleted = 1)
+        AND (@VisibilityBoundary IS NULL OR TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+    UNION ALL
+    SELECT ResourceTypeId, ResourceId, Version, IsDeleted, ResourceSurrogateId, RequestMethod, IsMatch = convert(bit,1), IsPartial = convert(bit,0), IsRawResourceMetaSet, SearchParamHash, RawResource, IsHistory
+      FROM @SurrogateIds
+           INNER LOOP JOIN dbo.Resource WITH (FORCESEEK (PKC_Resource (ResourceTypeId, ResourceSurrogateId))) ON ResourceTypeId = @ResourceTypeId AND ResourceSurrogateId = MaxSurrogateId
+      WHERE IsHistory = 1
+        AND (IsDeleted = 0 OR @IncludeDeleted = 1)
+        AND (@VisibilityBoundary IS NULL OR TransactionId IS NULL OR TransactionId <= @VisibilityBoundary)
+      OPTION (MAXDOP 1)
+  END
+
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@@rowcount
+END TRY
+BEGIN CATCH
+  IF error_number() = 1750 THROW
+  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
+  THROW
+END CATCH
+GO
+
+-- Record Shard DB patch marker (verified once per DB by AppLevelTxPatchVerifier).
+IF EXISTS (SELECT 1 FROM dbo.Parameters WHERE Id = 'Sharding.AppLevelTxPatch.Shard')
+    UPDATE dbo.Parameters
+    SET Number = 2,
+        Char = 'Branch2-AppLevelTx-Shard-v2',
+        Date = getUTCdate()
+    WHERE Id = 'Sharding.AppLevelTxPatch.Shard';
+ELSE
+    INSERT INTO dbo.Parameters (Id, Number, Char, Date)
+    VALUES ('Sharding.AppLevelTxPatch.Shard', 2, 'Branch2-AppLevelTx-Shard-v2', getUTCdate());
 GO

@@ -78,6 +78,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private readonly List<(int position, bool insideHash)> _queryShapePositions = [];
         private readonly ILogger _logger;
         private readonly GlobalTransactionVisibilitySnapshot _appLevelTxVisibility;
+        private readonly AppLevelTxSearchRewriteMode _appLevelTxSearchRewriteMode;
 
         public SqlQueryGenerator(
             IndentedStringBuilder sb,
@@ -90,7 +91,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             SqlException sqlException = null,
             bool enableChainSourceDeduplication = false,
             ILogger logger = null,
-            GlobalTransactionVisibilitySnapshot appLevelTxVisibility = null)
+            GlobalTransactionVisibilitySnapshot appLevelTxVisibility = null,
+            AppLevelTxSearchRewriteMode appLevelTxSearchRewriteMode = AppLevelTxSearchRewriteMode.FullDedup)
         {
             EnsureArg.IsNotNull(sb, nameof(sb));
             EnsureArg.IsNotNull(parameters, nameof(parameters));
@@ -108,6 +110,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _enableChainSourceDeduplication = enableChainSourceDeduplication;
             _logger = logger ?? NullLogger.Instance;
             _appLevelTxVisibility = appLevelTxVisibility;
+            _appLevelTxSearchRewriteMode = appLevelTxSearchRewriteMode;
 
             if (sqlException?.Number == SqlErrorCodes.QueryProcessorNoQueryPlan)
             {
@@ -306,8 +309,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             string resourceTableAlias = "r";
             bool selectingFromResourceTable;
-            bool applyAppLevelTxRewrite = IsAppLevelTxRewriteActive(context);
+            bool applyAppLevelTxVisibility = _appLevelTxVisibility != null;
+            bool applyAppLevelTxDedup = IsAppLevelTxDedupActive(context);
             bool hasIncludes = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
+            bool useKeyOnlyDedup = applyAppLevelTxDedup &&
+                !searchOptions.CountOnly &&
+                !hasIncludes &&
+                !_semanticMatchesRankedInTop &&
+                _appLevelTxSearchRewriteMode == AppLevelTxSearchRewriteMode.KeyOnlyDedup;
 
             StringBuilder.Append("SELECT ");
             if (!hasParametersHash && expression.SearchParamTableExpressions.Count == 0)
@@ -317,17 +326,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (searchOptions.CountOnly)
             {
-                if (applyAppLevelTxRewrite && !IsIncludesCount(context))
+                if (applyAppLevelTxDedup && !IsIncludesCount(context))
                 {
                     selectingFromResourceTable = true;
 
                     // Deduplicate multiple IsHistory = 0 rows and enforce the global visibility watermark before counting.
+                    // RawResource is never projected, and IsDeleted is filtered after RowNum = 1 so unfinalized deletes cannot resurrect old versions.
                     StringBuilder.AppendLine("count_big(*) FROM (");
-                    StringBuilder.Append("SELECT ROW_NUMBER() OVER (PARTITION BY ")
+                    StringBuilder.Append("SELECT ")
+                        .Append(VLatest.Resource.IsDeleted, resourceTableAlias).Append(", ")
+                        .Append("ROW_NUMBER() OVER (PARTITION BY ")
                         .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(", ")
                         .Append(VLatest.Resource.ResourceId, resourceTableAlias)
                         .Append(" ORDER BY ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias)
                         .AppendLine(" DESC) AS RowNum");
+                }
+                else if (applyAppLevelTxVisibility && !IsIncludesCount(context))
+                {
+                    selectingFromResourceTable = true;
+                    StringBuilder.AppendLine(expression.SearchParamTableExpressions.Count > 0 ? "count_big(DISTINCT r.ResourceSurrogateId)" : "count_big(*)");
                 }
                 else if (isVectorSearch)
                 {
@@ -357,84 +374,124 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 selectingFromResourceTable = true;
 
-                if (applyAppLevelTxRewrite)
-                {
-                    // Defer TOP until after ROW_NUMBER() deduplication and global visibility filtering.
-                    // When includes are present, matches were already paged in HandleTableKindTop after visibility + dedup.
-                    if (!hasIncludes && !_semanticMatchesRankedInTop)
-                    {
-                        StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ");
-                    }
+                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match.
+                // Vector search suppresses the Top CTE that carries IsMatch/IsPartial, and every ranked row is a match,
+                // unless includes are expanded, in which case Top ranks the matches and the CTE marks them.
+                bool selectMatchBitFromCte = expression.SearchParamTableExpressions.Count > 0 && (!isVectorSearch || _semanticMatchesRankedInTop);
 
-                    AppendAppLevelTxOuterSelectColumns(context, isVectorSearch, "t");
+                if (useKeyOnlyDedup)
+                {
+                    // Optimized AppLevelTx variant: deduplicate and apply TOP on narrow key columns without RawResource,
+                    // then join dbo.Resource once on the clustered key for the surviving page rows only.
+                    AppendAppLevelTxOuterSelectColumns(context, isVectorSearch, resourceAlias: "rOut", metaAlias: "page");
+                    StringBuilder.AppendLine(" FROM (");
+                    StringBuilder.Append("SELECT TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ");
+                    AppendAppLevelTxKeyOnlyPageColumns(context, isVectorSearch, "t");
                     StringBuilder.AppendLine(" FROM (");
                     StringBuilder.Append("SELECT dedupSrc.*, ROW_NUMBER() OVER (PARTITION BY ")
                         .Append(VLatest.Resource.ResourceTypeId, "dedupSrc").Append(", ")
                         .Append(VLatest.Resource.ResourceId, "dedupSrc")
                         .Append(" ORDER BY ").Append(VLatest.Resource.ResourceSurrogateId, "dedupSrc")
-                        .Append(hasIncludes ? " DESC, dedupSrc.IsMatch DESC) AS RowNum FROM (" : " DESC) AS RowNum FROM (");
-                }
-                else if ((expression.SearchParamTableExpressions.Count == 0 || isVectorSearch) && !_semanticMatchesRankedInTop)
-                {
-                    // When there are no SearchParamTableExpressions, we need TOP on the outer SELECT (after ORDER BY)
-                    // to ensure pagination works correctly. Previously TOP was in the inner subquery without ORDER BY,
-                    // causing SQL Server to return arbitrary rows before the outer ORDER BY reordered them.
-                    // Fix for pagination bug introduced in commit 6dd540c7d.
-                    // When the Top CTE pages semantic matches for includes, the result also holds included resources, so it is not limited here.
-                    StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") * FROM (");
+                        .AppendLine(" DESC) AS RowNum FROM (");
+
+                    StringBuilder.Append("SELECT DISTINCT ")
+                        .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.ResourceId, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.IsDeleted, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(", ");
+                    StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
+                    StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsPartial AS bit) AS IsPartial" : "CAST(0 AS bit) AS IsPartial");
+
+                    if (isVectorSearch)
+                    {
+                        StringBuilder.Append(", semantic.SemanticDistance");
+                    }
+
+                    if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
+                    {
+                        StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append(".SortValue");
+                    }
+
+                    StringBuilder.AppendLine();
                 }
                 else
                 {
-                    StringBuilder.Append("* FROM (");
+                    if (applyAppLevelTxDedup)
+                    {
+                        // FullDedup baseline (Sergey's Dec 4 model): defer TOP until after ROW_NUMBER() = 1 deduplication and visibility filtering.
+                        // When includes are present, matches were already paged in HandleTableKindTop after visibility + dedup.
+                        if (!hasIncludes && !_semanticMatchesRankedInTop)
+                        {
+                            StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ");
+                        }
+
+                        AppendAppLevelTxOuterSelectColumns(context, isVectorSearch, resourceAlias: "t", metaAlias: "t");
+                        StringBuilder.AppendLine(" FROM (");
+                        StringBuilder.Append("SELECT dedupSrc.*, ROW_NUMBER() OVER (PARTITION BY ")
+                            .Append(VLatest.Resource.ResourceTypeId, "dedupSrc").Append(", ")
+                            .Append(VLatest.Resource.ResourceId, "dedupSrc")
+                            .Append(" ORDER BY ").Append(VLatest.Resource.ResourceSurrogateId, "dedupSrc")
+                            .Append(hasIncludes ? " DESC, dedupSrc.IsMatch DESC) AS RowNum FROM (" : " DESC) AS RowNum FROM (");
+                    }
+                    else if ((expression.SearchParamTableExpressions.Count == 0 || isVectorSearch) && !_semanticMatchesRankedInTop)
+                    {
+                        // When there are no SearchParamTableExpressions, we need TOP on the outer SELECT (after ORDER BY)
+                        // to ensure pagination works correctly. Previously TOP was in the inner subquery without ORDER BY,
+                        // causing SQL Server to return arbitrary rows before the outer ORDER BY reordered them.
+                        // Fix for pagination bug introduced in commit 6dd540c7d.
+                        // When the Top CTE pages semantic matches for includes, the result also holds included resources, so it is not limited here.
+                        StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") * FROM (");
+                    }
+                    else
+                    {
+                        StringBuilder.Append("* FROM (");
+                    }
+
+                    // DISTINCT is used since different ctes may return the same resources due to _include and _include:iterate search parameters
+                    StringBuilder.Append("SELECT DISTINCT ");
+
+                    StringBuilder.Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.ResourceId, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.Version, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.IsDeleted, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(", ")
+                        .Append(VLatest.Resource.RequestMethod, resourceTableAlias).Append(", ");
+
+                    StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
+                    StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
+
+                    StringBuilder.Append(VLatest.Resource.IsRawResourceMetaSet, resourceTableAlias).Append(", ");
+
+                    if (_schemaInfo.Current >= SchemaVersionConstants.SearchParameterHashSchemaVersion)
+                    {
+                        StringBuilder.Append(VLatest.Resource.SearchParamHash, resourceTableAlias).Append(", ");
+                    }
+
+                    StringBuilder.Append(VLatest.Resource.RawResource, resourceTableAlias);
+
+                    if (_semanticMatchesRankedInTop)
+                    {
+                        // Matches carry the distance ranked by Top; included resources carry NULL.
+                        StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticDistanceColumnName);
+                    }
+                    else if (isVectorSearch)
+                    {
+                        StringBuilder.Append(", semantic.SemanticDistance");
+                    }
+
+                    if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
+                    {
+                        StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append(".SortValue");
+                    }
+
+                    StringBuilder.AppendLine();
                 }
-
-                // DISTINCT is used since different ctes may return the same resources due to _include and _include:iterate search parameters
-                StringBuilder.Append("SELECT DISTINCT ");
-
-                StringBuilder.Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(", ")
-                    .Append(VLatest.Resource.ResourceId, resourceTableAlias).Append(", ")
-                    .Append(VLatest.Resource.Version, resourceTableAlias).Append(", ")
-                    .Append(VLatest.Resource.IsDeleted, resourceTableAlias).Append(", ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(", ")
-                    .Append(VLatest.Resource.RequestMethod, resourceTableAlias).Append(", ");
-
-                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match.
-                // Vector search suppresses the Top CTE that carries IsMatch/IsPartial, and every ranked row is a match,
-                // unless includes are expanded, in which case Top ranks the matches and the CTE marks them.
-                bool selectMatchBitFromCte = expression.SearchParamTableExpressions.Count > 0 && (!isVectorSearch || _semanticMatchesRankedInTop);
-                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
-                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
-
-                StringBuilder.Append(VLatest.Resource.IsRawResourceMetaSet, resourceTableAlias).Append(", ");
-
-                if (_schemaInfo.Current >= SchemaVersionConstants.SearchParameterHashSchemaVersion)
-                {
-                    StringBuilder.Append(VLatest.Resource.SearchParamHash, resourceTableAlias).Append(", ");
-                }
-
-                StringBuilder.Append(VLatest.Resource.RawResource, resourceTableAlias);
-
-                if (_semanticMatchesRankedInTop)
-                {
-                    // Matches carry the distance ranked by Top; included resources carry NULL.
-                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticDistanceColumnName);
-                }
-                else if (isVectorSearch)
-                {
-                    StringBuilder.Append(", semantic.SemanticDistance");
-                }
-
-                if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
-                {
-                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append(".SortValue");
-                }
-
-                StringBuilder.AppendLine();
             }
 
             if (selectingFromResourceTable)
             {
-                if (expression.SearchParamTableExpressions.Count == 0 &&
+                if (!applyAppLevelTxDedup &&
+                    expression.SearchParamTableExpressions.Count == 0 &&
                     !context.ResourceVersionTypes.HasFlag(ResourceVersionType.History) &&
                     !context.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted) &&
                     expression.ResourceTableExpressions.Any(e => e.AcceptVisitor(ExpressionContainsParameterVisitor.Instance, SearchParameterNames.ResourceType)) &&
@@ -474,12 +531,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                     AppendHistoryClause(delimitedClause, context.ResourceVersionTypes);
 
-                    if (applyAppLevelTxRewrite)
+                    if (applyAppLevelTxVisibility)
                     {
                         AppendAppLevelTxVisibilityClause(delimitedClause, resourceTableAlias);
                     }
 
-                    AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
+                    // In AppLevelTx dedup mode, apply IsDeleted = 0 after ROW_NUMBER() = 1 so a committed-but-unfinalized
+                    // delete masks the older IsDeleted = 0 version instead of being filtered out before ranking.
+                    if (!applyAppLevelTxDedup)
+                    {
+                        AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
+                    }
 
                     if (isVectorSearch && !_semanticMatchesRankedInTop)
                     {
@@ -487,96 +549,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     }
                 }
 
-                if (searchOptions.CountOnly && applyAppLevelTxRewrite && !IsIncludesCount(context))
+                if (searchOptions.CountOnly && applyAppLevelTxDedup && !IsIncludesCount(context))
                 {
-                    StringBuilder.AppendLine(") AS dedup WHERE dedup.RowNum = 1");
+                    StringBuilder.Append(") AS dedup WHERE dedup.RowNum = 1");
+                    if (!context.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted))
+                    {
+                        StringBuilder.Append(" AND ").Append(VLatest.Resource.IsDeleted, "dedup").Append(" = 0");
+                    }
+
+                    StringBuilder.AppendLine();
                 }
 
                 if (!searchOptions.CountOnly)
                 {
                     var orderTableAlias = "t";
-                    if (applyAppLevelTxRewrite)
+                    if (applyAppLevelTxDedup)
                     {
-                        StringBuilder.Append(") AS dedupSrc) AS ").Append(orderTableAlias).Append(" WHERE ").Append(orderTableAlias).Append(".RowNum = 1 ORDER BY ");
+                        StringBuilder.Append(") AS dedupSrc) AS ").Append(orderTableAlias).Append(" WHERE ").Append(orderTableAlias).Append(".RowNum = 1");
+                        if (!context.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted))
+                        {
+                            StringBuilder.Append(" AND ").Append(VLatest.Resource.IsDeleted, orderTableAlias).Append(" = 0");
+                        }
+
+                        StringBuilder.Append(" ORDER BY ");
                     }
                     else
                     {
                         StringBuilder.Append(") AS ").Append(orderTableAlias).Append(" ORDER BY ");
                     }
 
-                    if (hasIncludes)
+                    AppendRootOrderByColumns(searchOptions, context, orderTableAlias, hasIncludes, isVectorSearch);
+
+                    if (useKeyOnlyDedup)
                     {
-                        // ensure the matches appear before includes
-                        StringBuilder.Append("IsMatch DESC, ");
-                    }
-
-                    if (isVectorSearch && (searchOptions.Sort.Count == 0 || IsScoreSort(searchOptions)))
-                    {
-                        StringBuilder
-                            .Append("SemanticDistance ASC, ")
-                            .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
-                    }
-                    else if (IsPrimaryKeySort(searchOptions))
-                    {
-                        StringBuilder.AppendDelimited(", ", searchOptions.Sort, (sb, sort) =>
-                        {
-                            Column column = sort.searchParameterInfo.Name switch
-                            {
-                                SearchParameterNames.ResourceType => VLatest.Resource.ResourceTypeId,
-                                SearchParameterNames.LastUpdated => VLatest.Resource.ResourceSurrogateId,
-                                _ => throw new InvalidOperationException($"Unexpected sort parameter {sort.searchParameterInfo.Name}"),
-                            };
-
-                            if (hasIncludes)
-                            {
-                                // when includes are present, we want to ensure that only matches sorted by the sort field
-                                sb.Append("(CASE WHEN IsMatch = 1 THEN ");
-                                sb.Append(column, orderTableAlias);
-                                sb.Append(" ELSE NULL END) ");
-                            }
-                            else
-                            {
-                                sb.Append(column, orderTableAlias).Append(" ");
-                            }
-
-                            sb.Append(sort.sortOrder == SortOrder.Ascending ? "ASC" : "DESC");
-                        });
-
-                        if (hasIncludes)
-                        {
-                            StringBuilder.Append(", (CASE WHEN IsMatch = 0 THEN ").Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ELSE NULL END) ASC, ");
-                            StringBuilder.Append("(CASE WHEN IsMatch = 0 THEN ").Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).Append(" ELSE NULL END) ASC ");
-                        }
-
-                        StringBuilder.AppendLine();
-                    }
-                    else if (IsSortValueNeeded(searchOptions) && !context.IsIncludesOperation)
-                    {
-                        if (hasIncludes)
-                        {
-                            StringBuilder
-                                .Append("(CASE WHEN IsMatch = 1 THEN ")
-                                .Append(orderTableAlias)
-                                .Append(".SortValue ELSE NULL END) ");
-                        }
-                        else
-                        {
-                            StringBuilder
-                                .Append(orderTableAlias)
-                                .Append(".SortValue ");
-                        }
-
-                        StringBuilder
-                            .Append(searchOptions.Sort[0].sortOrder == SortOrder.Ascending ? "ASC" : "DESC").Append(", ")
-                            .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
-                    }
-                    else
-                    {
-                        StringBuilder
-                            .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
+                        StringBuilder.Append(") AS page INNER JOIN ").Append(VLatest.Resource).Append(" rOut ON ")
+                            .Append(VLatest.Resource.ResourceTypeId, "rOut").Append(" = ").Append(VLatest.Resource.ResourceTypeId, "page").Append(" AND ")
+                            .Append(VLatest.Resource.ResourceSurrogateId, "rOut").Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, "page")
+                            .Append(" ORDER BY ");
+                        AppendRootOrderByColumns(searchOptions, context, "page", hasIncludes, isVectorSearch);
                     }
 
                     AddOptionClause();
@@ -1222,9 +1232,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             bool hasIncludeExpression = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
-            bool applyAppLevelTxRewrite = IsAppLevelTxRewriteActive(context);
+            bool applyAppLevelTxDedup = IsAppLevelTxDedupActive(context);
 
-            if (applyAppLevelTxRewrite && !hasIncludeExpression)
+            if (applyAppLevelTxDedup && !hasIncludeExpression)
             {
                 // Defer TOP pagination until VisitSqlRoot applies the global visibility watermark and ROW_NUMBER() = 1 deduplication.
                 StringBuilder.Append("SELECT DISTINCT T1, Sid1, 1 AS IsMatch, 0 AS IsPartial ")
@@ -1255,7 +1265,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // $includes, select only the matches actually returned so references from that extra match are excluded.
             var matchPageSize = IncludesContinuationToken.FromString(context.IncludesContinuationToken)?.MatchPageSize;
 
-            if (applyAppLevelTxRewrite && hasIncludeExpression)
+            if (applyAppLevelTxDedup && hasIncludeExpression)
             {
                 // For _include queries, enforce visibility and ROW_NUMBER() = 1 dedup before taking TOP so match pagination is accurate.
                 StringBuilder.Append("SELECT TOP (").Append(Parameters.AddParameter(matchPageSize ?? context.MaxItemCount + 1, includeInHash: false))
@@ -1266,7 +1276,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 using (StringBuilder.Indent())
                 {
-                    StringBuilder.Append("SELECT src.T1, src.Sid1")
+                    StringBuilder.Append("SELECT src.T1, src.Sid1, ").Append(VLatest.Resource.IsDeleted, "r")
                         .Append(sortExpression == null ? string.Empty : ", src.SortValue")
                         .Append(", ROW_NUMBER() OVER (PARTITION BY ")
                         .Append(VLatest.Resource.ResourceTypeId, "r").Append(", ")
@@ -1282,12 +1292,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     {
                         AppendHistoryClause(delimited, context.ResourceVersionTypes, tableAlias: "r");
                         AppendAppLevelTxVisibilityClause(delimited, "r");
-                        AppendDeletedClause(delimited, context.ResourceVersionTypes, tableAlias: "r");
                     }
                 }
 
                 StringBuilder.AppendLine(") AS deduped")
-                    .AppendLine("WHERE deduped.DedupRowNum = 1");
+                    .Append("WHERE deduped.DedupRowNum = 1");
+
+                if (!context.ResourceVersionTypes.HasFlag(ResourceVersionType.SoftDeleted))
+                {
+                    StringBuilder.Append(" AND ").Append(VLatest.Resource.IsDeleted, "deduped").Append(" = 0");
+                }
+
+                StringBuilder.AppendLine();
 
                 AppendOrderBy();
                 StringBuilder.AppendLine();
@@ -2576,7 +2592,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private bool IsAppLevelTxRewriteActive(SearchOptions context) =>
+        private bool IsAppLevelTxDedupActive(SearchOptions context) =>
             _appLevelTxVisibility != null &&
             context.ResourceVersionTypes.HasFlag(ResourceVersionType.Latest) &&
             !context.ResourceVersionTypes.HasFlag(ResourceVersionType.History);
@@ -2595,47 +2611,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 .Append(VLatest.Resource.TransactionId, tableAlias).Append(" IS NULL OR ")
                 .Append(VLatest.Resource.TransactionId, tableAlias).Append(" <= ").Append(boundaryParam)
                 .Append(") ");
-
-            if (_appLevelTxVisibility.AbortedTransactionIds.Count > 0)
-            {
-                delimited.BeginDelimitedElement();
-                StringBuilder.Append("(")
-                    .Append(VLatest.Resource.TransactionId, tableAlias).Append(" IS NULL OR ")
-                    .Append(VLatest.Resource.TransactionId, tableAlias).Append(" NOT IN (");
-
-                for (int i = 0; i < _appLevelTxVisibility.AbortedTransactionIds.Count; i++)
-                {
-                    if (i > 0)
-                    {
-                        StringBuilder.Append(", ");
-                    }
-
-                    SqlParameter abortedParam = Parameters.AddParameter(_appLevelTxVisibility.AbortedTransactionIds[i], includeInHash: false);
-                    StringBuilder.Append(abortedParam);
-                }
-
-                StringBuilder.Append(")) ");
-            }
         }
 
-        private void AppendAppLevelTxOuterSelectColumns(SearchOptions context, bool isVectorSearch, string tableAlias)
+        private void AppendAppLevelTxOuterSelectColumns(SearchOptions context, bool isVectorSearch, string resourceAlias, string metaAlias)
         {
-            StringBuilder.Append(VLatest.Resource.ResourceTypeId, tableAlias).Append(", ")
-                .Append(VLatest.Resource.ResourceId, tableAlias).Append(", ")
-                .Append(VLatest.Resource.Version, tableAlias).Append(", ")
-                .Append(VLatest.Resource.IsDeleted, tableAlias).Append(", ")
-                .Append(VLatest.Resource.ResourceSurrogateId, tableAlias).Append(", ")
-                .Append(VLatest.Resource.RequestMethod, tableAlias).Append(", ")
-                .Append(tableAlias).Append(".IsMatch, ")
-                .Append(tableAlias).Append(".IsPartial, ")
-                .Append(VLatest.Resource.IsRawResourceMetaSet, tableAlias).Append(", ");
+            StringBuilder.Append(VLatest.Resource.ResourceTypeId, resourceAlias).Append(", ")
+                .Append(VLatest.Resource.ResourceId, resourceAlias).Append(", ")
+                .Append(VLatest.Resource.Version, resourceAlias).Append(", ")
+                .Append(VLatest.Resource.IsDeleted, resourceAlias).Append(", ")
+                .Append(VLatest.Resource.ResourceSurrogateId, resourceAlias).Append(", ")
+                .Append(VLatest.Resource.RequestMethod, resourceAlias).Append(", ")
+                .Append(metaAlias).Append(".IsMatch, ")
+                .Append(metaAlias).Append(".IsPartial, ")
+                .Append(VLatest.Resource.IsRawResourceMetaSet, resourceAlias).Append(", ");
 
             if (_schemaInfo.Current >= SchemaVersionConstants.SearchParameterHashSchemaVersion)
             {
-                StringBuilder.Append(VLatest.Resource.SearchParamHash, tableAlias).Append(", ");
+                StringBuilder.Append(VLatest.Resource.SearchParamHash, resourceAlias).Append(", ");
             }
 
-            StringBuilder.Append(VLatest.Resource.RawResource, tableAlias);
+            StringBuilder.Append(VLatest.Resource.RawResource, resourceAlias);
+
+            if (_semanticMatchesRankedInTop || isVectorSearch)
+            {
+                StringBuilder.Append(", ").Append(metaAlias).Append('.').Append(SemanticDistanceColumnName);
+            }
+
+            if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
+            {
+                StringBuilder.Append(", ").Append(metaAlias).Append(".SortValue");
+            }
+        }
+
+        private void AppendAppLevelTxKeyOnlyPageColumns(SearchOptions context, bool isVectorSearch, string tableAlias)
+        {
+            StringBuilder.Append(VLatest.Resource.ResourceTypeId, tableAlias).Append(", ")
+                .Append(VLatest.Resource.ResourceSurrogateId, tableAlias).Append(", ")
+                .Append(tableAlias).Append(".IsMatch, ")
+                .Append(tableAlias).Append(".IsPartial");
 
             if (_semanticMatchesRankedInTop || isVectorSearch)
             {
@@ -2645,6 +2658,84 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
             {
                 StringBuilder.Append(", ").Append(tableAlias).Append(".SortValue");
+            }
+        }
+
+        private void AppendRootOrderByColumns(SearchOptions searchOptions, SearchOptions context, string orderTableAlias, bool hasIncludes, bool isVectorSearch)
+        {
+            if (hasIncludes)
+            {
+                // ensure the matches appear before includes
+                StringBuilder.Append("IsMatch DESC, ");
+            }
+
+            if (isVectorSearch && (searchOptions.Sort.Count == 0 || IsScoreSort(searchOptions)))
+            {
+                StringBuilder
+                    .Append("SemanticDistance ASC, ")
+                    .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
+                    .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
+            }
+            else if (IsPrimaryKeySort(searchOptions))
+            {
+                StringBuilder.AppendDelimited(", ", searchOptions.Sort, (sb, sort) =>
+                {
+                    Column column = sort.searchParameterInfo.Name switch
+                    {
+                        SearchParameterNames.ResourceType => VLatest.Resource.ResourceTypeId,
+                        SearchParameterNames.LastUpdated => VLatest.Resource.ResourceSurrogateId,
+                        _ => throw new InvalidOperationException($"Unexpected sort parameter {sort.searchParameterInfo.Name}"),
+                    };
+
+                    if (hasIncludes)
+                    {
+                        // when includes are present, we want to ensure that only matches sorted by the sort field
+                        sb.Append("(CASE WHEN IsMatch = 1 THEN ");
+                        sb.Append(column, orderTableAlias);
+                        sb.Append(" ELSE NULL END) ");
+                    }
+                    else
+                    {
+                        sb.Append(column, orderTableAlias).Append(" ");
+                    }
+
+                    sb.Append(sort.sortOrder == SortOrder.Ascending ? "ASC" : "DESC");
+                });
+
+                if (hasIncludes)
+                {
+                    StringBuilder.Append(", (CASE WHEN IsMatch = 0 THEN ").Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ELSE NULL END) ASC, ");
+                    StringBuilder.Append("(CASE WHEN IsMatch = 0 THEN ").Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).Append(" ELSE NULL END) ASC ");
+                }
+
+                StringBuilder.AppendLine();
+            }
+            else if (IsSortValueNeeded(searchOptions) && !context.IsIncludesOperation)
+            {
+                if (hasIncludes)
+                {
+                    StringBuilder
+                        .Append("(CASE WHEN IsMatch = 1 THEN ")
+                        .Append(orderTableAlias)
+                        .Append(".SortValue ELSE NULL END) ");
+                }
+                else
+                {
+                    StringBuilder
+                        .Append(orderTableAlias)
+                        .Append(".SortValue ");
+                }
+
+                StringBuilder
+                    .Append(searchOptions.Sort[0].sortOrder == SortOrder.Ascending ? "ASC" : "DESC").Append(", ")
+                    .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
+                    .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
+            }
+            else
+            {
+                StringBuilder
+                    .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
+                    .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
             }
         }
 

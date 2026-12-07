@@ -3,13 +3,12 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System;
-using System.Collections.Generic;
-
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
 {
     /// <summary>
     /// Point-in-time global transaction visibility state read from the Control DB for application-level transaction queries.
+    /// Aborted transactions continue holding back <see cref="BoundaryTransactionId"/> until shard compensation finalizes them,
+    /// so readers only need a single scalar comparison (<c>TransactionId IS NULL OR TransactionId &lt;= @VisibilityBoundary</c>).
     /// </summary>
     public sealed class GlobalTransactionVisibilitySnapshot
     {
@@ -17,24 +16,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// Initializes a new instance of the <see cref="GlobalTransactionVisibilitySnapshot"/> class.
         /// </summary>
         /// <param name="boundaryTransactionId">
-        /// Highest global <c>TransactionId</c> with no older <c>InProgress</c> transaction.
-        /// Rows with <c>TransactionId &lt;= BoundaryTransactionId</c> (and not in <paramref name="abortedTransactionIds"/>) are visible.
+        /// Inclusive upper bound of visible <c>TransactionId</c> values:
+        /// <c>MIN(TransactionId WHERE State IN (InProgress, AbortedUnfinalized)) - 1</c>,
+        /// or <see cref="long.MaxValue"/> when no blocking transactions exist.
         /// </param>
-        /// <param name="abortedTransactionIds">Optional list of aborted global transaction IDs at or below <paramref name="boundaryTransactionId"/>.</param>
-        public GlobalTransactionVisibilitySnapshot(long boundaryTransactionId, IReadOnlyList<long> abortedTransactionIds = null)
+        public GlobalTransactionVisibilitySnapshot(long boundaryTransactionId)
         {
             BoundaryTransactionId = boundaryTransactionId;
-            AbortedTransactionIds = abortedTransactionIds ?? Array.Empty<long>();
         }
 
         /// <summary>
-        /// Gets the inclusive upper bound of visible global transaction IDs.
+        /// Gets the inclusive upper bound of visible transaction IDs.
         /// </summary>
         public long BoundaryTransactionId { get; }
-
-        /// <summary>
-        /// Gets aborted global transaction IDs at or below <see cref="BoundaryTransactionId"/> whose shard rows must be excluded from reads.
-        /// </summary>
-        public IReadOnlyList<long> AbortedTransactionIds { get; }
     }
 }

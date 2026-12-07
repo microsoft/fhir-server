@@ -262,14 +262,17 @@ namespace Microsoft.Extensions.DependencyInjection
 
             services.AddSingleton<IShardRouter, Sha256ShardRouter>();
             services.AddSingleton<IShardSqlClientFactory, ShardSqlClientFactory>();
+            services.AddSingleton<IAppLevelTxPatchVerifier, AppLevelTxPatchVerifier>();
+            services.AddSingleton<IShardTransactionFinalizer, SqlShardTransactionFinalizer>();
             services.AddSingleton<IGlobalTransactionStore, SqlGlobalTransactionStore>();
-            services.AddSingleton<IGlobalTransactionVisibilityProvider, CachedGlobalTransactionVisibilityProvider>();
             services.AddSingleton<ParallelIndependentShardMergeCoordinator>();
             services.AddSingleton<AppLevelTransactionShardMergeCoordinator>();
+            services.AddSingleton<IAppLevelTransactionSweeper>(provider => provider.GetRequiredService<AppLevelTransactionShardMergeCoordinator>());
+            services.AddSingleton<IGlobalTransactionVisibilityProvider, CachedGlobalTransactionVisibilityProvider>();
             services.AddSingleton<IShardedMergeCoordinator>(provider =>
             {
                 SqlServerShardingConfiguration shardingConfig = provider.GetRequiredService<IOptions<SqlServerShardingConfiguration>>().Value;
-                return shardingConfig.Enabled && shardingConfig.TransactionMode == ShardTransactionMode.AppLevelTx
+                return shardingConfig.IsAppLevelTxActive
                     ? provider.GetRequiredService<AppLevelTransactionShardMergeCoordinator>()
                     : provider.GetRequiredService<ParallelIndependentShardMergeCoordinator>();
             });
