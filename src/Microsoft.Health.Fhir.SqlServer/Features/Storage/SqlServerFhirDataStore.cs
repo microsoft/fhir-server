@@ -321,7 +321,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             addDatabaseMilliseconds?.Invoke(stopwatch.ElapsedMilliseconds);
         }
 
-        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null)
+        private async Task<MergeOutcome> MergeInternalAsync(IReadOnlyList<ResourceWrapperOperation> resources, bool keepLastUpdated, bool keepAllDeleted, bool enlistInTransaction, bool useReplicasForReads, bool eventualConsistency, bool isBundleTransaction, CancellationToken cancellationToken, Action<long?> addDatabaseMilliseconds = null, bool retryThrottling = false)
         {
             var results = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
             if (resources == null || resources.Count == 0)
@@ -338,7 +338,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             // Assume that most likely case is that all resources should be updated.
             // TODO: MergeResourcesBeginTransaction accepts new parameter allowing to throw exception on overload.
             // TODO: Set this parameter to true when 429 instead of intenal waits is desired. Make sure that exception is NOT thrown only for API calls.
-            (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+            long transactionId;
+            int minSequenceId;
+            while (true)
+            {
+                try
+                {
+                    (transactionId, minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken), addDatabaseMilliseconds);
+                    break;
+                }
+                catch (Microsoft.Health.Abstractions.Exceptions.RequestRateExceededException ex) when (retryThrottling)
+                {
+                    _logger.LogWarning(ex, "Import transaction throttled; retrying in one second.");
+                    await StoreClient.TryLogEvent(nameof(ImportResourcesAsync), "Warn", $"Import transaction throttled; retrying in one second. resources={resources.Count}", null, cancellationToken);
+                    await Task.Delay(1000, cancellationToken);
+                }
+            }
+
             using var heartbeatCancellationSource = new CancellationTokenSource();
             Task heartbeatTask = RunTransactionHeartbeatAsync(transactionId, heartbeatCancellationSource.Token);
 
@@ -1005,7 +1021,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 var inputResources = resources.ToList();
                 var input = inputResources.Select(_ => new ResourceWrapperOperation(_.ResourceWrapper, true, true, null, false, _.KeepVersion, null)).ToList();
-                MergeOutcome outcome = await MergeInternalAsync(input, keepLastUpdated, true, false, useReplicasForReads, eventualConsistency, false, cancellationToken, elapsed => databaseMilliseconds += elapsed);
+                MergeOutcome outcome = await MergeInternalAsync(input, keepLastUpdated, true, false, useReplicasForReads, eventualConsistency, false, cancellationToken, elapsed => databaseMilliseconds += elapsed, retryThrottling: true);
 
                 // Current versions whose URI search values can't be told apart by the index are rejected by the merge.
                 for (int i = 0; i < input.Count; i++)
