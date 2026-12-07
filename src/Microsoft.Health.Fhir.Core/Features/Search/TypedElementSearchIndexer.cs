@@ -10,13 +10,15 @@ using System.Diagnostics;
 using System.Linq;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
-using Hl7.FhirPath;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
+using EvaluationContext = Hl7.FhirPath.EvaluationContext;
 using SearchParamType = Microsoft.Health.Fhir.ValueSets.SearchParamType;
 
 namespace Microsoft.Health.Fhir.Core.Features.Search
@@ -30,10 +32,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         private readonly ITypedElementToSearchValueConverterManager _fhirElementTypeConverterManager;
         private readonly IReferenceToElementResolver _referenceToElementResolver;
         private readonly IModelInfoProvider _modelInfoProvider;
+        private readonly IFhirPathProvider _fhirPathProvider;
         private readonly ILogger<TypedElementSearchIndexer> _logger;
         private readonly ConcurrentDictionary<string, List<string>> _targetTypesLookup = new();
-        private static readonly FhirPathCompiler _compiler = new();
-        private readonly ConcurrentDictionary<string, CompiledExpression> _expressions = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TypedElementSearchIndexer"/> class.
@@ -42,24 +43,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// <param name="fhirElementTypeConverterManager">The FHIR element type converter manager.</param>
         /// <param name="referenceToElementResolver">Used for parsing reference strings</param>
         /// <param name="modelInfoProvider">Model info provider</param>
+        /// <param name="fhirPathProvider">FHIRPath provider</param>
         /// <param name="logger">The logger.</param>
         public TypedElementSearchIndexer(
             ISupportedSearchParameterDefinitionManager searchParameterDefinitionManager,
             ITypedElementToSearchValueConverterManager fhirElementTypeConverterManager,
             IReferenceToElementResolver referenceToElementResolver,
             IModelInfoProvider modelInfoProvider,
+            IFhirPathProvider fhirPathProvider,
             ILogger<TypedElementSearchIndexer> logger)
         {
             EnsureArg.IsNotNull(searchParameterDefinitionManager, nameof(searchParameterDefinitionManager));
             EnsureArg.IsNotNull(fhirElementTypeConverterManager, nameof(fhirElementTypeConverterManager));
             EnsureArg.IsNotNull(referenceToElementResolver, nameof(referenceToElementResolver));
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
+            EnsureArg.IsNotNull(fhirPathProvider, nameof(fhirPathProvider));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
             _searchParameterDefinitionManager = searchParameterDefinitionManager;
             _fhirElementTypeConverterManager = fhirElementTypeConverterManager;
             _referenceToElementResolver = referenceToElementResolver;
             _modelInfoProvider = modelInfoProvider;
+            _fhirPathProvider = fhirPathProvider;
             _logger = logger;
         }
 
@@ -96,20 +101,87 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 }
             }
 
-            return entries.Distinct().ToList();
+            return Distinct(entries);
+        }
+
+        /// <summary>
+        /// Removes duplicate entries, keeping the order and the first entry's indexed values, like <c>Enumerable.Distinct</c>.
+        /// Duplicates compare reference ids case-insensitively, but the data store indexes them as written, so the first entry is
+        /// kept as is. Only the overlong reference id length of a later duplicate is carried over, so the truncation is still
+        /// reported when the resource is written.
+        /// </summary>
+        private static List<SearchIndexEntry> Distinct(List<SearchIndexEntry> entries)
+        {
+            var indexes = new Dictionary<SearchIndexEntry, int>();
+            var result = new List<SearchIndexEntry>(entries.Count);
+            foreach (SearchIndexEntry entry in entries)
+            {
+                if (!indexes.TryGetValue(entry, out int index))
+                {
+                    indexes.Add(entry, result.Count);
+                    result.Add(entry);
+                }
+                else
+                {
+                    result[index] = new SearchIndexEntry(result[index].SearchParameter, MergeOverlongResourceIdLength(result[index].Value, entry.Value));
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Returns <paramref name="kept"/> with the larger overlong reference id length of the two equal values, including in composite components.
+        /// </summary>
+        private static ISearchValue MergeOverlongResourceIdLength(ISearchValue kept, ISearchValue duplicate)
+        {
+            switch (kept)
+            {
+                case ReferenceSearchValue keptReference when duplicate is ReferenceSearchValue duplicateReference
+                    && duplicateReference.OverlongResourceIdLength.GetValueOrDefault() > keptReference.OverlongResourceIdLength.GetValueOrDefault():
+                    return new ReferenceSearchValue(keptReference.Kind, keptReference.BaseUri, keptReference.ResourceType, keptReference.ResourceId)
+                    {
+                        OverlongResourceIdLength = duplicateReference.OverlongResourceIdLength,
+                        MaxResourceIdLength = duplicateReference.MaxResourceIdLength,
+                    };
+                case CompositeSearchValue keptComposite when duplicate is CompositeSearchValue duplicateComposite
+                    && keptComposite.Components.Count == duplicateComposite.Components.Count:
+                    bool changed = false;
+                    var components = new List<IReadOnlyList<ISearchValue>>(keptComposite.Components.Count);
+                    for (int i = 0; i < keptComposite.Components.Count; i++)
+                    {
+                        IReadOnlyList<ISearchValue> keptValues = keptComposite.Components[i];
+                        IReadOnlyList<ISearchValue> duplicateValues = duplicateComposite.Components[i];
+                        var values = new List<ISearchValue>(keptValues.Count);
+                        for (int j = 0; j < keptValues.Count; j++)
+                        {
+                            ISearchValue merged = j < duplicateValues.Count ? MergeOverlongResourceIdLength(keptValues[j], duplicateValues[j]) : keptValues[j];
+                            changed |= !ReferenceEquals(merged, keptValues[j]);
+                            values.Add(merged);
+                        }
+
+                        components.Add(values);
+                    }
+
+                    return changed ? new CompositeSearchValue(components) : kept;
+                default:
+                    return kept;
+            }
         }
 
         private IEnumerable<SearchIndexEntry> ProcessCompositeSearchParameter(SearchParameterInfo searchParameter, ITypedElement resource, EvaluationContext context)
         {
             Debug.Assert(searchParameter?.Type == SearchParamType.Composite, "The search parameter must be composite.");
+            Uri searchParameterUrl = EnsureArg.IsNotNull(searchParameter.Url, nameof(searchParameter.Url));
 
             SearchParameterInfo compositeSearchParameterInfo = searchParameter;
 
-            CompiledExpression expression = _expressions.GetOrAdd(searchParameter.Expression, s => _compiler.Compile(s));
-
-            IEnumerable<ITypedElement> rootObjects = expression.Invoke(resource, context);
-
-            foreach (var rootObject in rootObjects)
+            foreach (ITypedElement rootObject in EvaluateFhirPath(
+                searchParameterUrl.ToString(),
+                searchParameterUrl,
+                resource,
+                searchParameter.Expression,
+                context))
             {
                 int numberOfComponents = searchParameter.Component.Count;
                 bool skip = false;
@@ -130,7 +202,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                         componentSearchParameterDefinition.TargetResourceTypes,
                         rootObject,
                         component.Expression,
-                        context);
+                        context,
+                        searchParameterUrl);
 
                     // Filter out any search value that's not valid as a composite component.
                     extractedComponentValues = extractedComponentValues
@@ -169,7 +242,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 searchParameter.TargetResourceTypes,
                 resource,
                 searchParameter.Expression,
-                context))
+                context,
+                searchParameter.Url))
             {
                 if (searchValue != null)
                 {
@@ -195,36 +269,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             IReadOnlyList<string> allowedReferenceResourceTypes,
             ITypedElement element,
             string fhirPathExpression,
-            EvaluationContext context)
+            EvaluationContext context,
+            Uri evaluationErrorSearchParameterUrl)
         {
             Debug.Assert(searchParameterType != SearchParamType.Composite, "The search parameter must be non-composite.");
 
             var results = new List<ISearchValue>();
 
             // For simple value type, we can parse the expression directly.
-            IEnumerable<ITypedElement> extractedValues = Enumerable.Empty<ITypedElement>();
-
-            try
-            {
-                CompiledExpression expression = _expressions.GetOrAdd(fhirPathExpression, s => _compiler.Compile(s));
-
-                extractedValues = expression.Invoke(element, context);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Failed to extract the values using '{FhirPathExpression}' against '{ElementType}'.",
-                    fhirPathExpression,
-                    element.GetType());
-            }
-
-            Debug.Assert(extractedValues != null, "The extracted values should not be null.");
-            if (extractedValues == null)
-            {
-                _logger.LogWarning("The extracted values should not be null.");
-                return results;
-            }
+            IEnumerable<ITypedElement> extractedValues = EvaluateFhirPath(
+                searchParameterDefinitionUrl,
+                evaluationErrorSearchParameterUrl,
+                element,
+                fhirPathExpression,
+                context);
 
             // If there is target set, then filter the extracted values to only those types.
             if (searchParameterType == SearchParamType.Reference &&
@@ -244,23 +302,31 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 // http://community.fhir.org/t/expression-seems-incorrect-for-reference-search-parameter-thats-only-applicable-to-certain-types/916/2).
                 // Therefore, for now, we will need to compare the reference value itself (which can be internal or external references), and restrict
                 // the values ourselves.
-                extractedValues = extractedValues.Where(ev =>
-                {
-                    if (ev == null)
+                extractedValues = extractedValues
+                    .Where(ev =>
                     {
-                        _logger.LogWarning(
-                            "The FHIR element should not be null. Expression: '{FhirPathExpression}', ElementType: '{ElementType}'.",
-                            fhirPathExpression,
-                            element.GetType());
-                    }
+                        if (ev == null)
+                        {
+                            _logger.LogWarning(
+                                "The FHIR element should not be null. Expression: '{FhirPathExpression}', ElementType: '{ElementType}'.",
+                                fhirPathExpression,
+                                element.GetType());
+                        }
 
-                    if (ev?.InstanceType != null && ev.InstanceType.Equals("ResourceReference", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return ev.Scalar("reference") is string rr && targetResourceTypes.Any(trt => rr.Contains(trt, StringComparison.Ordinal));
-                    }
+                        if (ev?.InstanceType != null && ev.InstanceType.Equals("ResourceReference", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return EvaluateFhirPath(
+                                searchParameterDefinitionUrl,
+                                evaluationErrorSearchParameterUrl,
+                                ev,
+                                "reference",
+                                null).SingleOrDefault()?.Value is string rr &&
+                                targetResourceTypes.Any(trt => rr.Contains(trt, StringComparison.Ordinal));
+                        }
 
-                    return true;
-                });
+                        return true;
+                    })
+                    .ToArray();
             }
 
             foreach (var extractedValue in extractedValues)
@@ -296,7 +362,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                         {
                             if (searchValue is ReferenceSearchValue rsr && string.IsNullOrEmpty(rsr.ResourceType))
                             {
-                                results.Add(new ReferenceSearchValue(rsr.Kind, rsr.BaseUri, singleAllowedResourceType, rsr.ResourceId));
+                                results.Add(new ReferenceSearchValue(rsr.Kind, rsr.BaseUri, singleAllowedResourceType, rsr.ResourceId)
+                                {
+                                    OverlongResourceIdLength = rsr.OverlongResourceIdLength,
+                                    MaxResourceIdLength = rsr.MaxResourceIdLength,
+                                });
                             }
                             else
                             {
@@ -312,6 +382,85 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             }
 
             return results;
+        }
+
+        private ITypedElement[] EvaluateFhirPath(
+            string searchParameterDefinitionUrl,
+            Uri evaluationErrorSearchParameterUrl,
+            ITypedElement element,
+            string fhirPathExpression,
+            EvaluationContext context)
+        {
+            // Compile failures are contained, matching the pre-seam indexer (now also for composite roots): the
+            // warning carries the exception (and, with OpenTelemetry logging, feeds the log enricher's failure metric)
+            // so the missing index entries stay observable. Evaluation failures from
+            // either provider are wrapped in SearchParameterEvaluationException, which names the owning search
+            // parameter without resource values, so the write or reindex job fails safely. Cancellation and
+            // OutOfMemoryException propagate unwrapped so the caller can cancel or recover from memory pressure.
+            ICompiledFhirPath expression;
+            try
+            {
+                expression = _fhirPathProvider.Compile(fhirPathExpression);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to extract search parameter '{SearchParameterDefinitionUrl}' using '{FhirPathExpression}' against '{ElementType}'.",
+                    searchParameterDefinitionUrl,
+                    fhirPathExpression,
+                    element.InstanceType);
+
+                return Array.Empty<ITypedElement>();
+            }
+
+            IEnumerable<ITypedElement> values;
+            try
+            {
+                values = expression.Select(element, context);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                throw new SearchParameterEvaluationException(evaluationErrorSearchParameterUrl, ex);
+            }
+
+            return EnumerateSearchParameterValues(values, evaluationErrorSearchParameterUrl).ToArray();
+        }
+
+        internal static IEnumerable<ITypedElement> EnumerateSearchParameterValues(IEnumerable<ITypedElement> values, Uri searchParameterUrl)
+        {
+            IEnumerator<ITypedElement> enumerator;
+            try
+            {
+                enumerator = values.GetEnumerator();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException)
+            {
+                throw new SearchParameterEvaluationException(searchParameterUrl, ex);
+            }
+
+            using (enumerator)
+            {
+                while (true)
+                {
+                    ITypedElement current;
+                    try
+                    {
+                        if (!enumerator.MoveNext())
+                        {
+                            yield break;
+                        }
+
+                        current = enumerator.Current;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException)
+                    {
+                        throw new SearchParameterEvaluationException(searchParameterUrl, ex);
+                    }
+
+                    yield return current;
+                }
+            }
         }
 
         internal static Type GetSearchValueTypeForSearchParamType(SearchParamType? searchParamType)

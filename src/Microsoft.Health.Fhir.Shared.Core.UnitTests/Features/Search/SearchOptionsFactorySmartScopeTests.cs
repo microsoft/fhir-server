@@ -45,7 +45,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         private const string AvailableParameterCode = "code";
         private const string ConcreteOnlyParameterCode = "status";
         private const string ObservationOnlyParameterCode = "value-quantity";
+        private const string ReferenceParameterCode = "subject";
+        private const string LocalReferenceA = "(Param subject (And (MissingField ReferenceBaseUri) (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'A')))";
+        private const string AnyBaseReferenceA = "(Param subject (And (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'A')))";
         private const string TagParameterCode = "_tag";
+        private const string SemanticParameterCode = "semantic-text";
+        private const string DateParameterCode = "onset-date";
 
         [Fact]
         public void GivenResourceSpecificScopeWithUnavailableParameter_WhenCreated_ThenRequestIsDenied()
@@ -334,6 +339,271 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenResourceSpecificScopeWithSemanticParameter_WhenCreated_ThenRequestIsDenied(bool strictHandling)
+        {
+            // A semantic predicate is a request-level relevance query that is evaluated once over the primary matches.
+            // It cannot be re-evaluated for resources reached through _include/_revinclude, so a scope constrained by
+            // one cannot be enforced and must fail closed regardless of the caller's Prefer header.
+            SearchOptionsFactory factory = CreateFactory(
+                strictHandling,
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"), (ConcreteOnlyParameterCode, "final"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenSemanticScopeForAnIncludedTypeAndRevInclude_WhenCreated_ThenRequestIsDenied()
+        {
+            // Patient is authorized outright, but Observation, reached through _revinclude, is only authorized by a
+            // scope whose semantic constraint cannot be applied to included resources.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "user"),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"), (ConcreteOnlyParameterCode, "final"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(
+                    KnownResourceTypes.Patient,
+                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenWildcardScopeWithSemanticParameterAndRevInclude_WhenCreated_ThenRequestIsDenied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(
+                    KnownResourceTypes.Patient,
+                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenWildcardScopeWithSemanticParameter_WhenCreated_ThenRequestIsDenied()
+        {
+            // Without _include/_revinclude a wildcard scope constraint is merged into the caller's query. It must not
+            // become a semantic query, which ranks and thresholds rather than authorizing.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenASemanticScopeAndAnUnrestrictedScopeForTheSameType_WhenCreated_ThenTheUnrestrictedScopeStillAuthorizes(bool semanticScopeFirst)
+        {
+            // Scopes are alternatives. The unrestricted scope already grants every Observation, so withdrawing the
+            // semantic one loses nothing and the request must not be denied, regardless of scope order.
+            var semantic = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
+            var unrestricted = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user");
+
+            SearchOptionsFactory factory = semanticScopeFirst
+                ? CreateFactory(semantic, unrestricted)
+                : CreateFactory(unrestricted, semantic);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenAWildcardSemanticScopeAndAnUnrestrictedTypedScope_WhenCreated_ThenTheTypedScopeStillAuthorizes(bool wildcardScopeFirst)
+        {
+            // A semantic scope constraint authorizes nothing on its own, but scopes are alternatives. The typed scope
+            // already grants every Observation, so withdrawing the wildcard one loses nothing and the request must not
+            // be denied, regardless of scope order.
+            var wildcard = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
+            var typed = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user");
+
+            SearchOptionsFactory factory = wildcardScopeFirst
+                ? CreateFactory(wildcard, typed)
+                : CreateFactory(typed, wildcard);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAWildcardSemanticScopeAndATypedScopeWithAnOrdinaryConstraint_WhenCreated_ThenOnlyTheTypedConstraintApplies()
+        {
+            // The typed scope's own constraint still limits what the caller sees; the unenforceable wildcard constraint
+            // is withdrawn rather than widening or replacing it.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((ConcreteOnlyParameterCode, "final"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains($"{ConcreteOnlyParameterCode}=final", expression, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAWildcardSemanticScopeAndATypedScopeForAnotherType_WhenCreated_ThenTheRequestIsDenied()
+        {
+            // The typed scope does not cover the requested type and the wildcard scope's semantic constraint cannot be
+            // enforced, so nothing authorizes the request.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "user"));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAWildcardSemanticScopeAndATypedScope_WhenCreatedAtSystemLevel_ThenTheRequestIsDenied()
+        {
+            // A system-level search reaches every type, so the wildcard scope's semantic constraint would have to be
+            // enforced for all of them.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user"));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(resourceType: null, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenASemanticScopeOnlyForAnUnrequestedType_WhenCreated_ThenTheRequestIsNotDenied()
+        {
+            // A semantic scope constraint only matters for the types a request reaches. One granted for a type that
+            // is not requested must not deny a request that the other scopes fully authorize.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction("Condition", DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user"));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation)]
+        [InlineData(KnownResourceTypes.All)]
+        public void GivenARequestLevelSemanticParameterAndAnOrdinaryScopeConstraint_WhenCreated_ThenBothArePartOfTheQuery(string scopeResource)
+        {
+            // Only a semantic predicate used as a scope constraint is unenforceable. One the caller supplies is an
+            // ordinary request parameter and must keep working alongside the scope's own predicates.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResource, DataActions.Read, "user", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create(SemanticParameterCode, "fracture") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains($"{AvailableParameterCode}=loinc-1", expression, StringComparison.Ordinal);
+            Assert.Contains(SemanticParameterCode, expression, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, KnownResourceTypes.Observation, null)]
+        [InlineData(KnownResourceTypes.All, KnownResourceTypes.Observation, null)]
+        [InlineData(KnownResourceTypes.All, KnownResourceTypes.Patient, "Observation:subject")]
+        public void GivenScopeWithRelativeReference_WhenCreated_ThenScopeMatchesOnlyLocalReferences(
+            string scopeResourceType,
+            string searchResourceType,
+            string revInclude)
+        {
+            // Covers the three ways a scope constraint reaches the query: a resource-specific scope, a wildcard scope
+            // merged into the caller's query, and a wildcard scope built as a union leg because of _revinclude.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResourceType, DataActions.Read, "system", CreateSearchParams((ReferenceParameterCode, "Patient/A"))));
+
+            SearchOptions options = factory.Create(
+                searchResourceType,
+                revInclude == null ? null : new[] { Tuple.Create("_revinclude", revInclude) },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            Assert.Contains(LocalReferenceA, options.Expression.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain(AnyBaseReferenceA, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, false)]
+        [InlineData(KnownResourceTypes.All, false)]
+        [InlineData(KnownResourceTypes.All, true)]
+        public void GivenCallerSuppliedRelativeReference_WhenCreatedInASmartRequest_ThenItMatchesOnlyLocalReferences(string scopeResourceType, bool scopeHasReferenceConstraint)
+        {
+            // In a SMART request, Patient/B in the caller's query names the local Patient B, with or without a scope constraint.
+            SearchOptionsFactory factory = CreateFactory(
+                scopeHasReferenceConstraint
+                    ? new ScopeRestriction(scopeResourceType, DataActions.Read, "system", CreateSearchParams((ReferenceParameterCode, "Patient/A")))
+                    : new ScopeRestriction(scopeResourceType, DataActions.Read, "system"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create(ReferenceParameterCode, "Patient/B") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains(
+                "(Param subject (And (MissingField ReferenceBaseUri) (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'B')))",
+                expression,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain(
+                "(Param subject (And (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'B')))",
+                expression,
+                StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenCallerSuppliedRelativeReference_WhenCreatedInARequestWithoutSmartScopes_ThenItStillMatchesAnyBase()
+        {
+            SearchOptionsFactory factory = CreateFactory(strictHandling: false, isBackgroundTask: false, smartRequest: false);
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create(ReferenceParameterCode, "Patient/B") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains(
+                "(Param subject (And (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'B')))",
+                expression,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain(nameof(FieldName.ReferenceBaseUri), expression, StringComparison.Ordinal);
+        }
+
+        [Theory]
         [InlineData(KnownQueryParameterNames.StartSurrogateId, false)]
         [InlineData(KnownQueryParameterNames.EndSurrogateId, false)]
         [InlineData(KnownQueryParameterNames.GlobalEndSurrogateId, false)]
@@ -393,6 +663,264 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Contains(options.QueryHints, h => h.Param == KnownQueryParameterNames.GlobalEndSurrogateId && h.Value == "200");
         }
 
+        [Theory]
+        [InlineData(KnownResourceTypes.Patient, "_has:Condition:subject:code", "Condition", "category", "encounter-diagnosis", "code=x", true)]
+        [InlineData(KnownResourceTypes.Observation, "subject:Patient.name", KnownResourceTypes.Patient, "gender", "male", "name=x", false)]
+        public void GivenAFilteredScopeForTheFarSideOfAChain_WhenCreated_ThenTheScopeFilterIsAppliedInsideTheChain(
+            string baseType,
+            string key,
+            string farType,
+            string filterParameter,
+            string filterValue,
+            string expectedChainCriteria,
+            bool reversed)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(baseType, DataActions.Read, "patient"),
+                new ScopeRestriction(farType, DataActions.Read, "patient", CreateSearchParams((filterParameter, filterValue))));
+
+            SearchOptions options = factory.Create(baseType, new List<Tuple<string, string>> { Tuple.Create(key, "x") }, onlyIds: false, isIncludesOperation: false);
+
+            ChainedExpression chain = FindChain(options.Expression);
+            Assert.NotNull(chain);
+            Assert.Equal(reversed, chain.Reversed);
+            var inner = Assert.IsType<MultiaryExpression>(chain.Expression);
+            Assert.Equal(MultiaryOperator.And, inner.MultiaryOperation);
+            Assert.Contains(inner.Expressions, e => e.ToString() == expectedChainCriteria);
+            Assert.Contains(inner.Expressions, e => e.ToString() == $"{filterParameter}={filterValue}");
+        }
+
+        [Fact]
+        public void GivenAnUnfilteredScopeAlsoGrantsTheFarSideType_WhenCreatedWithAChain_ThenTheChainIsUnchanged()
+        {
+            // Scopes are alternatives: the unfiltered Condition scope already permits every Condition.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Equal("code=x", FindChain(options.Expression).Expression.ToString());
+        }
+
+        [Fact]
+        public void GivenANonSmartRequest_WhenCreatedWithAChain_ThenTheChainIsUnchanged()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                strictHandling: false,
+                isBackgroundTask: false,
+                smartRequest: false,
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Equal("code=x", FindChain(options.Expression).Expression.ToString());
+        }
+
+        [Fact]
+        public void GivenSeveralFilteredScopesOnTheSameParameter_WhenCreatedWithAChain_ThenTheirValuesAreCombinedInsideTheChain()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "problem-list-item"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            var inner = Assert.IsType<MultiaryExpression>(FindChain(options.Expression).Expression);
+            Assert.Contains(inner.Expressions, e => e.ToString() == "code=x");
+            Assert.Contains(inner.Expressions, e => e.ToString() == "category=encounter-diagnosis,problem-list-item");
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenAFilteredWildcardScopeAndAnUnfilteredTypedScope_WhenCreatedWithAChain_ThenTheWildcardFilterIsStillApplied(bool wildcardFirst)
+        {
+            // ADR-2609: a wildcard scope filter is mandatory, so an unfiltered typed grant must not bypass it.
+            var wildcard = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1")));
+            var typed = new ScopeRestriction("Condition", DataActions.Read, "patient");
+
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                wildcardFirst ? wildcard : typed,
+                wildcardFirst ? typed : wildcard);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains($"{AvailableParameterCode}=loinc-1", FindChain(options.Expression).Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAnUnavailableWildcardScopeFilterAndAnUnfilteredTypedScope_WhenCreatedWithAChain_ThenRequestIsDenied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient"),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((UnavailableParameterCode, "patient-B"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+            Assert.Contains(UnavailableParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAFilteredWildcardScopeAndAFilteredTypedScope_WhenCreatedWithAChain_ThenOnlyTheWildcardFilterIsApplied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            string chainCriteria = FindChain(options.Expression).Expression.ToString();
+            Assert.Contains($"{AvailableParameterCode}=loinc-1", chainCriteria, StringComparison.Ordinal);
+            Assert.DoesNotContain("category=", chainCriteria, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("category", "code")]
+        [InlineData(DateParameterCode, DateParameterCode, "ge2020-01-01", "lt2010-01-01")]
+        [InlineData("category", "category", "encounter-diagnosis\\", "problem-list-item")]
+        public void GivenSeveralFilteredScopesThatCannotBeCombinedInAChain_WhenCreated_ThenRequestIsDenied(string firstCode, string secondCode, string firstValue = "encounter-diagnosis", string secondValue = "problem-list-item")
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((firstCode, firstValue))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((secondCode, secondValue))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenIdenticalFilteredScopesThatCouldNotBeCombined_WhenCreatedWithAChain_ThenTheFilterIsAppliedOnce(bool comparator)
+        {
+            (string Name, string Value)[] filter = comparator
+                ? new[] { (DateParameterCode, "ge2020-01-01") }
+                : new[] { ("category", "encounter-diagnosis"), (AvailableParameterCode, "y") };
+
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(filter)),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(filter)));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            var inner = Assert.IsType<MultiaryExpression>(FindChain(options.Expression).Expression);
+            Assert.Equal(1 + filter.Length, inner.Expressions.Count);
+            foreach ((string name, string value) in filter)
+            {
+                Assert.Contains(inner.Expressions, e => e.ToString() == $"{name}={value}");
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenDistinctFilteredScopesWhoseJoinedFiltersLookIdentical_WhenCreatedWithAChain_ThenBothAreKeptAndRequestIsDenied(bool singleParameterFirst)
+        {
+            // A decoded value containing '&' and '=' must not make one grant look like a different multi-parameter grant.
+            var singleParameter = new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", $"encounter-diagnosis&{AvailableParameterCode}=y")));
+            var twoParameters = new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"), (AvailableParameterCode, "y")));
+
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                singleParameterFirst ? singleParameter : twoParameters,
+                singleParameterFirst ? twoParameters : singleParameter);
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenAnUnavailableFilteredScopeAndAUsableAlternative_WhenCreatedWithAChain_ThenTheUnavailableScopeIsWithdrawn()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((UnavailableParameterCode, "patient-B"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            string chainCriteria = FindChain(options.Expression).Expression.ToString();
+            Assert.Contains("category=encounter-diagnosis", chainCriteria, StringComparison.Ordinal);
+            Assert.DoesNotContain($"{UnavailableParameterCode}=", chainCriteria, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenSeveralFilteredScopesOnTheSameDateParameterWithoutComparators_WhenCreatedWithAChain_ThenTheirValuesAreCombinedInsideTheChain()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((DateParameterCode, "2020-01-01"))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((DateParameterCode, "2010-01-01"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            var inner = Assert.IsType<MultiaryExpression>(FindChain(options.Expression).Expression);
+            Assert.Contains(inner.Expressions, e => e.ToString() == $"{DateParameterCode}=2020-01-01,2010-01-01");
+        }
+
+        [Theory]
+        [InlineData("category:not")]
+        [InlineData("category:missing")]
+        [InlineData("subject:Patient.name")]
+        public void GivenASingleFilteredScopeWithAModifierOrChain_WhenCreatedWithAChain_ThenRequestIsDenied(string code)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((code, "encounter-diagnosis"))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Theory]
+        [InlineData(UnavailableParameterCode, "patient-B")]
+        [InlineData(SemanticParameterCode, "heart")]
+        [InlineData("_id", "c1")]
+        public void GivenAFarSideScopeFilterThatCannotBeEnforcedInAChain_WhenCreated_ThenRequestIsDenied(string code, string value)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((code, value))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenAFilteredScopeOnALinkFollowedByANestedChain_WhenCreated_ThenRequestIsDenied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams(("category", "encounter-diagnosis"))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:_has:Observation:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenAFilteredScopeOnTheInnermostLinkOfANestedChain_WhenCreated_ThenTheFilterIsAppliedToThatLink()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient"),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:_has:Observation:subject:status", "x") }, onlyIds: false, isIncludesOperation: false);
+
+            ChainedExpression outer = FindChain(options.Expression);
+            ChainedExpression innerChain = Assert.IsType<ChainedExpression>(outer.Expression);
+            Assert.Contains($"{AvailableParameterCode}=loinc-1", innerChain.Expression.ToString(), StringComparison.Ordinal);
+        }
+
         private static List<Tuple<string, string>> CreateRangeQuery(params string[] parameterNames)
         {
             var query = new List<Tuple<string, string>> { Tuple.Create(KnownQueryParameterNames.Type, KnownResourceTypes.Observation) };
@@ -436,6 +964,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
         private static SearchOptionsFactory CreateFactory(bool strictHandling, bool isBackgroundTask, params ScopeRestriction[] scopeRestrictions)
         {
+            return CreateFactory(strictHandling, isBackgroundTask, smartRequest: true, scopeRestrictions);
+        }
+
+        private static SearchOptionsFactory CreateFactory(bool strictHandling, bool isBackgroundTask, bool smartRequest, params ScopeRestriction[] scopeRestrictions)
+        {
             // The expression parser resolves through the searchable definition manager, so a disabled, pending
             // delete, or reindexing parameter surfaces here as SearchParameterNotSupportedException.
             var expressionParser = Substitute.For<IExpressionParser>();
@@ -444,6 +977,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 {
                     string targetType = callInfo.ArgAt<string[]>(0).First();
                     string code = callInfo.ArgAt<string>(1);
+
+                    if (ExpressionParser.ContainsChainOrReverseParameter(code))
+                    {
+                        return CreateChainExpression(targetType, code, callInfo.ArgAt<string>(2));
+                    }
+
+                    if (string.Equals(code, SearchParameterNames.Id, StringComparison.Ordinal))
+                    {
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id, ValueSets.SearchParamType.Token),
+                            Expression.StringEquals(FieldName.TokenCode, null, callInfo.ArgAt<string>(2), false));
+                    }
 
                     if (string.Equals(code, UnavailableParameterCode, StringComparison.Ordinal))
                     {
@@ -460,6 +1005,24 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                         !string.Equals(targetType, KnownResourceTypes.Observation, StringComparison.Ordinal))
                     {
                         throw new SearchParameterNotSupportedException(targetType, code);
+                    }
+
+                    if (string.Equals(code, SemanticParameterCode, StringComparison.Ordinal))
+                    {
+                        return new VectorSearchExpression(
+                            new SearchParameterInfo(SemanticParameterCode, SemanticParameterCode, ValueSets.SearchParamType.Special),
+                            callInfo.ArgAt<string>(2));
+                    }
+
+                    if (string.Equals(code, ReferenceParameterCode, StringComparison.Ordinal))
+                    {
+                        // Same shape as the production parser for a relative reference such as Patient/A.
+                        string[] reference = callInfo.ArgAt<string>(2).Split('/');
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(ReferenceParameterCode, ReferenceParameterCode, ValueSets.SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject")),
+                            Expression.And(
+                                Expression.StringEquals(FieldName.ReferenceResourceType, null, reference[0], false),
+                                Expression.StringEquals(FieldName.ReferenceResourceId, null, reference[1], false)));
                     }
 
                     return new TestExpression($"{code}={callInfo.ArgAt<string>(2)}");
@@ -497,14 +1060,20 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             searchParameterDefinitionManager.GetSearchParameter(Arg.Any<string>(), Arg.Any<string>())
                 .Returns(new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType, ValueSets.SearchParamType.Token, SearchParameterNames.ResourceTypeUri));
+            searchParameterDefinitionManager.TryGetSearchParameter(Arg.Any<string>(), DateParameterCode, out Arg.Any<SearchParameterInfo>())
+                .Returns(callInfo =>
+                {
+                    callInfo[2] = new SearchParameterInfo(DateParameterCode, DateParameterCode, ValueSets.SearchParamType.Date);
+                    return true;
+                });
 
             var requestContext = new DefaultFhirRequestContext
             {
                 IsBackgroundTask = isBackgroundTask,
                 AccessControlContext = new AccessControlContext
                 {
-                    ApplyFineGrainedAccessControl = true,
-                    ApplyFineGrainedAccessControlWithSearchParameters = true,
+                    ApplyFineGrainedAccessControl = smartRequest,
+                    ApplyFineGrainedAccessControlWithSearchParameters = smartRequest,
                 },
             };
 
@@ -535,6 +1104,57 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 sortingValidator,
                 new ExpressionAccessControl(contextAccessor),
                 NullLogger<SearchOptionsFactory>.Instance);
+        }
+
+        /// <summary>
+        /// Builds the chain shape the production parser produces for "_has:Far:ref:rest" (reversed) and
+        /// "ref:Target.rest" (forward) keys; the innermost parameter becomes a <see cref="TestExpression"/>.
+        /// </summary>
+        private static Expression CreateChainExpression(string resourceType, string key, string value)
+        {
+            var reference = new SearchParameterInfo(
+                ReferenceParameterCode,
+                ReferenceParameterCode,
+                ValueSets.SearchParamType.Reference,
+                new Uri("http://hl7.org/fhir/SearchParameter/clinical-subject"));
+
+            if (key.StartsWith("_has:", StringComparison.Ordinal))
+            {
+                string[] parts = key.Split(':', 4);
+                string farType = parts[1];
+                return new ChainedExpression(
+                    new[] { farType },
+                    reference,
+                    new[] { resourceType },
+                    reversed: true,
+                    ParseChainRemainder(farType, parts[3], value));
+            }
+
+            int dot = key.IndexOf('.', StringComparison.Ordinal);
+            string targetType = key.Substring(0, dot).Split(':')[1];
+            return new ChainedExpression(
+                new[] { resourceType },
+                reference,
+                new[] { targetType },
+                reversed: false,
+                ParseChainRemainder(targetType, key.Substring(dot + 1), value));
+        }
+
+        private static Expression ParseChainRemainder(string resourceType, string remainder, string value)
+        {
+            return ExpressionParser.ContainsChainOrReverseParameter(remainder)
+                ? CreateChainExpression(resourceType, remainder, value)
+                : new TestExpression($"{remainder}={value}");
+        }
+
+        private static ChainedExpression FindChain(Expression expression)
+        {
+            return expression switch
+            {
+                ChainedExpression chained => chained,
+                MultiaryExpression multiary => multiary.Expressions.Select(FindChain).FirstOrDefault(c => c != null),
+                _ => null,
+            };
         }
 
         private sealed class TestExpression : Expression

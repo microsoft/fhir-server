@@ -10,14 +10,19 @@ using System.Linq;
 using System.Text;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Api.Features.Filters;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Features.Schema;
@@ -36,6 +41,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int _stackDepth = 0;
 
         private const string _joinShift = "     ";
+        private const string ApproximateQueryVariable = "@SemanticQuery";
+        private const string SemanticDistanceColumnName = "SemanticDistance";
         internal const string ParametersHashStart = "/* HASH ";
         internal const string ParametersHashEnd = " */";
 
@@ -55,6 +62,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private bool _smartV2UnionVisited = false;
         private int _unionAggregateCTEIndex = -1; // the index of the CTE that aggregates all union results
         private bool _firstChainAfterUnionVisited = false;
+        private int _lastChainAfterUnionPredecessorIndex = -1;
+        private bool _lastChainAfterUnionJoinOnTarget = false;
         private HashSet<int> _cteToLimit = new HashSet<int>();
         private bool _hasIdentifier = false;
         private int _searchParamCount = 0;
@@ -62,12 +71,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int maxTableExpressionCountLimitForExists = 5;
         private bool _reuseQueryPlans;
         private bool _isAsyncOperation;
+        private bool _semanticMatchesRankedInTop;
         private readonly HashSet<short> _searchParamIds = new();
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly bool _enableChainSourceDeduplication;
         private readonly HashSet<int> _chainTableExpressionIndexes = new();
         private readonly List<(int position, bool insideHash)> _queryShapePositions = [];
         private readonly SqlObjectNameFormatter _tableNames;
+        private readonly ILogger _logger;
 
         public SqlQueryGenerator(
             IndentedStringBuilder sb,
@@ -78,8 +89,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             bool reuseQueryPlans,
             bool isAsyncOperation,
             SqlException sqlException = null,
-            bool enableChainSourceDeduplication = true,
-            string databaseName = null)
+            bool enableChainSourceDeduplication = false,
+            string databaseName = null,
+            ILogger logger = null)
         {
             EnsureArg.IsNotNull(sb, nameof(sb));
             EnsureArg.IsNotNull(parameters, nameof(parameters));
@@ -96,6 +108,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _isAsyncOperation = isAsyncOperation;
             _enableChainSourceDeduplication = enableChainSourceDeduplication;
             _tableNames = new SqlObjectNameFormatter(databaseName);
+            _logger = logger ?? NullLogger.Instance;
 
             if (sqlException?.Number == SqlErrorCodes.QueryProcessorNoQueryPlan)
             {
@@ -119,20 +132,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             _rootExpression = expression;
+            SqlSearchOptions sqlSearchOptions = context as SqlSearchOptions;
+            bool isVectorSearch = sqlSearchOptions?.PreparedVectorQuery != null;
+            int approximateCandidateMultiplier = 0;
+            bool isApproximateVectorSearch = isVectorSearch && UsesApproximateVectorSearch(sqlSearchOptions, out approximateCandidateMultiplier);
+
+            // _include/_revinclude expand only the returned semantic matches, so the Top CTE ranks and pages them before
+            // the include CTEs run; the final select then reads their distance instead of searching vectors again.
+            _semanticMatchesRankedInTop = TopRewriter.SemanticMatchesExpandIncludes(expression, context)
+                && expression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Top);
+
+            if (isApproximateVectorSearch)
+            {
+                // VECTOR_SEARCH accepts only a variable as the query vector, so it cannot be cast inline.
+                object queryEmbeddingParameter = Parameters.AddParameter(SqlVectorFormatter.Format(sqlSearchOptions.PreparedVectorQuery.Embedding), includeInHash: false);
+                StringBuilder.Append("DECLARE ").Append(ApproximateQueryVariable).Append(" VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append(") = CAST(")
+                    .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).AppendLine("));");
+            }
 
             // Fail-closed invariant: when a SMART compartment membership context was attached for this search
             // (see SqlServerSearchService.AttachSmartCompartmentMembership), it must still be present on the
             // root expression that reaches SQL generation. SmartCompartmentMembership is carried outside the
             // visitable expression tree, so a rewrite step that reconstructs SqlRootExpression after the attach
-            // would silently drop it — and the include CTEs would be generated without compartment
+            // would silently drop it — and the include and chain CTEs would be generated without compartment
             // authorization. Refuse to generate that SQL. This cannot affect non-SMART or system-scope
             // searches: IsSmartCompartmentSearch is only set when a membership context was actually attached.
             if (context is SqlSearchOptions { IsSmartCompartmentSearch: true }
                 && expression.SmartCompartmentMembership == null
-                && expression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include))
+                && expression.RequiresSmartCompartmentMembership)
             {
+                _logger.LogError("SMART compartment membership context was dropped between AttachSmartCompartmentMembership and SQL generation; refusing to generate _include/_revinclude or chained/_has SQL.");
+
                 throw new InvalidOperationException(
-                    "SMART compartment membership context was dropped before SQL generation; refusing to generate _include/_revinclude SQL without compartment authorization.");
+                    "SMART compartment membership context was dropped before SQL generation; refusing to generate _include/_revinclude or chained/_has SQL without compartment authorization.");
             }
 
             var visitedInclude = false;
@@ -164,6 +196,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     {
                         StringBuilder.Append($"({sortContext.SortColumnName.Metadata.MaxLength})");
                     }
+                }
+
+                if (_semanticMatchesRankedInTop)
+                {
+                    StringBuilder.Append(", ").Append(SemanticDistanceColumnName).Append(" float");
                 }
 
                 if (!isIncludesCount)
@@ -220,7 +257,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         {
                             sb.Remove(sb.Length - 1, 1); // remove last comma
                             AddParametersHash(); // hash is required in upper SQL
-                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue " : " ")}FROM cte{_tableExpressionCounter}");
+                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue" : string.Empty)}{(_semanticMatchesRankedInTop ? $", {SemanticDistanceColumnName}" : string.Empty)} FROM cte{_tableExpressionCounter}");
                             AddOptionClause();
 
                             if (_smartV2UnionVisited)
@@ -279,7 +316,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (searchOptions.CountOnly)
             {
-                if (expression.SearchParamTableExpressions.Count > 0)
+                if (isVectorSearch)
+                {
+                    selectingFromResourceTable = true;
+
+                    // SELECT is already written above; each resource contributes at most one row (its best chunk).
+                    StringBuilder.Append("count_big(DISTINCT ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine(")");
+                }
+                else if (expression.SearchParamTableExpressions.Count > 0)
                 {
                     // The last CTE has all the surrogate IDs that match the results.
                     // We just need to count those and don't need to join with the Resource table
@@ -304,7 +348,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // to ensure pagination works correctly. Previously TOP was in the inner subquery without ORDER BY,
                 // causing SQL Server to return arbitrary rows before the outer ORDER BY reordered them.
                 // Fix for pagination bug introduced in commit 6dd540c7d.
-                if (expression.SearchParamTableExpressions.Count == 0)
+                // When the Top CTE pages semantic matches for includes, the result also holds included resources, so it is not limited here.
+                if ((expression.SearchParamTableExpressions.Count == 0 || isVectorSearch) && !_semanticMatchesRankedInTop)
                 {
                     StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") * FROM (");
                 }
@@ -323,9 +368,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(", ")
                     .Append(VLatest.Resource.RequestMethod, resourceTableAlias).Append(", ");
 
-                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match
-                StringBuilder.Append(expression.SearchParamTableExpressions.Count > 0 ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
-                StringBuilder.Append(expression.SearchParamTableExpressions.Count > 0 ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
+                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match.
+                // Vector search suppresses the Top CTE that carries IsMatch/IsPartial, and every ranked row is a match,
+                // unless includes are expanded, in which case Top ranks the matches and the CTE marks them.
+                bool selectMatchBitFromCte = expression.SearchParamTableExpressions.Count > 0 && (!isVectorSearch || _semanticMatchesRankedInTop);
+                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
+                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
 
                 StringBuilder.Append(VLatest.Resource.IsRawResourceMetaSet, resourceTableAlias).Append(", ");
 
@@ -335,6 +383,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 StringBuilder.Append(VLatest.Resource.RawResource, resourceTableAlias);
+
+                if (_semanticMatchesRankedInTop)
+                {
+                    // Matches carry the distance ranked by Top; included resources carry NULL.
+                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticDistanceColumnName);
+                }
+                else if (isVectorSearch)
+                {
+                    StringBuilder.Append(", semantic.SemanticDistance");
+                }
 
                 if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
                 {
@@ -371,6 +429,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" = ").Append(TableExpressionName(_tableExpressionCounter)).AppendLine(".Sid1");
                 }
 
+                if (isVectorSearch && !_semanticMatchesRankedInTop)
+                {
+                    AppendSemanticSearch(sqlSearchOptions, isApproximateVectorSearch, approximateCandidateMultiplier, expression, resourceTableAlias, TableExpressionName(_tableExpressionCounter));
+                }
+
                 using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
                 {
                     foreach (var denormalizedPredicate in expression.ResourceTableExpressions)
@@ -382,6 +445,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     AppendHistoryClause(delimitedClause, context.ResourceVersionTypes);
 
                     AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
+
+                    if (isVectorSearch && !_semanticMatchesRankedInTop)
+                    {
+                        AppendSemanticContinuation(delimitedClause, sqlSearchOptions, isApproximateVectorSearch, resourceTableAlias);
+                    }
                 }
 
                 if (!searchOptions.CountOnly)
@@ -397,7 +465,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.Append("IsMatch DESC, ");
                     }
 
-                    if (IsPrimaryKeySort(searchOptions))
+                    if (isVectorSearch && (searchOptions.Sort.Count == 0 || IsScoreSort(searchOptions)))
+                    {
+                        StringBuilder
+                            .Append("SemanticDistance ASC, ")
+                            .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
+                            .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
+                    }
+                    else if (IsPrimaryKeySort(searchOptions))
                     {
                         StringBuilder.AppendDelimited(", ", searchOptions.Sort, (sb, sort) =>
                         {
@@ -476,6 +551,189 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             return null;
+        }
+
+        // Attaches the best-chunk SemanticDistance of each candidate resource as "semantic". Candidates are restricted to
+        // filterCte, the CTE holding the structured filter results, when one exists.
+        private void AppendSemanticSearch(SqlSearchOptions options, bool isApproximate, int candidateMultiplier, SqlRootExpression expression, string resourceTableAlias, string filterCte)
+        {
+            if (isApproximate)
+            {
+                AppendApproximateVectorSearchJoin(options, candidateMultiplier, expression, resourceTableAlias, filterCte);
+            }
+            else
+            {
+                AppendVectorSearchApply(options.PreparedVectorQuery, resourceTableAlias);
+            }
+        }
+
+        // Resumes after the last (distance, resource) returned by the previous page.
+        private void AppendSemanticContinuation(in IndentedStringBuilder.DelimitedScope delimitedClause, SqlSearchOptions options, bool isApproximate, string resourceTableAlias)
+        {
+            if (options.SemanticContinuationToken is not { } continuationToken)
+            {
+                return;
+            }
+
+            object distanceParameter = Parameters.AddParameter(continuationToken.Distance, includeInHash: false);
+            object resourceTypeParameter = Parameters.AddParameter(continuationToken.ResourceTypeId, includeInHash: false);
+            object surrogateIdParameter = Parameters.AddParameter(continuationToken.ResourceSurrogateId, includeInHash: false);
+
+            delimitedClause.BeginDelimitedElement();
+            StringBuilder
+                .Append("(semantic.SemanticDistance > ").Append(distanceParameter)
+                .Append(" OR (semantic.SemanticDistance = ").Append(distanceParameter).Append(" AND (")
+                .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" > ").Append(resourceTypeParameter)
+                .Append(" OR (").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" = ").Append(resourceTypeParameter)
+                .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" > ").Append(surrogateIdParameter)
+                .Append("))))");
+
+            if (isApproximate)
+            {
+                delimitedClause.BeginDelimitedElement();
+                AppendApproximateContinuationDuplicateGuard(options.PreparedVectorQuery, resourceTableAlias, distanceParameter);
+            }
+        }
+
+        private void AppendVectorSearchApply(PreparedVectorSearchQuery preparedQuery, string resourceTableAlias)
+        {
+            const string vectorTableAlias = "v";
+
+            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
+            _searchParamIds.Add(searchParamId);
+            object distanceMetricParameter = Parameters.AddParameter(VectorSearchConfiguration.SupportedDistanceMetric, includeInHash: false);
+            object queryEmbeddingParameter = Parameters.AddParameter(SqlVectorFormatter.Format(preparedQuery.Embedding), includeInHash: false);
+            object maximumDistanceParameter = Parameters.AddParameter(2 * (1 - preparedQuery.MinimumScore), includeInHash: false);
+
+            StringBuilder.AppendLine("     CROSS APPLY")
+                .AppendLine("     (")
+                .Append("         SELECT TOP (1) VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
+                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
+                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).AppendLine("))) AS SemanticDistance")
+                .Append("         FROM ").Append(VLatest.VectorSearchParam).Append(" AS ").AppendLine(vectorTableAlias)
+                .Append("         WHERE ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).AppendLine()
+                .Append("           AND ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine()
+                .Append("           AND ").Append(VLatest.VectorSearchParam.SearchParamId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true)).AppendLine()
+                .Append("           AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false)).AppendLine()
+                .Append("           AND VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
+                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
+                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append("))) <= ").Append(maximumDistanceParameter).AppendLine()
+                .Append("         ORDER BY VECTOR_DISTANCE(").Append(distanceMetricParameter).Append(", ")
+                .Append(VLatest.VectorSearchParam.Embedding, vectorTableAlias).Append(", CAST(")
+                .Append(queryEmbeddingParameter).Append(" AS VECTOR(").Append(VectorSearchConfiguration.SupportedDimensions).Append("))), ")
+                .Append(VLatest.VectorSearchParam.ChunkOrdinal, vectorTableAlias).AppendLine(" ASC")
+                .AppendLine("     ) semantic");
+        }
+
+        // Approximate retrieval ranks only the nearest candidate chunks, so it is used only when a candidate multiplier is
+        // configured and results page in relevance order (no sort, or _score first). Counts and other sorts rank exactly.
+        private static bool UsesApproximateVectorSearch(SqlSearchOptions options, out int candidateMultiplier)
+        {
+            if (options.ApproximateVectorCandidateMultiplier is { } configuredMultiplier
+                && !options.CountOnly
+                && (options.Sort.Count == 0 || IsScoreSort(options)))
+            {
+                candidateMultiplier = configuredMultiplier;
+                return true;
+            }
+
+            candidateMultiplier = 0;
+            return false;
+        }
+
+        // Replaces the per-resource exact scan with a DiskANN candidate search. Structured filters sit inside the
+        // approximate block so that they are applied while the index is searched (iterative filtering) rather than
+        // after a fixed number of nearest neighbors was returned. Chunks are then reduced to the best one per resource.
+        // The outer query keeps every predicate, so this only narrows which candidates the index examines.
+        private void AppendApproximateVectorSearchJoin(SqlSearchOptions options, int candidateMultiplier, SqlRootExpression expression, string resourceTableAlias, string filterCte)
+        {
+            const string candidateAlias = "c";
+            const string vectorTableAlias = "v";
+            const string distanceAlias = "s";
+            const string resourceFilterAlias = "rr";
+            const string cteFilterAlias = "f";
+
+            PreparedVectorSearchQuery preparedQuery = options.PreparedVectorQuery;
+            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
+            _searchParamIds.Add(searchParamId);
+
+            long candidateLimit = Math.Min(((long)options.MaxItemCount + 1) * candidateMultiplier, int.MaxValue);
+            object candidateLimitParameter = Parameters.AddParameter((int)candidateLimit, includeInHash: false);
+            object maximumDistanceParameter = Parameters.AddParameter(2 * (1 - preparedQuery.MinimumScore), includeInHash: false);
+
+            StringBuilder.AppendLine("     JOIN")
+                .AppendLine("     (")
+                .Append("         SELECT ").Append(VLatest.VectorSearchParam.ResourceTypeId, candidateAlias).Append(", ")
+                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, candidateAlias).Append(", MIN(").Append(candidateAlias).AppendLine(".distance) AS SemanticDistance")
+                .AppendLine("         FROM")
+                .AppendLine("         (")
+                .Append("             SELECT TOP (").Append(candidateLimitParameter).Append(") WITH APPROXIMATE ")
+                .Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(", ")
+                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).Append(", ").Append(distanceAlias).AppendLine(".distance")
+                .Append("             FROM VECTOR_SEARCH(TABLE = ").Append(VLatest.VectorSearchParam).Append(" AS ").Append(vectorTableAlias)
+                .Append(", COLUMN = ").Append(VLatest.VectorSearchParam.Embedding.ToString()).Append(", SIMILAR_TO = ").Append(ApproximateQueryVariable)
+                .Append(", METRIC = '").Append(VectorSearchConfiguration.SupportedDistanceMetric).Append("') AS ").AppendLine(distanceAlias);
+
+            bool filtersOnResourceTable = expression.SearchParamTableExpressions.Count == 0 && expression.ResourceTableExpressions.Count > 0;
+            if (filtersOnResourceTable)
+            {
+                StringBuilder.Append("             INNER JOIN ").Append(VLatest.Resource).Append(" AS ").Append(resourceFilterAlias).Append(" ON ")
+                    .Append(VLatest.Resource.ResourceTypeId, resourceFilterAlias).Append(" = ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias).Append(" AND ")
+                    .Append(VLatest.Resource.ResourceSurrogateId, resourceFilterAlias).Append(" = ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).AppendLine();
+            }
+
+            StringBuilder.Append("             WHERE ").Append(VLatest.VectorSearchParam.SearchParamId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true)).AppendLine()
+                .Append("               AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, vectorTableAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false)).AppendLine()
+                .Append("               AND ").Append(distanceAlias).Append(".distance <= ").Append(maximumDistanceParameter).AppendLine();
+
+            if (options.SemanticContinuationToken is { } continuationToken)
+            {
+                // The outer query applies the exact (distance, resource) boundary; this lets the index skip earlier pages.
+                StringBuilder.Append("               AND ").Append(distanceAlias).Append(".distance >= ").Append(Parameters.AddParameter(continuationToken.Distance, includeInHash: false)).AppendLine();
+            }
+
+            if (expression.SearchParamTableExpressions.Count > 0)
+            {
+                StringBuilder.Append("               AND EXISTS (SELECT 1 FROM ").Append(filterCte).Append(" AS ").Append(cteFilterAlias)
+                    .Append(" WHERE ").Append(cteFilterAlias).Append(".T1 = ").Append(VLatest.VectorSearchParam.ResourceTypeId, vectorTableAlias)
+                    .Append(" AND ").Append(cteFilterAlias).Append(".Sid1 = ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, vectorTableAlias).AppendLine(")");
+            }
+
+            if (filtersOnResourceTable)
+            {
+                foreach (Expression resourceTablePredicate in expression.ResourceTableExpressions)
+                {
+                    StringBuilder.Append("               AND ");
+                    resourceTablePredicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(resourceFilterAlias));
+                    StringBuilder.AppendLine();
+                }
+            }
+
+            StringBuilder.Append("             ORDER BY ").Append(distanceAlias).AppendLine(".distance")
+                .Append("         ) AS ").AppendLine(candidateAlias)
+                .Append("         GROUP BY ").Append(VLatest.VectorSearchParam.ResourceTypeId, candidateAlias).Append(", ")
+                .Append(VLatest.VectorSearchParam.ResourceSurrogateId, candidateAlias).AppendLine()
+                .Append("     ) AS semantic ON semantic.").Append(VLatest.VectorSearchParam.ResourceTypeId.ToString()).Append(" = ")
+                .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" AND semantic.").Append(VLatest.VectorSearchParam.ResourceSurrogateId.ToString()).Append(" = ")
+                .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine();
+        }
+
+        // The index lower bound (distance >= boundary) skips earlier pages, but it also hides the best chunk of a resource
+        // that was already returned while leaving its worse chunks visible, which would return the resource again with a
+        // worse distance. A resource whose true best chunk lies before the boundary belongs to an earlier page.
+        private void AppendApproximateContinuationDuplicateGuard(PreparedVectorSearchQuery preparedQuery, string resourceTableAlias, object boundaryDistanceParameter)
+        {
+            const string guardAlias = "b";
+
+            short searchParamId = Model.GetSearchParamId(preparedQuery.SearchParameter.Url);
+
+            StringBuilder.Append("NOT EXISTS (SELECT 1 FROM ").Append(VLatest.VectorSearchParam).Append(" AS ").Append(guardAlias)
+                .Append(" WHERE ").Append(VLatest.VectorSearchParam.ResourceTypeId, guardAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, resourceTableAlias)
+                .Append(" AND ").Append(VLatest.VectorSearchParam.ResourceSurrogateId, guardAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias)
+                .Append(" AND ").Append(VLatest.VectorSearchParam.SearchParamId, guardAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.SearchParamId, searchParamId, includeInHash: true))
+                .Append(" AND ").Append(VLatest.VectorSearchParam.EmbeddingModelId, guardAlias).Append(" = ").Append(Parameters.AddParameter(VLatest.VectorSearchParam.EmbeddingModelId, preparedQuery.EmbeddingModelId, includeInHash: false))
+                .Append(" AND VECTOR_DISTANCE('").Append(VectorSearchConfiguration.SupportedDistanceMetric).Append("', ")
+                .Append(VLatest.VectorSearchParam.Embedding, guardAlias).Append(", ").Append(ApproximateQueryVariable).Append(") < ").Append(boundaryDistanceParameter).AppendLine(")");
         }
 
         // TODO: Remove when code starts using TokenSearchParamHighCard table
@@ -767,25 +1025,60 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     specialCaseTableName = new VLatest.ResourceTable();
                 }
 
+                // The union adds CTEs that have no matching table expression, so CTE indexes cannot be used to look up
+                // table expressions here. Join the CTE emitted just before this one; a concatenation is the second half of
+                // a split predicate and must restrict the same input, on the same columns, as the first half.
+                int predecessorIndex;
+                bool joinOnChainTarget;
+                if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation)
+                {
+                    predecessorIndex = _lastChainAfterUnionPredecessorIndex;
+                    joinOnChainTarget = _lastChainAfterUnionJoinOnTarget;
+                }
+                else
+                {
+                    // A chain CTE exposes the chain target as T2/Sid2, so predicates following it must bind there.
+                    predecessorIndex = _tableExpressionCounter - 1;
+                    joinOnChainTarget = _firstChainAfterUnionVisited || _chainTableExpressionIndexes.Contains(predecessorIndex);
+                    _lastChainAfterUnionPredecessorIndex = predecessorIndex;
+                    _lastChainAfterUnionJoinOnTarget = joinOnChainTarget;
+                }
+
                 StringBuilder.Append("SELECT T1, Sid1, ")
                     .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
                     .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
                     .Append("FROM ").AppendLine(GetTableName(specialCaseTableName))
-                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(FindRestrictingPredecessorTableExpressionIndex()))
-                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(_firstChainAfterUnionVisited ? "T2" : "T1")
-                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine(_firstChainAfterUnionVisited ? "Sid2" : "Sid1");
+                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
+                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(joinOnChainTarget ? "T2" : "T1")
+                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine(joinOnChainTarget ? "Sid2" : "Sid1");
 
-                // once we have visited a table after the union all, the remained of the inner joins
-                // should be on T1 and Sid1
+                // Every CTE emitted here exposes the chain target as T2/Sid2, so the remaining inner joins bind on T2/Sid2.
                 _firstChainAfterUnionVisited = true;
             }
             else
             {
+                int predecessorIndex;
+                if (!_unionVisited)
+                {
+                    predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+                }
+                else if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation)
+                {
+                    // CTE indexes no longer line up with table expressions after a union; reuse the first half's input.
+                    predecessorIndex = _lastChainAfterUnionPredecessorIndex;
+                }
+                else
+                {
+                    predecessorIndex = _tableExpressionCounter - 1;
+                    _lastChainAfterUnionPredecessorIndex = predecessorIndex;
+                    _lastChainAfterUnionJoinOnTarget = true;
+                }
+
                 StringBuilder.Append("SELECT T1, Sid1, ")
                     .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
                     .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
                     .Append("FROM ").AppendLine(GetTableName(searchParamTableExpression.QueryGenerator.Table))
-                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(FindRestrictingPredecessorTableExpressionIndex()))
+                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
                     .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append("T2")
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine("Sid2");
             }
@@ -912,6 +1205,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             var sortExpression = IsSortValueNeeded(context) ? $"{tableExpressionName}.SortValue" : null;
 
+            if (_semanticMatchesRankedInTop)
+            {
+                HandleSemanticTop(context, tableExpressionName, sortExpression != null, AppendOrderBy);
+                return;
+            }
+
             bool hasIncludeExpression = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
 
             IndentedStringBuilder.IndentedScope indentedScope = default;
@@ -976,6 +1275,67 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
+        // Ranks and pages the semantic matches before _include/_revinclude expands them. Only resources with an embedding
+        // within the score threshold are matches, and only the returned page (Row < MaxItemCount + 1, so not the lookahead
+        // row) seeds the includes. Each match carries its best-chunk distance, which the final select returns as its score.
+        private void HandleSemanticTop(SearchOptions context, string filterCte, bool sortValueNeeded, Action appendStructuredOrderBy)
+        {
+            const string resourceTableAlias = "r";
+            const string candidateAlias = "p";
+
+            var sqlSearchOptions = (SqlSearchOptions)context;
+            bool isApproximate = UsesApproximateVectorSearch(sqlSearchOptions, out int candidateMultiplier);
+            bool rankByDistance = context.Sort.Count == 0 || IsScoreSort(context);
+
+            StringBuilder.Append("SELECT ROW_NUMBER() OVER (");
+            AppendOrderBy();
+            StringBuilder.AppendLine(") AS Row, *")
+                .AppendLine("FROM")
+                .AppendLine("(");
+
+            using (StringBuilder.Indent())
+            {
+                StringBuilder.Append("SELECT TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ")
+                    .Append(candidateAlias).Append(".T1, ").Append(candidateAlias).Append(".Sid1, 1 AS IsMatch, 0 AS IsPartial")
+                    .Append(sortValueNeeded ? $", {candidateAlias}.SortValue" : string.Empty)
+                    .Append(", semantic.").AppendLine(SemanticDistanceColumnName)
+                    .Append("FROM (SELECT DISTINCT T1, Sid1").Append(sortValueNeeded ? ", SortValue" : string.Empty)
+                    .Append(" FROM ").Append(filterCte).Append(") AS ").AppendLine(candidateAlias)
+                    .Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(resourceTableAlias).Append(" ON ")
+                    .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" = ").Append(candidateAlias).Append(".T1 AND ")
+                    .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" = ").Append(candidateAlias).AppendLine(".Sid1");
+
+                AppendSemanticSearch(sqlSearchOptions, isApproximate, candidateMultiplier, _rootExpression, resourceTableAlias, filterCte);
+
+                using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
+                {
+                    AppendHistoryClause(delimitedClause, context.ResourceVersionTypes, tableAlias: resourceTableAlias);
+                    AppendDeletedClause(delimitedClause, context.ResourceVersionTypes, resourceTableAlias);
+                    AppendSemanticContinuation(delimitedClause, sqlSearchOptions, isApproximate, resourceTableAlias);
+                }
+
+                AppendOrderBy();
+                StringBuilder.AppendLine();
+            }
+
+            StringBuilder.AppendLine(") t");
+
+            // The includes join on the ranked matches.
+            _cteMainSelect = TableExpressionName(_tableExpressionCounter);
+
+            void AppendOrderBy()
+            {
+                if (rankByDistance)
+                {
+                    StringBuilder.Append("ORDER BY ").Append(SemanticDistanceColumnName).Append(" ASC, T1 ASC, Sid1 ASC");
+                }
+                else
+                {
+                    appendStructuredOrderBy();
+                }
+            }
+        }
+
         private void HandleTableKindChain(
             SearchParamTableExpression searchParamTableExpression,
             SearchOptions context,
@@ -1015,9 +1375,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.AppendLine();
             }
 
+            // The union adds CTEs that have no matching table expression, so after it the chain restricts the CTE emitted just before it.
+            int? chainPredecessorIndex = _unionVisited ? _tableExpressionCounter - 1 : null;
+
             if (searchParamTableExpression.ChainLevel > 1)
             {
-                StringBuilder.Append(_joinShift).Append("JOIN ").Append(TableExpressionName(FindRestrictingPredecessorTableExpressionIndex()))
+                int predecessorIndex = chainPredecessorIndex ?? FindRestrictingPredecessorTableExpressionIndex();
+                StringBuilder.Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
                     .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").Append("T2")
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").AppendLine("Sid2");
             }
@@ -1025,7 +1389,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // since we are in chain table expression, we know the Table is the ReferenceSearchParam table
             else if (UseAppendWithJoin())
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
@@ -1050,7 +1414,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (searchParamTableExpression.ChainLevel == 1 && !UseAppendWithJoin())
                 {
                     // if > 1, the intersection is handled by the JOIN
-                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias);
+                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
                 }
 
                 if (chainedExpression.ExpressionOnTarget != null && !expressionOnTargetHandledBySecondJoin)
@@ -1063,6 +1427,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 {
                     delimited.BeginDelimitedElement();
                     chainedExpression.ExpressionOnSource.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias));
+                }
+
+                // The root compartment filter only restricts the returned resources. Each chain link introduces a new
+                // resource (the reference source for _has, the reference target for a forward chain) whose search
+                // predicates would otherwise be evaluated across every compartment, turning the outer result into an
+                // oracle over out-of-compartment data. Authorize that resource exactly as _include/_revinclude do.
+                if (_rootExpression.SmartCompartmentMembership != null)
+                {
+                    AppendSmartCompartmentCandidatePredicate(
+                        delimited.BeginDelimitedElement(),
+                        chainedExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias,
+                        candidateIsResourceTable: !chainedExpression.Reversed);
                 }
             }
         }
@@ -1507,7 +1883,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // Conditional-visibility legs (for example the SMART Device limits). Each rule authorizes a candidate
                 // of a given resource type that either references the compartment root (own device) or has no
                 // reference at all (unassigned device). Candidates that satisfy neither (for example a device
-                // assigned to a different patient) are excluded, closing the _include/_revinclude leak. This loop is
+                // assigned to a different patient) are excluded, closing the _include/_revinclude and chained/_has leaks. This loop is
                 // generic: the rules are data supplied by SmartCompartmentSearchRewriter.GetConditionalCompartmentRules,
                 // so no resource-type-specific logic lives here.
                 for (int conditionalIndex = 0; conditionalIndex < membership.ConditionalRules.Length; conditionalIndex++)
@@ -1640,12 +2016,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // The includes operation does not contain matched resources, so no sort value is needed.
             if (sortValueNeeded && !context.IsIncludesOperation)
             {
-                StringBuilder.AppendLine(", SortValue");
+                StringBuilder.Append(", SortValue");
             }
-            else
+
+            if (_semanticMatchesRankedInTop)
             {
-                StringBuilder.AppendLine();
+                StringBuilder.Append(", ").Append(SemanticDistanceColumnName);
             }
+
+            StringBuilder.AppendLine();
 
             // Excluding a cte for matched resources for $includes operation.
             var rootCte = _cteMainSelect;
@@ -1664,12 +2043,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial");
                 if (sortValueNeeded && !context.IsIncludesOperation)
                 {
-                    StringBuilder.AppendLine(", NULL as SortValue ");
+                    StringBuilder.Append(", NULL as SortValue ");
                 }
-                else
+
+                if (_semanticMatchesRankedInTop)
                 {
-                    StringBuilder.AppendLine();
+                    // Included resources are not semantic matches and have no score.
+                    StringBuilder.Append(", NULL AS ").Append(SemanticDistanceColumnName);
                 }
+
+                StringBuilder.AppendLine();
 
                 // Matched results should be excluded from included CTEs
                 StringBuilder.Append("FROM ").Append(includeCte)
@@ -2010,9 +2393,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void AppendIntersectionWithPredecessor(IndentedStringBuilder.DelimitedScope delimited, SearchParamTableExpression searchParamTableExpression, string tableAlias = null)
+        private void AppendIntersectionWithPredecessor(IndentedStringBuilder.DelimitedScope delimited, SearchParamTableExpression searchParamTableExpression, string tableAlias = null, int? predecessorIndexOverride = null)
         {
-            int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+            int predecessorIndex = predecessorIndexOverride ?? FindRestrictingPredecessorTableExpressionIndex();
 
             if (predecessorIndex >= 0)
             {
@@ -2027,9 +2410,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void AppendIntersectionWithPredecessorUsingInnerJoin(IndentedStringBuilder sb, SearchParamTableExpression searchParamTableExpression, string tableAlias = null)
+        private void AppendIntersectionWithPredecessorUsingInnerJoin(IndentedStringBuilder sb, SearchParamTableExpression searchParamTableExpression, string tableAlias = null, int? predecessorIndexOverride = null)
         {
-            int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+            int predecessorIndex = predecessorIndexOverride ?? FindRestrictingPredecessorTableExpressionIndex();
 
             if (predecessorIndex >= 0)
             {
@@ -2192,9 +2575,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return searchOptions.Sort.All(s => s.searchParameterInfo.Name is SearchParameterNames.ResourceType or SearchParameterNames.LastUpdated);
         }
 
+        private static bool IsScoreSort(SearchOptions searchOptions)
+        {
+            return searchOptions.Sort.Count > 0 && searchOptions.Sort[0].searchParameterInfo.Name == SearchParameterNames.Score;
+        }
+
         internal bool IsSortValueNeeded(SearchOptions context)
         {
-            if (context.Sort.Count == 0)
+            if (context.Sort.Count == 0 || IsScoreSort(context))
             {
                 return false;
             }

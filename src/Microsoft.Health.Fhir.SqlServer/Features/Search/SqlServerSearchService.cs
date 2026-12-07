@@ -14,6 +14,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -35,6 +36,7 @@ using Microsoft.Health.Fhir.Core.Features.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
@@ -42,6 +44,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
@@ -74,9 +77,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// </summary>
         internal const string ReferenceResourceTypeFilteredStatsParameterId = "Search.ReferenceResourceTypeFilteredStats.IsEnabled";
         private const string SortValueColumnName = "SortValue";
+        private const string SemanticDistanceColumnName = "SemanticDistance";
 
         private readonly ISqlServerFhirModel _model;
         private readonly SqlRootExpressionRewriter _sqlRootExpressionRewriter;
+        private readonly InstantDateTimeRewriter _instantDateTimeRewriter;
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly SortRewriter _sortRewriter;
         private readonly PartitionEliminationRewriter _partitionEliminationRewriter;
@@ -97,6 +102,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IFhirDataStore _fhirDataStore;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly IVectorSearchQueryProcessor _vectorSearchQueryProcessor;
+        private readonly IApproximateVectorSearchProvider _approximateVectorSearchProvider;
         private readonly ScopedCache<CustomQueryProcedures> _customQueries;
         private readonly ScopedCache<DatabaseParameters> _databaseParameters;
 
@@ -153,6 +160,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             IFhirDataStore fhirDataStore,
             ISqlServerFhirModel model,
             SqlRootExpressionRewriter sqlRootExpressionRewriter,
+            InstantDateTimeRewriter instantDateTimeRewriter,
             ChainFlatteningRewriter chainFlatteningRewriter,
             SortRewriter sortRewriter,
             PartitionEliminationRewriter partitionEliminationRewriter,
@@ -170,10 +178,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             ScopedCache<CustomQueryProcedures> customQueries,
             ScopedCache<DatabaseParameters> databaseParameters,
             IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
-            ILogger<SqlServerSearchService> logger)
+            ILogger<SqlServerSearchService> logger,
+            IVectorSearchQueryProcessor vectorSearchQueryProcessor = null,
+            IApproximateVectorSearchProvider approximateVectorSearchProvider = null)
             : base(searchOptionsFactory, fhirDataStore, logger)
         {
             EnsureArg.IsNotNull(sqlRootExpressionRewriter, nameof(sqlRootExpressionRewriter));
+            EnsureArg.IsNotNull(instantDateTimeRewriter, nameof(instantDateTimeRewriter));
             EnsureArg.IsNotNull(chainFlatteningRewriter, nameof(chainFlatteningRewriter));
             EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
@@ -191,6 +202,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _fhirDataStore = fhirDataStore;
             _model = model;
             _sqlRootExpressionRewriter = sqlRootExpressionRewriter;
+            _instantDateTimeRewriter = instantDateTimeRewriter;
             _sortRewriter = sortRewriter;
             _queryGeneratorFactory = queryGeneratorFactory;
             _partitionEliminationRewriter = partitionEliminationRewriter;
@@ -200,6 +212,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _sqlRetryService = sqlRetryService;
             _queryHashCalculator = queryHashCalculator;
             _queryPlanReuseChecker = queryPlanReuseChecker;
+            _vectorSearchQueryProcessor = vectorSearchQueryProcessor;
+            _approximateVectorSearchProvider = approximateVectorSearchProvider;
             _customQueries = EnsureArg.IsNotNull(customQueries, nameof(customQueries));
             _databaseParameters = EnsureArg.IsNotNull(databaseParameters, nameof(databaseParameters));
             _logger = logger;
@@ -237,8 +251,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         public override async Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
         {
+            AddLongUriSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
+            if (_vectorSearchQueryProcessor != null)
+            {
+                sqlSearchOptions.PreparedVectorQuery = await _vectorSearchQueryProcessor.PrepareAsync(sqlSearchOptions.Expression, cancellationToken);
+                if (sqlSearchOptions.PreparedVectorQuery != null && _approximateVectorSearchProvider != null)
+                {
+                    sqlSearchOptions.ApproximateVectorCandidateMultiplier = await _approximateVectorSearchProvider.GetCandidateMultiplierAsync(cancellationToken);
+                }
+            }
 
             if (sqlSearchOptions.IsIncludesOperation)
             {
@@ -334,7 +358,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 resultCount <= sqlSearchOptions.MaxItemCount &&
                 sqlSearchOptions.Sort != null &&
                 sqlSearchOptions.Sort.Count > 0 &&
-                sqlSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated)
+                sqlSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated &&
+                !IsScoreSort(sqlSearchOptions))
             {
                 // We seem to have run a sort which has returned less results than what max we can return.
                 // Let's determine whether we need to execute another query or not.
@@ -454,6 +479,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return _model.TryGetResourceTypeId(resourceType, out _);
         }
 
+        /// <summary>
+        /// Warns the caller when a URI search value is too long for the URI search index to tell apart from
+        /// other values with the same prefix. The search still runs; this is a documented limitation.
+        /// </summary>
+        /// <param name="expression">The search expression, including any SMART scope restrictions.</param>
+        /// <param name="requestContext">The current request context, or <c>null</c> outside of a request.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void AddLongUriSearchValueWarning(Expression expression, IFhirRequestContext requestContext, ILogger logger)
+        {
+            IList<OperationOutcomeIssue> bundleIssues = requestContext?.BundleIssues;
+            IReadOnlyCollection<string> parameterCodes = expression?.AcceptVisitor(LongUriSearchValueFinder.Instance, null);
+
+            if (bundleIssues == null || parameterCodes == null || parameterCodes.Count == 0)
+            {
+                return;
+            }
+
+            // A request can run several searches (for example $everything) and writes, so keep a single warning naming all parameters.
+            if (!LongUriSearchValueIssue.AddOrMerge(bundleIssues, parameterCodes, LongUriSearchValueFinder.IndexedUriMaxLength))
+            {
+                return;
+            }
+
+            logger.LogWarning(
+                "Search used URI values of at least {IndexedLength} characters. SearchParameters={SearchParameters}",
+                LongUriSearchValueFinder.IndexedUriMaxLength,
+                string.Join(", ", parameterCodes));
+        }
+
         private async Task<SearchResult> RunSearch(SqlSearchOptions sqlSearchOptions, CancellationToken cancellationToken)
         {
             var fhirContext = _requestContextAccessor.RequestContext;
@@ -498,6 +552,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
         }
 
+        private static bool ContainsVectorSearch(Expression expression)
+        {
+            return expression?.AcceptVisitor(VectorSearchPresenceVisitor.Instance, context: null) ?? false;
+        }
+
         private async Task<SearchResult> SearchImpl(SqlSearchOptions sqlSearchOptions, bool reuseQueryPlans, CancellationToken cancellationToken)
         {
             if (sqlSearchOptions.IsIncludesOperation)
@@ -529,7 +588,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             // Reads by resource ids is handled directly via GetAsync().
             // Search result is set only on success, otherwise it is null.
             // SqlServerFhirDataStore uses the same retry class, so it is not needed to call this inside _sqlRetryService.ExecuteSql down below.
-            if (await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
+            if (clonedSearchOptions.PreparedVectorQuery == null &&
+                await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
             {
                 _logger.LogInformation("Get resources by ids was handled via GetAsync()");
                 return result;
@@ -553,7 +613,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             PopulateSqlCommandFromQueryHints(clonedSearchOptions, sqlCommand);
                             sqlCommand.CommandTimeout = 1200; // set to 20 minutes, as dataset is usually large
                         }
-                        else if (TryExtractGetResourcesByTokensParams(expression, clonedSearchOptions, (SqlServerFhirModel)_model, out var resourceTypeId, out var searchParamId, out var tokens, out var top))
+                        else if (clonedSearchOptions.PreparedVectorQuery == null &&
+                            TryExtractGetResourcesByTokensParams(expression, clonedSearchOptions, (SqlServerFhirModel)_model, out var resourceTypeId, out var searchParamId, out var tokens, out var top))
                         {
                             PopulateGetResourcesByTokensCommand(sqlCommand, resourceTypeId, searchParamId, tokens, top);
                         }
@@ -573,7 +634,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                databaseName: databaseName);
+                                databaseName: databaseName,
+                                logger: _logger);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
                             isSortValueNeeded = queryGenerator.IsSortValueNeeded(clonedSearchOptions);
@@ -650,6 +712,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                     ReadWrapper(
                                         reader,
                                         exportTimeTravel,
+                                        sqlSearchOptions.PreparedVectorQuery != null,
                                         out short resourceTypeId,
                                         out string resourceId,
                                         out int version,
@@ -662,7 +725,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                         out string searchParameterHash,
                                         out byte[] rawResourceBytes,
                                         out bool isInvisible,
-                                        out bool isHistory);
+                                        out bool isHistory,
+                                        out double? semanticDistance);
 
                                     if (isInvisible)
                                     {
@@ -711,15 +775,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                                         // If sort value needed, that means we have an extra column tracking sort value.
                                         // Keep track of sort value if this is the last row.
-                                        if (matchCount == clonedSearchOptions.MaxItemCount - 1 && isSortValueNeeded)
+                                        if (matchCount == clonedSearchOptions.MaxItemCount - 1 && IsScoreSort(clonedSearchOptions) && semanticDistance.HasValue)
+                                        {
+                                            sortValue = semanticDistance.Value.ToString("R", CultureInfo.InvariantCulture);
+                                        }
+                                        else if (matchCount == clonedSearchOptions.MaxItemCount - 1 && isSortValueNeeded)
                                         {
                                             var tempSortValue = reader.GetValue(SortValueColumnName);
                                             sortValue = (tempSortValue as DateTime?) != null ? (tempSortValue as DateTime?).Value.ToString("o") : tempSortValue.ToString();
                                         }
 
                                         matchCount++;
-                                        matchedResources.Add(new SearchResultEntry(
-                                            new ResourceWrapper(
+                                        var resourceWrapper = new ResourceWrapper(
                                                 resourceId,
                                                 version.ToString(CultureInfo.InvariantCulture),
                                                 _model.GetResourceTypeName(resourceTypeId),
@@ -734,8 +801,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                                 resourceSurrogateId)
                                             {
                                                 IsHistory = isHistory,
-                                            },
-                                            SearchEntryMode.Match));
+                                            };
+
+                                        decimal? semanticScore = null;
+                                        if (semanticDistance.HasValue)
+                                        {
+                                            semanticScore = NormalizeCosineDistance(semanticDistance.Value);
+                                        }
+
+                                        matchedResources.Add(new SearchResultEntry(
+                                            resourceWrapper,
+                                            SearchEntryMode.Match,
+                                            semanticScore));
                                     }
                                     else
                                     {
@@ -832,7 +909,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 // If this is a sort query, lets keep track of whether we actually searched for sort values.
                                 if (clonedSearchOptions.Sort != null &&
                                     clonedSearchOptions.Sort.Count > 0 &&
-                                    clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated)
+                                    clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated &&
+                                    !IsScoreSort(clonedSearchOptions))
                                 {
                                     // If there is an extra column for sort value, we know we have searched for sort values. If no results were returned, we don't know if we have searched for sort values so we need to assume we did so we run the second phase.
                                     sqlSearchOptions.DidWeSearchForSortValue = isSortValueNeeded;
@@ -960,6 +1038,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         ReadWrapper(
                             reader,
                             true,
+                            false,
                             out short _,
                             out string resourceId,
                             out int version,
@@ -972,7 +1051,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             out string searchParameterHash,
                             out byte[] rawResourceBytes,
                             out bool isInvisible,
-                            out bool isHistory);
+                            out bool isHistory,
+                            out double? _);
 
                         if (isInvisible)
                         {
@@ -1707,9 +1787,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// <param name="searchOptions">The input SearchOptions</param>
         /// <param name="searchExpression">The searchExpression</param>
         /// <returns>If the sort needs to be updated, a new <see cref="SearchOptions"/> instance, otherwise, the same instance as <paramref name="searchOptions"/></returns>
-        private SqlSearchOptions UpdateSort(SqlSearchOptions searchOptions, Expression searchExpression)
+        internal SqlSearchOptions UpdateSort(SqlSearchOptions searchOptions, Expression searchExpression)
         {
             SqlSearchOptions newSearchOptions = searchOptions;
+            if (IsRelevanceSort(searchOptions))
+            {
+                newSearchOptions = searchOptions.CloneSqlSearchOptions();
+                newSearchOptions.Sort = new (SearchParameterInfo searchParameterInfo, SortOrder sortOrder)[]
+                {
+                    (SearchParameterInfo.ScoreSearchParameter, SortOrder.Ascending),
+                    (SearchParameterInfo.ResourceTypeSearchParameter, SortOrder.Ascending),
+                    (_fakeLastUpdate, SortOrder.Ascending),
+                };
+
+                return newSearchOptions;
+            }
+
             if (searchOptions.ResourceVersionTypes.HasFlag(ResourceVersionType.History) && searchOptions.Sort.Any())
             {
                 // history is always sorted by _lastUpdated (except for export).
@@ -1794,9 +1887,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return newSearchOptions;
         }
 
+        private static bool IsRelevanceSort(SqlSearchOptions searchOptions)
+        {
+            return searchOptions.PreparedVectorQuery != null &&
+                (searchOptions.Sort.Count == 0 || IsScoreSort(searchOptions));
+        }
+
+        private static bool IsScoreSort(SearchOptions searchOptions)
+        {
+            return searchOptions.Sort.Count > 0 && searchOptions.Sort[0].searchParameterInfo.Name == SearchParameterNames.Score;
+        }
+
         private void ReadWrapper(
             SqlDataReader reader,
             bool readIsHistory,
+            bool readSemanticScore,
             out short resourceTypeId,
             out string resourceId,
             out int version,
@@ -1809,7 +1914,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             out string searchParameterHash,
             out byte[] rawResourceBytes,
             out bool isInvisible,
-            out bool isHistory)
+            out bool isHistory,
+            out double? semanticDistance)
         {
             resourceTypeId = reader.Read(VLatest.Resource.ResourceTypeId, 0);
             resourceId = reader.Read(VLatest.Resource.ResourceId, 1);
@@ -1824,6 +1930,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             rawResourceBytes = reader.GetSqlBytes(10).Value;
             isInvisible = rawResourceBytes.Length == 1 && rawResourceBytes[0] == 0xF;
             isHistory = readIsHistory && reader.FieldCount > 11 ? reader.Read(VLatest.Resource.IsHistory, 11) : false;
+
+            // Resources returned by _include/_revinclude are not semantic matches and have no distance.
+            semanticDistance = readSemanticScore && reader.GetValue(SemanticDistanceColumnName) is var distance and not DBNull
+                ? Convert.ToDouble(distance, CultureInfo.InvariantCulture)
+                : null;
+        }
+
+        private static decimal NormalizeCosineDistance(double distance)
+        {
+            return (decimal)Math.Clamp(1.0 - (distance / 2.0), 0.0, 1.0);
         }
 
         [Conditional("DEBUG")]
@@ -1940,7 +2056,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         private Expression AddContinuationToken(SqlSearchOptions sqlSearchOptions)
         {
-            Expression searchExpression = sqlSearchOptions.Expression;
+            Expression searchExpression = sqlSearchOptions.PreparedVectorQuery == null
+                ? sqlSearchOptions.Expression
+                : sqlSearchOptions.Expression?.AcceptVisitor(RemoveVectorSearchRewriter.Instance);
 
             if (!string.IsNullOrWhiteSpace(sqlSearchOptions.ContinuationToken) && !sqlSearchOptions.CountOnly)
             {
@@ -1951,7 +2069,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     throw new BadRequestException(Resources.InvalidContinuationToken);
                 }
 
-                if (string.IsNullOrEmpty(continuationToken.SortValue))
+                if (IsRelevanceSort(sqlSearchOptions))
+                {
+                    if (!continuationToken.TryGetSemanticSearchContinuationToken(out SemanticSearchContinuationToken semanticContinuationToken))
+                    {
+                        _logger.LogWarning("Bad Request (InvalidContinuationToken)");
+                        throw new BadRequestException(Resources.InvalidContinuationToken);
+                    }
+
+                    sqlSearchOptions.SemanticContinuationToken = semanticContinuationToken;
+                }
+                else if (string.IsNullOrEmpty(continuationToken.SortValue))
                 {
                     (SearchParameterInfo searchParamInfo, SortOrder sortOrder) = sqlSearchOptions.Sort.Count == 0 ? default : sqlSearchOptions.Sort[0];
                     bool optimize = sqlSearchOptions.Sort.Count == 0
@@ -2092,7 +2220,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                databaseName: databaseName);
+                                databaseName: databaseName,
+                                logger: _logger);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
 
@@ -2159,6 +2288,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                     ReadWrapper(
                                         reader,
                                         exportTimeTravel,
+                                        false,
                                         out short resourceTypeId,
                                         out string resourceId,
                                         out int version,
@@ -2171,7 +2301,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                         out string searchParameterHash,
                                         out byte[] rawResourceBytes,
                                         out bool isInvisible,
-                                        out bool isHistory);
+                                        out bool isHistory,
+                                        out double? _);
 
                                     if (isInvisible)
                                     {
@@ -2288,20 +2419,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 .AcceptVisitor(_compartmentSearchRewriter)
                 .AcceptVisitor(_smartCompartmentSearchRewriter);
 
-            // Date/time equality resolves to exactly one of three mutually-exclusive paths — legacy overlap,
-            // birthdate End-only optimization, or Core containment range — none of which emits a temporal
-            // UNION ALL. See ApplyDateEqualitySemantics for the matrix.
             Expression afterDateEquality = ApplyDateEqualitySemantics(
                 afterSmartCompartment,
                 _fhirSqlServerConfiguration.EnableFhirDateContainment,
                 _fhirSqlServerConfiguration.EnableScalarTemporalEqualityRewriter);
 
-            return (SqlRootExpression)afterDateEquality
+            Expression afterDateCombiner = afterDateEquality
                 ?.AcceptVisitor(FlatteningRewriter.Instance)
                 .AcceptVisitor(UntypedReferenceRewriter.Instance)
                 .AcceptVisitor(_sqlRootExpressionRewriter)
-                .AcceptVisitor(DateTimeTableExpressionCombiner.Instance)
-                .AcceptVisitor(_partitionEliminationRewriter)
+                .AcceptVisitor(DateTimeTableExpressionCombiner.Instance);
+
+            if (_fhirSqlServerConfiguration.EnableInstantDateTimeRewriter)
+            {
+                afterDateCombiner = afterDateCombiner?.AcceptVisitor(_instantDateTimeRewriter);
+            }
+
+            return (SqlRootExpression)afterDateCombiner
+                ?.AcceptVisitor(_partitionEliminationRewriter)
                 .AcceptVisitor(_sortRewriter, searchOptions)
                 .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
                 .AcceptVisitor(MissingSearchParamVisitor.Instance)
@@ -2330,18 +2465,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 // parsed fhirUser claim (system scopes never set it, so system-scope searches never enter this
                 // branch), and SearchOptionsFactory adds a SmartCompartmentSearchExpression whenever it is set —
                 // so a compartment-bound request whose expression yields no membership context means the include
-                // CTEs are about to be generated WITHOUT compartment authorization (the pre-fix
-                // _include/_revinclude leak). This should be unreachable; if it ever fires, a rewrite step is
-                // hiding or dropping the compartment expression, and we refuse to serve unauthorized includes.
+                // or chain CTEs are about to be generated WITHOUT compartment authorization (the pre-fix
+                // _include/_revinclude and chained/_has leaks). This should be unreachable; if it ever fires, a
+                // rewrite step is hiding or dropping the compartment expression, and we refuse to serve the request.
                 if (!string.IsNullOrWhiteSpace(_requestContextAccessor.RequestContext?.AccessControlContext?.CompartmentResourceType)
-                    && sqlExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include))
+                    && sqlExpression.RequiresSmartCompartmentMembership)
                 {
                     _logger.LogCritical(
-                        "SMART {CompartmentResourceType} compartment restriction is active but no include authorization context was constructed; refusing to generate _include/_revinclude SQL without compartment authorization.",
+                        "SMART {CompartmentResourceType} compartment restriction is active but no compartment authorization context was constructed; refusing to generate _include/_revinclude or chained/_has SQL without compartment authorization.",
                         _requestContextAccessor.RequestContext.AccessControlContext.CompartmentResourceType);
 
                     throw new InvalidOperationException(
-                        "SMART compartment restriction is active but no include authorization context was constructed for this request.");
+                        "SMART compartment restriction is active but no compartment authorization context was constructed for this request.");
                 }
 
                 return sqlExpression;
@@ -2350,16 +2485,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             // Record on the options that this SQL generation MUST carry the membership context; the query
             // generator re-checks this so that any future rewrite step that reconstructs SqlRootExpression
             // after this point (dropping the attached context) fails loudly instead of silently generating
-            // unauthorized include CTEs.
+            // unauthorized include or chain CTEs.
             searchOptions.IsSmartCompartmentSearch = true;
             return sqlExpression.WithSmartCompartmentMembership(membership);
         }
 
         /// <summary>
-        /// Selects exactly one of three mutually-exclusive date/time equality strategies — legacy overlap
-        /// (<see cref="DateTimeEqualityRewriter"/>), the birthdate End-only optimization
-        /// (<see cref="ScalarTemporalEqualityRewriter"/>), or Core's containment range. The strategies are
-        /// never layered and no path emits a temporal UNION ALL.
+        /// Applies the optional calendar-date optimization without changing the selected date equality semantics.
+        /// No path introduces a temporal <see cref="UnionExpression"/>.
         /// </summary>
         /// <param name="expression">The expression tree to transform. May be null.</param>
         /// <param name="enableFhirDateContainment">Whether spec-compliant date containment is enabled.</param>
@@ -2372,20 +2505,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return null;
             }
 
-            if (!enableFhirDateContainment)
-            {
-                // Legacy overlap (== main). The scalar-temporal rewriter never runs without containment.
-                return expression.AcceptVisitor(DateTimeEqualityRewriter.Instance);
-            }
-
             if (enableScalarTemporalRewriter)
             {
-                // Birthdate End-only optimization overrides containment for allow-listed params only.
-                return expression.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance);
+                expression = expression.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance, !enableFhirDateContainment);
             }
 
-            // Core's containment range form flows straight to SQL for all date params.
-            return expression;
+            return enableFhirDateContainment
+                ? expression
+                : expression.AcceptVisitor(DateTimeEqualityRewriter.Instance);
         }
 
         private static void PopulateGetResourcesByTokensCommand(SqlCommand cmd, short resourceTypeId, short searchParamId, IList<Token> tokens, int top)
@@ -3070,6 +3197,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     logger.LogWarning(ex, "ResourceSearchParamStats.Init: Exception={Exception}", ex.Message);
                 }
             }
+        }
+
+        private sealed class VectorSearchPresenceVisitor : DefaultExpressionVisitor<object, bool>
+        {
+            public static readonly VectorSearchPresenceVisitor Instance = new VectorSearchPresenceVisitor();
+
+            private VectorSearchPresenceVisitor()
+                : base((left, right) => left || right)
+            {
+            }
+
+            public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
         }
 
         private class Token

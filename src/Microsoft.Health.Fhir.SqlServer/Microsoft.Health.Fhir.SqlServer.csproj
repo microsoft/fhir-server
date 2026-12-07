@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <!-- Properties used by sql task to generate full script -->
   <PropertyGroup>
-    <LatestSchemaVersion>121</LatestSchemaVersion>
+    <LatestSchemaVersion>122</LatestSchemaVersion>
     <GeneratedFullScriptPath>Features\Schema\Migrations\$(LatestSchemaVersion).sql</GeneratedFullScriptPath>
     <PackageTags>LatestSchemaVersion-$(LatestSchemaVersion)</PackageTags>
   </PropertyGroup>
@@ -24,6 +24,7 @@
     <!-- Transitive Dependency of Microsoft.SqlServer.SqlManagementObjects. Fixing version to mitigate CVE -->
     <PackageReference Include="Azure.Storage.Blobs" />
     <PackageReference Include="System.Drawing.Common" />
+    <PackageReference Include="System.Text.RegularExpressions" />
   </ItemGroup>
 
   <ItemGroup>

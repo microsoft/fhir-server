@@ -17,7 +17,6 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Audit;
 using Microsoft.Health.Core.Features.Security.Authorization;
-using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -37,6 +36,7 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.Registration;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Persistence;
+using Microsoft.Health.Fhir.Scoping;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.JobManagement;
@@ -52,6 +52,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
     [Trait(Traits.Category, Categories.BulkDelete)]
     public class DeletionServiceTests
     {
+        private const int WrappedCancellationFailure = 2;
+
         private readonly IResourceWrapperFactory _resourceWrapperFactory = Substitute.For<IResourceWrapperFactory>();
         private readonly Lazy<IConformanceProvider> _conformanceProvider = new Lazy<IConformanceProvider>(() => Substitute.For<IConformanceProvider>());
         private readonly IDeletionServiceDataStoreFactory _dataStoreFactory = Substitute.For<IDeletionServiceDataStoreFactory>();
@@ -198,7 +200,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
         [InlineData(false, 0)]
         [InlineData(true, 0)]
         [InlineData(true, 1)]
-        [InlineData(true, 2)]
+        [InlineData(true, WrappedCancellationFailure)]
         public async Task GivenCanceledPageAndAnotherFailure_WhenExecutingBulkDelete_ThenTheJobReportsTheOtherFailureAndPartialCount(bool wrappedCancellation, int failureKind)
         {
             // Arrange
@@ -225,7 +227,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
             {
                 0 => new InvalidOperationException("Storage delete failed."),
                 1 => new AggregateException(),
-                2 => new Exception("Unknown wrapper.", new OperationCanceledException()),
+                WrappedCancellationFailure => new Exception("Unknown wrapper.", new OperationCanceledException()),
                 _ => throw new ArgumentOutOfRangeException(nameof(failureKind)),
             };
             var capabilityCalls = 0;
@@ -267,7 +269,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
             var aggregate = Assert.IsType<AggregateException>(exception.InnerException.InnerException);
             var page = Assert.IsType<IncompleteOperationException<Dictionary<string, long>>>(Assert.Single(aggregate.InnerExceptions));
             Assert.Same(failure, page.InnerException);
-            Assert.Contains(failure.Message, exception.Message);
+            var reportedFailure = failureKind == WrappedCancellationFailure ? failure.InnerException : failure;
+            Assert.Contains(reportedFailure.Message, exception.Message);
         }
 
         [Theory]
@@ -316,7 +319,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 call.GetMethodInfo().Name == nameof(IAuditLogger.LogAudit) && (AuditAction)call.GetArguments()[0] == AuditAction.Executed);
             var auditProperties = Assert.Single(audit.GetArguments().OfType<IReadOnlyDictionary<string, string>>(), value => value.ContainsKey("Affected Items"));
             Assert.Equal("[Include] Patient/completed", auditProperties["Affected Items"]);
-            Assert.Same(conflict, exception.InnerException);
+            var leaves = CustomerCausedExceptionExtensions.GetLeaves(exception.InnerException).ToList();
+            Assert.Contains(leaves, ex => ReferenceEquals(ex, conflict));
+            Assert.True(exception.IsCustomerCaused);
             Assert.StartsWith("JobConflictException:", result.Issues.First());
         }
 
@@ -424,7 +429,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>()).Returns(
                 Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>())));
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             var scopedDataStore = new DeletionServiceScopedDataStore(fhirDataStore);
             _dataStoreFactory.GetScopedDataStore().Returns(scopedDataStore);
 
@@ -487,7 +492,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                     null,
                     null,
                     Array.Empty<Tuple<string, string>>())));
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             _dataStoreFactory.GetScopedDataStore().Returns(new DeletionServiceScopedDataStore(fhirDataStore));
             var skipped = new Dictionary<string, long>();
             Action<string, long> onProfileResourceSkipped = allowProfileResourceModification
@@ -547,7 +552,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                     null,
                     null,
                     Array.Empty<Tuple<string, string>>())));
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             _dataStoreFactory.GetScopedDataStore().Returns(new DeletionServiceScopedDataStore(fhirDataStore));
             var skipped = new Dictionary<string, long>();
 
@@ -603,7 +608,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>()).Returns(
                 Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>())));
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             var scopedDataStore = new DeletionServiceScopedDataStore(fhirDataStore);
             _dataStoreFactory.GetScopedDataStore().Returns(scopedDataStore);
 
@@ -648,7 +653,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>()).Returns(
                 Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>())));
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             var scopedDataStore = new DeletionServiceScopedDataStore(fhirDataStore);
             _dataStoreFactory.GetScopedDataStore().Returns(scopedDataStore);
 
@@ -703,7 +708,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 return new SearchResult(secondPageEntries, null, null, Array.Empty<Tuple<string, string>>());
             }
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             fhirDataStore.HardDeleteAsync(
                 Arg.Is<ResourceKey>(key => key.ResourceType == "Provenance"),
                 Arg.Any<bool>(),
@@ -782,7 +787,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                     _ => ThrowAfterIncludedProfileIsDeletedAsync(),
                 });
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             fhirDataStore.HardDeleteAsync(
                 Arg.Is<ResourceKey>(key => key.ResourceType == "StructureDefinition"),
                 Arg.Any<bool>(),
@@ -980,13 +985,61 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
             }
         }
 
+        [Fact]
+        public async Task GivenBulkHardDeleteWithRemoveReferences_WhenAReferencingResourceIsRejected_ThenNothingIsDeleted()
+        {
+            // Arrange
+            var request = new ConditionalDeleteResourceRequest(
+                KnownResourceTypes.Patient,
+                new List<Tuple<string, string>> { Tuple.Create("_lastUpdated", "2000-01-01T00:00:00Z") },
+                DeleteOperation.HardDelete,
+                maxDeleteCount: 10,
+                removeReferences: true);
+
+            var patient = Samples.GetDefaultPatient().ToPoco<Patient>();
+            patient.Id = "target";
+            patient.VersionId = "1";
+            var observation = Samples.GetDefaultObservation().ToPoco<Observation>();
+            observation.Id = "referencing";
+            observation.VersionId = "1";
+            observation.Subject = new ResourceReference("Patient/target");
+
+            SearchResultEntry target = CreateEntry(patient, SearchEntryMode.Match);
+            SearchResultEntry referencing = CreateEntry(observation, SearchEntryMode.Include);
+            IFhirDataStore fhirDataStore = SetUpDeletionSearch(
+                Task.FromResult(new SearchResult(new[] { target }, null, null, Array.Empty<Tuple<string, string>>())),
+                Task.FromResult(new SearchResult(new[] { target, referencing }, null, null, Array.Empty<Tuple<string, string>>())));
+            _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(observation.ToResourceElement());
+            _resourceWrapperFactory.Create(Arg.Any<ResourceElement>(), false, true).Returns(referencing.Resource);
+            fhirDataStore.MergeAsync(Arg.Any<IReadOnlyList<ResourceWrapperOperation>>(), Arg.Any<CancellationToken>()).Returns(callInfo =>
+                new MergeOutcome(
+                    MergeOutcomeFinalState.Completed,
+                    new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>
+                    {
+                        { callInfo.Arg<IReadOnlyList<ResourceWrapperOperation>>()[0].GetIdentifier(), new DataStoreOperationOutcome(new BadRequestException("rejected")) },
+                    }));
+
+            // Act
+            await Assert.ThrowsAnyAsync<Exception>(() => _service.DeleteMultipleAsync(request, CancellationToken.None));
+
+            // Assert
+            await fhirDataStore.DidNotReceiveWithAnyArgs().HardDeleteAsync(default, default, default, default);
+
+            static SearchResultEntry CreateEntry(Resource resource, SearchEntryMode mode)
+            {
+                var rawResource = new RawResource(resource.ToJson(), FhirResourceFormat.Json, isMetaSet: false);
+                var wrapper = new ResourceWrapper(resource.ToResourceElement(), rawResource, Substitute.For<ResourceRequest>(), false, null, Substitute.For<CompartmentIndices>(), new List<KeyValuePair<string, string>>(), "hash");
+                return new SearchResultEntry(wrapper, mode);
+            }
+        }
+
         private Task<string> ExecuteBulkDeleteJobAsync(DeleteOperation deleteOperation, CancellationToken cancellationToken)
         {
             var job = new BulkDeleteProcessingJob(
-                _service.CreateMockScopeFactory<IDeletionService>(),
+                _service.CreateMockScopeProvider<IDeletionService>(),
                 _contextAccessor,
                 Substitute.For<IMediator>(),
-                Substitute.For<ISearchService>().CreateMockScopeFactory(),
+                Substitute.For<ISearchService>().CreateMockScopeProvider(),
                 Substitute.For<IQueueClient>());
             var definition = new BulkDeleteDefinition(
                 JobType.BulkDeleteProcessing,
@@ -1015,8 +1068,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>(),
                 Arg.Any<bool>()).Returns(pages[0], pages.Skip(1).ToArray());
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             _dataStoreFactory.GetScopedDataStore().Returns(new DeletionServiceScopedDataStore(fhirDataStore));
+            return fhirDataStore;
+        }
+
+        private static IFhirDataStore CreateFhirDataStore()
+        {
+            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            fhirDataStore.MergeAsync(Arg.Any<IReadOnlyList<ResourceWrapperOperation>>(), Arg.Any<CancellationToken>()).Returns(MergeOutcome.Empty);
             return fhirDataStore;
         }
 
@@ -1070,7 +1130,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>()).Returns(
                 Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>())));
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             var scopedDataStore = new DeletionServiceScopedDataStore(fhirDataStore);
             _dataStoreFactory.GetScopedDataStore().Returns(scopedDataStore);
 
@@ -1132,7 +1192,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                 Arg.Any<bool>()).Returns(
                 Task.FromResult(new SearchResult(entries, null, null, Array.Empty<Tuple<string, string>>())));
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             var scopedDataStore = new DeletionServiceScopedDataStore(fhirDataStore);
             _dataStoreFactory.GetScopedDataStore().Returns(scopedDataStore);
 
@@ -1210,7 +1270,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
                     }
                 });
 
-            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var fhirDataStore = CreateFhirDataStore();
             fhirDataStore.HardDeleteAsync(Arg.Any<ResourceKey>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
                 .Returns(_ =>
                 {

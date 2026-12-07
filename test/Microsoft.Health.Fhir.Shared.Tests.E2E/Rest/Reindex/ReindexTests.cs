@@ -42,6 +42,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Reindex
     [HttpIntegrationFixtureArgumentSets(DataStore.All, Format.Json)]
     public class ReindexTests : IClassFixture<HttpIntegrationTestFixture>, IAsyncLifetime
     {
+        private static readonly TimeSpan JobTimeout = TimeSpan.FromMinutes(5);
         private readonly HttpIntegrationTestFixture _fixture;
         private readonly bool _isSql;
         private readonly ITestOutputHelper _output;
@@ -92,6 +93,73 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Reindex
         public ValueTask DisposeAsync()
         {
             return ValueTask.CompletedTask;
+        }
+
+        /// <summary>
+        /// Reindexing with an invalid regex must identify the search parameter without exposing internal exception details.
+        /// </summary>
+        [Fact]
+        public async Task GivenSearchParameterWithInvalidRegex_WhenReindexFails_ThenJobStatusIdentifiesSearchParameter()
+        {
+            Assert.SkipWhen(
+                string.Equals(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.TestFhirPathProvider), "Ignixa", StringComparison.OrdinalIgnoreCase),
+                "Ignixa 0.6.82 evaluates an invalid regex to empty (brendankowitz/ignixa-fhir#519); remove this skip when the pinned Ignixa includes brendankowitz/ignixa-fhir#520.");
+
+            // Arrange
+            var client = _fixture.TestFhirClient;
+            var marker = $"SYNTHETIC_CONFIDENTIAL_{Guid.NewGuid():N}";
+            var person = (await client.CreateAsync(new Person { Name = [new() { Given = [marker] }] })).Resource;
+
+            var readback = await client.ReadAsync<Person>($"Person/{person.Id}");
+            Assert.Equal(marker, Assert.Single(Assert.Single(readback.Resource.Name).Given));
+
+            var code = $"diagnostics-{Guid.NewGuid():N}";
+            var searchParameter = await CreateCustomSearchParameterAsync(
+                code,
+                ["Person"],
+                $"Person.where(id = '{person.Id}').name.given.where(matches($this & '['))");
+
+            // Act
+            var (response, jobUri) = await client.PostReindexJobAsync(new Parameters
+            {
+                Parameter =
+                [
+                    new Parameters.ParameterComponent { Name = "targetResourceTypes", Value = new FhirString("Person") },
+                ],
+            });
+            Assert.Equal(HttpStatusCode.Created, response.Response.StatusCode);
+
+            using var timeout = new CancellationTokenSource(JobTimeout);
+            var stopwatch = Stopwatch.StartNew();
+            while (true)
+            {
+                using var statusResponse = await client.HttpClient.GetAsync(jobUri, timeout.Token);
+                var body = await statusResponse.Content.ReadAsStringAsync(timeout.Token);
+                Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
+                var status = new Hl7.Fhir.Serialization.FhirJsonParser().Parse<Parameters>(body);
+                var state = Assert.Single(status.Parameter, p => p.Name == JobRecordProperties.Status).Value.ToString();
+
+                // Assert every response, including diagnostics returned before the job is terminal.
+                Assert.DoesNotContain(marker, body);
+                var failures = status.Parameter.FindAll(p => p.Name == JobRecordProperties.FailureDetails);
+                var expectedMessage = string.Format(Core.Resources.SearchParameterEvaluationFailed, searchParameter.Url);
+                Assert.All(failures, failure =>
+                {
+                    // The data store appends a trailing space to each diagnostic.
+                    var diagnostic = Assert.IsType<FhirString>(failure.Value).Value.TrimEnd();
+                    Assert.StartsWith("Reindex: processing job = ", diagnostic);
+                    Assert.EndsWith($"failed. Resource type = Person Error = {expectedMessage}", diagnostic);
+                });
+                if (state == "Failed")
+                {
+                    Assert.Single(failures);
+                    return;
+                }
+
+                Assert.DoesNotContain(state, new[] { "Completed", "Canceled" });
+                Assert.True(stopwatch.Elapsed < JobTimeout, "Reindex did not reach Failed status.");
+                await Task.Delay(TimeSpan.FromSeconds(1), timeout.Token);
+            }
         }
 
         [Fact]
