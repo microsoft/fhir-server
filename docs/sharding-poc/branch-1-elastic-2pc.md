@@ -4,6 +4,16 @@ This branch builds on Branch 0 and adds atomic cross-shard writes using .NET `Tr
 
 When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is enabled, `TransactionMode` defaults to `None` (Branch 0 behavior) so the same binary can run A/B comparisons against `Elastic2PC`.
 
+## In Short
+
+Writes that span more than one shard use Azure SQL's built-in distributed transactions. When a request touches several shards, the app opens one transaction across all of them, writes to each shard, and SQL commits everything together or rolls everything back.
+
+- **Good:** it's simple. Reads don't change at all, and the database guarantees correctness.
+- **Bad:** every multi-shard write holds locks on each shard until all of them agree, plus the extra round trips to commit. The more shards a write touches, the slower it gets, so throughput may stop growing as we add shards.
+- **What we measure:** `$import` throughput on 1 vs 2 shards, then 4, 8 and 32. If 2 shards don't give close to 2× the throughput of 1, this approach won't scale. Shard writes can run one after another or in parallel; we benchmark both against Branch 0.
+
+Compared with Branch 2 (app-level transactions): Branch 1 keeps reads simple and makes writes pay; Branch 2 keeps writes fast and makes reads pay.
+
 ## What Changed
 
 - **`ShardTransactionMode`, `Elastic2PCShardExecutionMode` & `SqlServerShardingConfiguration`** — Adds:
@@ -84,6 +94,5 @@ Track:
 ## Not Included Here
 
 - Application-level cross-shard transactions / saga compensation (Branch 2).
-- Cross-shard search, `$export`, `$reindex`, or multi-shard transaction visibility coordination.
 - Schema version bump past V122 (use the shard-only patch script on V122 shards).
 - Live Azure SQL integration tests (automated tests in this branch are mock-based xUnit unit tests covering coordinator wiring, `DependentClone` concurrency, patch-marker verification, Begin-outside-scope + abort cleanup, outer retry gating, and timeout validation).
