@@ -21,16 +21,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="shardId">The zero-based target shard identifier.</param>
         /// <param name="externalTransactionId">Optional coordinator-allocated global transaction ID (<c>null</c> when each shard allocates its own transaction).</param>
         /// <param name="enlistInAmbientTransaction">Whether the shard write should enlist in an ambient transaction scope.</param>
-        /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
         /// <param name="surrogateIdOffset">Zero-based offset within the global transaction's reserved surrogate ID range assigned to this shard batch.</param>
         /// <param name="globalResourceCount">Total number of resources reserved across all shards for <paramref name="externalTransactionId"/>.</param>
+        /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
         public ShardMergeContext(
             int shardId,
             long? externalTransactionId = null,
             bool enlistInAmbientTransaction = false,
-            CancellationToken retryCancellationToken = default,
             int surrogateIdOffset = 0,
-            int globalResourceCount = 0)
+            int globalResourceCount = 0,
+            CancellationToken retryCancellationToken = default)
         {
             EnsureArg.IsGte(shardId, 0, nameof(shardId));
             EnsureArg.IsGte(surrogateIdOffset, 0, nameof(surrogateIdOffset));

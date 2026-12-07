@@ -21,7 +21,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     /// ID offsets, commits or aborts strictly in the Control DB, and finalizes shards (commit cleanup or abort compensation).
     /// Also exposes <see cref="SweepUnfinalizedTransactionsAsync(CancellationToken)"/> for crash recovery and retention purging.
     /// </summary>
-    public sealed class AppLevelTransactionShardMergeCoordinator : IShardedMergeCoordinator, IAppLevelTransactionSweeper
+    internal sealed class AppLevelTransactionShardMergeCoordinator : IShardedMergeCoordinator, IAppLevelTransactionSweeper
     {
         private readonly IGlobalTransactionStore _globalTransactionStore;
         private readonly IShardTransactionFinalizer _shardFinalizer;
@@ -58,6 +58,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
             _timeProvider = timeProvider ?? TimeProvider.System;
         }
+
+        /// <inheritdoc />
+        public bool SupportsMultiShardAtomicTransactions => true;
 
         /// <inheritdoc />
         public async Task<IReadOnlyList<TResult>> ExecuteAsync<TItem, TResult>(

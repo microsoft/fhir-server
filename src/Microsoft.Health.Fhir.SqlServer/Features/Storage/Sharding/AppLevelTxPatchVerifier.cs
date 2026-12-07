@@ -19,7 +19,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     /// Checks <c>dbo.Parameters</c> once per database (cached in memory) for the Branch 2 AppLevelTx patch markers
     /// written by <c>docs/sharding-poc/sql/branch-2-app-tx-patch.sql</c>.
     /// </summary>
-    public sealed class AppLevelTxPatchVerifier : IAppLevelTxPatchVerifier
+    internal sealed class AppLevelTxPatchVerifier : IAppLevelTxPatchVerifier
     {
         /// <summary>
         /// The <c>dbo.Parameters.Id</c> marker written by Part 1 (Control DB) of the patch script.

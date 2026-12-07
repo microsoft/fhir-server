@@ -575,6 +575,196 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             }
         }
 
+        [Fact]
+        public async Task GivenAppLevelTxCoordinator_WhenTransactionBundleSpansMultipleShards_ThenAllowsAndCommitsAtomically()
+        {
+            // Arrange
+            const int shardCount = 3;
+            const long globalTxId = 888000L;
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.AppLevelTx,
+            };
+            var router = new Sha256ShardRouter(Options.Create(config));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(i => CreateMockRetryService(baseTransactionId: (i + 1) * 300000L)).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+
+            IGlobalTransactionStore globalTxStore = Substitute.For<IGlobalTransactionStore>();
+            IShardTransactionFinalizer finalizer = Substitute.For<IShardTransactionFinalizer>();
+            IAppLevelTxPatchVerifier patchVerifier = Substitute.For<IAppLevelTxPatchVerifier>();
+            globalTxStore.BeginTransactionAsync(Arg.Any<int>(), Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(new GlobalTransactionAllocation(globalTxId, 1)));
+            globalTxStore.CommitTransactionAsync(globalTxId, Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(true));
+
+            var coordinator = new AppLevelTransactionShardMergeCoordinator(
+                globalTxStore,
+                finalizer,
+                patchVerifier,
+                shardFactory,
+                Options.Create(config),
+                NullLogger<AppLevelTransactionShardMergeCoordinator>.Instance);
+
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator, shardingConfiguration: config);
+            List<ResourceWrapperOperation> operations = FindResourceIdsForAllShards(router, shardCount)
+                .Select(id => CreateResourceWrapperOperation(id))
+                .ToList();
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(
+                operations,
+                new MergeOptions(enlistTransaction: false, isBundleTransaction: true),
+                CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(shardCount, outcome.Count);
+            await globalTxStore.Received(1).BeginTransactionAsync(shardCount, Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+            await globalTxStore.Received(1).CommitTransactionAsync(globalTxId, Arg.Any<CancellationToken>());
+            for (int shardId = 0; shardId < shardCount; shardId++)
+            {
+                await finalizer.Received(1).FinalizeShardTransactionAsync(shardId, globalTxId, committed: true, CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task GivenAppLevelTxCoordinator_WhenTransactionBundleMixesSearchParameterAndShardResource_ThenRejectsBeforeWriting()
+        {
+            // Arrange
+            const int shardCount = 3;
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.AppLevelTx,
+            };
+            var router = new Sha256ShardRouter(Options.Create(config));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+
+            IGlobalTransactionStore globalTxStore = Substitute.For<IGlobalTransactionStore>();
+            var coordinator = new AppLevelTransactionShardMergeCoordinator(
+                globalTxStore,
+                Substitute.For<IShardTransactionFinalizer>(),
+                Substitute.For<IAppLevelTxPatchVerifier>(),
+                shardFactory,
+                Options.Create(config),
+                NullLogger<AppLevelTransactionShardMergeCoordinator>.Instance);
+
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator, shardingConfiguration: config);
+            var operations = new[]
+            {
+                CreateResourceWrapperOperation("custom-sp", "SearchParameter"),
+                CreateResourceWrapperOperation("patient-in-tx"),
+            };
+
+            // Act
+            BadRequestException exception = await Assert.ThrowsAsync<BadRequestException>(
+                () => dataStore.MergeAsync(operations, new MergeOptions(enlistTransaction: false, isBundleTransaction: true), CancellationToken.None));
+
+            // Assert
+            Assert.Equal(SqlServerFhirDataStore.ShardedTransactionSpansDatabasesMessage, exception.Message);
+            await globalTxStore.DidNotReceive().BeginTransactionAsync(Arg.Any<int>(), Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+        }
+
+        [Fact]
+        public async Task GivenAppLevelTxCoordinator_WhenSequentialTransactionTargetsShard_ThenRejectsBeforeWriting()
+        {
+            // Arrange
+            const int shardCount = 3;
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.AppLevelTx,
+            };
+            var router = new Sha256ShardRouter(Options.Create(config));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            var transactionHandler = new SqlTransactionHandler();
+            using var transactionScope = transactionHandler.BeginTransaction();
+
+            IGlobalTransactionStore globalTxStore = Substitute.For<IGlobalTransactionStore>();
+            var coordinator = new AppLevelTransactionShardMergeCoordinator(
+                globalTxStore,
+                Substitute.For<IShardTransactionFinalizer>(),
+                Substitute.For<IAppLevelTxPatchVerifier>(),
+                shardFactory,
+                Options.Create(config),
+                NullLogger<AppLevelTransactionShardMergeCoordinator>.Instance);
+
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator, transactionHandler, shardingConfiguration: config);
+
+            // Act
+            BadRequestException exception = await Assert.ThrowsAsync<BadRequestException>(
+                () => dataStore.MergeAsync(
+                    new[] { CreateResourceWrapperOperation("patient-seq-apptx") },
+                    new MergeOptions(enlistTransaction: true, isBundleTransaction: true),
+                    CancellationToken.None));
+
+            // Assert
+            Assert.Equal(SqlServerFhirDataStore.ShardedSequentialTransactionMessage, exception.Message);
+            await globalTxStore.DidNotReceive().BeginTransactionAsync(Arg.Any<int>(), Arg.Any<IReadOnlyList<int>>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+        }
+
+        [Fact]
+        public async Task GivenAppLevelTxActive_WhenGettingSearchParameterAndPatient_ThenControlDbOmitsVisibilityBoundaryAndShardPassesIt()
+        {
+            // Arrange
+            const int shardCount = 3;
+            const long boundary = 123456789L;
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.AppLevelTx,
+            };
+            var router = new Sha256ShardRouter(Options.Create(config));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+
+            IGlobalTransactionVisibilityProvider visibilityProvider = Substitute.For<IGlobalTransactionVisibilityProvider>();
+            visibilityProvider.GetVisibilityAsync(Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(new GlobalTransactionVisibilitySnapshot(boundary)));
+
+            IAppLevelTxPatchVerifier patchVerifier = Substitute.For<IAppLevelTxPatchVerifier>();
+            SqlServerFhirDataStore dataStore = CreateDataStore(
+                controlRetry,
+                router,
+                shardFactory,
+                new ParallelIndependentShardMergeCoordinator(),
+                shardingConfiguration: config,
+                visibilityProvider: visibilityProvider,
+                patchVerifier: patchVerifier);
+
+            var spKey = new ResourceKey("SearchParameter", "custom-sp");
+            var patientKey = new ResourceKey("Patient", "patient-read-1");
+            int patientShard = router.GetShardId(patientKey.Id);
+
+            // Act
+            await dataStore.GetAsync(new[] { spKey, patientKey }, CancellationToken.None);
+
+            // Assert
+            SqlCommand controlGetCmd = Assert.Single(
+                controlRetry.ReceivedCalls().SelectMany(c => c.GetArguments().OfType<SqlCommand>()),
+                cmd => cmd.CommandText == "dbo.GetResources");
+            Assert.False(controlGetCmd.Parameters.Contains("@VisibilityBoundary"));
+
+            SqlCommand shardGetCmd = Assert.Single(
+                shardRetries[patientShard].ReceivedCalls().SelectMany(c => c.GetArguments().OfType<SqlCommand>()),
+                cmd => cmd.CommandText == "dbo.GetResources");
+            Assert.True(shardGetCmd.Parameters.Contains("@VisibilityBoundary"));
+            Assert.Equal(boundary, shardGetCmd.Parameters["@VisibilityBoundary"].Value);
+        }
+
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
         {
             var byShard = new Dictionary<int, string>();
@@ -674,7 +864,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             IShardRouter shardRouter,
             IShardSqlClientFactory shardSqlClientFactory,
             IShardedMergeCoordinator shardedMergeCoordinator,
-            SqlTransactionHandler sqlTransactionHandler = null)
+            SqlTransactionHandler sqlTransactionHandler = null,
+            SqlServerShardingConfiguration shardingConfiguration = null,
+            IGlobalTransactionVisibilityProvider visibilityProvider = null,
+            IAppLevelTxPatchVerifier patchVerifier = null)
         {
             var schemaInformation = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
             {
@@ -713,7 +906,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 resourceWrapperFactory,
                 shardRouter,
                 shardSqlClientFactory,
-                shardedMergeCoordinator);
+                shardedMergeCoordinator,
+                shardingConfiguration != null ? Options.Create(shardingConfiguration) : null,
+                visibilityProvider,
+                patchVerifier);
         }
 
         private static SqlServerFhirModel CreateInitializedModel(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService)

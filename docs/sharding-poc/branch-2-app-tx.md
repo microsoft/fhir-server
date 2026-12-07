@@ -22,7 +22,7 @@ In `src/Microsoft.Health.Fhir.SqlServer/Features/Storage/Sharding/`:
 ### 2. Coordinator, Shard Finalization & Crash Recovery
 - **`AppLevelTransactionShardMergeCoordinator`** (`IShardedMergeCoordinator`, `IAppLevelTransactionSweeper`) — Active when `Enabled = true` and `TransactionMode = AppLevelTx`:
   1. Verifies Control DB and touched shard patches (cached).
-  2. Allocates one global `TransactionId` reserving slots for the total resource count across all touched shards, assigning each shard a disjoint `SurrogateIdOffset` so `ResourceSurrogateId = globalTxId + offset + index` is globally unique and ordered across shards.
+  2. Allocates one global `TransactionId` reserving slots for the total resource count across all touched shards, assigning each shard a disjoint `SurrogateIdOffset` so `ResourceSurrogateId = globalTxId + offset + index` is globally unique and ordered across shards. Because all shard writes get their IDs from this single Control DB allocator, Branch 0's per-shard `ALTER SEQUENCE` surrogate-ID slicing workaround is **unnecessary** when `AppLevelTx` is active.
   3. Starts a background lease-renewal heartbeat (`RenewGlobalTransactionLease`) while shards write in parallel (`Task.WhenAll`, no ambient transaction).
   4. On each shard, `SqlServerFhirDataStore` registers the global `TransactionId` in the shard's `dbo.Transactions` table via `dbo.MergeResourcesBeginExternalTransaction` (so `TransactionWatchdog`, `HistoryTransactionId`, and `GetResourcesByTransactionId` keep working) and calls `dbo.MergeResources` with `@IsAppLevelTx = 1`.
   5. At write time, `MergeResources` does **not** flip the previous `IsHistory = 0` row or delete its search params — the new row coexists as a second `IsHistory = 0` row and is logged in `dbo.GlobalTransactionWrites`.
@@ -31,6 +31,8 @@ In `src/Microsoft.Health.Fhir.SqlServer/Features/Storage/Sharding/`:
      - **Commit:** flips older `IsHistory = 0` rows to history (respecting `KeepHistory` and invisible history), deletes their old search params, writes deferred change-capture rows, and clears `GlobalTransactionWrites`.
      - **Abort:** deletes the newly written rows and their search params and marks the shard's `dbo.Transactions` row failed — so aborted writes never lose or hide prior data.
   8. If an app instance crashes before finalizing, the lease expires, `GetGlobalTransactionVisibility` moves it to `Aborted`, and `SweepUnfinalizedTransactionsAsync` (run automatically on visibility refresh) finalizes it across shards and advances the watermark.
+
+- **Multi-shard transaction bundles:** Because `AppLevelTransactionShardMergeCoordinator` exposes `SupportsMultiShardAtomicTransactions = true`, parallel transaction bundles (`x-bundle-processing-logic: parallel`) that span multiple shards are **allowed** in `AppLevelTx` mode (unlike `TransactionMode = None`, which still rejects them with `400`). Transaction bundles that mix Control-DB-pinned `SearchParameter` resources with shard resources, and sequential (enlisted) transactions targeting a shard, still return `400` before any write runs.
 
 ### 3. Visibility on Reads & Search Query Rewrites
 - **Point reads, vreads, If-Match, and surrogate-range reads:** `SqlServerFhirDataStore` passes `@VisibilityBoundary` to patched `dbo.GetResources` (and `SqlServerSearchService` passes it to patched `dbo.GetResourcesByTypeAndSurrogateIdRange`) **only** when `AppLevelTx` is active. History searches (`_history`) also get the `(TransactionId IS NULL OR TransactionId <= @pN)` filter without `ROW_NUMBER()` dedup.

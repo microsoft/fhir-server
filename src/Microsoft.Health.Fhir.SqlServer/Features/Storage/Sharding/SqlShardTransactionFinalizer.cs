@@ -16,7 +16,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     /// SQL Server implementation of <see cref="IShardTransactionFinalizer"/> backed by the shard-patched
     /// <c>dbo.FinalizeGlobalTransaction</c> stored procedure.
     /// </summary>
-    public sealed class SqlShardTransactionFinalizer : IShardTransactionFinalizer
+    internal sealed class SqlShardTransactionFinalizer : IShardTransactionFinalizer
     {
         private readonly IShardSqlClientFactory _shardSqlClientFactory;
         private readonly IAppLevelTxPatchVerifier _patchVerifier;

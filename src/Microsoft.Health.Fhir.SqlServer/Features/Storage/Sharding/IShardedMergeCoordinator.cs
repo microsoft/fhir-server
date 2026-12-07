@@ -16,6 +16,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     public interface IShardedMergeCoordinator
     {
         /// <summary>
+        /// Gets a value indicating whether this coordinator provides atomic multi-shard transaction semantics
+        /// (for example, application-level visibility boundary in Branch 2). When <c>false</c>, transaction bundles
+        /// that touch more than one shard are rejected before writing.
+        /// </summary>
+        bool SupportsMultiShardAtomicTransactions { get; }
+
+        /// <summary>
         /// Executes <paramref name="shardOperation"/> for each shard batch and returns the per-shard results
         /// in the same order as <paramref name="shardBatches"/>.
         /// </summary>

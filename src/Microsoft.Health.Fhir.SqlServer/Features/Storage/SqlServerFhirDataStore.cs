@@ -278,24 +278,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         }
 
         /// <summary>
-        /// Branch 0 has no cross-database transaction. A transaction (bundle or enlisted write) is allowed only when every
-        /// resource lives in one database, and an enlisted (sequential) transaction only on the Control DB, because the
-        /// shared <see cref="SqlTransactionHandler"/> scope is bound to the Control DB connection. The check runs before
-        /// any write, so a rejected transaction leaves no data behind.
+        /// Validates that a sharded transaction (bundle or enlisted write) is supported by the active coordinator.
+        /// Without multi-shard atomic transaction support (Branch 0 / <c>TransactionMode=None</c>), every resource must
+        /// live in a single database. When the coordinator supports multi-shard atomic transactions (e.g. Branch 2
+        /// <c>AppLevelTx</c>), parallel transaction bundles spanning multiple shards are allowed; however, transactions
+        /// mixing Control DB resources (<c>SearchParameter</c>) with shard resources, or sequential (enlisted)
+        /// transactions targeting a shard via the Control-DB-bound <see cref="SqlTransactionHandler"/> scope, are still
+        /// rejected before any write runs.
         /// </summary>
         private void EnsureTransactionTargetsSingleDatabase(bool touchesControlDb, int shardCount, MergeOptions mergeOptions)
         {
-            int databaseCount = (touchesControlDb ? 1 : 0) + shardCount;
-            if (databaseCount > 1)
-            {
-                _logger.LogWarning("BadRequest: sharded transaction spans {DatabaseCount} databases.", databaseCount);
-                throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
-            }
-
-            if (shardCount == 1 && mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+            if (shardCount >= 1 && mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
             {
                 _logger.LogWarning("BadRequest: sequential (enlisted) transaction targets a shard database.");
                 throw new BadRequestException(ShardedSequentialTransactionMessage);
+            }
+
+            if (touchesControlDb && shardCount > 0)
+            {
+                _logger.LogWarning("BadRequest: sharded transaction mixes Control DB and {ShardCount} shard database(s).", shardCount);
+                throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
+            }
+
+            if (shardCount > 1 && !_shardedMergeCoordinator.SupportsMultiShardAtomicTransactions)
+            {
+                _logger.LogWarning("BadRequest: sharded transaction spans {ShardCount} shard databases without multi-shard atomic transaction support.", shardCount);
+                throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
             }
         }
 
