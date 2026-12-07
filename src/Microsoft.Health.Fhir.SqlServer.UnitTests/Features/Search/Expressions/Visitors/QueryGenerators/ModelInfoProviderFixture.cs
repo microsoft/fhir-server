@@ -22,7 +22,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
         {
             var provider = MockModelInfoProviderBuilder
                 .Create(FhirSpecification.R4)
-                .AddKnownTypes("Encounter", "Device", "Practitioner", "RelatedPerson", "Claim", "Appointment", "Condition")
+                .AddKnownTypes("Encounter", "Device", "Practitioner", "RelatedPerson", "Claim", "Appointment", "Condition", "SearchParameter")
                 .Build();
 
             // Manually override the compartment types to include all standard FHIR compartments

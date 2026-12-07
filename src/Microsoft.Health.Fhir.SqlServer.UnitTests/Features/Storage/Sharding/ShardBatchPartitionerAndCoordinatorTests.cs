@@ -158,7 +158,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
-        public async Task GivenFailingShardOperation_WhenExecutingOnCoordinator_ThenPropagatesException()
+        public async Task GivenOneOfSeveralShardsFails_WhenExecutingOnCoordinator_ThenReportsCommittedAndFailedShards()
         {
             // Arrange
             var coordinator = new ParallelIndependentShardMergeCoordinator();
@@ -167,14 +167,83 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 new ShardBatch<string>(0, new[] { "r0" }),
                 new ShardBatch<string>(1, new[] { "r1" }),
             };
+            var shardFailure = new InvalidOperationException("Shard 1 failed");
+
+            // Act
+            ShardedOperationException<int> ex = await Assert.ThrowsAsync<ShardedOperationException<int>>(() =>
+                coordinator.ExecuteAsync<string, int>(
+                    batches,
+                    (batch, _, _) => batch.ShardId == 1
+                        ? Task.FromException<int>(shardFailure)
+                        : Task.FromResult(10),
+                    CancellationToken.None));
+
+            // Assert
+            Assert.Same(shardFailure, ex.InnerException);
+            Assert.Equal(10, Assert.Single(ex.CompletedResults, r => r.Key == 0).Value);
+            Assert.Same(shardFailure, Assert.Single(ex.Failures).Value);
+            Assert.Equal(1, ex.Failures.Keys.Single());
+        }
+
+        [Fact]
+        public async Task GivenOneShardFails_WhenSiblingIsWaitingToRetry_ThenSiblingRetryIsCancelledButRequestTokenIsNot()
+        {
+            // Arrange
+            var coordinator = new ParallelIndependentShardMergeCoordinator();
+            var batches = new[]
+            {
+                new ShardBatch<string>(0, new[] { "r0" }),
+                new ShardBatch<string>(1, new[] { "r1" }),
+            };
+            using var requestCancellation = new CancellationTokenSource();
+            var shardFailure = new InvalidOperationException("Shard 1 failed");
+            bool siblingRequestTokenCancelled = true;
+
+            // Act
+            ShardedOperationException<int> ex = await Assert.ThrowsAsync<ShardedOperationException<int>>(() =>
+                coordinator.ExecuteAsync<string, int>(
+                    batches,
+                    async (batch, context, ct) =>
+                    {
+                        if (batch.ShardId == 1)
+                        {
+                            await Task.Yield();
+                            throw shardFailure;
+                        }
+
+                        try
+                        {
+                            // Simulates a retry delay; only the sibling failure can end it.
+                            await Task.Delay(TimeSpan.FromSeconds(30), context.RetryCancellationToken);
+                            return 0;
+                        }
+                        finally
+                        {
+                            siblingRequestTokenCancelled = ct.IsCancellationRequested;
+                        }
+                    },
+                    requestCancellation.Token));
+
+            // Assert
+            Assert.Same(shardFailure, ex.InnerException);
+            Assert.Empty(ex.CompletedResults);
+            Assert.IsAssignableFrom<OperationCanceledException>(ex.Failures[0]);
+            Assert.False(siblingRequestTokenCancelled);
+            Assert.False(requestCancellation.IsCancellationRequested);
+        }
+
+        [Fact]
+        public async Task GivenSingleShardBatchFails_WhenExecutingOnCoordinator_ThenPropagatesOriginalException()
+        {
+            // Arrange
+            var coordinator = new ParallelIndependentShardMergeCoordinator();
+            var batches = new[] { new ShardBatch<string>(1, new[] { "r1" }) };
 
             // Act & Assert
             InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 coordinator.ExecuteAsync<string, int>(
                     batches,
-                    (batch, _, _) => batch.ShardId == 1
-                        ? Task.FromException<int>(new InvalidOperationException("Shard 1 failed"))
-                        : Task.FromResult(0),
+                    (_, _, _) => Task.FromException<int>(new InvalidOperationException("Shard 1 failed")),
                     CancellationToken.None));
 
             Assert.Equal("Shard 1 failed", ex.Message);

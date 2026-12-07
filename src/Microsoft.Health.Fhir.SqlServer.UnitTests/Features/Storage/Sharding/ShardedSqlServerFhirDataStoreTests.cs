@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -283,6 +284,219 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 Arg.Any<string>());
         }
 
+        [Fact]
+        public async Task GivenShardingEnabled_WhenMergingSearchParameterWithPendingStatus_ThenResourceAndStatusGoToControlDb()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            ResourceWrapperOperation searchParameter = CreateResourceWrapperOperation("custom-sp", "SearchParameter");
+            searchParameter.PendingSearchParameterStatus = new ResourceSearchParameterStatus
+            {
+                Uri = new Uri("http://example.org/fhir/SearchParameter/custom-sp"),
+                Status = SearchParameterStatus.Supported,
+                LastUpdated = DateTimeOffset.UtcNow,
+            };
+            ResourceWrapperOperation patient = CreateResourceWrapperOperation("patient-with-sp");
+            int patientShard = router.GetShardId(patient.Wrapper.ResourceId);
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(new[] { searchParameter, patient }, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(2, outcome.Count);
+            Assert.Equal(1, CountCommands(controlRetry, "dbo.MergeResourcesAndSearchParams"));
+            Assert.Equal(0, CountCommands(controlRetry, "dbo.MergeResources"));
+            Assert.Equal(1, CountCommands(shardRetries[patientShard], "dbo.MergeResources"));
+            Assert.All(shardRetries, retry => Assert.Equal(0, CountCommands(retry, "dbo.MergeResourcesAndSearchParams")));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenGettingAndHardDeletingSearchParameter_ThenOnlyControlDbIsCalled()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+            var key = new ResourceKey("SearchParameter", "custom-sp");
+
+            // Act
+            await dataStore.GetAsync(key, CancellationToken.None);
+            await dataStore.GetAsync(new[] { key }, CancellationToken.None);
+            await dataStore.HardDeleteAsync(key, keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(2, CountCommands(controlRetry, "dbo.GetResources"));
+            Assert.Equal(1, CountCommands(controlRetry, "dbo.HardDeleteResource"));
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenTransactionBundleSpansTwoShards_ThenRejectsBeforeWritingAnything()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            List<ResourceWrapperOperation> operations = FindResourceIdsForAllShards(router, shardCount)
+                .Take(2)
+                .Select(id => CreateResourceWrapperOperation(id))
+                .ToList();
+
+            // Act
+            BadRequestException exception = await Assert.ThrowsAsync<BadRequestException>(
+                () => dataStore.MergeAsync(operations, new MergeOptions(enlistTransaction: false, isBundleTransaction: true), CancellationToken.None));
+
+            // Assert
+            Assert.Equal(SqlServerFhirDataStore.ShardedTransactionSpansDatabasesMessage, exception.Message);
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+            Assert.Equal(0, CountCommands(controlRetry, "dbo.MergeResources"));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenTransactionBundleMixesSearchParameterAndShardResource_ThenRejectsBeforeWritingAnything()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            var operations = new[]
+            {
+                CreateResourceWrapperOperation("custom-sp", "SearchParameter"),
+                CreateResourceWrapperOperation("patient-in-transaction"),
+            };
+
+            // Act
+            await Assert.ThrowsAsync<BadRequestException>(
+                () => dataStore.MergeAsync(operations, new MergeOptions(enlistTransaction: false, isBundleTransaction: true), CancellationToken.None));
+
+            // Assert
+            Assert.Equal(0, CountCommands(controlRetry, "dbo.MergeResourcesBeginTransaction"));
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenTransactionBundleTargetsOneShard_ThenWritesOnlyThatShard()
+        {
+            // Arrange
+            const int shardCount = 4;
+            const int targetShard = 2;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            List<ResourceWrapperOperation> operations = FindResourceIdsOnShard(router, targetShard, count: 2)
+                .Select(id => CreateResourceWrapperOperation(id))
+                .ToList();
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(operations, new MergeOptions(enlistTransaction: false, isBundleTransaction: true), CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(2, outcome.Count);
+            Assert.Equal(1, CountCommands(shardRetries[targetShard], "dbo.MergeResources"));
+            for (int shardId = 0; shardId < shardCount; shardId++)
+            {
+                if (shardId != targetShard)
+                {
+                    Assert.Empty(shardRetries[shardId].ReceivedCalls());
+                }
+            }
+
+            Assert.Equal(0, CountCommands(controlRetry, "dbo.MergeResources"));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenSequentialTransactionTargetsShard_ThenRejectsBeforeWritingAnything()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(_ => CreateMockRetryService()).ToArray();
+            var transactionHandler = new SqlTransactionHandler();
+            using var transactionScope = transactionHandler.BeginTransaction();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator(), transactionHandler);
+
+            // Act
+            BadRequestException exception = await Assert.ThrowsAsync<BadRequestException>(
+                () => dataStore.MergeAsync(
+                    new[] { CreateResourceWrapperOperation("patient-sequential") },
+                    new MergeOptions(enlistTransaction: true, isBundleTransaction: true),
+                    CancellationToken.None));
+
+            // Assert
+            Assert.Equal(SqlServerFhirDataStore.ShardedSequentialTransactionMessage, exception.Message);
+            Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenOneShardOfBatchBundleFails_ThenCommittedEntriesSucceedAndFailedEntriesFail()
+        {
+            // Arrange
+            const int shardCount = 4;
+            const int failingShard = 1;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount)
+                .Select(i => CreateMockRetryService(mergeResourcesFailure: i == failingShard ? new InvalidOperationException("shard down") : null))
+                .ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            List<string> ids = FindResourceIdsForAllShards(router, shardCount).Take(2).ToList();
+            BundleResourceContext bundleContext = CreateBatchBundleContext();
+            List<ResourceWrapperOperation> operations = ids.Select(id => CreateResourceWrapperOperation(id, bundleResourceContext: bundleContext)).ToList();
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(operations, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.CompletedWithFailures, outcome.State);
+            Assert.Equal(2, outcome.Count);
+            DataStoreOperationOutcome committed = outcome.Results[operations[0].GetIdentifier()];
+            DataStoreOperationOutcome failed = outcome.Results[operations[1].GetIdentifier()];
+            Assert.True(committed.IsOperationSuccessful);
+            Assert.False(failed.IsOperationSuccessful);
+            ResourceSqlException failure = Assert.IsType<ResourceSqlException>(failed.Exception);
+            Assert.IsType<InvalidOperationException>(failure.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenShardingEnabled_WhenOneShardOfNonBundleMergeFails_ThenOriginalExceptionIsThrown()
+        {
+            // Arrange
+            const int shardCount = 4;
+            const int failingShard = 1;
+            var router = new Sha256ShardRouter(Options.Create(new SqlServerShardingConfiguration { Enabled = true, ShardCount = shardCount }));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount)
+                .Select(i => CreateMockRetryService(mergeResourcesFailure: i == failingShard ? new InvalidOperationException("shard down") : null))
+                .ToArray();
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, CreateMockShardFactory(shardRetries), new ParallelIndependentShardMergeCoordinator());
+
+            List<ResourceWrapperOperation> operations = FindResourceIdsForAllShards(router, shardCount)
+                .Select(id => CreateResourceWrapperOperation(id))
+                .ToList();
+
+            // Act & Assert
+            await Assert.ThrowsAsync<InvalidOperationException>(() => dataStore.MergeAsync(operations, CancellationToken.None));
+        }
+
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
         {
             var byShard = new Dictionary<int, string>();
@@ -299,14 +513,44 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
 
         private static IShardSqlClientFactory CreateMockShardFactory(ISqlRetryService[] shardRetries)
         {
+            var schemaInformation = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
+            {
+                Current = SchemaVersionConstants.Max,
+            };
+            SqlStoreClient[] storeClients = shardRetries
+                .Select(retry => new SqlStoreClient(retry, NullLogger<SqlStoreClient>.Instance, schemaInformation))
+                .ToArray();
+
             IShardSqlClientFactory factory = Substitute.For<IShardSqlClientFactory>();
             factory.IsEnabled.Returns(true);
             factory.ShardCount.Returns(shardRetries.Length);
             factory.GetSqlRetryService(Arg.Any<int>()).Returns(callInfo => shardRetries[callInfo.Arg<int>()]);
+            factory.GetStoreClient(Arg.Any<int>()).Returns(callInfo => storeClients[callInfo.Arg<int>()]);
             return factory;
         }
 
-        private static ISqlRetryService CreateMockRetryService(long baseTransactionId = 10000L)
+        private static List<string> FindResourceIdsOnShard(IShardRouter router, int shardId, int count)
+        {
+            var ids = new List<string>();
+            for (int candidate = 0; ids.Count < count; candidate++)
+            {
+                string id = $"patient-{candidate}";
+                if (router.GetShardId(id) == shardId)
+                {
+                    ids.Add(id);
+                }
+            }
+
+            return ids;
+        }
+
+        private static int CountCommands(ISqlRetryService retryService, string commandText)
+        {
+            return retryService.ReceivedCalls()
+                .Count(call => call.GetArguments().OfType<SqlCommand>().Any(cmd => cmd.CommandText == commandText));
+        }
+
+        private static ISqlRetryService CreateMockRetryService(long baseTransactionId = 10000L, Exception mergeResourcesFailure = null)
         {
             ISqlRetryService retryService = Substitute.For<ISqlRetryService>();
 
@@ -336,6 +580,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                         cmd.Parameters["@TransactionId"].Value = baseTransactionId;
                         cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
                     }
+                    else if (mergeResourcesFailure != null && cmd.CommandText == "dbo.MergeResources")
+                    {
+                        return Task.FromException(mergeResourcesFailure);
+                    }
 
                     return Task.CompletedTask;
                 });
@@ -347,7 +595,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             ISqlRetryService controlSqlRetryService,
             IShardRouter shardRouter,
             IShardSqlClientFactory shardSqlClientFactory,
-            IShardedMergeCoordinator shardedMergeCoordinator)
+            IShardedMergeCoordinator shardedMergeCoordinator,
+            SqlTransactionHandler sqlTransactionHandler = null)
         {
             var schemaInformation = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
             {
@@ -360,7 +609,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             ISqlConnectionBuilder connectionBuilder = Substitute.For<ISqlConnectionBuilder>();
             SqlRetryLogicBaseProvider retryProvider = SqlConfigurableRetryFactory.CreateFixedRetryProvider(new SqlClientRetryOptions().Settings);
             var sqlConfig = Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = "Server=ctrl;Database=fhir_ctrl;" });
-            var sqlTransactionHandler = new SqlTransactionHandler();
+            sqlTransactionHandler ??= new SqlTransactionHandler();
             var connectionWrapperFactory = new SqlConnectionWrapperFactory(sqlTransactionHandler, connectionBuilder, retryProvider, sqlConfig);
 
             var requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
@@ -415,9 +664,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             typeof(SqlServerFhirModel).GetField("_highestInitializedVersion", BindingFlags.Instance | BindingFlags.NonPublic)
                 .SetValue(model, SchemaVersionConstants.Max);
             typeof(SqlServerFhirModel).GetField("_resourceTypeToId", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(model, new Dictionary<string, short>(StringComparer.Ordinal) { ["Patient"] = 1 });
+                .SetValue(model, new Dictionary<string, short>(StringComparer.Ordinal) { ["Patient"] = 1, ["SearchParameter"] = 2 });
             typeof(SqlServerFhirModel).GetField("_resourceTypeIdToTypeName", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(model, new Dictionary<short, string> { [1] = "Patient" });
+                .SetValue(model, new Dictionary<short, string> { [1] = "Patient", [2] = "SearchParameter" });
             typeof(SqlServerFhirModel).GetField("_searchParamUriToId", BindingFlags.Instance | BindingFlags.NonPublic)
                 .SetValue(model, new Dictionary<Uri, short>
                 {
@@ -432,13 +681,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             return model;
         }
 
-        private static ResourceWrapper CreateResourceWrapper(string resourceId)
+        private static ResourceWrapper CreateResourceWrapper(string resourceId, string resourceType = "Patient")
         {
-            string json = $"{{\"resourceType\":\"Patient\",\"id\":\"{resourceId}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"2026-01-01T00:00:00.000+00:00\"}}}}";
+            string json = $"{{\"resourceType\":\"{resourceType}\",\"id\":\"{resourceId}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"2026-01-01T00:00:00.000+00:00\"}}}}";
             return new ResourceWrapper(
                 resourceId,
                 "1",
-                "Patient",
+                resourceType,
                 new RawResource(json, FhirResourceFormat.Json, isMetaSet: true),
                 new ResourceRequest("PUT"),
                 DateTimeOffset.UtcNow,
@@ -448,16 +697,26 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 lastModifiedClaims: Array.Empty<KeyValuePair<string, string>>());
         }
 
-        private static ResourceWrapperOperation CreateResourceWrapperOperation(string resourceId)
+        private static ResourceWrapperOperation CreateResourceWrapperOperation(string resourceId, string resourceType = "Patient", BundleResourceContext bundleResourceContext = null)
         {
             return new ResourceWrapperOperation(
-                CreateResourceWrapper(resourceId),
+                CreateResourceWrapper(resourceId, resourceType),
                 allowCreate: true,
                 keepHistory: false,
                 weakETag: null,
                 requireETagOnUpdate: false,
                 keepVersion: false,
-                bundleResourceContext: null);
+                bundleResourceContext: bundleResourceContext);
+        }
+
+        private static BundleResourceContext CreateBatchBundleContext()
+        {
+            return new BundleResourceContext(
+                Hl7.Fhir.Model.Bundle.BundleType.Batch,
+                BundleProcessingLogic.Parallel,
+                Hl7.Fhir.Model.Bundle.HTTPVerb.PUT,
+                persistedId: null,
+                bundleOperationId: Guid.NewGuid());
         }
     }
 }

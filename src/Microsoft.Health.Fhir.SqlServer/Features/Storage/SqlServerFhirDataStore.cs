@@ -9,6 +9,7 @@ using System.Data;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,8 +17,8 @@ using EnsureThat;
 using Hl7.FhirPath.Sprache;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
@@ -58,6 +59,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     {
         private const string InitialVersion = "1";
         internal const string MergeApplicationName = "MergeResources";
+
+        internal const string ShardedTransactionSpansDatabasesMessage =
+            "Transaction bundles that write to more than one database are not supported when SQL sharding is enabled. Split the bundle, or send it as a batch.";
+
+        internal const string ShardedSequentialTransactionMessage =
+            "Sequential transaction bundles are not supported for sharded resources. Send the bundle with the header 'x-bundle-processing-logic: parallel'.";
+
+        private const string ShardWriteFailedMessage = "The write to shard {0} failed or was abandoned after another shard failed. Its entries may not have been saved.";
 
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly SqlServerFhirModel _model;
@@ -163,20 +172,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private SqlStoreClient GetStoreClientForShard(int shardId)
         {
-            if (!IsShardingEnabled)
-            {
-                return _sqlStoreClient;
-            }
+            return IsShardingEnabled
+                ? _shardSqlClientFactory.GetStoreClient(shardId)
+                : _sqlStoreClient;
+        }
 
-            if (_shardSqlClientFactory is ShardSqlClientFactory concreteFactory)
-            {
-                return concreteFactory.GetStoreClient(shardId);
-            }
-
-            return new SqlStoreClient(
-                _shardSqlClientFactory.GetSqlRetryService(shardId),
-                NullLogger<SqlStoreClient>.Instance,
-                _schemaInformation);
+        /// <summary>
+        /// Store client owning <paramref name="key"/> when sharding is enabled: SearchParameter resources live on the
+        /// Control DB, everything else on the shard chosen by resource id.
+        /// </summary>
+        private SqlStoreClient GetStoreClientForKey(ResourceKey key)
+        {
+            return IsPinnedToControlDb(key.ResourceType)
+                ? _sqlStoreClient
+                : GetStoreClientForShard(_shardRouter.GetShardId(key.Id));
         }
 
         private ISqlRetryService GetSqlRetryServiceForShard(int shardId)
@@ -184,6 +193,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return IsShardingEnabled
                 ? _shardSqlClientFactory.GetSqlRetryService(shardId)
                 : _sqlRetryService;
+        }
+
+        /// <summary>
+        /// Token for retry loops and retry delays. In a multi-shard write it is also cancelled when a sibling shard fails,
+        /// so this shard stops retrying. Without a shard context it is the request token (non-sharded behavior is unchanged).
+        /// </summary>
+        private static CancellationToken GetRetryCancellationToken(ShardMergeContext shardMergeContext, CancellationToken cancellationToken)
+        {
+            return shardMergeContext != null && shardMergeContext.RetryCancellationToken.CanBeCanceled
+                ? shardMergeContext.RetryCancellationToken
+                : cancellationToken;
         }
 
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
@@ -208,17 +228,147 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return MergeOutcome.Empty;
             }
 
+            (IReadOnlyList<ResourceWrapperOperation> controlResources, IReadOnlyList<ResourceWrapperOperation> shardResources) =
+                SplitControlDbPinned(resources, r => r.Wrapper.ResourceTypeName);
+
             IReadOnlyList<ShardBatch<ResourceWrapperOperation>> shardBatches = ShardBatchPartitioner.Partition(
-                resources,
+                shardResources,
                 r => r.Wrapper.ResourceId,
                 _shardRouter);
 
-            IReadOnlyList<MergeOutcome> shardOutcomes = await _shardedMergeCoordinator.ExecuteAsync(
-                shardBatches,
-                (batch, context, ct) => MergeWithRetryAsync(batch.Items, mergeOptions, context, ct),
-                cancellationToken);
+            if (mergeOptions.EnlistInTransaction || mergeOptions.IsBundleTransaction)
+            {
+                EnsureTransactionTargetsSingleDatabase(controlResources.Count > 0, shardBatches.Count, mergeOptions);
+            }
 
-            return CombineMergeOutcomes(shardOutcomes);
+            // SearchParameter resources (and their pending status rows) stay on the Control DB, where the status store,
+            // the JobQueue reindex-conflict checks and the existing enlisted-transaction path live.
+            MergeOutcome controlOutcome = controlResources.Count > 0
+                ? await MergeWithRetryAsync(controlResources, mergeOptions, shardMergeContext: null, cancellationToken)
+                : null;
+
+            if (shardBatches.Count == 0)
+            {
+                return controlOutcome;
+            }
+
+            IReadOnlyList<MergeOutcome> shardOutcomes;
+            try
+            {
+                shardOutcomes = await _shardedMergeCoordinator.ExecuteAsync(
+                    shardBatches,
+                    (batch, context, ct) => MergeWithRetryAsync(batch.Items, mergeOptions, context, ct),
+                    cancellationToken);
+            }
+            catch (Exception ex) when (controlOutcome != null || ex is ShardedOperationException<MergeOutcome>)
+            {
+                return HandlePartialShardMergeFailure(resources, controlOutcome, shardBatches, ex, cancellationToken);
+            }
+
+            return CombineMergeOutcomes(controlOutcome == null ? shardOutcomes : shardOutcomes.Prepend(controlOutcome).ToList());
+        }
+
+        /// <summary>
+        /// Branch 0 has no cross-database transaction. A transaction (bundle or enlisted write) is allowed only when every
+        /// resource lives in one database, and an enlisted (sequential) transaction only on the Control DB, because the
+        /// shared <see cref="SqlTransactionHandler"/> scope is bound to the Control DB connection. The check runs before
+        /// any write, so a rejected transaction leaves no data behind.
+        /// </summary>
+        private void EnsureTransactionTargetsSingleDatabase(bool touchesControlDb, int shardCount, MergeOptions mergeOptions)
+        {
+            int databaseCount = (touchesControlDb ? 1 : 0) + shardCount;
+            if (databaseCount > 1)
+            {
+                _logger.LogWarning("BadRequest: sharded transaction spans {DatabaseCount} databases.", databaseCount);
+                throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
+            }
+
+            if (shardCount == 1 && mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+            {
+                _logger.LogWarning("BadRequest: sequential (enlisted) transaction targets a shard database.");
+                throw new BadRequestException(ShardedSequentialTransactionMessage);
+            }
+        }
+
+        /// <summary>
+        /// Some shards committed and others did not. For a batch bundle, report a per-entry outcome so committed entries are
+        /// returned as successes and only the failed shard's entries fail. Other callers get the original exception.
+        /// </summary>
+        private MergeOutcome HandlePartialShardMergeFailure(
+            IReadOnlyList<ResourceWrapperOperation> resources,
+            MergeOutcome controlOutcome,
+            IReadOnlyList<ShardBatch<ResourceWrapperOperation>> shardBatches,
+            Exception exception,
+            CancellationToken cancellationToken)
+        {
+            var shardedException = exception as ShardedOperationException<MergeOutcome>;
+            Exception primaryFailure = shardedException?.InnerException ?? exception;
+
+            _logger.LogError(
+                primaryFailure,
+                "Sharded merge partially failed. ControlDbCommitted={ControlDbCommitted} CommittedShards={CommittedShards} FailedShards={FailedShards}",
+                controlOutcome != null,
+                shardedException == null ? string.Empty : string.Join(",", shardedException.CompletedResults.Keys.Order()),
+                shardedException == null ? string.Join(",", shardBatches.Select(b => b.ShardId)) : string.Join(",", shardedException.Failures.Keys.Order()));
+
+            if (cancellationToken.IsCancellationRequested || !resources.All(r => r.BundleResourceContext != null))
+            {
+                ExceptionDispatchInfo.Throw(primaryFailure);
+            }
+
+            var outcomes = new List<MergeOutcome>();
+            if (controlOutcome != null)
+            {
+                outcomes.Add(controlOutcome);
+            }
+
+            var failedResults = new Dictionary<DataStoreOperationIdentifier, DataStoreOperationOutcome>();
+            foreach (ShardBatch<ResourceWrapperOperation> batch in shardBatches)
+            {
+                if (shardedException != null && shardedException.CompletedResults.TryGetValue(batch.ShardId, out MergeOutcome committed))
+                {
+                    outcomes.Add(committed);
+                    continue;
+                }
+
+                Exception shardFailure = shardedException?.Failures[batch.ShardId] ?? exception;
+                MicrosoftHealthException entryException = shardFailure as MicrosoftHealthException
+                    ?? new ResourceSqlException(string.Format(CultureInfo.InvariantCulture, ShardWriteFailedMessage, batch.ShardId), shardFailure);
+
+                foreach (ResourceWrapperOperation resource in batch.Items)
+                {
+                    failedResults.Add(resource.GetIdentifier(), new DataStoreOperationOutcome(entryException));
+                }
+            }
+
+            outcomes.Add(new MergeOutcome(MergeOutcomeFinalState.CompletedWithFailures, failedResults));
+            return CombineMergeOutcomes(outcomes);
+        }
+
+        private static bool IsPinnedToControlDb(string resourceTypeName)
+        {
+            return string.Equals(resourceTypeName, KnownResourceTypes.SearchParameter, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Splits items into those pinned to the Control DB (SearchParameter resources) and those routed to shards.
+        /// Allocates nothing when no item is pinned.
+        /// </summary>
+        private static (IReadOnlyList<T> ControlItems, IReadOnlyList<T> ShardItems) SplitControlDbPinned<T>(IReadOnlyList<T> items, Func<T, string> resourceTypeSelector)
+        {
+            if (!items.Any(item => IsPinnedToControlDb(resourceTypeSelector(item))))
+            {
+                return (Array.Empty<T>(), items);
+            }
+
+            var controlItems = new List<T>();
+            var shardItems = new List<T>();
+            foreach (T item in items)
+            {
+                (IsPinnedToControlDb(resourceTypeSelector(item)) ? controlItems : shardItems).Add(item);
+            }
+
+            return (controlItems, shardItems);
         }
 
         private static MergeOutcome CombineMergeOutcomes(IReadOnlyList<MergeOutcome> shardOutcomes)
@@ -267,9 +417,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             const int defaultRetryDelayInMilliseconds = 1000;
 
             var retries = 0;
+            CancellationToken retryCancellationToken = GetRetryCancellationToken(shardMergeContext, cancellationToken);
             while (true)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                retryCancellationToken.ThrowIfCancellationRequested();
 
                 // Capture whether this attempt is enlisted in an ambient C# transaction (e.g. a sequential transaction bundle).
                 bool wasEnlistedInAmbientTransaction = shardMergeContext != null
@@ -319,7 +470,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                                 _logger.LogWarning(e, $"Error from SQL database on {nameof(MergeAsync)} retries={{Retries}} (Conflict)", retries);
                                 await _sqlRetryService.TryLogEvent(nameof(MergeAsync), "Warn", $"retries={retries}, error={e}, ", null, cancellationToken);
 
-                                await Task.Delay(defaultRetryDelayInMilliseconds, cancellationToken);
+                                await Task.Delay(defaultRetryDelayInMilliseconds, retryCancellationToken);
                                 continue;
                             }
                         }
@@ -328,7 +479,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                             _logger.LogWarning(e, $"Error from SQL database on {nameof(MergeAsync)} retries={{Retries}} (SurrogateIdCollision)", retries);
                             await _sqlRetryService.TryLogEvent(nameof(MergeAsync), "Warn", $"retries={retries}, error={e}, ", null, cancellationToken);
 
-                            await Task.Delay(defaultRetryDelayInMilliseconds, cancellationToken);
+                            await Task.Delay(defaultRetryDelayInMilliseconds, retryCancellationToken);
                             continue;
                         }
                         else if (sqlEx.IsSearchParameterConcurrencyConflict())
@@ -662,7 +813,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                             {
                                 _logger.LogWarning(e, $"Error on {nameof(MergeInternalAsync)} retries={{Retries}} timeoutRetries={{TimeoutRetries}}", retries, timeoutRetries);
                                 await _sqlRetryService.TryLogEvent(nameof(MergeInternalAsync), "Warn", $"retries={retries} timeoutRetries={timeoutRetries} error={e}", null, cancellationToken);
-                                await Task.Delay(5000, cancellationToken);
+                                await Task.Delay(5000, GetRetryCancellationToken(shardMergeContext, cancellationToken));
                                 continue;
                             }
 
@@ -732,16 +883,40 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return await ImportResourcesForShardAsync(resources, importMode, allowNegativeVersions, eventualConsistency, shardMergeContext: null, cancellationToken);
             }
 
+            (IReadOnlyList<ImportResource> controlResources, IReadOnlyList<ImportResource> shardResources) =
+                SplitControlDbPinned(resources, r => r.ResourceWrapper.ResourceTypeName);
+
             IReadOnlyList<ShardBatch<ImportResource>> shardBatches = ShardBatchPartitioner.Partition(
-                resources,
+                shardResources,
                 r => r.ResourceWrapper.ResourceId,
                 _shardRouter);
 
-            IReadOnlyList<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)> shardResults =
-                await _shardedMergeCoordinator.ExecuteAsync(
-                    shardBatches,
-                    (batch, context, ct) => ImportResourcesForShardAsync(batch.Items, importMode, allowNegativeVersions, eventualConsistency, context, ct),
-                    cancellationToken);
+            var shardResults = new List<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)>();
+            if (controlResources.Count > 0)
+            {
+                // SearchParameter resources are pinned to the Control DB (see MergeAsync).
+                shardResults.Add(await ImportResourcesForShardAsync(controlResources, importMode, allowNegativeVersions, eventualConsistency, shardMergeContext: null, cancellationToken));
+            }
+
+            try
+            {
+                shardResults.AddRange(
+                    await _shardedMergeCoordinator.ExecuteAsync(
+                        shardBatches,
+                        (batch, context, ct) => ImportResourcesForShardAsync(batch.Items, importMode, allowNegativeVersions, eventualConsistency, context, ct),
+                        cancellationToken));
+            }
+            catch (ShardedOperationException<(IReadOnlyList<string> Errors, long? DatabaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> OverlongReferenceIds)> ex)
+            {
+                // Rethrow the original failure so the import job classifies it exactly as in non-sharded mode.
+                // Committed shards stay committed; a rerun reports their resources as already existing.
+                _logger.LogError(
+                    ex.InnerException,
+                    "Sharded import partially failed. CommittedShards={CommittedShards} FailedShards={FailedShards}",
+                    string.Join(",", ex.CompletedResults.Keys.Order()),
+                    string.Join(",", ex.Failures.Keys.Order()));
+                ExceptionDispatchInfo.Throw(ex.InnerException);
+            }
 
             if (shardResults.Count == 1)
             {
@@ -796,14 +971,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         var delayMs = RandomNumberGenerator.GetInt32(1000, 5000);
                         _logger.LogWarning(e, $"Throttling detected on {nameof(ImportResourcesInternalAsync)}, backing off for {{DelayMs}}ms resources={{Resources}}", delayMs, resources.Count);
-                        await Task.Delay(delayMs, cancellationToken);
+                        await Task.Delay(delayMs, GetRetryCancellationToken(shardMergeContext, cancellationToken));
                         continue;
                     }
 
                     if (sqlEx != null && (sqlEx.Number == SqlErrorCodes.Conflict || sqlEx.Number == FhirSqlErrorCodes.SurrogateIdCollision) && retries++ < maxRetries)
                     {
                         _logger.LogWarning(e, $"Error on {nameof(ImportResourcesInternalAsync)} retries={{Retries}} resources={{Resources}} error={{SqlErrorCode}}", retries, resources.Count, sqlEx.Number);
-                        await Task.Delay(retries > 3 ? 10 : 1000, cancellationToken); // if >3 assume that it is id generation problem
+                        await Task.Delay(retries > 3 ? 10 : 1000, GetRetryCancellationToken(shardMergeContext, cancellationToken)); // if >3 assume that it is id generation problem
                         continue;
                     }
 
@@ -1281,21 +1456,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             if (keys.Count == 1)
             {
-                int singleShardId = _shardRouter.GetShardId(keys[0].Id);
-                return await GetStoreClientForShard(singleShardId).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                return await GetStoreClientForKey(keys[0]).GetAsync(keys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
             }
 
-            IReadOnlyList<ShardBatch<ResourceKey>> shardBatches = ShardBatchPartitioner.Partition(keys, k => k.Id, _shardRouter);
-            if (shardBatches.Count == 1)
+            (IReadOnlyList<ResourceKey> controlKeys, IReadOnlyList<ResourceKey> shardKeys) = SplitControlDbPinned(keys, k => k.ResourceType);
+            IReadOnlyList<ShardBatch<ResourceKey>> shardBatches = ShardBatchPartitioner.Partition(shardKeys, k => k.Id, _shardRouter);
+            if (shardBatches.Count == 1 && controlKeys.Count == 0)
             {
                 return await GetStoreClientForShard(shardBatches[0].ShardId).GetAsync(shardBatches[0].Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
             }
 
-            Task<IReadOnlyList<ResourceWrapper>>[] tasks = new Task<IReadOnlyList<ResourceWrapper>>[shardBatches.Count];
-            for (int i = 0; i < shardBatches.Count; i++)
+            var tasks = new List<Task<IReadOnlyList<ResourceWrapper>>>(shardBatches.Count + 1);
+            if (controlKeys.Count > 0)
             {
-                ShardBatch<ResourceKey> batch = shardBatches[i];
-                tasks[i] = GetStoreClientForShard(batch.ShardId).GetAsync(batch.Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+                tasks.Add(_sqlStoreClient.GetAsync(controlKeys, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible));
+            }
+
+            foreach (ShardBatch<ResourceKey> batch in shardBatches)
+            {
+                tasks.Add(GetStoreClientForShard(batch.ShardId).GetAsync(batch.Items, _model.GetResourceTypeId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, isReadOnly, cancellationToken, includeInvisible));
             }
 
             IReadOnlyList<ResourceWrapper>[] shardResults = await Task.WhenAll(tasks);
@@ -1327,7 +1506,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         public async Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken)
         {
             SqlStoreClient targetStoreClient = IsShardingEnabled
-                ? GetStoreClientForShard(_shardRouter.GetShardId(key.Id))
+                ? GetStoreClientForKey(key)
                 : _sqlStoreClient;
 
             await targetStoreClient.HardDeleteAsync(_model.GetResourceTypeId(key.ResourceType), key.Id, keepCurrentVersion, _coreFeatures.SupportsResourceChangeCapture, cancellationToken);

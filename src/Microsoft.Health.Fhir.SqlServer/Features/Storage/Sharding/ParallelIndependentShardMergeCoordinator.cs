@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -13,7 +14,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
 {
     /// <summary>
     /// Default Branch 0 <see cref="IShardedMergeCoordinator"/> that dispatches per-shard operations
-    /// independently in parallel via <see cref="Task.WhenAll{TResult}(IEnumerable{Task{TResult}})"/> with no cross-shard transaction.
+    /// independently in parallel with no cross-shard transaction.
+    /// When a shard fails, the other shards stop retrying (calls already running are allowed to finish),
+    /// all shards are awaited, and a <see cref="ShardedOperationException{TResult}"/> reports which shards committed.
     /// </summary>
     public sealed class ParallelIndependentShardMergeCoordinator : IShardedMergeCoordinator
     {
@@ -42,17 +45,66 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 return new[] { singleResult };
             }
 
-            var tasks = new Task<TResult>[shardBatches.Count];
+            using var retryCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var results = new TResult[shardBatches.Count];
+            var failures = new Exception[shardBatches.Count];
+            Exception primaryFailure = null;
+
+            var tasks = new Task[shardBatches.Count];
             for (int i = 0; i < shardBatches.Count; i++)
             {
-                ShardBatch<TItem> batch = shardBatches[i];
-                tasks[i] = shardOperation(
-                    batch,
-                    new ShardMergeContext(batch.ShardId),
-                    cancellationToken);
+                tasks[i] = RunShardAsync(i);
             }
 
-            return await Task.WhenAll(tasks);
+            await Task.WhenAll(tasks);
+
+            if (primaryFailure == null)
+            {
+                return results;
+            }
+
+            if (primaryFailure is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                // Request cancellation keeps its usual exception type.
+                ExceptionDispatchInfo.Throw(primaryFailure);
+            }
+
+            var completedResults = new Dictionary<int, TResult>();
+            var failedShards = new Dictionary<int, Exception>();
+            for (int i = 0; i < shardBatches.Count; i++)
+            {
+                if (failures[i] == null)
+                {
+                    completedResults.Add(shardBatches[i].ShardId, results[i]);
+                }
+                else
+                {
+                    failedShards.Add(shardBatches[i].ShardId, failures[i]);
+                }
+            }
+
+            throw new ShardedOperationException<TResult>(completedResults, failedShards, primaryFailure);
+
+            async Task RunShardAsync(int index)
+            {
+                ShardBatch<TItem> batch = shardBatches[index];
+                try
+                {
+                    results[index] = await shardOperation(
+                        batch,
+                        new ShardMergeContext(batch.ShardId, retryCancellationToken: retryCancellationSource.Token),
+                        cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    failures[index] = ex;
+                    if (Interlocked.CompareExchange(ref primaryFailure, ex, null) == null)
+                    {
+                        // First failure: stop sibling retries. Committed shards stay committed.
+                        await retryCancellationSource.CancelAsync();
+                    }
+                }
+            }
         }
     }
 }

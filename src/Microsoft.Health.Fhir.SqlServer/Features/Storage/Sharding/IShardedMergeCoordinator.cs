@@ -25,6 +25,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="shardOperation">The delegate to invoke for each shard batch.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The ordered list of per-shard results.</returns>
+        /// <exception cref="ShardedOperationException{TResult}">
+        /// Thrown when more than one shard batch was dispatched and at least one failed. It lists the shards that
+        /// completed (and committed) and the shards that failed. A single-batch call rethrows the shard's own exception.
+        /// </exception>
         Task<IReadOnlyList<TResult>> ExecuteAsync<TItem, TResult>(
             IReadOnlyList<ShardBatch<TItem>> shardBatches,
             Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,

@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System.Threading;
 using EnsureThat;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
@@ -20,13 +21,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="shardId">The zero-based target shard identifier.</param>
         /// <param name="externalTransactionId">Optional coordinator-allocated global transaction ID (<c>null</c> when each shard allocates its own transaction).</param>
         /// <param name="enlistInAmbientTransaction">Whether the shard write should enlist in an ambient transaction scope.</param>
-        public ShardMergeContext(int shardId, long? externalTransactionId = null, bool enlistInAmbientTransaction = false)
+        /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
+        public ShardMergeContext(int shardId, long? externalTransactionId = null, bool enlistInAmbientTransaction = false, CancellationToken retryCancellationToken = default)
         {
             EnsureArg.IsGte(shardId, 0, nameof(shardId));
 
             ShardId = shardId;
             ExternalTransactionId = externalTransactionId;
             EnlistInAmbientTransaction = enlistInAmbientTransaction;
+            RetryCancellationToken = retryCancellationToken;
         }
 
         /// <summary>
@@ -43,5 +46,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// Gets a value indicating whether the shard write should enlist in an ambient transaction (<c>false</c> in Branch 0).
         /// </summary>
         public bool EnlistInAmbientTransaction { get; }
+
+        /// <summary>
+        /// Gets a token that is cancelled when the request is cancelled or a sibling shard fails.
+        /// Shard writes use it only to stop retrying; SQL calls already running are allowed to finish so a shard is never
+        /// left half-written by a cancellation.
+        /// </summary>
+        public CancellationToken RetryCancellationToken { get; }
     }
 }

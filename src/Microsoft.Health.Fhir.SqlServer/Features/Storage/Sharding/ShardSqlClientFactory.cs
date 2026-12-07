@@ -131,6 +131,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             return _shards != null ? _shards[shardId].StoreClient : _controlStoreClient;
         }
 
+        /// <inheritdoc />
+        SqlStoreClient IShardSqlClientFactory.GetStoreClient(int shardId) => GetStoreClient(shardId);
+
         internal static SqlServerDataStoreConfiguration CloneConfigurationForShard(
             SqlServerDataStoreConfiguration source,
             string shardConnectionString)
