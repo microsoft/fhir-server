@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Transactions;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
@@ -232,7 +233,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
                 catch (Exception ex)
                 {
-                    if (++retry >= _maxRetries || !IsRetriable(ex, shouldNotRetry))
+                    if (Transaction.Current != null || ++retry >= _maxRetries || !IsRetriable(ex, shouldNotRetry))
                     {
                         ThrowIfKnownSqlError(ex, logger);
                         throw;
@@ -303,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 catch (Exception ex)
                 {
                     lastException = ex;
-                    if (disableRetries || !IsRetriable(ex))
+                    if (disableRetries || Transaction.Current != null || !IsRetriable(ex))
                     {
                         ThrowIfKnownSqlError(ex, logger);
                         throw;
@@ -444,6 +445,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             try
             {
+                using var suppressedScope = Transaction.Current != null
+                    ? new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled)
+                    : null;
+
                 await using var cmd = new SqlCommand { CommandType = CommandType.StoredProcedure, CommandText = "dbo.LogEvent" };
                 cmd.Parameters.AddWithValue("@Process", process);
                 cmd.Parameters.AddWithValue("@Status", status);
@@ -499,6 +504,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             connection.ConnectionString = builder.ConnectionString;
         }
 
+        /// <summary>
+        /// Ensures <c>Enlist=true</c> on a connection that has not yet been opened when an ambient
+        /// <see cref="Transaction"/> is active.
+        /// </summary>
+        internal static void EnsureEnlistEnabled(SqlConnection connection)
+        {
+            if (Transaction.Current == null || string.IsNullOrEmpty(connection.ConnectionString))
+            {
+                return;
+            }
+
+            var builder = new SqlConnectionStringBuilder(connection.ConnectionString);
+            if (!builder.Enlist)
+            {
+                builder.Enlist = true;
+                connection.ConnectionString = builder.ConnectionString;
+            }
+        }
+
         private static void InitReplicaHandler(CoreFeatureConfiguration coreFeatureConfiguration)
         {
             if (_replicaHandler == null) // this is needed, strictly speaking, only if SqlRetryService is not singleton, but it works either way.
@@ -542,7 +566,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 var logSB = new StringBuilder("Long running retrieve SQL connection. ");
                 string isReadOnlyConnection;
 
-                if (!isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas)
+                if (!isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas || Transaction.Current != null)
                 {
                     logSB.AppendLine("Not read only. ");
                     isReadOnlyConnection = string.Empty;
@@ -573,6 +597,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
 
                 ApplyMaxPoolSize(conn, maxPoolSize);
+                EnsureEnlistEnabled(conn);
 
                 // Connection is never opened by the _sqlConnectionBuilder but RetryLogicProvider is set to the old, deprecated retry implementation. According to the .NET spec, RetryLogicProvider
                 // must be set before opening connection to take effect. Therefore we must reset it to null here before opening the connection.

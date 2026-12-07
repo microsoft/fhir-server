@@ -13,12 +13,11 @@ DECLARE @SP varchar(100) = 'MergeResourcesBeginTransaction'
        -- Transaction size is hard to get in efficient way, so I choose 256 as default.
        ,@OptimalConcurrency int = isnull((SELECT Number FROM Parameters WHERE Id = 'MergeResources.OptimalConcurrentCalls'), 256)
        ,@CurrentConcurrency int
+       ,@InitialTranCount int = @@trancount
        ,@msg varchar(1000)
 
 BEGIN TRY
   SET @TransactionId = NULL
-
-  IF @@trancount > 0 RAISERROR('MergeResourcesBeginTransaction cannot be called inside outer transaction.', 18, 127)
 
   IF @EnableThrottling = 1
   BEGIN
@@ -47,8 +46,9 @@ BEGIN TRY
 END TRY
 BEGIN CATCH
   IF error_number() = 1750 THROW -- Real error is before 1750, cannot trap in SQL.
-  IF @@trancount > 0 ROLLBACK TRANSACTION
-  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
+  IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
+  IF @InitialTranCount = 0
+    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error';
   THROW
 END CATCH
 GO

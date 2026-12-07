@@ -10,6 +10,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Transactions;
 using Medino;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
@@ -497,6 +498,303 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             await Assert.ThrowsAsync<InvalidOperationException>(() => dataStore.MergeAsync(operations, CancellationToken.None));
         }
 
+        [Fact]
+        public async Task GivenElastic2PCCoordinator_WhenMergingMultiShardBatch_ThenEnlistsAllShardCommandsWithoutRetriesOrHeartbeat()
+        {
+            // Arrange
+            const int shardCount = 3;
+            var shardingConfig = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.Elastic2PC,
+            };
+            var router = new Sha256ShardRouter(Options.Create(shardingConfig));
+            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
+
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            var observedCalls = new List<(int ShardId, string CommandText, bool HasAmbientTx, bool IsReadOnly, bool DisableRetries, string ApplicationName)>();
+
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
+            {
+                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                retry.ExecuteSql(
+                        Arg.Any<SqlCommand>(),
+                        Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<string>())
+                    .Returns(callInfo =>
+                    {
+                        SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
+                        observedCalls.Add((
+                            shardId,
+                            cmd.CommandText,
+                            Transaction.Current != null,
+                            callInfo.ArgAt<bool>(5),
+                            callInfo.ArgAt<bool>(6),
+                            callInfo.ArgAt<string>(7)));
+
+                        if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
+                        {
+                            cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 100000L;
+                            cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                        }
+
+                        return Task.CompletedTask;
+                    });
+                return retry;
+            }).ToArray();
+
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
+
+            List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
+            List<ResourceWrapperOperation> operations = resourceIds.Select(id => CreateResourceWrapperOperation(id)).ToList();
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(operations, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.Equal(shardCount, outcome.Count);
+            Assert.Equal(shardCount * 3, observedCalls.Count);
+            Assert.All(observedCalls, call =>
+            {
+                Assert.True(call.HasAmbientTx);
+                Assert.False(call.IsReadOnly);
+                Assert.True(call.DisableRetries);
+                Assert.Equal("MergeResources", call.ApplicationName);
+                Assert.NotEqual("dbo.MergeResourcesPutTransactionHeartbeat", call.CommandText);
+            });
+        }
+
+        [Fact]
+        public async Task GivenElastic2PCCoordinator_WhenSecondShardHitsSqlConflict_ThenFailsFastWithoutInnerRetryOrCommitAndRollsBackFirstShard()
+        {
+            // Arrange
+            const int shardCount = 2;
+            var shardingConfig = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.Elastic2PC,
+            };
+            var router = new Sha256ShardRouter(Options.Create(shardingConfig));
+            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
+
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            var shard0Enlistment = new TrackingEnlistment();
+            int shard1MergeCalls = 0;
+
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
+            {
+                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                retry.ExecuteSql(
+                        Arg.Any<SqlCommand>(),
+                        Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<string>())
+                    .Returns(callInfo =>
+                    {
+                        SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
+                        if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
+                        {
+                            cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 100000L;
+                            cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                            if (shardId == 0 && Transaction.Current != null)
+                            {
+                                Transaction.Current.EnlistVolatile(shard0Enlistment, EnlistmentOptions.None);
+                            }
+                        }
+                        else if (shardId == 1 && cmd.CommandText == "dbo.MergeResources")
+                        {
+                            shard1MergeCalls++;
+                            return Task.FromException(SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
+                        }
+
+                        return Task.CompletedTask;
+                    });
+                return retry;
+            }).ToArray();
+
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
+
+            List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
+            List<ResourceWrapperOperation> operations = resourceIds.Select(CreateResourceWrapperOperation).ToList();
+
+            // Act & Assert
+            await Assert.ThrowsAsync<ResourceConflictException>(() => dataStore.MergeAsync(operations, CancellationToken.None));
+
+            Assert.Equal(1, shard1MergeCalls);
+            Assert.True(shard0Enlistment.RolledBack);
+            Assert.False(shard0Enlistment.Committed);
+
+            // Must NOT attempt MergeResourcesCommitTransaction in CATCH while enlisted in a failing ambient 2PC transaction.
+            await shardRetries[1].DidNotReceive().ExecuteSql(
+                Arg.Is<SqlCommand>(c => c.CommandText == "dbo.MergeResourcesCommitTransaction"),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>());
+        }
+
+        [Fact]
+        public async Task GivenElastic2PCCoordinator_WhenMergingSingleShardBatch_ThenDoesNotOpenAmbientTransaction()
+        {
+            // Arrange
+            const int shardCount = 4;
+            var shardingConfig = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.Elastic2PC,
+            };
+            var router = new Sha256ShardRouter(Options.Create(shardingConfig));
+            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
+
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            bool sawAmbientTransaction = false;
+
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
+            {
+                ISqlRetryService retry = CreateMockRetryService(baseTransactionId: (shardId + 1) * 100000L);
+                retry.ExecuteSql(
+                        Arg.Any<SqlCommand>(),
+                        Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<string>())
+                    .Returns(callInfo =>
+                    {
+                        if (Transaction.Current != null)
+                        {
+                            sawAmbientTransaction = true;
+                        }
+
+                        SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
+                        if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
+                        {
+                            cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 100000L;
+                            cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                        }
+
+                        return Task.CompletedTask;
+                    });
+                return retry;
+            }).ToArray();
+
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
+
+            var operations = new[] { CreateResourceWrapperOperation("single-shard-patient") };
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(operations, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.False(sawAmbientTransaction);
+        }
+
+        [Fact]
+        public async Task GivenElastic2PCCoordinator_WhenImportHitsConflictOnSecondShard_ThenRollsBackAndRetriesWholeBatchInFreshScope()
+        {
+            // Arrange
+            const int shardCount = 2;
+            var shardingConfig = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.Elastic2PC,
+            };
+            var router = new Sha256ShardRouter(Options.Create(shardingConfig));
+            var coordinator = new ElasticTransactionShardMergeCoordinator(Options.Create(shardingConfig), NullLogger<ElasticTransactionShardMergeCoordinator>.Instance);
+
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            var shard0Enlistments = new List<TrackingEnlistment>();
+            var observedSingleTransactionFlags = new List<bool>();
+            int shard1MergeAttempts = 0;
+
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(shardId =>
+            {
+                ISqlRetryService retry = Substitute.For<ISqlRetryService>();
+                retry.ExecuteSql(
+                        Arg.Any<SqlCommand>(),
+                        Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<string>())
+                    .Returns(callInfo =>
+                    {
+                        SqlCommand cmd = callInfo.ArgAt<SqlCommand>(0);
+                        if (cmd.CommandText == "dbo.MergeResourcesBeginTransaction")
+                        {
+                            cmd.Parameters["@TransactionId"].Value = (shardId + 1) * 200000L;
+                            cmd.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                            if (shardId == 0 && Transaction.Current != null)
+                            {
+                                var enlistment = new TrackingEnlistment();
+                                Transaction.Current.EnlistVolatile(enlistment, EnlistmentOptions.None);
+                                shard0Enlistments.Add(enlistment);
+                            }
+                        }
+                        else if (cmd.CommandText == "dbo.MergeResources")
+                        {
+                            observedSingleTransactionFlags.Add((bool)cmd.Parameters["@SingleTransaction"].Value);
+                            if (shardId == 1 && ++shard1MergeAttempts == 1)
+                            {
+                                return Task.FromException(SqlExceptionFactory.GetSqlException(SqlErrorCodes.Conflict, "SQL Conflict"));
+                            }
+                        }
+
+                        return Task.CompletedTask;
+                    });
+                return retry;
+            }).ToArray();
+
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
+
+            List<string> resourceIds = FindResourceIdsForAllShards(router, shardCount);
+            List<ImportResource> importResources = resourceIds
+                .Select((id, idx) => new ImportResource(idx, idx * 100, 100, keepLastUpdated: false, keepVersion: false, isDeleted: false, CreateResourceWrapper(id)))
+                .ToList();
+
+            // Act
+            (IReadOnlyList<string> errors, long? databaseMilliseconds, IReadOnlyList<OverlongReferenceIdCount> overlongRefIds) =
+                await dataStore.ImportResourcesAsync(importResources, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: true, CancellationToken.None);
+
+            // Assert
+            Assert.Empty(errors);
+            Assert.NotNull(databaseMilliseconds);
+            Assert.Empty(overlongRefIds);
+            Assert.Equal(2, shard1MergeAttempts);
+            Assert.Equal(2, shard0Enlistments.Count);
+            Assert.True(shard0Enlistments[0].RolledBack);
+            Assert.False(shard0Enlistments[0].Committed);
+            Assert.True(shard0Enlistments[1].Committed);
+            Assert.False(shard0Enlistments[1].RolledBack);
+            Assert.All(observedSingleTransactionFlags, flag => Assert.True(flag));
+        }
+
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
         {
             var byShard = new Dictionary<int, string>();
@@ -717,6 +1015,35 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                 Hl7.Fhir.Model.Bundle.HTTPVerb.PUT,
                 persistedId: null,
                 bundleOperationId: Guid.NewGuid());
+        }
+
+        private sealed class TrackingEnlistment : IEnlistmentNotification
+        {
+            public bool Committed { get; private set; }
+
+            public bool RolledBack { get; private set; }
+
+            public void Prepare(PreparingEnlistment preparingEnlistment)
+            {
+                preparingEnlistment.Prepared();
+            }
+
+            public void Commit(Enlistment enlistment)
+            {
+                Committed = true;
+                enlistment.Done();
+            }
+
+            public void Rollback(Enlistment enlistment)
+            {
+                RolledBack = true;
+                enlistment.Done();
+            }
+
+            public void InDoubt(Enlistment enlistment)
+            {
+                enlistment.Done();
+            }
         }
     }
 }

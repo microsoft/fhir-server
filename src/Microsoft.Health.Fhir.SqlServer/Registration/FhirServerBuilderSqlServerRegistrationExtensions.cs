@@ -262,7 +262,21 @@ namespace Microsoft.Extensions.DependencyInjection
 
             services.AddSingleton<IShardRouter, Sha256ShardRouter>();
             services.AddSingleton<IShardSqlClientFactory, ShardSqlClientFactory>();
-            services.AddSingleton<IShardedMergeCoordinator, ParallelIndependentShardMergeCoordinator>();
+            services.AddSingleton<IShardedMergeCoordinator>(provider =>
+            {
+                IOptions<SqlServerShardingConfiguration> shardingOptions = provider.GetRequiredService<IOptions<SqlServerShardingConfiguration>>();
+                SqlServerShardingConfiguration shardingConfig = shardingOptions.Value;
+                shardingConfig.Validate();
+
+                if (shardingConfig.Enabled && shardingConfig.TransactionMode == ShardTransactionMode.Elastic2PC)
+                {
+                    return new ElasticTransactionShardMergeCoordinator(
+                        shardingOptions,
+                        provider.GetRequiredService<ILogger<ElasticTransactionShardMergeCoordinator>>());
+                }
+
+                return new ParallelIndependentShardMergeCoordinator();
+            });
 
             IEnumerable<TypeRegistrationBuilder> jobs = services.TypesInSameAssemblyAs<ImportOrchestratorJob>()
                 .AssignableTo<IJob>()

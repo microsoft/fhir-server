@@ -30,6 +30,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.False(config.UseSeparateShardConnections);
             Assert.Empty(config.ShardConnectionStrings);
             Assert.Null(config.ShardConnectionStringTemplate);
+            Assert.Equal(ShardTransactionMode.None, config.TransactionMode);
+            Assert.Equal(TimeSpan.FromMinutes(5), config.ElasticTransactionTimeout);
         }
 
         [Fact]
@@ -172,6 +174,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
                     ["SqlServer:Sharding:ShardConnectionStrings:0"] = "Server=s0;Database=shard_000;",
                     ["SqlServer:Sharding:ShardConnectionStrings:1"] = "Server=s1;Database=shard_001;",
                     ["SqlServer:Sharding:ShardConnectionStringTemplate"] = "Server=s;Database=shard_{0:D3};",
+                    ["SqlServer:Sharding:TransactionMode"] = "Elastic2PC",
+                    ["SqlServer:Sharding:ElasticTransactionTimeout"] = "00:02:30",
                 })
                 .Build();
             var config = new SqlServerShardingConfiguration();
@@ -186,6 +190,39 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.Equal("Server=s0;Database=shard_000;", config.GetShardConnectionString(0));
             Assert.Equal("Server=s1;Database=shard_001;", config.GetShardConnectionString(1));
             Assert.Equal("Server=s;Database=shard_{0:D3};", config.ShardConnectionStringTemplate);
+            Assert.Equal(ShardTransactionMode.Elastic2PC, config.TransactionMode);
+            Assert.Equal(TimeSpan.FromSeconds(150), config.ElasticTransactionTimeout);
+        }
+
+        [Fact]
+        public void GivenNonPositiveElasticTransactionTimeout_WhenValidating_ThenThrowsInvalidOperationException()
+        {
+            // Arrange
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = 2,
+                TransactionMode = ShardTransactionMode.Elastic2PC,
+                ElasticTransactionTimeout = TimeSpan.Zero,
+            };
+
+            // Act & Assert
+            Assert.Throws<InvalidOperationException>(() => config.Validate());
+        }
+
+        [Fact]
+        public void GivenUndefinedTransactionMode_WhenValidating_ThenThrowsInvalidOperationException()
+        {
+            // Arrange
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = 2,
+                TransactionMode = (ShardTransactionMode)999,
+            };
+
+            // Act & Assert
+            Assert.Throws<InvalidOperationException>(() => config.Validate());
         }
     }
 }

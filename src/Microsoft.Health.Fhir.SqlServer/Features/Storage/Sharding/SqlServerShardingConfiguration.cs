@@ -42,6 +42,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         public string ShardConnectionStringTemplate { get; set; }
 
         /// <summary>
+        /// Gets or sets the cross-shard transaction coordination mode. Defaults to <see cref="ShardTransactionMode.None"/>.
+        /// </summary>
+        public ShardTransactionMode TransactionMode { get; set; } = ShardTransactionMode.None;
+
+        /// <summary>
+        /// Gets or sets the timeout applied to ambient <see cref="System.Transactions.TransactionScope"/> instances
+        /// when <see cref="TransactionMode"/> is <see cref="ShardTransactionMode.Elastic2PC"/>. Defaults to 5 minutes.
+        /// </summary>
+        public TimeSpan ElasticTransactionTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
         /// Gets the active shard count (<see cref="ShardCount"/> when <see cref="Enabled"/> is true; otherwise <c>1</c>).
         /// </summary>
         public int EffectiveShardCount => Enabled ? ShardCount : 1;
@@ -70,6 +81,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                         "{0}:ShardCount must be at least 1 when sharding is enabled, but was {1}.",
                         SectionName,
                         ShardCount));
+            }
+
+            if (!Enum.IsDefined(TransactionMode))
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}:TransactionMode value '{1}' is not valid.",
+                        SectionName,
+                        TransactionMode));
+            }
+
+            if (TransactionMode == ShardTransactionMode.Elastic2PC && ElasticTransactionTimeout <= TimeSpan.Zero)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}:ElasticTransactionTimeout must be greater than zero when TransactionMode is Elastic2PC, but was {1}.",
+                        SectionName,
+                        ElasticTransactionTimeout));
             }
 
             if (ShardConnectionStrings.Count > 0)

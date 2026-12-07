@@ -79,6 +79,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 for (int shardId = 0; shardId < ShardCount; shardId++)
                 {
                     string shardConnectionString = shardingConfig.GetShardConnectionString(shardId, baseConfig.ConnectionString);
+                    if (shardingConfig.TransactionMode == ShardTransactionMode.Elastic2PC)
+                    {
+                        shardConnectionString = EnsureEnlistEnabled(shardConnectionString);
+                    }
+
                     SqlServerDataStoreConfiguration shardConfig = CloneConfigurationForShard(baseConfig, shardConnectionString);
                     IOptions<SqlServerDataStoreConfiguration> shardOptions = Options.Create(shardConfig);
 
@@ -133,6 +138,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
 
         /// <inheritdoc />
         SqlStoreClient IShardSqlClientFactory.GetStoreClient(int shardId) => GetStoreClient(shardId);
+
+        internal static string EnsureEnlistEnabled(string connectionString)
+        {
+            EnsureArg.IsNotNullOrWhiteSpace(connectionString, nameof(connectionString));
+
+            var builder = new SqlConnectionStringBuilder(connectionString);
+            if (builder.Enlist)
+            {
+                return connectionString;
+            }
+
+            builder.Enlist = true;
+            return builder.ConnectionString;
+        }
 
         internal static SqlServerDataStoreConfiguration CloneConfigurationForShard(
             SqlServerDataStoreConfiguration source,

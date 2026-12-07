@@ -185,6 +185,90 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.IsType<ParallelIndependentShardMergeCoordinator>(coordinator);
         }
 
+        [Fact]
+        public void GivenAddSqlServerRegistration_WhenElastic2PCConfigured_ThenResolvesElasticTransactionShardMergeCoordinator()
+        {
+            // Arrange
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["SqlServer:ConnectionString"] = "Server=ctrl;Database=fhir_ctrl;Encrypt=True;",
+                    ["SqlServer:Sharding:Enabled"] = "true",
+                    ["SqlServer:Sharding:ShardCount"] = "2",
+                    ["SqlServer:Sharding:TransactionMode"] = "Elastic2PC",
+                    ["SqlServer:Sharding:ShardConnectionStringTemplate"] = "Server=shard;Database=shard_{0:D3};Encrypt=True;",
+                })
+                .Build();
+
+            var services = new ServiceCollection();
+            services.AddSingleton<IConfiguration>(configuration);
+            services.AddLogging();
+            services.Configure<CoreFeatureConfiguration>(_ => { });
+            services.Configure<SqlRetryServiceOptions>(_ => { });
+
+            IFhirServerBuilder fhirServerBuilder = Substitute.For<IFhirServerBuilder>();
+            fhirServerBuilder.Services.Returns(services);
+
+            // Act
+            fhirServerBuilder.AddSqlServer(cfg => configuration.GetSection(SqlServerDataStoreConfiguration.SectionName).Bind(cfg));
+            using ServiceProvider provider = services.BuildServiceProvider();
+
+            var coordinator = provider.GetRequiredService<IShardedMergeCoordinator>();
+
+            // Assert
+            Assert.IsType<ElasticTransactionShardMergeCoordinator>(coordinator);
+        }
+
+        [Fact]
+        public void GivenAddSqlServerRegistration_WhenShardingDisabledWithElastic2PCMode_ThenResolvesDefaultCoordinator()
+        {
+            // Arrange
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["SqlServer:ConnectionString"] = "Server=ctrl;Database=fhir_ctrl;Encrypt=True;",
+                    ["SqlServer:Sharding:Enabled"] = "false",
+                    ["SqlServer:Sharding:TransactionMode"] = "Elastic2PC",
+                })
+                .Build();
+
+            var services = new ServiceCollection();
+            services.AddSingleton<IConfiguration>(configuration);
+            services.AddLogging();
+            services.Configure<CoreFeatureConfiguration>(_ => { });
+            services.Configure<SqlRetryServiceOptions>(_ => { });
+
+            IFhirServerBuilder fhirServerBuilder = Substitute.For<IFhirServerBuilder>();
+            fhirServerBuilder.Services.Returns(services);
+
+            // Act
+            fhirServerBuilder.AddSqlServer(cfg => configuration.GetSection(SqlServerDataStoreConfiguration.SectionName).Bind(cfg));
+            using ServiceProvider provider = services.BuildServiceProvider();
+
+            var coordinator = provider.GetRequiredService<IShardedMergeCoordinator>();
+
+            // Assert
+            Assert.IsType<ParallelIndependentShardMergeCoordinator>(coordinator);
+        }
+
+        [Fact]
+        public void GivenConnectionStringWithEnlistFalse_WhenEnsuringEnlistEnabled_ThenSetsEnlistToTrue()
+        {
+            // Arrange
+            const string disabledEnlist = "Server=shard;Database=shard_000;Enlist=false;";
+            const string defaultEnlist = "Server=shard;Database=shard_001;";
+
+            // Act
+            string updated = ShardSqlClientFactory.EnsureEnlistEnabled(disabledEnlist);
+            string untouched = ShardSqlClientFactory.EnsureEnlistEnabled(defaultEnlist);
+
+            // Assert
+            var parsed = new SqlConnectionStringBuilder(updated);
+            Assert.True(parsed.Enlist);
+            Assert.Equal("shard_000", parsed.InitialCatalog);
+            Assert.Equal(defaultEnlist, untouched);
+        }
+
         private static ShardSqlClientFactory CreateFactory(
             SqlServerShardingConfiguration shardingConfig,
             SqlServerDataStoreConfiguration baseSqlConfig,

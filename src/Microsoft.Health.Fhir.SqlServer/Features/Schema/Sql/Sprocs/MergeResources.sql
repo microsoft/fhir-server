@@ -425,7 +425,8 @@ BEGIN CATCH
   IF @InitialTranCount = 0 AND @@trancount > 0 ROLLBACK TRANSACTION
   IF error_number() = 1750 THROW -- Real error is before 1750, cannot trap in SQL.
 
-  EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
+  IF @InitialTranCount = 0
+    EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='Error',@Start=@st;
 
   IF @RaiseExceptionOnConflict = 1 AND error_message() LIKE '%''dbo.Resource''%'
   BEGIN

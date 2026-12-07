@@ -58,12 +58,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
         }
 
-        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, Func<string, short> getResourceTypeId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false)
+        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, Func<string, short> getResourceTypeId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false, bool disableRetries = false, string applicationName = null)
         {
-            return await GetAsync(keys.Select(_ => new ResourceDateKey(getResourceTypeId(_.ResourceType), _.Id, 0, _.VersionId)).ToList(), decompress, getResourceTypeName, isReadOnly, cancellationToken, includeInvisible);
+            return await GetAsync(keys.Select(_ => new ResourceDateKey(getResourceTypeId(_.ResourceType), _.Id, 0, _.VersionId)).ToList(), decompress, getResourceTypeName, isReadOnly, cancellationToken, includeInvisible, disableRetries, applicationName);
         }
 
-        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false)
+        public async Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, bool isReadOnly, CancellationToken cancellationToken, bool includeInvisible = false, bool disableRetries = false, string applicationName = null)
         {
             if (keys == null || keys.Count == 0)
             {
@@ -79,11 +79,40 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    return (await cmd.ExecuteReaderAsync(_sqlRetryService, (reader) => { return ReadResourceWrapper(reader, false, decompress, getResourceTypeName); }, _logger, cancellationToken, isReadOnly: isReadOnly)).Where(_ => includeInvisible || _.RawResource.Data != _invisibleResource).ToList();
+                    IReadOnlyList<ResourceWrapper> results;
+                    if (disableRetries || applicationName != null)
+                    {
+                        var rows = new List<ResourceWrapper>();
+                        await _sqlRetryService.ExecuteSql(
+                            cmd,
+                            async (sqlCommand, cancel) =>
+                            {
+                                using SqlDataReader reader = await sqlCommand.ExecuteReaderAsync(cancel);
+                                while (await reader.ReadAsync(cancel))
+                                {
+                                    rows.Add(ReadResourceWrapper(reader, false, decompress, getResourceTypeName));
+                                }
+
+                                await reader.NextResultAsync(cancel);
+                            },
+                            _logger,
+                            logMessage: null,
+                            cancellationToken,
+                            isReadOnly: !disableRetries && isReadOnly,
+                            disableRetries: disableRetries,
+                            applicationName: applicationName);
+                        results = rows;
+                    }
+                    else
+                    {
+                        results = await cmd.ExecuteReaderAsync(_sqlRetryService, (reader) => { return ReadResourceWrapper(reader, false, decompress, getResourceTypeName); }, _logger, cancellationToken, isReadOnly: isReadOnly);
+                    }
+
+                    return results.Where(_ => includeInvisible || _.RawResource.Data != _invisibleResource).ToList();
                 }
                 catch (Exception e)
                 {
-                    if (e.IsExecutionTimeout() && timeoutRetries++ < 3)
+                    if (!disableRetries && e.IsExecutionTimeout() && timeoutRetries++ < 3)
                     {
                         _logger.LogWarning(e, $"Error on {nameof(GetAsync)} timeoutRetries={{TimeoutRetries}}", timeoutRetries);
                         await TryLogEvent(nameof(GetAsync), "Warn", $"timeout retries={timeoutRetries}", start, cancellationToken);
@@ -96,7 +125,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
         }
 
-        public async Task<IReadOnlyList<(ResourceDateKey Key, (string Version, RawResource RawResource) Matched)>> GetResourceVersionsAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, CancellationToken cancellationToken)
+        public async Task<IReadOnlyList<(ResourceDateKey Key, (string Version, RawResource RawResource) Matched)>> GetResourceVersionsAsync(IReadOnlyList<ResourceDateKey> keys, Func<MemoryStream, string> decompress, CancellationToken cancellationToken, bool disableRetries = false, string applicationName = null)
         {
             if (keys == null || keys.Count == 0)
             {
@@ -107,27 +136,48 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             var tvpRows = keys.Select(_ => new ResourceDateKeyListRow(_.ResourceTypeId, _.Id, _.ResourceSurrogateId));
             new ResourceDateKeyListTableValuedParameterDefinition("@ResourceDateKeys").AddParameter(cmd.Parameters, tvpRows);
             var table = VLatest.Resource;
-            var resources = await cmd.ExecuteReaderAsync(
-                _sqlRetryService,
-                (reader) =>
+            Func<SqlDataReader, (ResourceDateKey Key, (string Version, RawResource RawResource) Matched)> readRow = (reader) =>
+            {
+                var resourceTypeId = reader.Read(table.ResourceTypeId, 0);
+                var resourceId = reader.Read(table.ResourceId, 1);
+                var resourceSurrogateId = reader.Read(table.ResourceSurrogateId, 2);
+                var version = reader.Read(table.Version, 3);
+                string matchedVersion = null;
+                RawResource matchedRawResource = null;
+                if (reader.FieldCount > 4 && version == 0)
                 {
-                    var resourceTypeId = reader.Read(table.ResourceTypeId, 0);
-                    var resourceId = reader.Read(table.ResourceId, 1);
-                    var resourceSurrogateId = reader.Read(table.ResourceSurrogateId, 2);
-                    var version = reader.Read(table.Version, 3);
-                    string matchedVersion = null;
-                    RawResource matchedRawResource = null;
-                    if (reader.FieldCount > 4 && version == 0)
-                    {
-                        matchedVersion = reader.Read(table.Version, 4).ToString();
-                        matchedRawResource = new RawResource(ReadRawResource(reader, decompress, 5), FhirResourceFormat.Json, true);
-                    }
+                    matchedVersion = reader.Read(table.Version, 4).ToString();
+                    matchedRawResource = new RawResource(ReadRawResource(reader, decompress, 5), FhirResourceFormat.Json, true);
+                }
 
-                    return (new ResourceDateKey(resourceTypeId, resourceId, resourceSurrogateId, version.ToString(CultureInfo.InvariantCulture)), (matchedVersion, matchedRawResource));
-                },
-                _logger,
-                cancellationToken);
-            return resources;
+                return (new ResourceDateKey(resourceTypeId, resourceId, resourceSurrogateId, version.ToString(CultureInfo.InvariantCulture)), (matchedVersion, matchedRawResource));
+            };
+
+            if (disableRetries || applicationName != null)
+            {
+                var rows = new List<(ResourceDateKey Key, (string Version, RawResource RawResource) Matched)>();
+                await _sqlRetryService.ExecuteSql(
+                    cmd,
+                    async (sqlCommand, cancel) =>
+                    {
+                        using SqlDataReader reader = await sqlCommand.ExecuteReaderAsync(cancel);
+                        while (await reader.ReadAsync(cancel))
+                        {
+                            rows.Add(readRow(reader));
+                        }
+
+                        await reader.NextResultAsync(cancel);
+                    },
+                    _logger,
+                    logMessage: null,
+                    cancellationToken,
+                    isReadOnly: false,
+                    disableRetries: disableRetries,
+                    applicationName: applicationName);
+                return rows;
+            }
+
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, readRow, _logger, cancellationToken);
         }
 
         private static Lazy<string> ReadRawResource(SqlDataReader reader, Func<MemoryStream, string> decompress, int index)
@@ -215,7 +265,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (long)transactionIdParam.Value;
         }
 
-        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null)
+        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null, bool disableRetries = false, string applicationName = null)
         {
             await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesBeginTransaction", CommandType = CommandType.StoredProcedure };
             cmd.Parameters.AddWithValue("@Count", resourceVersionCount);
@@ -243,7 +293,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+                    await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken, disableRetries: disableRetries, applicationName: applicationName);
                     return ((long)transactionIdParam.Value, (int)sequenceParam.Value);
                 }
                 catch (Exception e)
@@ -254,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                         throw new RequestRateExceededException(null); // Let the retryAfter header be set to default
                     }
 
-                    if (e.IsExecutionTimeout() && timeoutRetries++ < 3)
+                    if (!disableRetries && e.IsExecutionTimeout() && timeoutRetries++ < 3)
                     {
                         _logger.LogWarning(e, $"Error on {nameof(MergeResourcesBeginTransactionAsync)}: timeoutRetries={{TimeoutRetries}}", timeoutRetries);
                         await TryLogEvent(nameof(MergeResourcesBeginTransactionAsync), "Warn", $"timeout retries={timeoutRetries}", start, cancellationToken);
@@ -277,7 +327,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (int)affectedRowsParam.Value;
         }
 
-        internal async Task MergeResourcesCommitTransactionAsync(long transactionId, string failureReason, CancellationToken cancellationToken)
+        internal async Task MergeResourcesCommitTransactionAsync(long transactionId, string failureReason, CancellationToken cancellationToken, bool disableRetries = false, string applicationName = null)
         {
             await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesCommitTransaction", CommandType = CommandType.StoredProcedure };
             cmd.Parameters.AddWithValue("@TransactionId", transactionId);
@@ -286,7 +336,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 cmd.Parameters.AddWithValue("@FailureReason", failureReason);
             }
 
-            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken, disableRetries: disableRetries, applicationName: applicationName);
         }
 
         internal async Task MergeResourcesPutTransactionInvisibleHistoryAsync(long transactionId, CancellationToken cancellationToken)
