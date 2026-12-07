@@ -10,6 +10,7 @@ CREATE PROCEDURE dbo.MergeResources
    ,@IsResourceChangeCaptureEnabled bit = 0
    ,@TransactionId bigint = NULL
    ,@SingleTransaction bit = 1
+   ,@ExternalTransactionId bigint = NULL
    ,@Resources dbo.ResourceList READONLY
    ,@ResourceWriteClaims dbo.ResourceWriteClaimList READONLY
    ,@ReferenceSearchParams dbo.ReferenceSearchParamList READONLY
@@ -34,9 +35,10 @@ DECLARE @st datetime = getUTCdate()
        ,@DummyTop bigint = 9223372036854775807
        ,@InitialTranCount int = @@trancount
        ,@IsRetry bit = 0
+       ,@EffectiveResourceTransactionId bigint = isnull(@ExternalTransactionId, @TransactionId)
 
 DECLARE @Mode varchar(200) = isnull((SELECT 'RT=['+convert(varchar,min(ResourceTypeId))+','+convert(varchar,max(ResourceTypeId))+'] Sur=['+convert(varchar,min(ResourceSurrogateId))+','+convert(varchar,max(ResourceSurrogateId))+'] V='+convert(varchar,max(Version))+' Rows='+convert(varchar,count(*)) FROM @Resources),'Input=Empty')
-SET @Mode += ' E='+convert(varchar,@RaiseExceptionOnConflict)+' CC='+convert(varchar,@IsResourceChangeCaptureEnabled)+' IT='+convert(varchar,@InitialTranCount)+' T='+isnull(convert(varchar,@TransactionId),'NULL')+' ST='+convert(varchar,@SingleTransaction)
+SET @Mode += ' E='+convert(varchar,@RaiseExceptionOnConflict)+' CC='+convert(varchar,@IsResourceChangeCaptureEnabled)+' IT='+convert(varchar,@InitialTranCount)+' T='+isnull(convert(varchar,@TransactionId),'NULL')+' ET='+isnull(convert(varchar,@ExternalTransactionId),'NULL')+' ST='+convert(varchar,@SingleTransaction)
 
 SET @AffectedRows = 0
 
@@ -94,18 +96,32 @@ BEGIN TRY
             (  ResourceTypeId,           SurrogateId,   Version,   KeepHistory, PreviousVersion,   PreviousSurrogateId )
       SELECT A.ResourceTypeId, A.ResourceSurrogateId, A.Version, A.KeepHistory,       B.Version, B.ResourceSurrogateId
         FROM (SELECT TOP (@DummyTop) * FROM @Resources WHERE HasVersionToCompare = 1) A
-             LEFT OUTER JOIN dbo.Resource B -- WITH (UPDLOCK, HOLDLOCK) These locking hints cause deadlocks and are not needed. Racing might lead to tries to insert dups in unique index (with version key), but it will fail anyway, and in no case this will cause incorrect data saved.
-               ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId AND B.IsHistory = 0
+             OUTER APPLY
+             (
+               -- Tolerate multiple IsHistory = 0 rows when IX_Resource_ResourceTypeId_ResourceId is relaxed (Branch 2 App-Level Tx).
+               SELECT TOP 1 R.Version, R.ResourceSurrogateId
+                 FROM dbo.Resource R
+                 WHERE R.ResourceTypeId = A.ResourceTypeId
+                   AND R.ResourceId = A.ResourceId
+                   AND R.IsHistory = 0
+                 ORDER BY R.ResourceSurrogateId DESC
+             ) B
         OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
 
     -- Consider surrogate id out of allignment as a conflict
     IF @RaiseExceptionOnConflict = 1 AND EXISTS (SELECT * FROM @ResourceInfos WHERE (PreviousVersion IS NOT NULL AND Version <= PreviousVersion) OR (PreviousSurrogateId IS NOT NULL AND SurrogateId <= PreviousSurrogateId))
       THROW 50409, 'Resource has been recently updated or added, please compare the resource content in code for any duplicate updates', 1
 
-    INSERT INTO @PreviousSurrogateIds
-      SELECT ResourceTypeId, PreviousSurrogateId, KeepHistory
-        FROM @ResourceInfos 
-        WHERE PreviousSurrogateId IS NOT NULL
+    -- Mark all prior IsHistory = 0 rows for updated resources as historical (not just a single row).
+    INSERT INTO @PreviousSurrogateIds (TypeId, SurrogateId, KeepHistory)
+      SELECT B.ResourceTypeId, B.ResourceSurrogateId, convert(bit, max(convert(tinyint, A.KeepHistory)))
+        FROM @Resources A
+             JOIN dbo.Resource B
+               ON B.ResourceTypeId = A.ResourceTypeId
+              AND B.ResourceId = A.ResourceId
+              AND B.IsHistory = 0
+        WHERE A.HasVersionToCompare = 1
+        GROUP BY B.ResourceTypeId, B.ResourceSurrogateId
 
     IF @@rowcount > 0
     BEGIN
@@ -119,7 +135,7 @@ BEGIN TRY
           SET IsHistory = 1
              ,RawResource = 0xF -- "invisible" value
              ,SearchParamHash = NULL
-             ,HistoryTransactionId = @TransactionId
+             ,HistoryTransactionId = @EffectiveResourceTransactionId
           WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
       ELSE
         DELETE FROM dbo.Resource WHERE EXISTS (SELECT * FROM @PreviousSurrogateIds WHERE TypeId = ResourceTypeId AND SurrogateId = ResourceSurrogateId AND KeepHistory = 0)
@@ -164,7 +180,7 @@ BEGIN TRY
 
     INSERT INTO dbo.Resource 
            ( ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash,  TransactionId )
-      SELECT ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, @TransactionId
+      SELECT ResourceTypeId, ResourceId, Version, IsHistory, ResourceSurrogateId, IsDeleted, RequestMethod, RawResource, IsRawResourceMetaSet, SearchParamHash, @EffectiveResourceTransactionId
         FROM @Resources
     SET @AffectedRows += @@rowcount
 

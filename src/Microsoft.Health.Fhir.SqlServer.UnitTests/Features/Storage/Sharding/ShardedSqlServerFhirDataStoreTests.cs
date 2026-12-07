@@ -497,6 +497,62 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             await Assert.ThrowsAsync<InvalidOperationException>(() => dataStore.MergeAsync(operations, CancellationToken.None));
         }
 
+        [Fact]
+        public async Task GivenAppLevelTxCoordinator_WhenMergingMultiShardBatch_ThenPassesGlobalExternalTransactionIdToEachShardMerge()
+        {
+            // Arrange
+            const int shardCount = 3;
+            const long globalTxId = 777001L;
+            var config = new SqlServerShardingConfiguration
+            {
+                Enabled = true,
+                ShardCount = shardCount,
+                TransactionMode = ShardTransactionMode.AppLevelTx,
+            };
+            var router = new Sha256ShardRouter(Options.Create(config));
+            ISqlRetryService controlRetry = CreateMockRetryService();
+            ISqlRetryService[] shardRetries = Enumerable.Range(0, shardCount).Select(i => CreateMockRetryService(baseTransactionId: (i + 1) * 300000L)).ToArray();
+            IShardSqlClientFactory shardFactory = CreateMockShardFactory(shardRetries);
+
+            IGlobalTransactionStore globalTxStore = Substitute.For<IGlobalTransactionStore>();
+            globalTxStore.BeginTransactionAsync(Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(globalTxId));
+
+            var coordinator = new AppLevelTransactionShardMergeCoordinator(
+                globalTxStore,
+                Options.Create(config),
+                NullLogger<AppLevelTransactionShardMergeCoordinator>.Instance);
+
+            SqlServerFhirDataStore dataStore = CreateDataStore(controlRetry, router, shardFactory, coordinator);
+            List<ResourceWrapperOperation> operations = FindResourceIdsForAllShards(router, shardCount)
+                .Select(id => CreateResourceWrapperOperation(id))
+                .ToList();
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(operations, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            await globalTxStore.Received(1).BeginTransactionAsync(shardCount, Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+            await globalTxStore.Received(1).CommitTransactionAsync(globalTxId, Arg.Any<CancellationToken>());
+
+            for (int shardId = 0; shardId < shardCount; shardId++)
+            {
+                await shardRetries[shardId].Received(1).ExecuteSql(
+                    Arg.Is<SqlCommand>(c =>
+                        c.CommandText == "dbo.MergeResources" &&
+                        c.Parameters.Contains("@ExternalTransactionId") &&
+                        Equals(c.Parameters["@ExternalTransactionId"].Value, globalTxId)),
+                    Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<string>());
+            }
+        }
+
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
         {
             var byShard = new Dictionary<int, string>();

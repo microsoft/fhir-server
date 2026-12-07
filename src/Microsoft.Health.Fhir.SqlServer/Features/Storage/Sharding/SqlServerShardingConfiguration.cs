@@ -42,6 +42,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         public string ShardConnectionStringTemplate { get; set; }
 
         /// <summary>
+        /// Gets or sets the cross-shard transaction coordination mode. Defaults to <see cref="ShardTransactionMode.None"/>.
+        /// </summary>
+        public ShardTransactionMode TransactionMode { get; set; } = ShardTransactionMode.None;
+
+        /// <summary>
+        /// Gets or sets an explicit override for the Branch 2 application-level transaction search query rewrite
+        /// (visibility watermark predicate + <c>ROW_NUMBER()</c> deduplication + deferred <c>TOP</c>).
+        /// When <c>null</c> (default), the rewrite is active automatically when <see cref="Enabled"/> is <c>true</c>
+        /// and <see cref="TransactionMode"/> is <see cref="ShardTransactionMode.AppLevelTx"/>.
+        /// Set to <c>true</c> even with <see cref="Enabled"/> = <c>false</c> to A/B benchmark SQL search query plans on a single shard.
+        /// </summary>
+        public bool? EnableAppLevelTxSearchRewrite { get; set; }
+
+        /// <summary>
+        /// Gets or sets the in-memory cache TTL (in milliseconds) for the Control DB global visibility watermark.
+        /// Defaults to <c>1000</c> ms. Set to <c>0</c> to query the Control DB on every search.
+        /// </summary>
+        public int VisibilityBoundaryCacheTtlMs { get; set; } = 1000;
+
+        /// <summary>
+        /// Gets or sets the lease duration (in seconds) assigned to new global transactions in <c>dbo.GlobalTransactions</c>.
+        /// Defaults to <c>300</c> seconds.
+        /// </summary>
+        public int GlobalTransactionLeaseSeconds { get; set; } = 300;
+
+        /// <summary>
+        /// Gets or sets an optional static visibility boundary used instead of querying the Control DB.
+        /// Useful for single-shard SQL plan A/B benchmarking without deploying <c>dbo.GlobalTransactions</c>.
+        /// </summary>
+        public long? StaticVisibilityBoundary { get; set; }
+
+        /// <summary>
+        /// Gets a value indicating whether the Branch 2 search query rewrite is currently active.
+        /// </summary>
+        public bool IsAppLevelTxSearchRewriteEnabled =>
+            EnableAppLevelTxSearchRewrite ?? (Enabled && TransactionMode == ShardTransactionMode.AppLevelTx);
+
+        /// <summary>
         /// Gets the active shard count (<see cref="ShardCount"/> when <see cref="Enabled"/> is true; otherwise <c>1</c>).
         /// </summary>
         public int EffectiveShardCount => Enabled ? ShardCount : 1;
@@ -57,6 +95,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// </summary>
         public void Validate()
         {
+            if (VisibilityBoundaryCacheTtlMs < 0)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}:VisibilityBoundaryCacheTtlMs must be greater than or equal to 0, but was {1}.",
+                        SectionName,
+                        VisibilityBoundaryCacheTtlMs));
+            }
+
+            if (GlobalTransactionLeaseSeconds < 1)
+            {
+                throw new InvalidOperationException(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}:GlobalTransactionLeaseSeconds must be at least 1, but was {1}.",
+                        SectionName,
+                        GlobalTransactionLeaseSeconds));
+            }
+
             if (!Enabled)
             {
                 return;

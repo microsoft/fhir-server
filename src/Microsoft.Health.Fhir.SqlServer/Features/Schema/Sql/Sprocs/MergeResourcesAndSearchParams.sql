@@ -3,6 +3,7 @@
     ,@ReindexId bigint = NULL
     ,@IsResourceChangeCaptureEnabled bit = 0
     ,@TransactionId bigint = NULL
+    ,@ExternalTransactionId bigint = NULL
     ,@Resources dbo.ResourceList READONLY
     ,@ResourceWriteClaims dbo.ResourceWriteClaimList READONLY
     ,@ReferenceSearchParams dbo.ReferenceSearchParamList READONLY
@@ -41,6 +42,7 @@ BEGIN TRY
             ,@IsResourceChangeCaptureEnabled = @IsResourceChangeCaptureEnabled
             ,@TransactionId = @TransactionId
             ,@SingleTransaction = 1
+            ,@ExternalTransactionId = @ExternalTransactionId
             ,@Resources = @Resources
             ,@ResourceWriteClaims = @ResourceWriteClaims
             ,@ReferenceSearchParams = @ReferenceSearchParams

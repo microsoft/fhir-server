@@ -47,31 +47,61 @@ BEGIN TRY
               UNION ALL
               SELECT B.ResourceTypeId
                     ,B.ResourceId
-                    ,ResourceSurrogateId
+                    ,B.ResourceSurrogateId
                     ,B.Version
-                    ,IsDeleted
-                    ,IsHistory
-                    ,RawResource
-                    ,IsRawResourceMetaSet
-                    ,SearchParamHash
+                    ,B.IsDeleted
+                    ,B.IsHistory
+                    ,B.RawResource
+                    ,B.IsRawResourceMetaSet
+                    ,B.SearchParamHash
                 FROM (SELECT TOP (@DummyTop) * FROM @ResourceKeys WHERE Version IS NULL) A
-                     JOIN dbo.Resource B WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
-                WHERE IsHistory = 0
+                     CROSS APPLY
+                     (
+                       SELECT TOP 1 R.ResourceTypeId
+                                   ,R.ResourceId
+                                   ,R.ResourceSurrogateId
+                                   ,R.Version
+                                   ,R.IsDeleted
+                                   ,R.IsHistory
+                                   ,R.RawResource
+                                   ,R.IsRawResourceMetaSet
+                                   ,R.SearchParamHash
+                         FROM dbo.Resource R WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId)
+                         WHERE R.ResourceTypeId = A.ResourceTypeId
+                           AND R.ResourceId = A.ResourceId
+                           AND R.IsHistory = 0
+                         ORDER BY R.ResourceSurrogateId DESC
+                     ) B
              ) A
         OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
   ELSE
     SELECT B.ResourceTypeId
           ,B.ResourceId
-          ,ResourceSurrogateId
+          ,B.ResourceSurrogateId
           ,B.Version
-          ,IsDeleted
-          ,IsHistory
-          ,RawResource
-          ,IsRawResourceMetaSet
-          ,SearchParamHash
+          ,B.IsDeleted
+          ,B.IsHistory
+          ,B.RawResource
+          ,B.IsRawResourceMetaSet
+          ,B.SearchParamHash
       FROM (SELECT TOP (@DummyTop) * FROM @ResourceKeys) A
-           JOIN dbo.Resource B WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId) ON B.ResourceTypeId = A.ResourceTypeId AND B.ResourceId = A.ResourceId
-      WHERE IsHistory = 0
+           CROSS APPLY
+           (
+             SELECT TOP 1 R.ResourceTypeId
+                         ,R.ResourceId
+                         ,R.ResourceSurrogateId
+                         ,R.Version
+                         ,R.IsDeleted
+                         ,R.IsHistory
+                         ,R.RawResource
+                         ,R.IsRawResourceMetaSet
+                         ,R.SearchParamHash
+               FROM dbo.Resource R WITH (INDEX = IX_Resource_ResourceTypeId_ResourceId)
+               WHERE R.ResourceTypeId = A.ResourceTypeId
+                 AND R.ResourceId = A.ResourceId
+                 AND R.IsHistory = 0
+               ORDER BY R.ResourceSurrogateId DESC
+           ) B
       OPTION (MAXDOP 1, OPTIMIZE FOR (@DummyTop = 1))
 
   EXECUTE dbo.LogEvent @Process=@SP,@Mode=@Mode,@Status='End',@Start=@st,@Rows=@@rowcount

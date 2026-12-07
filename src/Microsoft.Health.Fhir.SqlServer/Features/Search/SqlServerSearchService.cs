@@ -44,6 +44,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
 using Microsoft.Health.Fhir.SqlServer.Registration;
@@ -102,6 +103,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
         private readonly IVectorSearchQueryProcessor _vectorSearchQueryProcessor;
         private readonly IApproximateVectorSearchProvider _approximateVectorSearchProvider;
+        private readonly SqlServerShardingConfiguration _shardingConfiguration;
+        private readonly IGlobalTransactionVisibilityProvider _globalTransactionVisibilityProvider;
 
         private static readonly string[] NewLineSeparators = ["\r\n", "\n"];
         private static readonly Regex WhitespacePattern = new Regex(@"\s+", RegexOptions.Compiled);
@@ -178,7 +181,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
             ILogger<SqlServerSearchService> logger,
             IVectorSearchQueryProcessor vectorSearchQueryProcessor = null,
-            IApproximateVectorSearchProvider approximateVectorSearchProvider = null)
+            IApproximateVectorSearchProvider approximateVectorSearchProvider = null,
+            IOptions<SqlServerShardingConfiguration> shardingConfiguration = null,
+            IGlobalTransactionVisibilityProvider globalTransactionVisibilityProvider = null)
             : base(searchOptionsFactory, fhirDataStore, logger)
         {
             EnsureArg.IsNotNull(sqlRootExpressionRewriter, nameof(sqlRootExpressionRewriter));
@@ -212,6 +217,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _queryPlanReuseChecker = queryPlanReuseChecker;
             _vectorSearchQueryProcessor = vectorSearchQueryProcessor;
             _approximateVectorSearchProvider = approximateVectorSearchProvider;
+            _shardingConfiguration = shardingConfiguration?.Value ?? new SqlServerShardingConfiguration();
+            _globalTransactionVisibilityProvider = globalTransactionVisibilityProvider;
             _logger = logger;
 
             _schemaInformation = schemaInformation;
@@ -594,6 +601,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return result;
             }
 
+            GlobalTransactionVisibilitySnapshot appLevelTxVisibility = await TryGetAppLevelTxVisibilityAsync(clonedSearchOptions, cancellationToken);
+
             SearchResult searchResult = null;
             await _sqlRetryService.ExecuteSql(
                 async (connection, cancellationToken, sqlException) =>
@@ -610,6 +619,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             sqlCommand.CommandTimeout = 1200; // set to 20 minutes, as dataset is usually large
                         }
                         else if (clonedSearchOptions.PreparedVectorQuery == null &&
+                            appLevelTxVisibility == null &&
                             TryExtractGetResourcesByTokensParams(expression, clonedSearchOptions, (SqlServerFhirModel)_model, out var resourceTypeId, out var searchParamId, out var tokens, out var top))
                         {
                             PopulateGetResourcesByTokensCommand(sqlCommand, resourceTypeId, searchParamId, tokens, top);
@@ -630,7 +640,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                logger: _logger);
+                                logger: _logger,
+                                appLevelTxVisibility: appLevelTxVisibility);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
                             isSortValueNeeded = queryGenerator.IsSortValueNeeded(clonedSearchOptions);
@@ -2187,6 +2198,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             await CreateStats(expression, cancellationToken);
 
+            GlobalTransactionVisibilitySnapshot appLevelTxVisibility = await TryGetAppLevelTxVisibilityAsync(clonedSearchOptions, cancellationToken);
+
             SearchResult searchResult = null;
 
             await _sqlRetryService.ExecuteSql(
@@ -2218,7 +2231,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                logger: _logger);
+                                logger: _logger,
+                                appLevelTxVisibility: appLevelTxVisibility);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
 
@@ -2406,6 +2420,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return searchOptions.IsIncludesOperation &&
                 searchOptions.CountOnly &&
                 (exception.Number is 701 or 1105 or 1204 or 8645 or 8651 or 10928 or 10929 or 40501 or 49918);
+        }
+
+        private async Task<GlobalTransactionVisibilitySnapshot> TryGetAppLevelTxVisibilityAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
+        {
+            if (!_shardingConfiguration.IsAppLevelTxSearchRewriteEnabled ||
+                !searchOptions.ResourceVersionTypes.HasFlag(ResourceVersionType.Latest) ||
+                searchOptions.ResourceVersionTypes.HasFlag(ResourceVersionType.History))
+            {
+                return null;
+            }
+
+            if (_globalTransactionVisibilityProvider != null)
+            {
+                return await _globalTransactionVisibilityProvider.GetVisibilityAsync(cancellationToken);
+            }
+
+            return new GlobalTransactionVisibilitySnapshot(
+                _shardingConfiguration.StaticVisibilityBoundary ?? long.MaxValue,
+                Array.Empty<long>());
         }
 
         private SqlRootExpression CreateDefaultSearchExpression(Expression rootExpression, SqlSearchOptions searchOptions)

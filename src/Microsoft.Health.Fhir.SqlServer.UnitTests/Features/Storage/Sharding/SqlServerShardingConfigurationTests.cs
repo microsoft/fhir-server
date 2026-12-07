@@ -187,5 +187,58 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.Equal("Server=s1;Database=shard_001;", config.GetShardConnectionString(1));
             Assert.Equal("Server=s;Database=shard_{0:D3};", config.ShardConnectionStringTemplate);
         }
+
+        [Fact]
+        public void GivenAppLevelTxConfiguration_WhenBoundAndEvaluated_ThenSearchRewriteFlagRespectsModeAndOverride()
+        {
+            // Arrange
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["SqlServer:Sharding:Enabled"] = "true",
+                    ["SqlServer:Sharding:ShardCount"] = "4",
+                    ["SqlServer:Sharding:TransactionMode"] = "AppLevelTx",
+                    ["SqlServer:Sharding:VisibilityBoundaryCacheTtlMs"] = "250",
+                    ["SqlServer:Sharding:GlobalTransactionLeaseSeconds"] = "90",
+                    ["SqlServer:Sharding:StaticVisibilityBoundary"] = "123456",
+                })
+                .Build();
+            var config = new SqlServerShardingConfiguration();
+
+            // Act
+            configuration.GetSection(SqlServerShardingConfiguration.SectionName).Bind(config);
+            config.Validate();
+
+            // Assert
+            Assert.Equal(ShardTransactionMode.AppLevelTx, config.TransactionMode);
+            Assert.True(config.IsAppLevelTxSearchRewriteEnabled);
+            Assert.Equal(250, config.VisibilityBoundaryCacheTtlMs);
+            Assert.Equal(90, config.GlobalTransactionLeaseSeconds);
+            Assert.Equal(123456L, config.StaticVisibilityBoundary);
+
+            // Single-shard A/B override works even when sharding is disabled.
+            var singleShardOverride = new SqlServerShardingConfiguration
+            {
+                Enabled = false,
+                EnableAppLevelTxSearchRewrite = true,
+            };
+            Assert.True(singleShardOverride.IsAppLevelTxSearchRewriteEnabled);
+        }
+
+        [Theory]
+        [InlineData(-1, 300)]
+        [InlineData(1000, 0)]
+        public void GivenInvalidAppLevelTxTimings_WhenValidating_ThenThrowsInvalidOperationException(int ttlMs, int leaseSeconds)
+        {
+            // Arrange
+            var config = new SqlServerShardingConfiguration
+            {
+                VisibilityBoundaryCacheTtlMs = ttlMs,
+                GlobalTransactionLeaseSeconds = leaseSeconds,
+            };
+
+            // Act & Assert
+            Assert.Throws<InvalidOperationException>(() => config.Validate());
+        }
     }
 }
