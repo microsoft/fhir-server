@@ -49,7 +49,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="shardingConfiguration">The sharding configuration specifying the elastic transaction timeout and shard execution mode.</param>
         /// <param name="shardSqlClientFactory">The shard SQL client factory used to verify the Branch 1 SQL patch marker on every shard.</param>
         /// <param name="logger">The logger.</param>
-        public ElasticTransactionShardMergeCoordinator(
+        internal ElasticTransactionShardMergeCoordinator(
             IOptions<SqlServerShardingConfiguration> shardingConfiguration,
             IShardSqlClientFactory shardSqlClientFactory,
             ILogger<ElasticTransactionShardMergeCoordinator> logger)
@@ -129,6 +129,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             };
 
             var abortCleanupActions = new ConcurrentQueue<Func<Exception, Task>>();
+            int rollbackRequested = 0;
+            Action requestRollback = () => Interlocked.Exchange(ref rollbackRequested, 1);
             TResult[] results;
             bool committed = false;
             Exception failure = null;
@@ -146,6 +148,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                             shardBatches,
                             shardOperation,
                             abortCleanupActions.Enqueue,
+                            requestRollback,
                             cancellationToken);
                     }
                     else
@@ -154,16 +157,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                             shardBatches,
                             shardOperation,
                             abortCleanupActions.Enqueue,
+                            requestRollback,
                             cancellationToken);
                     }
 
-                    scope.Complete();
+                    if (Volatile.Read(ref rollbackRequested) == 0)
+                    {
+                        scope.Complete();
+                        committed = true;
+                    }
                 }
-
-                committed = true;
             }
             catch (Exception ex)
             {
+                committed = false;
                 failure = ex;
                 throw;
             }
@@ -173,14 +180,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 // any locks on dbo.Transactions across every touched shard.
                 if (!committed && !abortCleanupActions.IsEmpty)
                 {
-                    await RunAbortCleanupAsync(abortCleanupActions, failure);
+                    Exception cleanupReason = failure ?? new InvalidOperationException("Elastic 2PC transaction rolled back because a shard requested rollback.");
+                    await RunAbortCleanupAsync(abortCleanupActions, cleanupReason);
                 }
             }
 
-            _logger.LogDebug(
-                "Completed Elastic 2PC transaction across {ShardCount} shards (mode={ExecutionMode}).",
-                shardBatches.Count,
-                _shardExecutionMode);
+            if (committed)
+            {
+                _logger.LogDebug(
+                    "Completed Elastic 2PC transaction across {ShardCount} shards (mode={ExecutionMode}).",
+                    shardBatches.Count,
+                    _shardExecutionMode);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Rolled back Elastic 2PC transaction across {ShardCount} shards at shard request (mode={ExecutionMode}).",
+                    shardBatches.Count,
+                    _shardExecutionMode);
+            }
 
             return results;
         }
@@ -263,6 +281,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             IReadOnlyList<ShardBatch<TItem>> shardBatches,
             Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
             Action<Func<Exception, Task>> registerAbortCleanup,
+            Action requestRollback,
             CancellationToken cancellationToken)
         {
             var results = new TResult[shardBatches.Count];
@@ -279,7 +298,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                         batch.ShardId,
                         externalTransactionId: null,
                         enlistInAmbientTransaction: true,
-                        registerAbortCleanup: registerAbortCleanup),
+                        registerAbortCleanup: registerAbortCleanup,
+                        requestRollback: requestRollback),
                     cancellationToken);
             }
 
@@ -290,6 +310,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             IReadOnlyList<ShardBatch<TItem>> shardBatches,
             Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
             Action<Func<Exception, Task>> registerAbortCleanup,
+            Action requestRollback,
             CancellationToken cancellationToken)
         {
             Transaction rootTransaction = Transaction.Current
@@ -325,6 +346,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                         batch,
                         clone,
                         registerAbortCleanup,
+                        requestRollback,
                         shardOperation,
                         cancellationToken),
                     CancellationToken.None);
@@ -337,6 +359,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             ShardBatch<TItem> batch,
             DependentTransaction dependentClone,
             Action<Func<Exception, Task>> registerAbortCleanup,
+            Action requestRollback,
             Func<ShardBatch<TItem>, ShardMergeContext, CancellationToken, Task<TResult>> shardOperation,
             CancellationToken cancellationToken)
         {
@@ -355,7 +378,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                                 batch.ShardId,
                                 externalTransactionId: null,
                                 enlistInAmbientTransaction: true,
-                                registerAbortCleanup: registerAbortCleanup),
+                                registerAbortCleanup: registerAbortCleanup,
+                                requestRollback: requestRollback),
                             cancellationToken);
 
                         workerScope.Complete();

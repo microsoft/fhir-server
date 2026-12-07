@@ -270,23 +270,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         }
 
         /// <summary>
-        /// Branch 0 has no cross-database transaction. A transaction (bundle or enlisted write) is allowed only when every
-        /// resource lives in one database, and an enlisted (sequential) transaction only on the Control DB, because the
-        /// shared <see cref="SqlTransactionHandler"/> scope is bound to the Control DB connection. The check runs before
-        /// any write, so a rejected transaction leaves no data behind.
+        /// Validates that a transaction bundle or enlisted write is supported by the active sharding coordinator.
+        /// In <c>TransactionMode=None</c> (Branch 0), a transaction must target a single database.
+        /// In <c>TransactionMode=Elastic2PC</c>, multi-shard parallel transaction bundles are allowed via the coordinator's
+        /// ambient <see cref="TransactionScope"/>, while bundles mixing Control DB (<c>SearchParameter</c>) and shard resources
+        /// remain rejected because the Control DB is not patched or enlisted in the shard 2PC scope.
+        /// Sequential (enlisted) transaction bundles bound to the Control DB <see cref="SqlTransactionHandler"/> scope are always
+        /// rejected if any resource targets a shard. The check runs before any write, so a rejected transaction leaves no data behind.
         /// </summary>
         private void EnsureTransactionTargetsSingleDatabase(bool touchesControlDb, int shardCount, MergeOptions mergeOptions)
         {
-            int databaseCount = (touchesControlDb ? 1 : 0) + shardCount;
-            if (databaseCount > 1)
+            if (touchesControlDb && shardCount > 0)
             {
-                _logger.LogWarning("BadRequest: sharded transaction spans {DatabaseCount} databases.", databaseCount);
+                int databaseCount = 1 + shardCount;
+                _logger.LogWarning("BadRequest: sharded transaction spans Control DB and {ShardCount} shard(s) ({DatabaseCount} databases).", shardCount, databaseCount);
                 throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
             }
 
-            if (shardCount == 1 && mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+            if (shardCount > 1 && !_shardedMergeCoordinator.UsesAmbientTransaction)
             {
-                _logger.LogWarning("BadRequest: sequential (enlisted) transaction targets a shard database.");
+                _logger.LogWarning("BadRequest: sharded transaction spans {DatabaseCount} databases.", shardCount);
+                throw new BadRequestException(ShardedTransactionSpansDatabasesMessage);
+            }
+
+            if (shardCount > 0 && mergeOptions.EnlistInTransaction && _sqlTransactionHandler.SqlTransactionScope != null)
+            {
+                _logger.LogWarning("BadRequest: sequential (enlisted) transaction targets {ShardCount} shard database(s).", shardCount);
                 throw new BadRequestException(ShardedSequentialTransactionMessage);
             }
         }
@@ -807,14 +816,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 {
                     if (isEnlistedInAmbientShardTransaction)
                     {
-                        await ExecTime(
-                            () => targetStoreClient.MergeResourcesCommitTransactionAsync(
-                                transactionId,
-                                "Validation failed",
-                                cancellationToken,
-                                disableRetries: true,
-                                applicationName: ambientApplicationName),
-                            addDatabaseMilliseconds);
+                        // Tell the 2PC coordinator to roll back the entire ambient scope (including sibling shards that
+                        // already ran MergeResources) and run post-dispose abort cleanups for every allocated transactionId.
+                        shardMergeContext.RequestRollback();
                     }
 
                     return new MergeOutcome(MergeOutcomeFinalState.CompletedWithFailures, results);

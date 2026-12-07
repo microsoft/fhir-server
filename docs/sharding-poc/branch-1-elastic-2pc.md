@@ -30,6 +30,11 @@ When `SqlServer:Sharding:Enabled` is `false`, nothing changes. When sharding is 
 - **Multi-shard batch (`Sequential`, default):** Opens one `TransactionScope` (`Required`, `ReadCommitted`, `AsyncFlowEnabled`) and runs touched shards one by one in ascending shard-ID order. Total write latency is roughly the sum of all touched shards plus DTC/Elastic promotion and 2PC prepare/commit round-trips, and earlier shards hold their row/index and `dbo.Transactions` locks until the last shard finishes and 2PC commits.
 - **Multi-shard batch (`Parallel`):** Opens the root `TransactionScope` and runs each touched shard concurrently on its own `DependentTransaction` (`Transaction.Current.DependentClone(DependentCloneOption.BlockCommitUntilComplete)`), each inside its own `TransactionScope`, completing each clone when done and aborting the root transaction on any failure. This avoids artificial serialization so benchmarks measure intrinsic 2PC overhead rather than sequential client dispatch.
 - **Multi-shard batch (failure / conflict):** Any shard error (including SQL 50409/50424) fails fast without inner retries. Disposing the `TransactionScope` rolls back every shard, then the coordinator marks every allocated `dbo.Transactions` row failed (`MergeResourcesCommitTransaction` with `@FailureReason`) outside the scope so visibility watermarks keep moving. For `MergeAsync`, a 50409 returns HTTP 409 (`ResourceConflictException`). For `$import`, the whole batch retries outside the scope in a fresh `TransactionScope` (only in `Elastic2PC` mode).
+- **Transaction bundles:**
+  - **Multi-shard parallel transaction bundles (`x-bundle-processing-logic: parallel`):** Allowed in `Elastic2PC` mode and executed atomically inside the ambient `TransactionScope`. If any shard fails or hits a validation error (for example, ETag conflict or `AllowCreate = false`), the entire 2PC scope rolls back across all touched shards and every allocated `dbo.Transactions` row is marked failed outside the scope.
+  - **Mixing `SearchParameter` (Control DB) and shard resources:** Still rejected with 400 before writing anything. `SearchParameter` resources are pinned to the Control DB, which is not patched with the Branch 1 SQL script or enlisted in the shard 2PC scope.
+  - **Sequential transaction bundles (`x-bundle-processing-logic: sequential`):** Still rejected with 400 if any entry targets a shard, because sequential bundles bind a single `SqlTransaction` to the Control DB connection.
+  - **`TransactionMode = "None"`:** Keeps Branch 0's single-database transaction rule unchanged.
 
 ## What to Benchmark
 
@@ -56,7 +61,9 @@ Track:
 
    Repeat for each shard (`shard_001`, ..., `shard_NNN`). On the first multi-shard Elastic 2PC write, the app verifies the `Sharding.Elastic2PCPatch` marker across all shards and fails fast if any shard was missed.
 
-2. Turn on `Elastic2PC` in configuration (set `TransactionMode` to `"None"` to run Branch 0 baseline on the same build):
+2. Partition `dbo.ResourceSurrogateIdUniquifierSequence` per shard using the `ALTER SEQUENCE` slice documented in `docs/sharding-poc/branch-0-base.md` (this applies to Elastic 2PC too, since each shard still allocates its own surrogate IDs and transaction IDs locally).
+
+3. Turn on `Elastic2PC` in configuration (set `TransactionMode` to `"None"` to run Branch 0 baseline on the same build):
 
    ```json
    {

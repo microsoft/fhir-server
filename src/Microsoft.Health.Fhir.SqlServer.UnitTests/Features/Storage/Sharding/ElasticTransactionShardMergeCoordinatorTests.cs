@@ -494,6 +494,57 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.False(enlistment.RolledBack);
         }
 
+        [Theory]
+        [InlineData(Elastic2PCShardExecutionMode.Sequential)]
+        [InlineData(Elastic2PCShardExecutionMode.Parallel)]
+        public async Task GivenMultiShardBatch_WhenShardRequestsRollback_ThenRollsBackScopeAndRunsAbortCleanupsWithoutThrowing(
+            Elastic2PCShardExecutionMode executionMode)
+        {
+            // Arrange
+            using var coordinator = CreateCoordinator(shardCount: 2, executionMode: executionMode);
+            var batches = new[]
+            {
+                new ShardBatch<string>(0, new[] { "r0" }),
+                new ShardBatch<string>(1, new[] { "r1" }),
+            };
+
+            var shard0Enlistment = new RecordingEnlistment();
+            var cleanupCalls = new ConcurrentBag<(int ShardId, bool HasAmbientTx, bool Shard0AlreadyRolledBack)>();
+
+            // Act
+            IReadOnlyList<string> results = await coordinator.ExecuteAsync(
+                batches,
+                (batch, ctx, _) =>
+                {
+                    ctx.RegisterAbortCleanup(_ =>
+                    {
+                        cleanupCalls.Add((batch.ShardId, Transaction.Current != null, shard0Enlistment.RolledBack));
+                        return Task.CompletedTask;
+                    });
+
+                    if (batch.ShardId == 0)
+                    {
+                        Transaction.Current.EnlistVolatile(shard0Enlistment, EnlistmentOptions.None);
+                        return Task.FromResult("ok-0");
+                    }
+
+                    ctx.RequestRollback();
+                    return Task.FromResult("validation-failed-1");
+                },
+                CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new[] { "ok-0", "validation-failed-1" }, results);
+            Assert.True(shard0Enlistment.RolledBack);
+            Assert.False(shard0Enlistment.Committed);
+            Assert.Equal(2, cleanupCalls.Count);
+            Assert.All(cleanupCalls, c =>
+            {
+                Assert.False(c.HasAmbientTx);
+                Assert.True(c.Shard0AlreadyRolledBack);
+            });
+        }
+
         private static ElasticTransactionShardMergeCoordinator CreateCoordinator(
             TimeSpan? timeout = null,
             int shardCount = 4,

@@ -18,6 +18,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
     public sealed class ShardMergeContext
     {
         private readonly Action<Func<Exception, Task>> _registerAbortCleanup;
+        private readonly Action _requestRollback;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ShardMergeContext"/> class.
@@ -25,14 +26,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         /// <param name="shardId">The zero-based target shard identifier.</param>
         /// <param name="externalTransactionId">Optional coordinator-allocated global transaction ID (<c>null</c> when each shard allocates its own transaction).</param>
         /// <param name="enlistInAmbientTransaction">Whether the shard write should enlist in an ambient transaction scope.</param>
-        /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
         /// <param name="registerAbortCleanup">Optional coordinator callback used to register post-abort cleanup actions (such as marking independently committed <c>dbo.Transactions</c> rows failed after a 2PC rollback).</param>
+        /// <param name="requestRollback">Optional coordinator callback used to mark the ambient cross-shard transaction rollback-only without throwing (for example, when a bundle transaction shard encounters a validation failure).</param>
+        /// <param name="retryCancellationToken">Optional token that stops retries and retry delays (but not in-flight SQL calls) once a sibling shard has failed.</param>
         public ShardMergeContext(
             int shardId,
             long? externalTransactionId = null,
             bool enlistInAmbientTransaction = false,
-            CancellationToken retryCancellationToken = default,
-            Action<Func<Exception, Task>> registerAbortCleanup = null)
+            Action<Func<Exception, Task>> registerAbortCleanup = null,
+            Action requestRollback = null,
+            CancellationToken retryCancellationToken = default)
         {
             EnsureArg.IsGte(shardId, 0, nameof(shardId));
 
@@ -41,6 +44,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             EnlistInAmbientTransaction = enlistInAmbientTransaction;
             RetryCancellationToken = retryCancellationToken;
             _registerAbortCleanup = registerAbortCleanup;
+            _requestRollback = requestRollback;
         }
 
         /// <summary>
@@ -74,6 +78,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
         {
             EnsureArg.IsNotNull(cleanupAction, nameof(cleanupAction));
             _registerAbortCleanup?.Invoke(cleanupAction);
+        }
+
+        /// <summary>
+        /// Requests that the coordinator roll back the ambient cross-shard transaction without throwing an exception
+        /// (for example, when one shard in a multi-shard transaction bundle returns a validation failure outcome).
+        /// No-op when the coordinator does not manage an ambient cross-shard transaction.
+        /// </summary>
+        public void RequestRollback()
+        {
+            _requestRollback?.Invoke();
         }
     }
 }
