@@ -68,6 +68,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
         [InlineData("<div>Test<div /></div>")]
         [InlineData("<div><table><tr><td>Test</td></tr><tr><td /></tr></table></div>")]
         [InlineData("               <div><p></div>")]
+        [InlineData("<div><!-- Summary --><p>Example!</p></div>")]
+        [InlineData("<div><!----><p>Example!</p></div>")]
+        [InlineData("<div><p>&lt;!--&gt; &lt;![CDATA[&gt; Example!</p></div>")]
+        [InlineData("<div class=\"summary\" class=\"duplicate\"><p>Example!</p></div>")]
         public void GivenHtmlWithDivAndText_WhenSanitizingHtml_ThenValidationIsSuccessful(string val)
         {
             var results = _sanitizer.Validate(val);
@@ -83,6 +87,62 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
             var results = _sanitizer.Validate(example.Text.Div);
 
             Assert.Empty(results);
+        }
+
+        [Theory]
+        [InlineData("StructureDefinition-us-core-birthsex")]
+        [InlineData("StructureDefinition-us-core-ethnicity")]
+#if !Stu3
+        [InlineData("StructureDefinition-us-core-patient")]
+#endif
+        [InlineData("StructureDefinition-us-core-race")]
+        [InlineData("StructureDefinition-us-core-organization")]
+        [InlineData("StructureDefinition-us-core-careplan")]
+        public void GivenValidationFixtureProfile_WhenValidatingNarrative_ThenValidationIsSuccessful(string sample)
+        {
+            var profile = Samples.GetJsonSample<StructureDefinition>(sample);
+
+            var results = _sanitizer.Validate(profile.Text.Div);
+
+            Assert.Empty(results);
+        }
+
+        [Theory]
+        [InlineData("tbl_spacer.png")]
+        [InlineData("images/icon_element.gif")]
+        [InlineData("../images/icon.png")]
+        [InlineData("/images/icon.png")]
+        [InlineData("//example.invalid/image.png")]
+        [InlineData("images/icon.png?source=https://example.invalid")]
+        [InlineData("?image=urn:example")]
+        [InlineData("#image:1")]
+        [InlineData("  tbl_spacer.png")]
+        public void GivenRelativeImageSource_WhenValidatingAndSanitizing_ThenSourceIsPreserved(string source)
+        {
+            var html = $"<div><img src=\"{source}\"></div>";
+
+            var errors = _sanitizer.Validate(html);
+            var sanitized = _sanitizer.Sanitize(html);
+
+            Assert.Empty(errors);
+            Assert.Equal(html, sanitized);
+        }
+
+        [Theory]
+        [InlineData("javascript:alert(1)")]
+        [InlineData("java&#x09;script:alert(1)")]
+        [InlineData("file:///image.png")]
+        [InlineData("ftp://example.invalid/image.png")]
+        [InlineData("custom:image.png?relative")]
+        public void GivenDisallowedImageScheme_WhenValidatingAndSanitizing_ThenSourceIsRejected(string source)
+        {
+            var html = $"<div><img src=\"{source}\"></div>";
+
+            var errors = _sanitizer.Validate(html);
+            var sanitized = _sanitizer.Sanitize(html);
+
+            Assert.NotEmpty(errors);
+            Assert.Equal("<div><img></div>", sanitized);
         }
 
         [Theory]
