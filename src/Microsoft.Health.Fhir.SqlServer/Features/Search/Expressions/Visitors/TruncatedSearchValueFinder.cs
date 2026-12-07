@@ -28,6 +28,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         /// <summary>
         /// Gets the number of characters of an identifier or quantity system that dbo.GetSystemId stores (its nvarchar(255) parameter).
         /// </summary>
+        /// <remarks>
+        /// This and <see cref="QuantityCodeComparedLength"/> are hard-coded, unlike <see cref="BaseUriComparedBytes"/>, because
+        /// truncation happens at the stored procedure parameter, not at the nvarchar(256) table column, and the generated schema
+        /// model does not expose procedure parameter widths. Update them if dbo.GetSystemId or dbo.GetQuantityCodeId changes width.
+        /// </remarks>
         internal static int SystemComparedLength { get; } = 255;
 
         /// <summary>
