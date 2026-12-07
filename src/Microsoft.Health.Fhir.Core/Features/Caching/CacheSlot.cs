@@ -25,7 +25,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         private readonly Action<Exception> _onRefreshFailed;
         private readonly TimeSpan? _expiry;
         private readonly TimeProvider _timeProvider;
+        private readonly bool _refreshInBackground;
         private Entry _entry;
+        private int _backgroundLoadRunning;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="CacheSlot{T}"/> class.
@@ -34,17 +36,27 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="onRefreshFailed">Called when a refresh fails and the previous value is returned instead.</param>
         /// <param name="expiry">How long a loaded value is used, or <see langword="null"/> to keep it.</param>
         /// <param name="timeProvider">The time provider.</param>
-        public CacheSlot(Func<bool, CancellationToken, ValueTask<T>> load, Action<Exception> onRefreshFailed, TimeSpan? expiry, TimeProvider timeProvider)
+        /// <param name="refreshInBackground">
+        /// Whether reads after the first never wait for a load: an expired value is returned while one background load
+        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) until the next
+        /// attempt one expiry later. Requires an expiry.
+        /// </param>
+        public CacheSlot(Func<bool, CancellationToken, ValueTask<T>> load, Action<Exception> onRefreshFailed, TimeSpan? expiry, TimeProvider timeProvider, bool refreshInBackground = false)
         {
             if (expiry.HasValue)
             {
                 EnsureArg.IsGt(expiry.Value, TimeSpan.Zero, nameof(expiry));
+            }
+            else if (refreshInBackground)
+            {
+                throw new ArgumentException("A background refresh needs an expiry.", nameof(refreshInBackground));
             }
 
             _load = EnsureArg.IsNotNull(load, nameof(load));
             _onRefreshFailed = EnsureArg.IsNotNull(onRefreshFailed, nameof(onRefreshFailed));
             _expiry = expiry;
             _timeProvider = EnsureArg.IsNotNull(timeProvider, nameof(timeProvider));
+            _refreshInBackground = refreshInBackground;
         }
 
         /// <summary>
@@ -94,7 +106,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         private bool TryGetCurrent(out T value)
         {
             Entry entry = Volatile.Read(ref _entry);
-            if (entry != null && !(_expiry.HasValue && _timeProvider.GetUtcNow() - entry.LoadedAt >= _expiry.Value))
+            if (entry != null && (!IsExpired(entry) || TryStartBackgroundLoad(entry)))
             {
                 value = entry.Value;
                 return true;
@@ -102,6 +114,44 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
 
             value = default;
             return false;
+        }
+
+        private bool IsExpired(Entry entry) => _expiry.HasValue && _timeProvider.GetUtcNow() - entry.LoadedAt >= _expiry.Value;
+
+        // Returns whether the caller can use the expired entry: true in background mode, where at most one load runs.
+        private bool TryStartBackgroundLoad(Entry current)
+        {
+            if (!_refreshInBackground)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _backgroundLoadRunning, 1, 0) == 0)
+            {
+                _ = Task.Run(() => LoadInBackgroundAsync(current));
+            }
+
+            return true;
+        }
+
+        [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "A failed background load must keep the current value, not crash the process.")]
+        private async Task LoadInBackgroundAsync(Entry current)
+        {
+            try
+            {
+                // Not tied to the reader that noticed the expiry, so a cancelled request doesn't discard the load.
+                T value = await _load(true, CancellationToken.None).ConfigureAwait(false);
+                Volatile.Write(ref _entry, new Entry(value, _timeProvider.GetUtcNow()));
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _entry, current with { LoadedAt = _timeProvider.GetUtcNow() });
+                _onRefreshFailed(ex);
+            }
+            finally
+            {
+                Volatile.Write(ref _backgroundLoadRunning, 0);
+            }
         }
 
         private async ValueTask<T> UpdateAsync(bool async, CancellationToken cancellationToken)
@@ -122,6 +172,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
                 // Keep serving the previous value; it stays expired, so the next read tries the load again.
                 _onRefreshFailed(ex);
                 return previous.Value;
+            }
+            catch (Exception ex) when (_refreshInBackground && !cancellationToken.IsCancellationRequested)
+            {
+                // Nothing loaded yet: readers get the default until the next attempt one expiry later, in the background.
+                Volatile.Write(ref _entry, new Entry(default, _timeProvider.GetUtcNow()));
+                _onRefreshFailed(ex);
+                return default;
             }
 
             // Not awaited, so the rejected load can never publish its value later, outside the lock.

@@ -11,6 +11,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
+using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
@@ -28,6 +29,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
     public class SqlServerPartitionCacheTests : IAsyncLifetime
     {
         private const string ParameterId = "Test.Partition.Value";
+        private const string TextParameterId = "Test.Partition.Text";
         private const string CrossDatabaseQueriesUnavailable = "Cross-database queries aren't enabled on this SQL server.";
 
         private readonly string _serverConnectionString = EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString);
@@ -106,10 +108,50 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             DatabaseParameters application = await cache.GetAsync(null);
 
             Assert.Equal(1, alpha.GetNumber(ParameterId, defaultValue: -1));
+            Assert.Equal("text-1", alpha.GetString(TextParameterId));
             Assert.Equal(2, beta.GetNumber(ParameterId, defaultValue: -1));
+            Assert.Equal("text-2", beta.GetString(TextParameterId));
+
+            // A text-only row has no number.
+            Assert.Equal(-1, alpha.GetNumber(TextParameterId, defaultValue: -1));
 
             // The application database has no dbo.Parameters table, so every parameter takes its default.
             Assert.Equal(-1, application.GetNumber(ParameterId, defaultValue: -1));
+            Assert.Null(application.GetString(TextParameterId));
+        }
+
+        [Fact]
+        public async Task GivenStatisticsInEachPartitionDatabase_WhenLoaded_ThenEachPartitionSeesOnlyItsOwnStatistics()
+        {
+            Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
+            var cache = new ResourceSearchParamStatsCache(_connectionBuilder, NullLogger<ResourceSearchParamStatsCache>.Instance);
+
+            ExistingResourceSearchParamStats alpha = await cache.GetAsync(_alpha);
+            ExistingResourceSearchParamStats beta = cache.Get(_beta);
+
+            Assert.Equal([("dbo.TokenSearchParam", "Code", (short)10, (short)1, (short?)null)], alpha.Stats);
+            Assert.Equal([("dbo.ReferenceSearchParam", "ReferenceResourceId", (short)20, (short)2, (short?)3)], beta.Stats);
+        }
+
+        [Fact]
+        public async Task GivenSkewedStatisticsInEachPartitionDatabase_WhenLoaded_ThenEachPartitionSeesOnlyItsOwnSkewedSearchParameters()
+        {
+            Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
+            var cache = new SkewedSearchParameterCache(
+                _connectionBuilder,
+                new FhirSqlServerConfiguration { EnableQueryPlanReuseChecker = true, QueryPlanReuseCheckerSkewThreshold = 30 },
+                Options.Create(new SqlServerDataStoreConfiguration()),
+                NullLogger<SkewedSearchParameterCache>.Instance);
+
+            SkewedSearchParameters alpha = await cache.GetAsync(_alpha);
+            SkewedSearchParameters beta = cache.Get(_beta);
+
+            // Each database has the same search parameter IDs; only parameter 1 is skewed, and the URL comes from that database.
+            Assert.True(alpha.Contains("http://alpha/skewed"));
+            Assert.False(alpha.Contains("http://alpha/even"));
+            Assert.False(alpha.Contains("http://beta/skewed"));
+            Assert.True(beta.Contains("http://beta/skewed"));
+            Assert.False(beta.Contains("http://alpha/skewed"));
         }
 
         private static string NewDatabaseName(string partition) => $"PartitionCache_{partition}_{Guid.NewGuid():N}";
@@ -123,7 +165,27 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             await ExecuteAsync(database, $"CREATE PROCEDURE dbo.[{procedureName}] AS SELECT 1");
             if (parameterValue.HasValue)
             {
-                await ExecuteAsync(database, $"CREATE TABLE dbo.Parameters (Id varchar(100) NOT NULL PRIMARY KEY, Number float NULL); INSERT INTO dbo.Parameters (Id, Number) VALUES ('{ParameterId}', {parameterValue.Value})");
+                string name = parameterValue == 1 ? "alpha" : "beta";
+                string stat = parameterValue == 1
+                    ? "ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1"
+                    : "ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_2_ReferenceResourceTypeId_3";
+                string table = parameterValue == 1 ? "TokenSearchParam" : "ReferenceSearchParam";
+
+                // Stand-ins for the schema's procedures, returning the same columns.
+                const string statsProperties =
+                    "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2)) AS s (stat_name, table_name, skew)";
+                string searchParams =
+                    "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
+                    $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even')";
+                await ExecuteAsync(database, $"CREATE PROCEDURE dbo.GetResourceSearchParamStats AS SELECT TableName = '{table}', StatsName = '{stat}', DatabaseName = db_name()");
+                await ExecuteAsync(database, statsProperties);
+                await ExecuteAsync(database, searchParams);
+                string parameters =
+                    "CREATE TABLE dbo.Parameters (Id varchar(100) NOT NULL PRIMARY KEY, Number float NULL, Char varchar(4000) NULL); " +
+                    $"INSERT INTO dbo.Parameters (Id, Number, Char) VALUES ('{ParameterId}', {parameterValue.Value}, NULL), ('{TextParameterId}', NULL, 'text-{parameterValue.Value}')";
+                await ExecuteAsync(database, parameters);
             }
         }
 

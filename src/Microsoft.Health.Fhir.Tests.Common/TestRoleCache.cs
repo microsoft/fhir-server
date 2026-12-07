@@ -25,10 +25,10 @@ namespace Microsoft.Health.Fhir.Tests.Common
         /// <param name="roles">An object shaped like roles.json, e.g. <c>new { roles = new[] { ... } }</c>.</param>
         /// <returns>The cache.</returns>
         public static RoleCache FromJson(object roles) =>
-            FromStream(new MemoryStream(Encoding.UTF8.GetBytes(JObject.FromObject(EnsureArg.IsNotNull(roles, nameof(roles))).ToString())));
+            FromBytes(Encoding.UTF8.GetBytes(JObject.FromObject(EnsureArg.IsNotNull(roles, nameof(roles))).ToString()));
 
         /// <summary>
-        /// Creates a cache whose roles.json is the given stream.
+        /// Creates a cache whose roles.json is the content of the given stream. The caller still owns the stream.
         /// </summary>
         /// <param name="rolesJson">The roles.json content.</param>
         /// <returns>The cache.</returns>
@@ -36,11 +36,19 @@ namespace Microsoft.Health.Fhir.Tests.Common
         {
             EnsureArg.IsNotNull(rolesJson, nameof(rolesJson));
 
+            using var content = new MemoryStream();
+            rolesJson.CopyTo(content);
+            return FromBytes(content.ToArray());
+        }
+
+        // Each read of roles.json gets its own stream, which the reader (RoleCache) disposes.
+        private static RoleCache FromBytes(byte[] content)
+        {
             var hostEnvironment = Substitute.For<IHostEnvironment>();
             hostEnvironment.ContentRootFileProvider
                 .GetFileInfo("roles.json")
                 .CreateReadStream()
-                .Returns(rolesJson);
+                .Returns(_ => new MemoryStream(content, writable: false));
 
             return new RoleCache(hostEnvironment, NullLogger<RoleCache>.Instance);
         }

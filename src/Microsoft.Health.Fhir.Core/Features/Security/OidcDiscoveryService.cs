@@ -23,7 +23,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
     /// with an Entra ID fallback when discovery is unavailable.
     /// Registered as a singleton so that cached results are shared across all consumers.
     /// </summary>
-    // TODO: Update DefaultTokenIntrospectionService to use this shared service in a follow-up PR.
+    // TODO: Move to the shared cache classes (ADR 2611, catalogue #3): one OpenIdConfigurationCache : GlobalCache<T> holding the
+    // OpenID configuration (endpoints and signing keys) of the configured authorities, refreshed in the background every 24 hours.
+    // It would also replace DefaultTokenIntrospectionService's own ConfigurationManager, so the discovery document is fetched once.
     public class OidcDiscoveryService : IOidcDiscoveryService
     {
         private static readonly TimeSpan DefaultCacheDuration = TimeSpan.FromHours(24);

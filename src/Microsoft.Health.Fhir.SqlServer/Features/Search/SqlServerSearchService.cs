@@ -96,14 +96,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly SearchParameterInfo _fakeLastUpdate = new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated);
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IFhirDataStore _fhirDataStore;
-        private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly ScopedCache<SkewedSearchParameters> _skewedSearchParameters;
+        private readonly ScopedCache<ExistingResourceSearchParamStats> _existingStats;
         private readonly ScopedCache<CustomQueryProcedures> _customQueries;
         private readonly ScopedCache<DatabaseParameters> _databaseParameters;
 
         private static readonly string[] NewLineSeparators = ["\r\n", "\n"];
         private static readonly Regex WhitespacePattern = new Regex(@"\s+", RegexOptions.Compiled);
-        private static ResourceSearchParamStats _resourceSearchParamStats;
-        private static object _locker = new object();
 
         /// <summary>
         /// Hard cap for the diagnostic query command timeout (seconds). The CancellationToken
@@ -166,7 +165,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             ICompressedRawResourceConverter compressedRawResourceConverter,
             ISqlQueryHashCalculator queryHashCalculator,
-            IQueryPlanReuseChecker queryPlanReuseChecker,
+            ScopedCache<SkewedSearchParameters> skewedSearchParameters,
+            ScopedCache<ExistingResourceSearchParamStats> existingStats,
             ScopedCache<CustomQueryProcedures> customQueries,
             ScopedCache<DatabaseParameters> databaseParameters,
             IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
@@ -182,7 +182,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             EnsureArg.IsNotNull(smartCompartmentSearchRewriter, nameof(smartCompartmentSearchRewriter));
             EnsureArg.IsNotNull(queryGeneratorFactory, nameof(queryGeneratorFactory));
             EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
-            EnsureArg.IsNotNull(queryPlanReuseChecker, nameof(queryPlanReuseChecker));
+
             EnsureArg.IsNotNull(logger, nameof(logger));
 
             _sqlServerDataStoreConfiguration = EnsureArg.IsNotNull(sqlServerDataStoreConfiguration?.Value, nameof(sqlServerDataStoreConfiguration));
@@ -199,7 +199,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _chainFlatteningRewriter = chainFlatteningRewriter;
             _sqlRetryService = sqlRetryService;
             _queryHashCalculator = queryHashCalculator;
-            _queryPlanReuseChecker = queryPlanReuseChecker;
+            _skewedSearchParameters = EnsureArg.IsNotNull(skewedSearchParameters, nameof(skewedSearchParameters));
+            _existingStats = EnsureArg.IsNotNull(existingStats, nameof(existingStats));
             _customQueries = EnsureArg.IsNotNull(customQueries, nameof(customQueries));
             _databaseParameters = EnsureArg.IsNotNull(databaseParameters, nameof(databaseParameters));
             _logger = logger;
@@ -213,17 +214,38 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         internal ISqlServerFhirModel Model => _model;
 
-        // Custom queries only replace the generated SQL with a faster equivalent, so a failed load must not fail the search.
-        // Loaded before the search opens its connection, so a reload never waits for a second pooled connection.
-        internal async Task<CustomQueryProcedures> GetCustomQueriesAsync(CancellationToken cancellationToken)
+        internal Task<CustomQueryProcedures> GetCustomQueriesAsync(CancellationToken cancellationToken) =>
+            GetOptionalAsync(_customQueries, cancellationToken);
+
+        // Skewed search parameters only turn off query plan reuse, so until they load, plans are reused as before.
+        internal async Task<bool> CanReuseQueryPlanAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
+        {
+            SkewedSearchParameters skewed = await GetOptionalAsync(_skewedSearchParameters, cancellationToken);
+            foreach (SearchParameterInfo parameter in searchOptions.SearchParameters)
+            {
+                if (skewed?.Contains(parameter.Url.OriginalString) == true)
+                {
+                    _logger.LogInformation("Search parameter {SearchParameter} is skewed. Query plan will not be reused.", parameter.Url.OriginalString);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // For caches that only tune a search (custom queries, skewed parameters, existing statistics): a failed load must
+        // not fail the search, so it returns null and the next search tries again. Loaded before the search opens its
+        // connection, so a load never waits for a second pooled connection.
+        private async Task<T> GetOptionalAsync<T>(ScopedCache<T> cache, CancellationToken cancellationToken)
+            where T : class
         {
             try
             {
-                return await _customQueries.GetAsync(cancellationToken);
+                return await cache.GetAsync(cancellationToken);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Error loading the custom query cache. Searches run without custom queries until it loads.");
+                _logger.LogWarning(ex, "Error loading {CachedType}. The search continues without it; the next search tries again.", typeof(T).Name);
                 return null;
             }
         }
@@ -539,6 +561,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             string databaseName = _requestContextAccessor.RequestContext.GetDatabase();
             CustomQueryProcedures customQueries = await GetCustomQueriesAsync(cancellationToken);
             DatabaseParameters databaseParameters = await _databaseParameters.GetAsync(cancellationToken);
+            bool canReuseQueryPlan = reuseQueryPlans && await CanReuseQueryPlanAsync(clonedSearchOptions, cancellationToken);
             await _sqlRetryService.ExecuteSql(
                 async (connection, cancellationToken, sqlException) =>
                 {
@@ -569,7 +592,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 _model,
                                 _schemaInformation,
                                 _queryGeneratorFactory,
-                                reuseQueryPlans && _queryPlanReuseChecker.CanReuseQueryPlan(clonedSearchOptions),
+                                canReuseQueryPlan,
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
@@ -1892,50 +1915,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         private async Task CreateStats(SqlRootExpression expression, CancellationToken cancel)
         {
-            if (_resourceSearchParamStats == null)
+            ExistingResourceSearchParamStats existingStats = await GetOptionalAsync(_existingStats, cancel);
+            if (existingStats == null)
             {
-                lock (_locker)
-                {
-                    _resourceSearchParamStats ??= new ResourceSearchParamStats(_sqlRetryService, _logger, _queryGeneratorFactory, cancel);
-                }
+                return;
             }
 
             DatabaseParameters databaseParameters = await _databaseParameters.GetAsync(cancel);
             bool referenceResourceTypeFilteredStatsEnabled = databaseParameters.IsEnabled(ReferenceResourceTypeFilteredStatsParameterId, defaultValue: false);
-            await _resourceSearchParamStats.Create(expression, _sqlRetryService, _logger, (SqlServerFhirModel)_model, referenceResourceTypeFilteredStatsEnabled, cancel);
-        }
-
-        internal static ICollection<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)> GetStatsFromCache()
-        {
-            return _resourceSearchParamStats?.GetStatsFromCache()
-                ?? Array.Empty<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>();
+            await new ResourceSearchParamStats(existingStats, _queryGeneratorFactory).Create(expression, _sqlRetryService, _logger, (SqlServerFhirModel)_model, referenceResourceTypeFilteredStatsEnabled, cancel);
         }
 
         internal async Task<IReadOnlyList<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromDatabase(CancellationToken cancel)
         {
-            return await GetStatsFromDatabase(_sqlRetryService, _logger, cancel);
-        }
-
-        private static async Task<IReadOnlyList<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromDatabase(ISqlRetryService sqlRetryService, ILogger<SqlServerSearchService> logger, CancellationToken cancel)
-        {
             using var cmd = new SqlCommand() { CommandText = "dbo.GetResourceSearchParamStats", CommandType = CommandType.StoredProcedure };
-            return await cmd.ExecuteReaderAsync(
-                            sqlRetryService,
-                            (reader) =>
-                            {
-                                // ST_Code_WHERE_ResourceTypeId_28_SearchParamId_202
-                                // ST_ReferenceResourceId_WHERE_ResourceTypeId_40_SearchParamId_1219_ReferenceResourceTypeId_2
-                                var table = reader.GetString(0);
-                                var stats = reader.GetString(1);
-                                var split = stats.Split("_");
-                                var column = split[1];
-                                var resourceTypeId = short.Parse(split[4]);
-                                var searchParamId = short.Parse(split[6]);
-                                short? referenceResourceTypeId = split.Length > 8 ? short.Parse(split[8]) : null;
-                                return ("dbo." + table, column, resourceTypeId, searchParamId, referenceResourceTypeId);
-                            },
-                            logger,
-                            cancel);
+            return await cmd.ExecuteReaderAsync(_sqlRetryService, ResourceSearchParamStatsCache.ReadStat, _logger, cancel);
         }
 
         private Expression AddContinuationToken(SqlSearchOptions sqlSearchOptions)
@@ -2062,6 +2056,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             string databaseName = _requestContextAccessor.RequestContext.GetDatabase();
             CustomQueryProcedures customQueries = await GetCustomQueriesAsync(cancellationToken);
             DatabaseParameters databaseParameters = await _databaseParameters.GetAsync(cancellationToken);
+            bool canReuseQueryPlan = _fhirSqlServerConfiguration.ReuseQueryPlans && await CanReuseQueryPlanAsync(clonedSearchOptions, cancellationToken);
 
             await _sqlRetryService.ExecuteSql(
                 async (connection, cancellationToken, sqlException) =>
@@ -2088,7 +2083,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 _model,
                                 _schemaInformation,
                                 _queryGeneratorFactory,
-                                _fhirSqlServerConfiguration.ReuseQueryPlans && _queryPlanReuseChecker.CanReuseQueryPlan(clonedSearchOptions),
+                                canReuseQueryPlan,
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
@@ -2599,25 +2594,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             cmd.Parameters.AddWithValue("@ActiveOnly", activeOnly);
         }
 
+        /// <summary>
+        /// Creates the SQL statistics a search needs that don't exist yet in the partition's database.
+        /// </summary>
         internal class ResourceSearchParamStats
         {
-            private readonly ConcurrentDictionary<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId), bool> _stats;
+            private readonly ExistingResourceSearchParamStats _stats;
             private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
 
-            public ResourceSearchParamStats(
-                ISqlRetryService sqlRetryService,
-                ILogger<SqlServerSearchService> logger,
-                SearchParamTableExpressionQueryGeneratorFactory queryGeneratorFactory,
-                CancellationToken cancel)
+            public ResourceSearchParamStats(ExistingResourceSearchParamStats stats, SearchParamTableExpressionQueryGeneratorFactory queryGeneratorFactory)
             {
-                _stats = new ConcurrentDictionary<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId), bool>();
+                _stats = EnsureArg.IsNotNull(stats, nameof(stats));
                 _queryGeneratorFactory = queryGeneratorFactory;
-                Init(sqlRetryService, logger, cancel).Wait(cancel);
-            }
-
-            public ICollection<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)> GetStatsFromCache()
-            {
-                return _stats.Keys;
             }
 
             public async Task Create(
@@ -3026,7 +3014,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             private async Task Create(string tableName, string columnName, short resourceTypeId, short searchParamId, short? referenceResourceTypeId, ISqlRetryService sqlRetryService, ILogger<SqlServerSearchService> logger, CancellationToken cancel)
             {
-                if (_stats.ContainsKey((tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId)))
+                if (_stats.Contains((tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId)))
                 {
                     logger.LogInformation("ResourceSearchParamStats.FoundInCache Table={Table} Column={Column} Type={ResourceType} Param={SearchParam} RefType={ReferenceResourceType}", tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId);
                     return;
@@ -3042,32 +3030,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     cmd.Parameters.AddWithValue("@ReferenceResourceTypeId", (object)referenceResourceTypeId ?? DBNull.Value);
                     await cmd.ExecuteNonQueryAsync(sqlRetryService, logger, cancel);
 
-                    _stats.TryAdd((tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId), true);
+                    _stats.Add((tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId));
 
                     logger.LogInformation("ResourceSearchParamStats.CreateStats.Completed Table={Table} Column={Column} Type={ResourceType} Param={SearchParam} RefType={ReferenceResourceType}", tableName, columnName, resourceTypeId, searchParamId, referenceResourceTypeId);
                 }
                 catch (SqlException ex)
                 {
                     logger.LogWarning(ex, "ResourceSearchParamStats.CreateStats: Exception={Exception}", ex.Message);
-                }
-            }
-
-            private async Task Init(ISqlRetryService sqlRetryService, ILogger<SqlServerSearchService> logger, CancellationToken cancel)
-            {
-                try
-                {
-                    var stats = await GetStatsFromDatabase(sqlRetryService, logger, cancel);
-
-                    foreach (var stat in stats)
-                    {
-                        _stats.TryAdd(stat, true);
-                    }
-
-                    logger.LogInformation("ResourceSearchParamStats.Init: Stats={Stats}", stats.Count);
-                }
-                catch (SqlException ex)
-                {
-                    logger.LogWarning(ex, "ResourceSearchParamStats.Init: Exception={Exception}", ex.Message);
                 }
             }
         }

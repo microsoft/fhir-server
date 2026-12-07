@@ -7,6 +7,7 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -171,11 +172,108 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Assert.Equal("a", await readA);
         }
 
+        [Fact]
+        public async Task GivenBackgroundRefresh_WhenTheValueExpires_ThenReadsReturnItWithoutWaitingWhileOneLoadReplacesIt()
+        {
+            var time = new FakeTimeProvider();
+            var refresh = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int calls = 0;
+            var cache = new TestPartitionCache<string>(
+                (_, _, _) => ++calls == 1 ? new ValueTask<string>("v1") : new ValueTask<string>(refresh.Task),
+                TimeSpan.FromSeconds(60),
+                time,
+                refreshInBackground: true);
+
+            Assert.Equal("v1", await cache.GetAsync(PartitionA));
+            time.Advance(TimeSpan.FromSeconds(60));
+
+            // The reload is still running, yet neither read waits for it.
+            Assert.Equal("v1", await cache.GetAsync(PartitionA).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal("v1", cache.Get(PartitionA));
+
+            refresh.SetResult("v2");
+            await WaitUntilAsync(() => cache.Get(PartitionA) == "v2");
+            Assert.Equal(2, cache.Loads.Count);
+        }
+
+        [Fact]
+        public async Task GivenBackgroundRefresh_WhenARefreshFails_ThenThePreviousValueIsKeptUntilTheNextExpiry()
+        {
+            var time = new FakeTimeProvider();
+            var logger = new SignalingLogger();
+            int calls = 0;
+            var cache = new TestPartitionCache<int>(
+                (_, _, _) => ++calls == 2 ? throw new InvalidOperationException("refresh failed") : new ValueTask<int>(calls),
+                TimeSpan.FromSeconds(60),
+                time,
+                logger,
+                refreshInBackground: true);
+
+            Assert.Equal(1, await cache.GetAsync(PartitionA));
+            time.Advance(TimeSpan.FromSeconds(60));
+            Assert.Equal(1, await cache.GetAsync(PartitionA));
+            await logger.Logged.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Not retried on every read, only once the next expiry passes. A retry would start in the background, so give it time to show.
+            Assert.Equal(1, await cache.GetAsync(PartitionA));
+            await Task.Delay(200);
+            Assert.Equal(2, cache.Loads.Count);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            Assert.Equal(1, await cache.GetAsync(PartitionA));
+            await WaitUntilAsync(() => cache.Get(PartitionA) == 3);
+        }
+
+        [Fact]
+        public async Task GivenBackgroundRefresh_WhenTheFirstLoadFails_ThenReadsGetTheDefaultUntilALaterLoadSucceeds()
+        {
+            var time = new FakeTimeProvider();
+            int calls = 0;
+            var cache = new TestPartitionCache<string>(
+                (_, _, _) => ++calls == 1 ? throw new InvalidOperationException("load failed") : new ValueTask<string>("loaded"),
+                TimeSpan.FromSeconds(60),
+                time,
+                refreshInBackground: true);
+
+            Assert.Null(await cache.GetAsync(PartitionA));
+            Assert.Null(cache.Get(PartitionA));
+            Assert.Single(cache.Loads);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            Assert.Null(await cache.GetAsync(PartitionA));
+            await WaitUntilAsync(() => cache.Get(PartitionA) == "loaded");
+            Assert.Equal(2, cache.Loads.Count);
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!condition())
+            {
+                await Task.Delay(10, timeout.Token);
+            }
+        }
+
         private static IPartitionInfo CreatePartition(string id)
         {
             IPartitionInfo partition = Substitute.For<IPartitionInfo>();
             partition.Id.Returns(id);
             return partition;
+        }
+
+        private sealed class SignalingLogger : ILogger
+        {
+            private readonly TaskCompletionSource _logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public Task Logged => _logged.Task;
+
+            public IDisposable BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter) =>
+                _logged.TrySetResult();
         }
     }
 }

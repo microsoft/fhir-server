@@ -13,9 +13,11 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.SqlServer;
@@ -36,6 +38,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     /// </summary>
     public class SqlRetryService : ISqlRetryService
     {
+        internal const string ReplicaTrafficRatioParameterId = "ReplicaTrafficRatio";
+        internal const string EventLogConnectionStringParameterId = "EventLogConnectionString";
+
         private ISqlConnectionBuilder _sqlConnectionBuilder;
         private readonly IsExceptionRetriable _defaultIsExceptionRetriable = DefaultIsExceptionRetriable;
         private readonly bool _defaultIsExceptionRetriableOff;
@@ -44,11 +49,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private int _maxRetries;
         private int _retryMillisecondsDelay;
         private int _commandTimeout;
-        private static ReplicaHandler _replicaHandler;
-        private static object _initLocker = new object();
-        private static EventLogHandler _eventLogHandler;
+        private long _replicaUsageCounter;
         private CoreFeatureConfiguration _coreFeatureConfiguration;
         private readonly RequestContextAccessor<IFhirRequestContext> _fhirRequestContextAccessor;
+        private readonly PartitionCache<DatabaseParameters> _databaseParameters;
 
         /// <summary>
         /// Constructor that initializes this implementation of the ISqlRetryService interface. This class
@@ -61,13 +65,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <param name="sqlRetryServiceDelegateOptions">Initializes custom delegate that is used to examine if the thrown exception represent a retriable error. <see cref="SqlRetryServiceDelegateOptions"/></param>
         /// <param name="coreFeatureConfiguration">Checks if SQL replicas are enabled</param>
         /// <param name="fhirRequestContextAccessor">Accesses the current FHIR request context.</param>
+        /// <param name="databaseParameters">Each partition's <c>dbo.Parameters</c> values (replica traffic ratio, event log connection string).</param>
         public SqlRetryService(
             ISqlConnectionBuilder sqlConnectionBuilder,
             IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration,
             IOptions<SqlRetryServiceOptions> sqlRetryServiceOptions,
             SqlRetryServiceDelegateOptions sqlRetryServiceDelegateOptions,
             IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
-            RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor)
+            RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
+            PartitionCache<DatabaseParameters> databaseParameters)
         {
             EnsureArg.IsNotNull(sqlConnectionBuilder, nameof(sqlConnectionBuilder));
             EnsureArg.IsNotNull(sqlRetryServiceOptions?.Value, nameof(sqlRetryServiceOptions));
@@ -78,6 +84,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             _sqlConnectionBuilder = sqlConnectionBuilder;
             _fhirRequestContextAccessor = fhirRequestContextAccessor;
+            _databaseParameters = EnsureArg.IsNotNull(databaseParameters, nameof(databaseParameters));
             _coreFeatureConfiguration = coreFeatureConfiguration.Value;
             _transientErrors = new HashSet<int>(SqlExceptionExtensions.TransientErrors);
 
@@ -96,18 +103,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             _defaultIsExceptionRetriableOff = sqlRetryServiceDelegateOptions.DefaultIsExceptionRetriableOff;
             _customIsExceptionRetriable = sqlRetryServiceDelegateOptions.CustomIsExceptionRetriable;
-
-            InitReplicaHandler(_coreFeatureConfiguration);
-            InitEventLogHandler();
         }
 
         private SqlRetryService(ISqlConnectionBuilder sqlConnectionBuilder, RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor)
         {
             _sqlConnectionBuilder = sqlConnectionBuilder;
             _fhirRequestContextAccessor = fhirRequestContextAccessor;
+            _databaseParameters = new DatabaseParameterCache(sqlConnectionBuilder, NullLogger<DatabaseParameterCache>.Instance);
             _coreFeatureConfiguration = new CoreFeatureConfiguration();
-            InitReplicaHandler(_coreFeatureConfiguration);
-            InitEventLogHandler();
         }
 
         /// <summary>
@@ -214,7 +217,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    using SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, null, logger, cancellationToken);
+                    using SqlConnection sqlConnection = await GetConnection(isReadOnly, null, logger, cancellationToken);
                     await action(sqlConnection, cancellationToken, sqlException);
                     return;
                 }
@@ -271,7 +274,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    using SqlConnection sqlConnection = await _replicaHandler.GetConnection(_sqlConnectionBuilder, isReadOnly, applicationName, logger, cancellationToken);
+                    using SqlConnection sqlConnection = await GetConnection(isReadOnly, applicationName, logger, cancellationToken);
                     //// only change if not default 30 seconds. This should allow to handle any explicitly set timeouts correctly.
                     sqlCommand.CommandTimeout = sqlCommand.CommandTimeout == 30 ? _commandTimeout : sqlCommand.CommandTimeout;
                     sqlCommand.Connection = sqlConnection;
@@ -411,7 +414,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             try
             {
-                var connStr = _eventLogHandler.GetEventLogConnectionString(_sqlConnectionBuilder);
+                DatabaseParameters parameters = await GetDatabaseParametersAsync(cancellationToken);
+                string connStr = parameters.GetString(EventLogConnectionStringParameterId);
                 await using var cmd = CreateEventLogCommand(connStr, databaseTarget);
 
                 cmd.Parameters.AddWithValue("@Process", process);
@@ -455,199 +459,76 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 #pragma warning restore CA2100
         }
 
-        private static void InitReplicaHandler(CoreFeatureConfiguration coreFeatureConfiguration)
+        private ValueTask<DatabaseParameters> GetDatabaseParametersAsync(CancellationToken cancellationToken) =>
+            _databaseParameters.GetAsync(_fhirRequestContextAccessor.RequestContext?.Partition, cancellationToken);
+
+        private async Task<SqlConnection> GetConnection(bool isReadOnly, string applicationName, ILogger logger, CancellationToken cancel)
         {
-            if (_replicaHandler == null) // this is needed, strictly speaking, only if SqlRetryService is not singleton, but it works either way.
+            SqlConnection conn;
+            var sw = Stopwatch.StartNew();
+            var logSB = new StringBuilder("Long running retrieve SQL connection. ");
+            string isReadOnlyConnection;
+
+            if (!isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas)
             {
-                lock (_initLocker)
-                {
-                    _replicaHandler ??= new ReplicaHandler(coreFeatureConfiguration);
-                }
+                logSB.AppendLine("Not read only. ");
+                isReadOnlyConnection = string.Empty;
+                conn = await _sqlConnectionBuilder.GetSqlConnectionAsync(false, applicationName);
             }
+            else
+            {
+                logSB.AppendLine("Checking read only. ");
+                double replicaTrafficRatio = (await GetDatabaseParametersAsync(cancel)).GetNumber(ReplicaTrafficRatioParameterId, 0);
+                logSB.AppendLine($"Got replica traffic ratio in {sw.Elapsed.TotalSeconds} seconds. Ratio is {replicaTrafficRatio}. ");
+
+                bool useReadOnly = UseReadOnlyConnection(replicaTrafficRatio, Interlocked.Increment(ref _replicaUsageCounter));
+                isReadOnlyConnection = useReadOnly ? "read-only " : string.Empty;
+                conn = await _sqlConnectionBuilder.GetSqlConnectionAsync(useReadOnly, applicationName);
+            }
+
+            // Connection is never opened by the _sqlConnectionBuilder but RetryLogicProvider is set to the old, deprecated retry implementation. According to the .NET spec, RetryLogicProvider
+            // must be set before opening connection to take effect. Therefore we must reset it to null here before opening the connection.
+            conn.RetryLogicProvider = null; // To remove this line _sqlConnectionBuilder in healthcare-shared-components must be modified.
+            logger.LogDebug($"Retrieved {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
+            if (sw.Elapsed.TotalSeconds > 1)
+            {
+                logSB.AppendLine($"Retrieved {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
+                logger.LogWarning(logSB.ToString());
+            }
+
+            sw = Stopwatch.StartNew();
+            await conn.OpenAsync(cancel);
+            logger.LogDebug($"Opened {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
+            if (sw.Elapsed.TotalSeconds > 1)
+            {
+                logSB.AppendLine($"Opened {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
+                logger.LogWarning(logSB.ToString());
+            }
+
+            return conn;
         }
 
-        private static void InitEventLogHandler()
+        /// <summary>
+        /// Decides whether a read uses the read-only replica, sending about <paramref name="replicaTrafficRatio"/> of reads there.
+        /// </summary>
+        /// <param name="replicaTrafficRatio">The share of reads to send to the replica.</param>
+        /// <param name="usageCount">A counter incremented on every read, used to interleave reads.</param>
+        /// <returns>Whether to use the read-only replica.</returns>
+        internal static bool UseReadOnlyConnection(double replicaTrafficRatio, long usageCount)
         {
-            if (_eventLogHandler == null) // this is needed, strictly speaking, only if SqlRetryService is not singleton, but it works either way.
+            if (replicaTrafficRatio < 0.5)
             {
-                lock (_initLocker)
-                {
-                    _eventLogHandler ??= new EventLogHandler();
-                }
-            }
-        }
-
-        private class ReplicaHandler
-        {
-            private DateTime? _lastUpdated;
-            private readonly object _databaseAccessLocker = new object();
-            private double _replicaTrafficRatio = 0;
-
-            private long _usageCounter = 0;
-            private CoreFeatureConfiguration _coreFeatureConfiguration;
-
-            public ReplicaHandler(CoreFeatureConfiguration coreFeatureConfiguration)
-            {
-                _coreFeatureConfiguration = coreFeatureConfiguration;
+                // It doesn't make sense to use the replica less than the primary.
+                return false;
             }
 
-            public async Task<SqlConnection> GetConnection(ISqlConnectionBuilder sqlConnectionBuilder, bool isReadOnly, string applicationName, ILogger logger, CancellationToken cancel)
+            if (replicaTrafficRatio > 0.99)
             {
-                SqlConnection conn;
-                var sw = Stopwatch.StartNew();
-                var logSB = new StringBuilder("Long running retrieve SQL connection. ");
-                string isReadOnlyConnection;
-
-                if (!isReadOnly || !_coreFeatureConfiguration.SupportsSqlReplicas)
-                {
-                    logSB.AppendLine("Not read only. ");
-                    isReadOnlyConnection = string.Empty;
-                    conn = await sqlConnectionBuilder.GetSqlConnectionAsync(false, applicationName);
-                }
-                else
-                {
-                    logSB.AppendLine("Checking read only. ");
-                    var replicaTrafficRatio = GetReplicaTrafficRatio(sqlConnectionBuilder, logger);
-                    logSB.AppendLine($"Got replica traffic ratio in {sw.Elapsed.TotalSeconds} seconds. Ratio is {replicaTrafficRatio}. ");
-
-                    if (replicaTrafficRatio < 0.5) // it does not make sense to use replica less than master at all
-                    {
-                        isReadOnlyConnection = string.Empty;
-                        conn = await sqlConnectionBuilder.GetSqlConnectionAsync(false, applicationName);
-                    }
-                    else if (replicaTrafficRatio > 0.99)
-                    {
-                        isReadOnlyConnection = "read-only ";
-                        conn = await sqlConnectionBuilder.GetSqlConnectionAsync(true, applicationName);
-                    }
-                    else
-                    {
-                        var useWriteConnection = unchecked(Interlocked.Increment(ref _usageCounter)) % (int)(1 / (1 - _replicaTrafficRatio)) == 1; // examples for ratio -> % divider = { 0.9 -> 10, 0.8 -> 5, 0.75 - 4, 0.67 - 3, 0.5 -> 2, <0.5 -> 1}
-                        isReadOnlyConnection = useWriteConnection ? string.Empty : "read-only ";
-                        conn = await sqlConnectionBuilder.GetSqlConnectionAsync(!useWriteConnection, applicationName);
-                    }
-                }
-
-                // Connection is never opened by the _sqlConnectionBuilder but RetryLogicProvider is set to the old, deprecated retry implementation. According to the .NET spec, RetryLogicProvider
-                // must be set before opening connection to take effect. Therefore we must reset it to null here before opening the connection.
-                conn.RetryLogicProvider = null; // To remove this line _sqlConnectionBuilder in healthcare-shared-components must be modified.
-                logger.LogDebug($"Retrieved {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
-                if (sw.Elapsed.TotalSeconds > 1)
-                {
-                    logSB.AppendLine($"Retrieved {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
-                    logger.LogWarning(logSB.ToString());
-                }
-
-                sw = Stopwatch.StartNew();
-                await conn.OpenAsync(cancel);
-                logger.LogDebug($"Opened {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
-                if (sw.Elapsed.TotalSeconds > 1)
-                {
-                    logSB.AppendLine($"Opened {isReadOnlyConnection}connection to the database in {sw.Elapsed.TotalSeconds} seconds. Connection ID: {conn.ClientConnectionId}. ");
-                    logger.LogWarning(logSB.ToString());
-                }
-
-                return conn;
+                return true;
             }
 
-            private double GetReplicaTrafficRatio(ISqlConnectionBuilder sqlConnectionBuilder, ILogger logger)
-            {
-                const int trafficRatioCacheDurationSec = 600;
-                if (_lastUpdated.HasValue && (DateTime.UtcNow - _lastUpdated.Value).TotalSeconds < trafficRatioCacheDurationSec)
-                {
-                    return _replicaTrafficRatio;
-                }
-
-                if (Monitor.TryEnter(_databaseAccessLocker, new TimeSpan(0, 0, 5)))
-                {
-                    try
-                    {
-                        if (_lastUpdated.HasValue && (DateTime.UtcNow - _lastUpdated.Value).TotalSeconds < trafficRatioCacheDurationSec)
-                        {
-                            logger.LogInformation("Waited, but used replica traffic cache");
-                            return _replicaTrafficRatio;
-                        }
-
-                        logger.LogInformation("Updating replica traffic ratio");
-                        _replicaTrafficRatio = GetReplicaTrafficRatioFromDatabase(sqlConnectionBuilder, logger);
-                        _lastUpdated = DateTime.UtcNow;
-                    }
-                    finally
-                    {
-                        Monitor.Exit(_databaseAccessLocker);
-                    }
-                }
-                else
-                {
-                    logger.LogInformation("Timed out waiting for replica traffic, using cached value");
-                }
-
-                return _replicaTrafficRatio;
-            }
-
-            private static double GetReplicaTrafficRatioFromDatabase(ISqlConnectionBuilder sqlConnectionBuilder, ILogger logger)
-            {
-                try
-                {
-                    using var conn = sqlConnectionBuilder.GetSqlConnection();
-                    conn.RetryLogicProvider = null;
-                    conn.Open();
-                    using var cmd = new SqlCommand("IF object_id('dbo.Parameters') IS NOT NULL SELECT Number FROM dbo.Parameters WHERE Id = 'ReplicaTrafficRatio'", conn);
-                    var value = cmd.ExecuteScalar();
-                    return value == null ? 0 : (double)value;
-                }
-                catch (SqlException ex)
-                {
-                    logger.LogInformation(ex, "Failed to get replica traffic ratio from the database.");
-                    return 0;
-                }
-            }
-        }
-
-        private class EventLogHandler
-        {
-            private bool _initialized = false;
-            private readonly object _databaseAccessLocker = new object();
-            private string _eventLogConnectionString = null;
-
-            public EventLogHandler()
-            {
-            }
-
-            internal string GetEventLogConnectionString(ISqlConnectionBuilder sqlConnectionBuilder)
-            {
-                if (!_initialized)
-                {
-                    lock (_databaseAccessLocker)
-                    {
-                        if (!_initialized)
-                        {
-                            _eventLogConnectionString = GetEventLogConnectionStringFromDatabase(sqlConnectionBuilder);
-                        }
-                    }
-                }
-
-                return _eventLogConnectionString;
-            }
-
-            private string GetEventLogConnectionStringFromDatabase(ISqlConnectionBuilder sqlConnectionBuilder)
-            {
-                try
-                {
-                    using var conn = sqlConnectionBuilder.GetSqlConnection();
-                    conn.RetryLogicProvider = null;
-                    conn.Open();
-                    using var cmd = new SqlCommand("IF object_id('dbo.Parameters') IS NOT NULL SELECT Char FROM dbo.Parameters WHERE Id = 'EventLogConnectionString'", conn);
-                    var value = cmd.ExecuteScalar();
-                    var result = value == null ? null : (string)value;
-                    _initialized = true;
-                    return result;
-                }
-                catch (SqlException)
-                {
-                    return null;
-                }
-            }
+            // Every n-th read uses the primary; for example 0.9 -> 10, 0.8 -> 5, 0.75 -> 4, 0.67 -> 3, 0.5 -> 2.
+            return usageCount % (int)(1 / (1 - replicaTrafficRatio)) != 1;
         }
     }
 }

@@ -57,6 +57,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Security
             var authority = _securityConfiguration.Authentication.Authority.TrimEnd('/');
             var httpClient = httpClientFactory.CreateClient(OidcConfigurationHttpClientName);
 
+            // TODO: Read the signing keys from the planned OpenIdConfigurationCache instead (see OidcDiscoveryService, ADR 2611 catalogue #3).
             _configurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
                 $"{authority}/.well-known/openid-configuration",
                 new OpenIdConnectConfigurationRetriever(),

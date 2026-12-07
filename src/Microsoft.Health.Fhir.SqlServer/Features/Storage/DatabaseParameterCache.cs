@@ -16,7 +16,7 @@ using Microsoft.Health.SqlServer;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
     /// <summary>
-    /// Caches each partition's <c>dbo.Parameters</c> numbers, reloaded every 10 minutes.
+    /// Caches each partition's <c>dbo.Parameters</c> numbers and text values, reloaded every 10 minutes.
     /// </summary>
     internal sealed class DatabaseParameterCache : SqlPartitionCache<DatabaseParameters>
     {
@@ -35,28 +35,40 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             try
             {
-                IReadOnlyList<(string Id, double Number)> rows = await QueryAsync(
+                IReadOnlyList<(string Id, double? Number, string Char)> rows = await QueryAsync<(string Id, double? Number, string Char)>(
                     partition,
                     names =>
                     {
                         string table = names.GetObjectName("dbo.Parameters");
 #pragma warning disable CA2100 // The only interpolated value is an object name quoted by SqlObjectNameFormatter.
-                        var command = new SqlCommand($"IF object_id(@Table) IS NOT NULL SELECT Id, Number FROM {table} WHERE Number IS NOT NULL");
+                        var command = new SqlCommand($"IF object_id(@Table) IS NOT NULL SELECT Id, Number, Char FROM {table} WHERE Number IS NOT NULL OR Char IS NOT NULL");
 #pragma warning restore CA2100
                         command.Parameters.AddWithValue("@Table", table);
                         return command;
                     },
-                    reader => (reader.GetString(0), Convert.ToDouble(reader.GetValue(1))),
+                    reader => (
+                        reader.GetString(0),
+                        reader.IsDBNull(1) ? null : Convert.ToDouble(reader.GetValue(1)),
+                        reader.IsDBNull(2) ? null : reader.GetString(2)),
                     async,
                     cancellationToken);
 
                 var numbers = new Dictionary<string, double>();
-                foreach ((string id, double number) in rows)
+                var strings = new Dictionary<string, string>();
+                foreach ((string id, double? number, string text) in rows)
                 {
-                    numbers.TryAdd(id, number);
+                    if (number.HasValue)
+                    {
+                        numbers.TryAdd(id, number.Value);
+                    }
+
+                    if (text != null)
+                    {
+                        strings.TryAdd(id, text);
+                    }
                 }
 
-                return new DatabaseParameters(numbers);
+                return new DatabaseParameters(numbers, strings);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {

@@ -17,7 +17,9 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.UnitTests.Features.Caching;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
@@ -39,6 +41,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         private readonly IOptions<CoreFeatureConfiguration> _coreFeatureConfiguration;
 
         private readonly RequestContextAccessor<IFhirRequestContext> _fhirRequestContextAccessor;
+        private readonly PartitionCache<DatabaseParameters> _databaseParameters = TestPartitionCache<DatabaseParameters>.Returning(DatabaseParameters.Empty);
 
         public SqlRetryServiceUnitTests()
         {
@@ -76,7 +79,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 Options.Create(new SqlRetryServiceOptions { MaxRetries = 1 }),
                 new SqlRetryServiceDelegateOptions(),
                 _coreFeatureConfiguration,
-                accessor);
+                accessor,
+                _databaseParameters);
             var stop = new OperationCanceledException("Stop before opening the connection.");
             _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>())
                 .Returns(Task.FromException<SqlConnection>(stop));
@@ -99,6 +103,66 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             Assert.Equal(70, command.CommandTimeout);
         }
 
+        [Theory]
+        [InlineData(0.49, 2, false)]
+        [InlineData(0.995, 1, true)]
+        [InlineData(0.5, 1, false)]
+        [InlineData(0.5, 2, true)]
+        [InlineData(0.9, 1, false)]
+        [InlineData(0.9, 2, true)]
+        [InlineData(0.9, 10, true)]
+        [InlineData(0.9, 11, false)]
+        public void GivenAReplicaTrafficRatio_WhenChoosingAConnection_ThenAboutThatShareOfReadsUsesTheReplica(double ratio, long usageCount, bool expectedReadOnly)
+        {
+            Assert.Equal(expectedReadOnly, SqlRetryService.UseReadOnlyConnection(ratio, usageCount));
+        }
+
+        [Theory]
+        [InlineData("replica", true)]
+        [InlineData("primary", false)]
+        public async Task GivenEachPartitionHasItsOwnReplicaTrafficRatio_WhenReading_ThenTheRequestPartitionsRatioIsUsed(string partitionId, bool expectedReadOnly)
+        {
+            // Arrange: only the "replica" partition sends its reads to the replica.
+            var parameters = new TestPartitionCache<DatabaseParameters>((partition, _, _) => new ValueTask<DatabaseParameters>(
+                new DatabaseParameters(new Dictionary<string, double> { [SqlRetryService.ReplicaTrafficRatioParameterId] = partition?.Id == "replica" ? 1 : 0 })));
+            var service = CreateServiceForPartition(partitionId, parameters, new CoreFeatureConfiguration { SupportsSqlReplicas = true });
+            var stop = new OperationCanceledException("Stop before opening the connection.");
+            _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>()).Returns(Task.FromException<SqlConnection>(stop));
+            using var command = new SqlCommand("dbo.GetResources");
+
+            // Act
+            await Assert.ThrowsAsync<OperationCanceledException>(() => service.ExecuteSql(command, (_, _) => Task.CompletedTask, NullLogger.Instance, null, CancellationToken.None, isReadOnly: true));
+
+            // Assert
+            Assert.Equal((partitionId, true), Assert.Single(parameters.Loads));
+            await _sqlConnectionBuilder.Received(1).GetSqlConnectionAsync(expectedReadOnly, Arg.Any<string>());
+        }
+
+        [Theory]
+        [InlineData(null, 1)]
+        [InlineData("not a connection string", 0)]
+        public async Task GivenAPartitionsEventLogConnectionString_WhenLoggingAnEvent_ThenTheEventGoesToThatDatabaseOtherwiseThePartitionDatabase(string eventLogConnectionString, int expectedPartitionConnections)
+        {
+            // Arrange: an invalid connection string fails before connecting; logging swallows the error.
+            var strings = new Dictionary<string, string>();
+            if (eventLogConnectionString != null)
+            {
+                strings[SqlRetryService.EventLogConnectionStringParameterId] = eventLogConnectionString;
+            }
+
+            var parameters = TestPartitionCache<DatabaseParameters>.Returning(new DatabaseParameters(new Dictionary<string, double>(), strings));
+            var service = CreateServiceForPartition("partition-a", parameters, new CoreFeatureConfiguration());
+            _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<SqlConnection>(new InvalidOperationException("Stop before connecting.")));
+
+            // Act
+            await service.TryLogEvent("process", "Warn", "text", null, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(("partition-a", true), Assert.Single(parameters.Loads));
+            await _sqlConnectionBuilder.Received(expectedPartitionConnections).GetSqlConnectionAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>());
+        }
+
         [Fact]
         public void Constructor_WithNullConnectionBuilder_ShouldThrowArgumentNullException()
         {
@@ -113,7 +177,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor));
+                _fhirRequestContextAccessor,
+                _databaseParameters));
         }
 
         [Fact]
@@ -129,7 +194,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 null,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor));
+                _fhirRequestContextAccessor,
+                _databaseParameters));
         }
 
         [Fact]
@@ -148,7 +214,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             // Assert
             var transientErrors = GetPrivateFieldValue<HashSet<int>>(service, "_transientErrors");
@@ -171,7 +238,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             // Assert
             var transientErrors = GetPrivateFieldValue<HashSet<int>>(service, "_transientErrors");
@@ -196,7 +264,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             // Assert
             var transientErrors = GetPrivateFieldValue<HashSet<int>>(service, "_transientErrors");
@@ -247,7 +316,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var sqlEx = CreateSqlException(99999, "Custom transient error");
 
@@ -271,7 +341,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 new SqlRetryServiceDelegateOptions(),
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
             var capacityException = CreateSqlException(capacityErrorCode, "Capacity error");
             var transientException = CreateSqlException(1205, "Transaction was deadlocked");
             Func<SqlException, bool> shouldNotRetry = ex => ex.Number == capacityErrorCode;
@@ -297,7 +368,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var sqlEx = CreateSqlException(121, "an error occurred during the pre-login handshake");
 
@@ -323,7 +395,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var sqlEx = CreateSqlException(121, "an error occurred during the pre-login handshake");
 
@@ -349,7 +422,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var ex = new InvalidOperationException("CustomRetriable error");
 
@@ -375,7 +449,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var sqlEx = CreateSqlException(121, "an error occurred during the pre-login handshake");
 
@@ -398,7 +473,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var ex = new ArgumentNullException("test");
 
@@ -421,7 +497,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 options,
                 delegateOptions,
                 _coreFeatureConfiguration,
-                _fhirRequestContextAccessor);
+                _fhirRequestContextAccessor,
+                _databaseParameters);
 
             var sqlEx = CreateSqlException(1205, "Transaction was deadlocked");
 
@@ -481,6 +558,23 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         {
             // Act & Assert
             Assert.Throws<ArgumentNullException>(() => SqlRetryService.GetInstance(null, _fhirRequestContextAccessor));
+        }
+
+        private SqlRetryService CreateServiceForPartition(string partitionId, PartitionCache<DatabaseParameters> parameters, CoreFeatureConfiguration coreFeatureConfiguration)
+        {
+            var context = Substitute.For<IFhirRequestContext>();
+            context.Partition.Returns(new SqlPartitionInfo { Id = partitionId, Database = partitionId });
+            var accessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            accessor.RequestContext.Returns(context);
+
+            return new SqlRetryService(
+                _sqlConnectionBuilder,
+                _sqlServerDataStoreConfiguration,
+                Options.Create(new SqlRetryServiceOptions { MaxRetries = 1 }),
+                new SqlRetryServiceDelegateOptions(),
+                Options.Create(coreFeatureConfiguration),
+                accessor,
+                parameters);
         }
 
         private static T GetPrivateFieldValue<T>(object obj, string fieldName)

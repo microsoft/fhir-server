@@ -11,8 +11,8 @@ using EnsureThat;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
     /// <summary>
-    /// The numeric settings in one partition's <c>dbo.Parameters</c> table (feature flags and thresholds ops can change
-    /// without redeploying).
+    /// The settings in one partition's <c>dbo.Parameters</c> table (feature flags, thresholds and connection settings ops
+    /// can change without redeploying).
     /// </summary>
     /// <remarks>
     /// IDs match case-insensitively and ignore trailing spaces, like the SQL lookup this replaces under the default
@@ -21,18 +21,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     public sealed class DatabaseParameters
     {
         private readonly FrozenDictionary<string, double> _numbers;
+        private readonly FrozenDictionary<string, string> _strings;
 
-        internal DatabaseParameters(IReadOnlyDictionary<string, double> numbers)
+        internal DatabaseParameters(IReadOnlyDictionary<string, double> numbers, IReadOnlyDictionary<string, string> strings = null)
         {
-            EnsureArg.IsNotNull(numbers, nameof(numbers));
-
-            var normalized = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            foreach ((string id, double number) in numbers)
-            {
-                normalized[id.TrimEnd()] = number;
-            }
-
-            _numbers = normalized.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+            _numbers = Normalize(EnsureArg.IsNotNull(numbers, nameof(numbers)));
+            _strings = Normalize(strings ?? FrozenDictionary<string, string>.Empty);
         }
 
         /// <summary>
@@ -47,7 +41,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <param name="defaultValue">The value when the parameter has no number.</param>
         /// <returns>The parameter's number, or <paramref name="defaultValue"/>.</returns>
         public double GetNumber(string parameterId, double defaultValue) =>
-            _numbers.TryGetValue(EnsureArg.IsNotNull(parameterId, nameof(parameterId)).TrimEnd(), out double value) ? value : defaultValue;
+            _numbers.TryGetValue(NormalizeId(parameterId), out double value) ? value : defaultValue;
 
         /// <summary>
         /// Gets a feature flag, where 1 means enabled and any other number means disabled.
@@ -57,5 +51,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <returns>Whether the flag is enabled.</returns>
         public bool IsEnabled(string parameterId, bool defaultValue) =>
             Convert.ToInt32(GetNumber(parameterId, defaultValue ? 1 : 0)) == 1;
+
+        /// <summary>
+        /// Gets a text parameter (the <c>Char</c> column).
+        /// </summary>
+        /// <param name="parameterId">The parameter ID.</param>
+        /// <returns>The parameter's text, or <see langword="null"/> when it has none.</returns>
+        public string GetString(string parameterId) =>
+            _strings.TryGetValue(NormalizeId(parameterId), out string value) ? value : null;
+
+        private static string NormalizeId(string parameterId) => EnsureArg.IsNotNull(parameterId, nameof(parameterId)).TrimEnd();
+
+        private static FrozenDictionary<string, TValue> Normalize<TValue>(IReadOnlyDictionary<string, TValue> values)
+        {
+            var normalized = new Dictionary<string, TValue>(StringComparer.OrdinalIgnoreCase);
+            foreach ((string id, TValue value) in values)
+            {
+                normalized[id.TrimEnd()] = value;
+            }
+
+            return normalized.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+        }
     }
 }

@@ -44,7 +44,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
             _containerRegistryTokenProvider = containerRegistryTokenProvider;
             _logger = logger;
 
-            // Initialize cache and template collection provider factory
+            // Initialize cache and template collection provider factory.
+            // Not on the shared cache classes (ADR 2611, catalogue #3): tokens are keyed by the registry in each request and expire
+            // with the token, and the template library caches image layers in this same MemoryCache. The data is per FHIR service,
+            // not per partition, so it is already correct with partitions.
             _cache = new MemoryCache(new MemoryCacheOptions
             {
                 SizeLimit = convertDataConfig.Value.CacheSizeLimit,

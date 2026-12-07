@@ -96,14 +96,6 @@ namespace Microsoft.Extensions.DependencyInjection
                 .Singleton()
                 .AsSelf();
 
-            services.RemoveServiceTypeExact<QueryPlanReuseChecker, INotificationHandler<SearchParametersInitializedNotification>>()
-                .Add<QueryPlanReuseChecker>()
-                .Singleton()
-                .AsSelf()
-                .AsService<IHostedService>()
-                .AsService<IQueryPlanReuseChecker>()
-                .AsService<INotificationHandler<SearchParametersInitializedNotification>>();
-
             services.Add<SqlServerFhirDataStore>()
                 .Scoped()
                 .AsSelf()
@@ -130,6 +122,8 @@ namespace Microsoft.Extensions.DependencyInjection
 
             services.AddPartitionCache<CustomQueryCache, CustomQueryProcedures>();
             services.AddPartitionCache<DatabaseParameterCache, DatabaseParameters>();
+            services.AddPartitionCache<ResourceSearchParamStatsCache, ExistingResourceSearchParamStats>();
+            services.AddPartitionCache<SkewedSearchParameterCache, SkewedSearchParameters>();
 
             AddSqlServerTableRowParameterGenerators(services);
 

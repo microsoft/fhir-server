@@ -50,7 +50,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             const string resourceType = "ImagingStudy";
             var query = new[] { Tuple.Create("identifier", "xyz") };
             await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
@@ -80,7 +80,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var query = new[] { Tuple.Create("focus-code", "surgery"), Tuple.Create("date", "gt1800-01-01"), Tuple.Create("_has:ResearchSubject:study:status", "eligible") };
 #endif
             await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             var model = ((SqlServerSearchService)_fixture.SearchService).Model;
             Assert.Single(statsFromCache, _ => _.TableName == VLatest.TokenSearchParam.TableName
                   && _.ColumnName == "Code"
@@ -162,12 +162,12 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var query = new[] { Tuple.Create("subject:missing", "true") };
 
             // Record the cache before the search so we can detect any new entries added only by this query.
-            var statsBefore = SqlServerSearchService.GetStatsFromCache().ToList();
+            var statsBefore = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync()).ToList();
 
             // Act
             await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
 
-            var statsAfter = SqlServerSearchService.GetStatsFromCache().ToList();
+            var statsAfter = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync()).ToList();
 
             // Assert — a NotExists expression must never produce ReferenceResourceTypeId-filtered stats.
             var newTypedReferenceStats = statsAfter
@@ -192,11 +192,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             // and must NOT fan out a stat for every base resource type of the parameter.
             const string resourceType = "Patient";
             var query = new[] { Tuple.Create("gender:missing", "true") };
-            var statsBefore = SqlServerSearchService.GetStatsFromCache().ToHashSet();
+            var statsBefore = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync()).ToHashSet();
 
             await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache().ToList();
+            var statsFromCache = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync()).ToList();
             var newStatsFromCache = statsFromCache.Where(stat => !statsBefore.Contains(stat)).ToList();
             foreach (var stat in statsFromCache)
             {
