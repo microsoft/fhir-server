@@ -1,5 +1,17 @@
 # Branch 2 — App-Level Cross-Shard Transactions
 
+## In Short
+
+No distributed transaction. The Control DB gives each multi-shard write a global ID, each shard writes its part on its own, and the Control DB then marks the write as committed. Reads only show data from writes that are fully committed. They use a "visibility boundary": everything at or below the boundary is visible, and anything above it is still in flight.
+
+- **Writes:** fast and independent, with no locks held across shards, so throughput should grow with the number of shards. If a write fails partway, a cleanup step removes what was already written.
+- **Reads:** this is where the cost moves. A resource can briefly have two "current" versions, so every search has to remove duplicates and keep the latest version. That makes "give me the first 10" harder, because the database can't just take the first 10 rows.
+- **What we measure:** write throughput as shards scale up, plus how much slower searches get on large data because of the duplicate removal. A faster search variant sits behind a switch so the two can be compared.
+
+Compared with Branch 1 (Elastic 2PC): Branch 1 keeps reads simple and makes writes pay; Branch 2 keeps writes fast and makes reads pay.
+
+## Details
+
 This branch tests application-level cross-shard transactions on top of Branch 0's sharding base, following Sergey Galuzo's Dec 4 design model:
 
 - **Writes** allocate one global `TransactionId` in the Control DB (using the same `datediff_big(ms, '0001-01-01', utc) * 80000 + uniquifier` scheme as `MergeResourcesBeginTransaction`), write all touched shards in parallel with no distributed SQL locks, mark the transaction `Committed` or `Aborted`, and then finalize each shard to clean up old versions or compensate failed writes.
