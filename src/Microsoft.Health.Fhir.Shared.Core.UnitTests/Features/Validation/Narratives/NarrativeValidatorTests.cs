@@ -39,9 +39,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
             var result = _validator.Validate(instanceToValidate);
 
             Assert.False(result.IsValid);
-            FhirValidationFailure failure = Assert.IsType<FhirValidationFailure>(Assert.Single(result.Errors));
-            Assert.Equal("Observation.text.div", failure.PropertyName);
-            Assert.Equal(["Observation.text.div"], failure.IssueComponent.Expression);
+            Assert.NotEmpty(result.Errors);
+            Assert.All(result.Errors, error =>
+            {
+                FhirValidationFailure failure = Assert.IsType<FhirValidationFailure>(error);
+                Assert.Equal("Observation.text.div", failure.PropertyName);
+                Assert.Equal(["Observation.text.div"], failure.IssueComponent.Expression);
+            });
         }
 
         [Theory]

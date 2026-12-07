@@ -56,6 +56,11 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                 configuration["FhirServer:ForwardedHeaders:KnownNetworks:0"] = "192.0.2.0/24";
             }
 
+            if (startupType.IsDefined(typeof(RequiresAllowedForwardedHostsAttribute)))
+            {
+                configuration["FhirServer:ForwardedHeaders:AllowedHosts:0"] = RequiresAllowedForwardedHostsAttribute.AllowedHost;
+            }
+
             configuration["TestAuthEnvironment:FilePath"] = Path.Join(AppContext.BaseDirectory, "testauthenvironment.json");
             configuration["FhirServer:Security:Enabled"] = "true";
             configuration["DevelopmentIdentityProvider:Enabled"] = "true";
