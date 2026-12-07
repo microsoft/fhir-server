@@ -352,7 +352,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             await _searchService.SearchAsync("Patient", query, CancellationToken.None);
 
             // Act
-            var stats = SqlServerSearchService.GetStatsFromCache();
+            var stats = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
 
             // Assert
             Assert.NotNull(stats);

@@ -83,7 +83,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
@@ -136,7 +136,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
@@ -219,7 +219,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
@@ -295,7 +295,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");

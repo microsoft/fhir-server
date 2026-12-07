@@ -72,7 +72,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         private readonly ICompressedRawResourceConverter _compressedRawResourceConverter;
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
-        private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly ScopedCache<SkewedSearchParameters> _skewedSearchParameters;
+        private readonly ScopedCache<ExistingResourceSearchParamStats> _existingStats;
         private readonly ScopedCache<CustomQueryProcedures> _customQueries;
         private readonly ScopedCache<DatabaseParameters> _databaseParameters;
         private readonly SqlServerSearchService _searchService;
@@ -89,7 +90,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             _requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
             _requestContextAccessor.RequestContext.Partition.Returns(new SqlPartitionInfo { Id = "partition-a", Database = "database-a" });
             _queryHashCalculator = Substitute.For<ISqlQueryHashCalculator>();
-            _queryPlanReuseChecker = Substitute.For<IQueryPlanReuseChecker>();
+            _skewedSearchParameters = new ScopedCache<SkewedSearchParameters>(TestPartitionCache<SkewedSearchParameters>.Returning(SkewedSearchParameters.None), _requestContextAccessor);
+            _existingStats = new ScopedCache<ExistingResourceSearchParamStats>(TestPartitionCache<ExistingResourceSearchParamStats>.Returning(new ExistingResourceSearchParamStats([])), _requestContextAccessor);
             _customQueries = new ScopedCache<CustomQueryProcedures>(
                 TestPartitionCache<CustomQueryProcedures>.Returning(CustomQueryProcedures.Create([])),
                 _requestContextAccessor);
@@ -139,7 +141,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
-                _queryPlanReuseChecker,
+                _skewedSearchParameters,
+                _existingStats,
                 _customQueries,
                 _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
@@ -627,6 +630,32 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         }
 
         [Theory]
+        [InlineData("http://hl7.org/fhir/SearchParameter/skewed", false, false)]
+        [InlineData("http://hl7.org/fhir/SearchParameter/other", false, true)]
+        [InlineData("http://hl7.org/fhir/SearchParameter/skewed", true, true)] // until skewed parameters load, plans are reused
+        public async Task GivenSkewedSearchParameters_WhenCheckingQueryPlanReuse_ThenOnlyASearchOnASkewedParameterDoesNotReuseThePlan(string searchParameterUrl, bool loadFails, bool expected)
+        {
+            // Arrange
+            var skewedSearchParameters = new ScopedCache<SkewedSearchParameters>(
+                new TestPartitionCache<SkewedSearchParameters>((_, _, _) => loadFails
+                    ? throw new InvalidOperationException("load failed")
+                    : new ValueTask<SkewedSearchParameters>(new SkewedSearchParameters(["http://hl7.org/fhir/SearchParameter/skewed"]))),
+                _requestContextAccessor);
+            SqlServerSearchService searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService), skewedSearchParameters: skewedSearchParameters);
+            var searchOptions = new SearchOptions
+            {
+                Sort = Array.Empty<(SearchParameterInfo, Core.Features.Search.SortOrder)>(),
+                SearchParameters = [new SearchParameterInfo("code", "code", SearchParamType.Token, new Uri(searchParameterUrl))],
+            };
+
+            // Act
+            bool canReuseQueryPlan = await searchService.CanReuseQueryPlanAsync(searchOptions, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(expected, canReuseQueryPlan);
+        }
+
+        [Theory]
         [InlineData(5001, null, null, true)] // defaults: threshold 5000 ms, logging enabled
         [InlineData(5000, null, null, false)] // must exceed the threshold
         [InlineData(1500, 1000d, null, true)] // threshold from dbo.Parameters
@@ -653,7 +682,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Equal(expected, isLongRunning);
         }
 
-        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ScopedCache<CustomQueryProcedures> customQueries = null)
+        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ScopedCache<CustomQueryProcedures> customQueries = null, ScopedCache<SkewedSearchParameters> skewedSearchParameters = null)
         {
             var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
             var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
@@ -689,7 +718,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
-                _queryPlanReuseChecker,
+                skewedSearchParameters ?? _skewedSearchParameters,
+                _existingStats,
                 customQueries ?? _customQueries,
                 _databaseParameters,
                 Options.Create(_coreFeatureConfiguration),
@@ -780,7 +810,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _requestContextAccessor,
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
-                    _queryPlanReuseChecker,
+                    _skewedSearchParameters,
+                    _existingStats,
                     _customQueries,
                     _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),
@@ -832,7 +863,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _requestContextAccessor,
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
-                    _queryPlanReuseChecker,
+                    _skewedSearchParameters,
+                    _existingStats,
                     _customQueries,
                     _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),
@@ -884,7 +916,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _requestContextAccessor,
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
-                    _queryPlanReuseChecker,
+                    _skewedSearchParameters,
+                    _existingStats,
                     _customQueries,
                     _databaseParameters,
                     Options.Create(new CoreFeatureConfiguration()),

@@ -17,6 +17,7 @@ using Microsoft.Health.Fhir.Api.Features.Security;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Features.Security.Authorization;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Microsoft.Health.Fhir.Api.Modules
 {
@@ -37,12 +38,10 @@ namespace Microsoft.Health.Fhir.Api.Modules
 
             services.AddSingleton<IBundleHttpContextAccessor, BundleHttpContextAccessor>();
 
-            // Register shared OIDC discovery service (used by SecurityProvider and GetSmartConfigurationHandler)
-            services.AddSingleton<IOidcDiscoveryService, OidcDiscoveryService>();
-
-            // Register named HttpClient for OIDC configuration retrieval
-            // This client is used by ConfigurationManager to fetch .well-known/openid-configuration
-            services.AddHttpClient(DefaultTokenIntrospectionService.OidcConfigurationHttpClientName);
+            // Identity provider endpoints (SecurityProvider, GetSmartConfigurationHandler) and token signing keys (introspection).
+            services.AddGlobalCache<OidcEndpointsCache, IReadOnlyDictionary<string, OidcEndpoints>>();
+            services.AddGlobalCache<SigningKeyCache, IReadOnlyCollection<SecurityKey>>();
+            services.AddHttpClient(SigningKeyCache.HttpClientName);
 
             // Register token introspection service
             services.AddSingleton<ITokenIntrospectionService, DefaultTokenIntrospectionService>();

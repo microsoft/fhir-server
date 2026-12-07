@@ -16,6 +16,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Health
     /// <summary>
     /// SQL implementation of <see cref="IDatabaseStatusReporter"/> using a ValueCache of CustomerKeyHealth.
     /// </summary>
+    // TODO: Move to the shared cache classes (ADR 2611, catalogue #4) once the shared package makes its key check (IKeyTestProvider)
+    // public: a CustomerKeyHealthCache : GlobalCache<CustomerKeyHealth> that runs the check itself, refreshed in the background every
+    // key validation period, replacing the shared package's background service and ValueCache.
     public class SqlStatusReporter : IDatabaseStatusReporter
     {
         private readonly ValueCache<CustomerKeyHealth> _customerKeyHealthCache;

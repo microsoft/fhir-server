@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IdentityModel.Tokens.Jwt;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,7 +13,6 @@ using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using EnsureThat;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
@@ -31,38 +29,31 @@ using Microsoft.Health.Fhir.TemplateManagement.Utilities;
 
 namespace Microsoft.Health.Fhir.Azure
 {
-    public class AnonymizationConfigurationArtifactProvider : IArtifactProvider, IDisposable
+    public class AnonymizationConfigurationArtifactProvider : IArtifactProvider
     {
-        private bool _disposed = false;
         private const string AnonymizationContainer = "anonymization";
 
-        private readonly MemoryCache _cache;
         private readonly ILogger<AnonymizationConfigurationArtifactProvider> _logger;
         private readonly IExportClientInitializer<BlobServiceClient> _exportClientInitializer;
         private readonly ExportJobConfiguration _exportJobConfiguration;
         private OciArtifactProvider _anonymizationConfigurationCollectionProvider;
-        private IContainerRegistryTokenProvider _containerRegistryTokenProvider;
+        private readonly ContainerRegistryTokenCache _containerRegistryTokens;
         private BlobServiceClient _blobClient;
 
         public AnonymizationConfigurationArtifactProvider(
             IExportClientInitializer<BlobServiceClient> exportClientInitializer,
-            IContainerRegistryTokenProvider containerRegistryTokenProvider,
+            ContainerRegistryTokenCache containerRegistryTokens,
             IOptions<ExportJobConfiguration> exportJobConfiguration,
             ILogger<AnonymizationConfigurationArtifactProvider> logger)
         {
-            EnsureArg.IsNotNull(containerRegistryTokenProvider, nameof(containerRegistryTokenProvider));
+            EnsureArg.IsNotNull(containerRegistryTokens, nameof(containerRegistryTokens));
             EnsureArg.IsNotNull(exportClientInitializer, nameof(exportClientInitializer));
             EnsureArg.IsNotNull(exportJobConfiguration?.Value, nameof(exportJobConfiguration));
 
-            _containerRegistryTokenProvider = containerRegistryTokenProvider;
+            _containerRegistryTokens = containerRegistryTokens;
             _exportClientInitializer = exportClientInitializer;
             _exportJobConfiguration = exportJobConfiguration.Value;
             _logger = logger;
-
-            _cache = new MemoryCache(new MemoryCacheOptions
-            {
-                SizeLimit = _exportJobConfiguration.CacheSizeLimit,
-            });
         }
 
         public async Task FetchAsync(ExportJobRecord exportJobRecord, Stream targetStream, CancellationToken cancellationToken)
@@ -76,7 +67,15 @@ namespace Microsoft.Health.Fhir.Azure
 
             if (!string.IsNullOrEmpty(acrImageReference))
             {
-               await FetchConfigurationFromACR(acrImageReference, configName, targetStream, cancellationToken);
+               ImageInfo imageInfo = ImageInfo.CreateFromImageReference(acrImageReference);
+               await _containerRegistryTokens.ExecuteWithTokenAsync(
+                   imageInfo.Registry,
+                   async accessToken =>
+                   {
+                       await FetchConfigurationFromACR(imageInfo, accessToken, configName, targetStream, cancellationToken);
+                       return true;
+                   },
+                   cancellationToken);
             }
             else
             {
@@ -84,21 +83,8 @@ namespace Microsoft.Health.Fhir.Azure
             }
         }
 
-        private async Task FetchConfigurationFromACR(string acrImageReference, string configName, Stream targetStream, CancellationToken cancellationToken)
+        private async Task FetchConfigurationFromACR(ImageInfo imageInfo, string accessToken, string configName, Stream targetStream, CancellationToken cancellationToken)
         {
-            var accessToken = string.Empty;
-            ImageInfo imageInfo = ImageInfo.CreateFromImageReference(acrImageReference);
-
-            async Task<string> TokenEntryFactory(ICacheEntry entry)
-            {
-                var token = await _containerRegistryTokenProvider.GetTokenAsync(imageInfo.Registry, cancellationToken);
-                entry.Size = token.Length;
-                entry.AbsoluteExpiration = GetTokenAbsoluteExpiration(token);
-                return token;
-            }
-
-            accessToken = await _cache.GetOrCreateAsync(GetCacheKey(imageInfo.Registry), TokenEntryFactory);
-
             try
             {
                 AcrClient client = new AcrClient(imageInfo.Registry, accessToken);
@@ -143,8 +129,6 @@ namespace Microsoft.Health.Fhir.Azure
             }
             catch (ContainerRegistryAuthenticationException authEx)
             {
-                // Remove token from cache when authentication failed.
-                _cache.Remove(GetCacheKey(imageInfo.Registry));
                 throw new ContainerRegistryNotAuthorizedException(string.Format(Resources.ContainerRegistryNotAuthorized, imageInfo.Registry), authEx);
             }
         }
@@ -220,47 +204,5 @@ namespace Microsoft.Health.Fhir.Azure
 
         private static bool CheckConfigurationCollectionIsTooLarge(long size) =>
             size > 100 * 1024 * 1024; // Max content length is 100 MB
-
-        private static DateTimeOffset GetTokenAbsoluteExpiration(string accessToken)
-        {
-            var defaultExpiration = DateTimeOffset.Now.AddMinutes(30);
-            if (accessToken.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase))
-            {
-                var jwtTokenText = accessToken.Substring(7);
-                var handler = new JwtSecurityTokenHandler();
-                var jwtToken = handler.ReadToken(jwtTokenText) as JwtSecurityToken;
-
-                // Add 5 minutes buffer in case of last minute expirations.
-                return new DateTimeOffset(jwtToken.ValidTo).AddMinutes(-5);
-            }
-
-            return defaultExpiration;
-        }
-
-        private static string GetCacheKey(string registryServer)
-        {
-            return $"registry_{registryServer}";
-        }
-
-        public void Dispose()
-        {
-            Dispose(true);
-            GC.SuppressFinalize(this);
-        }
-
-        protected virtual void Dispose(bool disposing)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (disposing)
-            {
-                _cache?.Dispose();
-            }
-
-            _disposed = true;
-        }
     }
 }

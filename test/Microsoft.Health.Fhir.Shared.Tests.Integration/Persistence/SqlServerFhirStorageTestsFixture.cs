@@ -150,11 +150,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
         internal ScopedCache<CustomQueryProcedures> CustomQueries { get; private set; }
 
+        internal ScopedCache<ExistingResourceSearchParamStats> ExistingStats { get; private set; }
+
+        internal DatabaseParameterCache DatabaseParameterCache { get; private set; }
+
         internal ScopedCache<DatabaseParameters> Parameters { get; private set; }
 
         internal RequestContextAccessor<IFhirRequestContext> FhirRequestContextAccessor => _fhirRequestContextAccessor;
 
         internal SqlPartitionInfo GetPartition(string id) => new() { Id = id, Database = _partitionConfiguration.Partitions[id].Database };
+
+        internal async Task<IReadOnlyCollection<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromCacheAsync() =>
+            (await ExistingStats.GetAsync()).Stats;
 
         internal static string GetDatabaseName(string test = null)
         {
@@ -199,10 +206,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             SqlConnectionWrapperFactory = new SqlConnectionWrapperFactory(SqlTransactionHandler, SqlConnectionBuilder, sqlRetryLogicBaseProvider, SqlServerDataStoreConfiguration);
             _fhirRequestContextAccessor.RequestContext.Partition.Returns(new SqlPartitionInfo { Id = "application", Database = _databaseName });
 
-            SqlRetryService = new SqlRetryService(SqlConnectionBuilder, SqlServerDataStoreConfiguration, Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Options.Create(new CoreFeatureConfiguration()), _fhirRequestContextAccessor);
-            Parameters = new ScopedCache<DatabaseParameters>(
-                new DatabaseParameterCache(SqlConnectionBuilder, NullLogger<DatabaseParameterCache>.Instance, CacheTimeProvider),
-                _fhirRequestContextAccessor);
+            DatabaseParameterCache = new DatabaseParameterCache(SqlConnectionBuilder, NullLogger<DatabaseParameterCache>.Instance, CacheTimeProvider);
+            Parameters = new ScopedCache<DatabaseParameters>(DatabaseParameterCache, _fhirRequestContextAccessor);
+            SqlRetryService = new SqlRetryService(SqlConnectionBuilder, SqlServerDataStoreConfiguration, Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Options.Create(new CoreFeatureConfiguration()), _fhirRequestContextAccessor, DatabaseParameterCache);
 
             var sqlServerFhirModel = new SqlServerFhirModel(
                 SchemaInformation,
@@ -321,7 +327,12 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(compartmentSearchRewriter, new Lazy<ISearchParameterDefinitionManager>(() => _searchParameterDefinitionManager), Options.Create(new CoreFeatureConfiguration()));
 
             _fhirSqlConfiguration = new FhirSqlServerConfiguration();
-            var queryPlanReuseChecker = new QueryPlanReuseChecker(SqlRetryService, _fhirSqlConfiguration, NullLogger<QueryPlanReuseChecker>.Instance);
+            ExistingStats = new ScopedCache<ExistingResourceSearchParamStats>(
+                new ResourceSearchParamStatsCache(SqlConnectionBuilder, NullLogger<ResourceSearchParamStatsCache>.Instance),
+                _fhirRequestContextAccessor);
+            var skewedSearchParameters = new ScopedCache<SkewedSearchParameters>(
+                new SkewedSearchParameterCache(SqlConnectionBuilder, _fhirSqlConfiguration, SqlServerDataStoreConfiguration, NullLogger<SkewedSearchParameterCache>.Instance),
+                _fhirRequestContextAccessor);
 
             SqlQueryHashCalculator = new TestSqlHashCalculator();
             CustomQueries = new ScopedCache<CustomQueryProcedures>(
@@ -346,7 +357,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 _fhirRequestContextAccessor,
                 new CompressedRawResourceConverter(),
                 SqlQueryHashCalculator,
-                queryPlanReuseChecker,
+                skewedSearchParameters,
+                ExistingStats,
                 CustomQueries,
                 Parameters,
                 _options,

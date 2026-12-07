@@ -151,7 +151,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
 
         private static RoleCache CreateDefaultRoleCache()
         {
-            Stream defaultRoles = typeof(DefaultRolesTests).Assembly.GetManifestResourceStream(DefaultRolesResourceName);
+            using Stream defaultRoles = typeof(DefaultRolesTests).Assembly.GetManifestResourceStream(DefaultRolesResourceName);
             Assert.NotNull(defaultRoles);
             return TestRoleCache.FromStream(defaultRoles);
         }

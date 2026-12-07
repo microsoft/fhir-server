@@ -491,7 +491,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Conver
             IContainerRegistryTokenProvider containerRegistryTokenProvider = Substitute.For<IContainerRegistryTokenProvider>();
             containerRegistryTokenProvider.GetTokenAsync(Arg.Any<string>(), default).ReturnsForAnyArgs(x => GetToken(x[0].ToString(), _config));
 
-            ContainerRegistryTemplateProvider templateProvider = new ContainerRegistryTemplateProvider(containerRegistryTokenProvider, convertDataConfiguration, new NullLogger<ContainerRegistryTemplateProvider>());
+            ContainerRegistryTemplateProvider templateProvider = new ContainerRegistryTemplateProvider(new ContainerRegistryTokenCache(containerRegistryTokenProvider, convertDataConfiguration, NullLogger<ContainerRegistryTokenCache>.Instance), convertDataConfiguration, new NullLogger<ContainerRegistryTemplateProvider>());
             ITemplateProviderFactory templateProviderFactory = Substitute.For<ITemplateProviderFactory>();
             templateProviderFactory.GetContainerRegistryTemplateProvider().ReturnsForAnyArgs(templateProvider);
             IConvertProcessorFactory convertProcessorFactory = new ConvertProcessorFactory(new NullLoggerFactory());
