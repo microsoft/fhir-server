@@ -499,10 +499,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 {
                     var parsed = _expressionParser.Parse(resourceTypesString, q.Item1, q.Item2);
 
-                    // A semantic predicate ranks and thresholds rather than authorizes, so it cannot stand in for a
-                    // mandatory SMART scope constraint that was merged into the query. Dropping it would widen the
-                    // caller's access, so the request is denied independent of "Prefer: handling".
-                    if (smartScopeInjectedParameters.Contains(q) && ContainsVectorSearch(parsed))
+                    // A semantic predicate ranks and thresholds rather than authorizes, and an overlong value is
+                    // compared by its prefix only, so neither can stand in for a mandatory SMART scope constraint that
+                    // was merged into the query. Dropping it would widen the caller's access, so the request is denied
+                    // independent of "Prefer: handling".
+                    if (smartScopeInjectedParameters.Contains(q) && !IsEnforceableScopeConstraint(parsed))
                     {
                         throw new InvalidSearchOperationException(
                             string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
@@ -784,6 +785,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         private static bool ContainsVectorSearch(Expression expression)
         {
             return expression?.AcceptVisitor(VectorSearchPresenceVisitor.Instance, context: null) ?? false;
+        }
+
+        private static bool IsEnforceableScopeConstraint(Expression expression)
+        {
+            return !ContainsVectorSearch(expression) &&
+                !expression.AcceptVisitor(OverlongIndexedValueVisitor.Instance, context: null);
         }
 
         private IEnumerable<IncludeExpression> ParseIncludeIterateExpressions(
@@ -1291,8 +1298,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 }
 
                 // A semantic predicate ranks and thresholds rather than filters, and is evaluated only once over the
-                // primary matches, so it cannot be enforced as a scope constraint.
-                if (ContainsVectorSearch(parsed))
+                // primary matches. An overlong value is compared by its prefix only. Neither can be enforced as a
+                // scope constraint.
+                if (!IsEnforceableScopeConstraint(parsed))
                 {
                     unenforceableParameter = q.Item1;
                     return false;
@@ -1385,6 +1393,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             }
 
             public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
+        }
+
+        // The SQL Server index keeps only a prefix of these values: dbo.GetSystemId takes nvarchar(255) and
+        // ReferenceSearchParam.BaseUri is varchar(128). A longer stored value is truncated to exactly that length, so
+        // a scope value at or above the limit can match a different, longer value. Lengths are UTF-16 code units;
+        // BaseUri uses a single-byte collation, so this never undercounts its bytes.
+        private sealed class OverlongIndexedValueVisitor : DefaultExpressionVisitor<object, bool>
+        {
+            public static readonly OverlongIndexedValueVisitor Instance = new OverlongIndexedValueVisitor();
+
+            private const int MaxSystemLength = 255;
+            private const int MaxReferenceBaseUriLength = 128;
+
+            private OverlongIndexedValueVisitor()
+                : base((found, current) => found || current)
+            {
+            }
+
+            public override bool VisitString(StringExpression expression, object context) => expression.FieldName switch
+            {
+                FieldName.TokenSystem or FieldName.QuantitySystem => expression.Value.Length >= MaxSystemLength,
+                FieldName.ReferenceBaseUri => expression.Value.Length >= MaxReferenceBaseUriLength,
+                _ => false,
+            };
         }
     }
 }

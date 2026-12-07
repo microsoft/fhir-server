@@ -51,6 +51,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         private const string TagParameterCode = "_tag";
         private const string SemanticParameterCode = "semantic-text";
         private const string DateParameterCode = "onset-date";
+        private const string IdentifierParameterCode = "identifier";
+        private const string PerformerParameterCode = "performer";
 
         [Fact]
         public void GivenResourceSpecificScopeWithUnavailableParameter_WhenCreated_ThenRequestIsDenied()
@@ -150,6 +152,40 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 () => factory.Create(resourceType: null, queryParameters: null, onlyIds: false, isIncludesOperation: false));
 
             Assert.Contains(UnavailableParameterCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, IdentifierParameterCode, 255, true)]
+        [InlineData(KnownResourceTypes.Observation, IdentifierParameterCode, 254, false)]
+        [InlineData(KnownResourceTypes.Observation, PerformerParameterCode, 128, true)]
+        [InlineData(KnownResourceTypes.Observation, PerformerParameterCode, 127, false)]
+        [InlineData(KnownResourceTypes.All, IdentifierParameterCode, 255, true)]
+        [InlineData(KnownResourceTypes.All, IdentifierParameterCode, 254, false)]
+        [InlineData(KnownResourceTypes.All, PerformerParameterCode, 128, true)]
+        [InlineData(KnownResourceTypes.All, PerformerParameterCode, 127, false)]
+        public void GivenScopeWithSystemOrBaseUriAtTheIndexedLength_WhenCreated_ThenRequestIsDenied(string scopeResource, string code, int length, bool denied)
+        {
+            // SQL Server indexes only the first 255 characters of a system and 128 of a reference base URI. A longer
+            // stored value keeps exactly that prefix, so a scope value of that length could match a different value.
+            string value = string.Equals(code, IdentifierParameterCode, StringComparison.Ordinal)
+                ? $"{new string('s', length)}|MSOBB-CODE"
+                : $"{new string('a', length - 1)}/Patient/A";
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResource, DataActions.Read, "patient", CreateSearchParams((code, value))));
+
+            if (denied)
+            {
+                InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                    () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+                Assert.Contains(code, exception.Message, StringComparison.Ordinal);
+            }
+            else
+            {
+                SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+                Assert.Contains($"(Param {code} ", options.Expression.ToString(), StringComparison.Ordinal);
+            }
         }
 
         [Fact]
@@ -1012,6 +1048,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                         return new VectorSearchExpression(
                             new SearchParameterInfo(SemanticParameterCode, SemanticParameterCode, ValueSets.SearchParamType.Special),
                             callInfo.ArgAt<string>(2));
+                    }
+
+                    if (string.Equals(code, IdentifierParameterCode, StringComparison.Ordinal))
+                    {
+                        string[] token = callInfo.ArgAt<string>(2).Split('|');
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(IdentifierParameterCode, IdentifierParameterCode, ValueSets.SearchParamType.Token),
+                            Expression.And(
+                                Expression.StringEquals(FieldName.TokenSystem, null, token[0], false),
+                                Expression.StringEquals(FieldName.TokenCode, null, token[1], false)));
+                    }
+
+                    if (string.Equals(code, PerformerParameterCode, StringComparison.Ordinal))
+                    {
+                        // Same shape as the production parser for an absolute reference such as <base>/Patient/A.
+                        string reference = callInfo.ArgAt<string>(2);
+                        int typeStart = reference.LastIndexOf("Patient/", StringComparison.Ordinal);
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(PerformerParameterCode, PerformerParameterCode, ValueSets.SearchParamType.Reference),
+                            Expression.And(
+                                Expression.StringEquals(FieldName.ReferenceBaseUri, null, reference[..typeStart], false),
+                                Expression.StringEquals(FieldName.ReferenceResourceType, null, "Patient", false),
+                                Expression.StringEquals(FieldName.ReferenceResourceId, null, reference[(typeStart + "Patient/".Length)..], false)));
                     }
 
                     if (string.Equals(code, ReferenceParameterCode, StringComparison.Ordinal))
