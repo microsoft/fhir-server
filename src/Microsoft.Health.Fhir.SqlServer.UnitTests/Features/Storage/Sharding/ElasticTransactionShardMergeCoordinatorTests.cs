@@ -422,6 +422,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
+        public async Task GivenParallelExecutionMode_WhenLaterShardFailsAndEarlierShardSeesDoomedTransaction_ThenSurfacesRootCause()
+        {
+            // Arrange
+            using var coordinator = CreateCoordinator(executionMode: Elastic2PCShardExecutionMode.Parallel);
+            var batches = new[]
+            {
+                new ShardBatch<string>(0, new[] { "r0" }),
+                new ShardBatch<string>(1, new[] { "r1" }),
+            };
+
+            var shard1Failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Act
+            InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                coordinator.ExecuteAsync<string, int>(
+                    batches,
+                    async (batch, _, _) =>
+                    {
+                        if (batch.ShardId == 1)
+                        {
+                            shard1Failed.TrySetResult();
+                            throw new InvalidOperationException("Root cause on shard 1");
+                        }
+
+                        await shard1Failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        throw new TransactionException("The operation is not valid for the state of the transaction.");
+                    },
+                    CancellationToken.None));
+
+            // Assert
+            Assert.Equal("Root cause on shard 1", ex.Message);
+        }
+
+        [Fact]
         public async Task GivenPatchedShards_WhenExecutingMultipleMultiShardBatches_ThenVerifiesPatchMarkerOnceAndCachesResult()
         {
             // Arrange

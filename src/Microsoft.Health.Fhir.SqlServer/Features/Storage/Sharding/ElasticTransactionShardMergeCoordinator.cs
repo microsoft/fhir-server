@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
@@ -380,7 +381,41 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                     CancellationToken.None);
             }
 
-            return await Task.WhenAll(tasks);
+            try
+            {
+                return await Task.WhenAll(tasks);
+            }
+            catch (Exception ex)
+            {
+                // Task.WhenAll surfaces the first faulted task in array order, which may be a shard that only failed
+                // because another shard's error rolled back the shared 2PC transaction. Surface the root cause so
+                // callers can classify it (e.g. retry on conflict) exactly as in non-sharded mode.
+                ExceptionDispatchInfo.Throw(SelectRootCauseFailure(tasks) ?? ex);
+                throw;
+            }
+        }
+
+        internal static Exception SelectRootCauseFailure(IEnumerable<Task> tasks)
+        {
+            List<Exception> failures = tasks
+                .Where(t => t.IsFaulted && t.Exception != null)
+                .SelectMany(t => t.Exception.InnerExceptions)
+                .ToList();
+
+            return failures.FirstOrDefault(f => !IsSecondaryTransactionFailure(f)) ?? failures.FirstOrDefault();
+        }
+
+        private static bool IsSecondaryTransactionFailure(Exception exception)
+        {
+            for (Exception current = exception; current != null; current = current.InnerException)
+            {
+                if (current is TransactionException || current is ObjectDisposedException || current is OperationCanceledException)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static async Task<TResult> ExecuteShardOnDependentCloneAsync<TItem, TResult>(
