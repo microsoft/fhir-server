@@ -708,6 +708,57 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public void GivenExtensionFunctionAndSelectExpressions_WhenRootLacksTrailingChild_ThenJsonElementExtractStillIndexes()
+        {
+            var extObsParam = CreateSearchParam("ext-obs", SearchParamType.String, "Observation.extension('http://example.org/ext').value");
+            var extResParam = CreateSearchParam("ext-res", SearchParamType.String, "Resource.extension('http://example.org/ext').value");
+            var extDomParam = CreateSearchParam("ext-dom", SearchParamType.String, "DomainResource.extension('http://example.org/ext').value");
+            var extBareParam = CreateSearchParam("ext-bare", SearchParamType.String, "extension('http://example.org/ext').value");
+            var extNestedParam = CreateSearchParam("ext-nested", SearchParamType.String, "Observation.extension('http://example.org/outer').extension('http://example.org/inner').value");
+            var selectParam = CreateSearchParam("select-comp", SearchParamType.String, "Observation.select(component).value.ofType(string)");
+            var resolveParam = CreateSearchParam("resolve-subj", SearchParamType.String, "Observation.subject.resolve().name.family");
+
+            // Observation intentionally has NO root value[x] or name property so the old root-key gate would have dropped all 7 parameters.
+            const string obsJson = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-ext-select",
+                  "status": "final",
+                  "code": { "coding": [{ "system": "http://loinc.org", "code": "1234-5" }] },
+                  "contained": [
+                    { "resourceType": "Patient", "id": "p1", "name": [{ "family": "ResolvedSmith" }] }
+                  ],
+                  "subject": { "reference": "#p1" },
+                  "extension": [
+                    { "url": "http://example.org/ext", "valueString": "hello-ext" },
+                    {
+                      "url": "http://example.org/outer",
+                      "extension": [
+                        { "url": "http://example.org/inner", "valueString": "hello-nested" }
+                      ]
+                    }
+                  ],
+                  "component": [
+                    {
+                      "code": { "text": "c1" },
+                      "valueString": "hello-component"
+                    }
+                  ]
+                }
+                """;
+
+            SearchParameterInfo[] allParams = { extObsParam, extResParam, extDomParam, extBareParam, extNestedParam, selectParam, resolveParam };
+            IgnixaElementSearchIndexer indexer = CreateIndexer(allParams);
+
+            IReadOnlyCollection<SearchIndexEntry> expected = indexer.Extract(ParseElement(obsJson));
+            using JsonDocument doc = JsonDocument.Parse(obsJson);
+            IReadOnlyCollection<SearchIndexEntry> actual = indexer.Extract(doc.RootElement, "Observation");
+
+            Assert.Equal(7, actual.Count);
+            AssertSearchIndicesEqual(expected, actual);
+        }
+
+        [Fact]
         public void GivenVersionSpecificModelInfoProvider_WhenCheckingIsKnownResource_ThenMatchesExpectedSemantics()
         {
             var provider = new VersionSpecificModelInfoProvider();

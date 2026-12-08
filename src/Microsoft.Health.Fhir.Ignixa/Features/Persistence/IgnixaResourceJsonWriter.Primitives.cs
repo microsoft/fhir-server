@@ -5,6 +5,7 @@
 
 using System;
 using System.Buffers;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -78,13 +79,36 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
         private static bool IsValidDecimalSyntax(ReadOnlySpan<char> text) => DecimalPattern.IsMatch(text);
 
-        private static bool IsValidDateTime(string text) => DateTimePattern.Match(text) is { Success: true } m && ValidateCalendarAndTimezone(m);
+        private static bool IsValidDateTime(string text)
+        {
+            Match match = DateTimePattern.Match(text);
+            if (!match.Success || !ValidateCalendarAndTimezone(match))
+            {
+                return false;
+            }
+
+            // DateTimeOffset.TryParse enforces exact fractional-second rounding and UTC bounds
+            // (e.g. rejecting 9999-12-31T23:59:59.99999995Z which rounds past DateTimeOffset.MaxValue).
+            if (match.Groups["tz"].Success && match.Groups["d"].Success && match.Groups["h"].Success)
+            {
+                return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _);
+            }
+
+            return true;
+        }
 
         private static bool ValidateCalendarAndTimezone(Match match)
         {
+            int year = 0;
+            int month = 0;
+            int day = 0;
+            int hour = 0;
+            int min = 0;
+            int sec = 0;
+
             if (match.Groups["y"].Success)
             {
-                int year = int.Parse(match.Groups["y"].ValueSpan, CultureInfo.InvariantCulture);
+                year = int.Parse(match.Groups["y"].ValueSpan, CultureInfo.InvariantCulture);
                 if (year < 1)
                 {
                     return false;
@@ -92,7 +116,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (match.Groups["m"].Success)
                 {
-                    int month = int.Parse(match.Groups["m"].ValueSpan, CultureInfo.InvariantCulture);
+                    month = int.Parse(match.Groups["m"].ValueSpan, CultureInfo.InvariantCulture);
                     if (month < 1 || month > 12)
                     {
                         return false;
@@ -100,7 +124,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                     if (match.Groups["d"].Success)
                     {
-                        int day = int.Parse(match.Groups["d"].ValueSpan, CultureInfo.InvariantCulture);
+                        day = int.Parse(match.Groups["d"].ValueSpan, CultureInfo.InvariantCulture);
                         if (day < 1 || day > DateTime.DaysInMonth(year, month))
                         {
                             return false;
@@ -111,27 +135,47 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             if (match.Groups["h"].Success)
             {
-                int hour = int.Parse(match.Groups["h"].ValueSpan, CultureInfo.InvariantCulture);
-                int min = int.Parse(match.Groups["min"].ValueSpan, CultureInfo.InvariantCulture);
+                hour = int.Parse(match.Groups["h"].ValueSpan, CultureInfo.InvariantCulture);
+                min = int.Parse(match.Groups["min"].ValueSpan, CultureInfo.InvariantCulture);
                 if (hour > 23 || min > 59)
                 {
                     return false;
                 }
 
-                if (match.Groups["s"].Success && int.Parse(match.Groups["s"].ValueSpan, CultureInfo.InvariantCulture) > 60)
+                if (match.Groups["s"].Success)
                 {
-                    return false;
+                    sec = int.Parse(match.Groups["s"].ValueSpan, CultureInfo.InvariantCulture);
+                    if (sec > 59)
+                    {
+                        return false;
+                    }
                 }
             }
 
             if (match.Groups["tz"].Success)
             {
                 ReadOnlySpan<char> tz = match.Groups["tz"].ValueSpan;
+                long offsetTicks = 0;
                 if (tz.Length == 6)
                 {
                     int oh = int.Parse(tz.Slice(1, 2), CultureInfo.InvariantCulture);
                     int om = int.Parse(tz.Slice(4, 2), CultureInfo.InvariantCulture);
                     if (oh > 14 || om > 59 || (oh == 14 && om != 0))
+                    {
+                        return false;
+                    }
+
+                    offsetTicks = ((oh * 60L) + om) * TimeSpan.TicksPerMinute;
+                    if (tz[0] == '-')
+                    {
+                        offsetTicks = -offsetTicks;
+                    }
+                }
+
+                if (match.Groups["d"].Success && match.Groups["h"].Success)
+                {
+                    long utcTicks = new DateTime(year, month, day, hour, min, sec, DateTimeKind.Unspecified).Ticks - offsetTicks;
+                    if (utcTicks < DateTime.MinValue.Ticks || utcTicks > DateTime.MaxValue.Ticks)
                     {
                         return false;
                     }
@@ -143,17 +187,17 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
         private sealed partial class Writer
         {
-            private void WriteJsonPrimitiveValue(JsonElement value, bool isString, string literal, string type, string errorSegment, int errorIndex, bool normalizeInstant = false)
+            private void WriteJsonPrimitiveValue(JsonElement value, bool isString, string literal, string type, string errorSegment, int errorIndex, bool normalizeInstant = false, FrozenSet<string> allowedCodes = null)
             {
                 if (literal is null)
                 {
                     throw Invalid($"Expected a {type} primitive", errorSegment, errorIndex);
                 }
 
-                WritePrimitiveValueCore(literal, isString, type, errorSegment, errorIndex, normalizeInstant);
+                WritePrimitiveValueCore(literal, isString, type, errorSegment, errorIndex, normalizeInstant, allowedCodes);
             }
 
-            private void WritePrimitiveValueCore(string text, bool isString, string type, string errorSegment, int errorIndex, bool normalizeInstant)
+            private void WritePrimitiveValueCore(string text, bool isString, string type, string errorSegment, int errorIndex, bool normalizeInstant, FrozenSet<string> allowedCodes)
             {
                 if (type != "base64Binary")
                 {
@@ -186,6 +230,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 switch (type)
                 {
                     case "code":
+                        if (allowedCodes is not null && !allowedCodes.Contains(text))
+                        {
+                            throw Invalid($"Literal '{text}' is not a valid code for required binding", errorSegment, errorIndex);
+                        }
+
                         if (!isString)
                         {
                             NormalizedDivergedFromInput = true;
@@ -207,9 +256,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     case "integer":
                     case "positiveInt":
                     case "unsignedInt":
-                        if (int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int number)
-                            && (type != "positiveInt" || number > 0)
-                            && (type != "unsignedInt" || number >= 0))
+                        if (int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int number))
                         {
                             string formatted = number.ToString(CultureInfo.InvariantCulture);
                             if (isString || !string.Equals(formatted, text, StringComparison.Ordinal))

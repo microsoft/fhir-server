@@ -33,6 +33,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             private readonly IType _metaType;
             private readonly IType _elementType;
             private readonly List<PathFrame> _path = new(16);
+            private readonly List<ScannedProperty> _propScratch = new(32);
             private readonly StringBuilder _output;
             private int _nestedResourceDepth;
 
@@ -119,36 +120,70 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 {
                     FrozenDictionary<string, ChildBinding> children = GetChildMapCached(type);
                     int start = _output.Length;
-                    int pathCount = _path.Count;
-                    bool needsDedup;
+                    int propStart = _propScratch.Count;
+                    bool hasDuplicate = false;
 
+                    ulong seenPrimary = 0;
+                    ulong seenCompanion = 0;
+                    bool seenResourceType = false;
+                    HashSet<string> seenOverflow = null;
+
+                    foreach (JsonProperty property in node.EnumerateObject())
+                    {
+                        string name = property.Name;
+                        bool isCompanion = name.Length > 0 && name[0] == '_';
+                        string elementName = isCompanion ? name[1..] : name;
+                        bool hasBinding = children.TryGetValue(elementName, out ChildBinding binding);
+
+                        if (!hasDuplicate)
+                        {
+                            if (name == "resourceType")
+                            {
+                                if (seenResourceType)
+                                {
+                                    hasDuplicate = true;
+                                }
+                                else
+                                {
+                                    seenResourceType = true;
+                                }
+                            }
+                            else if (!TryMarkSeen(name, isCompanion, hasBinding, binding, ref seenPrimary, ref seenCompanion, ref seenOverflow))
+                            {
+                                hasDuplicate = true;
+                            }
+                        }
+
+                        _propScratch.Add(new ScannedProperty(name, elementName, isCompanion, hasBinding, binding, property.Value));
+                    }
+
+                    int propEnd = _propScratch.Count;
                     try
                     {
-                        needsDedup = !TryWriteJsonObjectFast(node, type, resourceType, isResource, root, editVersion, children, start);
-                    }
-                    catch (Exception ex) when (ex is FormatException or NotSupportedException && HasDuplicatePropertyNames(node))
-                    {
-                        if (_path.Count > pathCount)
+                        if (hasDuplicate)
                         {
-                            _path.RemoveRange(pathCount, _path.Count - pathCount);
+                            // Duplicate property name detected up front: emit once with last-wins deduplication (O(N), no rewind).
+                            NormalizedDivergedFromInput = true;
+                            var dedup = new Dictionary<string, JsonElement>(propEnd - propStart, StringComparer.Ordinal);
+                            for (int i = propStart; i < propEnd; i++)
+                            {
+                                ScannedProperty scanned = _propScratch[i];
+                                dedup[scanned.Name] = scanned.Value;
+                            }
+
+                            WriteJsonObjectDeduplicated(node, dedup, type, resourceType, isResource, root, editVersion, children, start);
                         }
-
-                        needsDedup = true;
-                    }
-
-                    if (needsDedup)
-                    {
-                        // Duplicate property name detected: rewind this object and re-emit with last-wins deduplication.
-                        NormalizedDivergedFromInput = true;
-                        _output.Length = start;
-
-                        var dedup = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-                        foreach (JsonProperty p in node.EnumerateObject())
+                        else
                         {
-                            dedup[p.Name] = p.Value;
+                            WriteJsonObjectScanned(node, propStart, propEnd, type, resourceType, isResource, root, editVersion, children, start);
                         }
-
-                        WriteJsonObjectDeduplicated(node, dedup, type, resourceType, isResource, root, editVersion, children, start);
+                    }
+                    finally
+                    {
+                        if (_propScratch.Count > propStart)
+                        {
+                            _propScratch.RemoveRange(propStart, _propScratch.Count - propStart);
+                        }
                     }
                 }
                 finally
@@ -165,8 +200,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 }
             }
 
-            private bool TryWriteJsonObjectFast(
+            private void WriteJsonObjectScanned(
                 JsonElement node,
+                int propStart,
+                int propEnd,
                 IType type,
                 string resourceType,
                 bool isResource,
@@ -179,54 +216,16 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 WriteObjectPreamble(node, dedup: null, type, resourceType, root, editVersion, children, start, out bool isImportMetaOverride, out bool replaceVersion, out bool removeVersion);
 
-                ulong seenPrimary = 0;
-                ulong seenCompanion = 0;
-                uint seenSkippedSpecial = 0;
-                HashSet<string> seenOverflow = null;
                 HashSet<string> writtenChoices = null;
 
-                foreach (JsonProperty property in node.EnumerateObject())
+                for (int i = propStart; i < propEnd; i++)
                 {
-                    string name = property.Name;
-                    if (root && name is "resourceType" or "id" or "_id" or "meta")
+                    ScannedProperty scanned = _propScratch[i];
+                    string name = scanned.Name;
+                    if ((root && name is "resourceType" or "id" or "_id" or "meta")
+                        || (!isImportMetaOverride && (removeVersion || replaceVersion) && name is "versionId" or "_versionId"))
                     {
-                        uint bit = name switch
-                        {
-                            "resourceType" => 1u,
-                            "id" => 2u,
-                            "_id" => 4u,
-                            _ => 8u,
-                        };
-
-                        if ((seenSkippedSpecial & bit) != 0)
-                        {
-                            // Root preamble already emitted last-wins via TryGetProperty; flag divergence so indexer re-parses canonical JSON.
-                            NormalizedDivergedFromInput = true;
-                        }
-
-                        seenSkippedSpecial |= bit;
                         continue;
-                    }
-
-                    if (!isImportMetaOverride && (removeVersion || replaceVersion) && name is "versionId" or "_versionId")
-                    {
-                        uint bit = name == "versionId" ? 16u : 32u;
-                        if ((seenSkippedSpecial & bit) != 0)
-                        {
-                            NormalizedDivergedFromInput = true;
-                        }
-
-                        seenSkippedSpecial |= bit;
-                        continue;
-                    }
-
-                    bool isCompanion = name.Length > 0 && name[0] == '_';
-                    string elementName = isCompanion ? name[1..] : name;
-                    bool hasBinding = children.TryGetValue(elementName, out ChildBinding binding);
-
-                    if (!TryMarkSeen(name, isCompanion, hasBinding, binding, ref seenPrimary, ref seenCompanion, ref seenOverflow))
-                    {
-                        return false;
                     }
 
                     WriteObjectMember(
@@ -238,16 +237,15 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         editVersion,
                         start,
                         name,
-                        isCompanion,
-                        elementName,
-                        hasBinding,
-                        binding,
-                        property.Value,
+                        scanned.IsCompanion,
+                        scanned.ElementName,
+                        scanned.HasBinding,
+                        scanned.Binding,
+                        scanned.Value,
                         ref writtenChoices);
                 }
 
                 _output.Append('}');
-                return true;
             }
 
             private void WriteJsonObjectDeduplicated(
@@ -390,20 +388,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 }
             }
 
-            private static bool HasDuplicatePropertyNames(JsonElement node)
-            {
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (JsonProperty p in node.EnumerateObject())
-                {
-                    if (!seen.Add(p.Name))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             private static bool TryMarkSeen(
                 string name,
@@ -467,9 +451,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             {
                 bool normalizeInstant = name == "lastUpdated";
                 bool hasValue = TryGetMember(meta, dedup, name, out JsonElement value);
-                if (normalizeInstant && hasValue && value.ValueKind == JsonValueKind.Null)
+                if (hasValue && value.ValueKind == JsonValueKind.Null)
                 {
-                    throw Invalid("Expected a FHIR instant or a full date", name);
+                    NormalizedDivergedFromInput = true;
+                    return;
                 }
 
                 if (hasValue && TryGetJsonPrimitiveScalar(value, out bool isString, out string stringLiteral))
@@ -481,6 +466,12 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             private void WriteJsonMeta(int objectStart, JsonElement value, bool editVersion)
             {
+                if (value.ValueKind == JsonValueKind.Array && TryUnwrapSingletonObjectArray(value, out JsonElement unwrappedMeta))
+                {
+                    NormalizedDivergedFromInput = true;
+                    value = unwrappedMeta;
+                }
+
                 if (IsNullOrUndefined(value))
                 {
                     if (editVersion && (_versionIdOverride is not null || _lastUpdatedOverride is not null))
@@ -639,14 +630,16 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 else
                 {
                     JsonElement complexNode = value;
-                    if (value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 1)
+                    if (value.ValueKind == JsonValueKind.Array && TryUnwrapSingletonObjectArray(value, out JsonElement unwrappedComplex))
                     {
-                        JsonElement first = value[0];
-                        if (first.ValueKind == JsonValueKind.Object)
+                        NormalizedDivergedFromInput = true;
+                        if (IsNullOrUndefined(unwrappedComplex))
                         {
-                            complexNode = first;
-                            NormalizedDivergedFromInput = true;
+                            _output.Length = start;
+                            return definition;
                         }
+
+                        complexNode = unwrappedComplex;
                     }
 
                     if (!WriteJsonComplexValue(complexNode, type, name, -1))
@@ -732,6 +725,14 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 _output.Append(quotedName);
             }
+
+            private readonly record struct ScannedProperty(
+                string Name,
+                string ElementName,
+                bool IsCompanion,
+                bool HasBinding,
+                ChildBinding Binding,
+                JsonElement Value);
         }
     }
 }

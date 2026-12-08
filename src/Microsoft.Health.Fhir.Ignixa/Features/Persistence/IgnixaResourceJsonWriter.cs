@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Ignixa.Abstractions;
+using Ignixa.Specification.Generated;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
@@ -22,6 +23,33 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
     internal static partial class IgnixaResourceJsonWriter
     {
         private static readonly ConditionalWeakTable<IFhirSchemaProvider, ConcurrentDictionary<string, FrozenDictionary<string, ChildBinding>>> ChildCache = new();
+        private static readonly ConditionalWeakTable<IFhirSchemaProvider, ConcurrentDictionary<string, FrozenSet<string>>> RequiredCodeSetCache = new();
+
+        // Firely defines these enums in its shared cross-version Hl7.Fhir.Base assembly as the union of
+        // STU3/R4/R4B/R5 literals, so older Firely parsers accept newer-version codes on these ValueSets.
+        private static readonly FrozenSet<string> FirelySharedEnumValueSets = FrozenSet.ToFrozenSet(
+            [
+                "http://hl7.org/fhir/ValueSet/bundle-type",
+                "http://hl7.org/fhir/ValueSet/filter-operator",
+                "http://hl7.org/fhir/ValueSet/http-verb",
+                "http://hl7.org/fhir/ValueSet/identifier-use",
+                "http://hl7.org/fhir/ValueSet/issue-severity",
+                "http://hl7.org/fhir/ValueSet/issue-type",
+                "http://hl7.org/fhir/ValueSet/quantity-comparator",
+            ],
+            StringComparer.Ordinal);
+
+        // Firely shares these enums across R4/R4B/R5 while STU3 uses version-specific enums.
+        private static readonly FrozenSet<string> FirelyR4SharedEnumValueSets = FrozenSet.ToFrozenSet(
+            [
+                "http://hl7.org/fhir/ValueSet/discriminator-type",
+                "http://hl7.org/fhir/ValueSet/FHIR-version",
+                "http://hl7.org/fhir/ValueSet/related-artifact-type",
+            ],
+            StringComparer.Ordinal);
+
+        private static readonly Lazy<IValueSetProvider[]> CrossVersionValueSetProviders = new(
+            static () => [new R4BValueSetProvider(), new R5ValueSetProvider()]);
 
         /// <summary>
         /// Validates and serializes a <see cref="JsonElement"/> FHIR resource object directly to canonical
@@ -166,7 +194,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                                 isPrimitive ? "_" + concreteName : null,
                                 "\"" + concreteName + "\":",
                                 isPrimitive ? "\"_" + concreteName + "\":" : null,
-                                bitIndex)))
+                                bitIndex,
+                                AllowedCodes: null)))
                         {
                             bitIndex++;
                         }
@@ -178,6 +207,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     if (target is not null)
                     {
                         bool isPrimitive = IsPrimitive(target);
+                        FrozenSet<string> allowedCodes = GetRequiredAllowedCodes(schema, parent, childName, target, metadata);
                         if (map.TryAdd(
                             childName,
                             new ChildBinding(
@@ -187,7 +217,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                                 isPrimitive ? "_" + childName : null,
                                 "\"" + childName + "\":",
                                 isPrimitive ? "\"_" + childName + "\":" : null,
-                                bitIndex)))
+                                bitIndex,
+                                allowedCodes)))
                         {
                             bitIndex++;
                         }
@@ -196,6 +227,130 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             }
 
             return map.ToFrozenDictionary(StringComparer.Ordinal);
+        }
+
+        private static FrozenSet<string> GetRequiredAllowedCodes(IFhirSchemaProvider schema, IType parent, string childName, IType target, ITypeExtended metadata)
+        {
+            if (!string.Equals(target.Info.Name, "code", StringComparison.Ordinal)
+                || metadata.Binding is not { ValueSet: { Length: > 0 } valueSetUrl } binding
+                || !string.Equals(binding.Strength, "required", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            // Firely models these two elements as plain Code / FhirString rather than Code<TEnum>,
+            // so Firely accepts any string value rather than enforcing the ValueSet binding.
+            if ((string.Equals(parent.Info.Name, "CapabilityStatement.rest.Resource", StringComparison.Ordinal)
+                    && string.Equals(childName, "type", StringComparison.Ordinal)
+                    && schema.Version != FhirVersion.Stu3)
+                || (string.Equals(parent.Info.Name, "Bundle.Link", StringComparison.Ordinal)
+                    && string.Equals(childName, "relation", StringComparison.Ordinal)))
+            {
+                return null;
+            }
+
+            IValueSetProvider valueSetProvider = schema.ValueSetProvider;
+            if (valueSetProvider is null)
+            {
+                return null;
+            }
+
+            ConcurrentDictionary<string, FrozenSet<string>> cache = RequiredCodeSetCache.GetOrCreateValue(schema);
+            return cache.GetOrAdd(
+                valueSetUrl,
+                static (url, state) =>
+                {
+                    (IFhirSchemaProvider activeSchema, IValueSetProvider provider) = state;
+                    int pipeIndex = url.IndexOf('|', StringComparison.Ordinal);
+                    string baseUrl = pipeIndex > 0 ? url[..pipeIndex] : url;
+                    string lookupUrl = provider.IsKnownValueSet(url)
+                        ? url
+                        : (provider.IsKnownValueSet(baseUrl) ? baseUrl : null);
+
+                    if (lookupUrl is null)
+                    {
+                        return null;
+                    }
+
+                    IReadOnlyList<FhirCode> codes = provider.GetCodes(lookupUrl);
+                    if (codes is null || codes.Count == 0)
+                    {
+                        return null;
+                    }
+
+                    var set = new HashSet<string>(codes.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < codes.Count; i++)
+                    {
+                        string code = codes[i].Code;
+                        if (!string.IsNullOrEmpty(code))
+                        {
+                            set.Add(code);
+                        }
+                    }
+
+                    if ((activeSchema.Version != FhirVersion.R5 && FirelySharedEnumValueSets.Contains(baseUrl))
+                        || (activeSchema.Version is FhirVersion.R4 or FhirVersion.R4B && FirelyR4SharedEnumValueSets.Contains(baseUrl)))
+                    {
+                        foreach (IValueSetProvider extraProvider in CrossVersionValueSetProviders.Value)
+                        {
+                            if (extraProvider.IsKnownValueSet(baseUrl))
+                            {
+                                IReadOnlyList<FhirCode> extraCodes = extraProvider.GetCodes(baseUrl);
+                                for (int i = 0; i < extraCodes.Count; i++)
+                                {
+                                    string code = extraCodes[i].Code;
+                                    if (!string.IsNullOrEmpty(code))
+                                    {
+                                        set.Add(code);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (activeSchema.Version is FhirVersion.Stu3 or FhirVersion.R4
+                        && string.Equals(baseUrl, "http://hl7.org/fhir/ValueSet/item-type", StringComparison.Ordinal))
+                    {
+                        // Firely's QuestionnaireItemType includes "question" across STU3/R4/R4B/R5 (without R5's "coding").
+                        set.Add("question");
+                    }
+
+                    return set.Count > 0 ? set.ToFrozenSet(StringComparer.Ordinal) : null;
+                },
+                (schema, valueSetProvider));
+        }
+
+        internal static FrozenSet<string> GetAllowedCodes(IFhirSchemaProvider schema, IType parent, string childName)
+        {
+            ConcurrentDictionary<string, FrozenDictionary<string, ChildBinding>> schemaCache = ChildCache.GetOrCreateValue(schema);
+            FrozenDictionary<string, ChildBinding> children = schemaCache.GetOrAdd(
+                parent.Info.Name,
+                static (_, state) => BuildChildMap(state.schema, state.parent),
+                (schema, parent));
+            return children.TryGetValue(childName, out ChildBinding binding) ? binding.AllowedCodes : null;
+        }
+
+        internal static bool TryUnwrapSingletonObjectArray(JsonElement array, out JsonElement singleObject)
+        {
+            singleObject = default;
+            bool found = false;
+            foreach (JsonElement item in array.EnumerateArray())
+            {
+                if (IsEffectivelyEmpty(item))
+                {
+                    continue;
+                }
+
+                if (found || item.ValueKind != JsonValueKind.Object)
+                {
+                    singleObject = default;
+                    return false;
+                }
+
+                singleObject = item;
+                found = true;
+            }
+
+            return true;
         }
 
         private static IType ResolveNonChoiceTarget(IFhirSchemaProvider schema, IType parent, string childName, ITypeExtended metadata)
@@ -256,7 +411,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             string CompanionName,
             string QuotedName,
             string QuotedCompanionName,
-            int BitIndex);
+            int BitIndex,
+            FrozenSet<string> AllowedCodes);
 
         private readonly record struct PathFrame(string Segment, int Index);
     }

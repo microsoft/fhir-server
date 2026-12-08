@@ -81,7 +81,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             _modelInfoProvider = new VersionSpecificModelInfoProvider();
             var modelInfoProvider = _modelInfoProvider;
             _schemaContext = new IgnixaSchemaContext(modelInfoProvider);
-            _firelyJsonParser = new FhirJsonParser(new ParserSettings { PermissiveParsing = true });
+#pragma warning disable CS0618 // Match FhirModule's parser settings
+            _firelyJsonParser = new FhirJsonParser(new ParserSettings { PermissiveParsing = true, TruncateDateTimeToDate = true });
+#pragma warning restore CS0618
 
             var fixture = new SearchParameterFixtureData();
             _searchParameterDefinitionManager = await fixture.GetSearchDefinitionManagerAsync();
@@ -125,10 +127,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 _searchParameterDefinitionManager,
                 Deserializers.ResourceDeserializer);
 
+#pragma warning disable CS0618 // Match FhirModule's parser settings
             _firelyParser = new FirelyImportResourceParser(
-                new FhirJsonParser(new ParserSettings { PermissiveParsing = true }),
+                new FhirJsonParser(new ParserSettings { PermissiveParsing = true, TruncateDateTimeToDate = true }),
                 _firelyWrapperFactory,
                 ResourceIdPolicy.Standard);
+#pragma warning restore CS0618
 
             var firelyWithIgnixaFhirPathIndexer = new TypedElementSearchIndexer(
                 supportedSearchParameterDefinitionManager,
@@ -147,10 +151,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 _searchParameterDefinitionManager,
                 Deserializers.ResourceDeserializer);
 
+#pragma warning disable CS0618 // Match FhirModule's parser settings
             _firelyWithIgnixaFhirPathParser = new FirelyImportResourceParser(
-                new FhirJsonParser(new ParserSettings { PermissiveParsing = true }),
+                new FhirJsonParser(new ParserSettings { PermissiveParsing = true, TruncateDateTimeToDate = true }),
                 firelyWithIgnixaFhirPathWrapperFactory,
                 ResourceIdPolicy.Standard);
+#pragma warning restore CS0618
 
             var ignixaConverterManager = new IgnixaElementToSearchValueConverterManager(
                 _codeSystemResolver,
@@ -647,6 +653,35 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 sp.Expression.Contains(".as(DateTime)", StringComparison.Ordinal) ||
                 sp.Expression.Contains(".as(Date)", StringComparison.Ordinal) ||
                 sp.Expression.Contains(".as(Uri)", StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("TrailingCommaAndComments", """{ /* comment */ "resourceType": "Patient", "id": "p-tc", "gender": "male", }""")]
+        [InlineData("EmptyMetaArray", """{"resourceType": "Patient", "id": "p-meta-empty", "meta": []}""")]
+        [InlineData("NullLastUpdated", """{"resourceType": "Patient", "id": "p-lu-null", "meta": {"lastUpdated": null}}""")]
+        [InlineData("PermissiveZeroPositiveInt", """{"resourceType": "Patient", "id": "p-rank-zero", "telecom": [{"system": "phone", "value": "555-1234", "rank": 0}]}""")]
+        [InlineData("EmptySingletonComplexArray", """{"resourceType": "Patient", "id": "p-org-empty", "managingOrganization": []}""")]
+        public void GivenPermissiveImportEdgeCases_WhenImported_ThenFirelyAndIgnixaMatch(string caseName, string rawJson)
+        {
+            ImportResource firely = _firelyParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);
+
+            Assert.Equal(firely.KeepLastUpdated, ignixa.KeepLastUpdated);
+            Assert.Equal(firely.KeepVersion, ignixa.KeepVersion);
+            Assert.Equal(firely.IsDeleted, ignixa.IsDeleted);
+            Assert.Equal(firely.ResourceWrapper.ResourceId, ignixa.ResourceWrapper.ResourceId);
+            Assert.Equal(firely.ResourceWrapper.Version, ignixa.ResourceWrapper.Version);
+
+            JsonNode fNode = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
+            JsonNode iNode = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
+            MaskLastUpdated(fNode);
+            MaskLastUpdated(iNode);
+            Assert.True(JsonNode.DeepEquals(fNode, iNode), $"[{caseName}] JSON mismatch.\nFirely: {fNode}\nIgnixa: {iNode}");
+
+            List<string> fIdx = FormatSearchIndices(firely.ResourceWrapper.SearchIndices, maskLastUpdated: true);
+            List<string> iIdx = FormatSearchIndices(ignixa.ResourceWrapper.SearchIndices, maskLastUpdated: true);
+            Assert.Equal(fIdx, iIdx);
+            AssertCompartmentParity(caseName, firely.ResourceWrapper.CompartmentIndices, ignixa.ResourceWrapper.CompartmentIndices);
         }
 
         private static void AssertCompartmentParity(string caseName, CompartmentIndices firely, CompartmentIndices ignixa)

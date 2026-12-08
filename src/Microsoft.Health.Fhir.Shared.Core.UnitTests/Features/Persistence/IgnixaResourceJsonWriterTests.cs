@@ -4,14 +4,20 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Hl7.Fhir.Introspection;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
+using Hl7.Fhir.Utility;
+using Ignixa.Abstractions;
 using Microsoft.Health.Fhir.Core;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -329,6 +335,223 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Persistence
                 string iIssued = ignixaDoc.RootElement.GetProperty("issued").GetRawText();
                 Assert.Equal(fIssued.GetRawText(), iIssued);
             }
+        }
+
+        [Theory]
+        [InlineData("""{"resourceType":"Patient","id":"p1","gender":"foo"}""")] // invalid required-binding code
+        [InlineData("""{"resourceType":"Observation","id":"o1","status":"Final","code":{"text":"x"}}""")] // wrong-case required-binding code
+        [InlineData("""{"resourceType":"Patient","id":"p1","name":[{"use":"bogus","family":"Smith"}]}""")] // invalid required-binding code on complex type
+        [InlineData("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"x"},"valueQuantity":{"value":1,"comparator":"=="}}""")] // invalid Quantity.comparator
+        [InlineData("""{"resourceType":"Bundle","id":"b1","type":"not-a-bundle-type"}""")] // invalid Bundle.type
+        [InlineData("""{"resourceType":"SearchParameter","id":"sp1","url":"http://example.org/sp","name":"sp","status":"active","code":"x","base":["Patient","NotAResource"],"type":"string"}""")] // invalid code inside array
+        [InlineData("""{"resourceType":"Patient","id":"p1","deceasedDateTime":"2020-01-01T12:00:60Z"}""")] // leap second rejected
+        [InlineData("""{"resourceType":"Patient","id":"p1","birthDate":"2020-01-01T12:00:60Z"}""")] // leap second in date rejected even with truncation
+        [InlineData("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"x"},"issued":"2020-01-01T12:00:60Z"}""")] // leap second in instant rejected
+        [InlineData("""{"resourceType":"Observation","id":"o1","status":"final","code":{"text":"x"},"valueTime":"12:00:60"}""")] // leap second in time rejected
+        [InlineData("""{"resourceType":"Patient","id":"p1","deceasedDateTime":"0001-01-01T00:00:00+14:00"}""")] // DateTimeOffset UTC underflow
+        [InlineData("""{"resourceType":"Patient","id":"p1","deceasedDateTime":"9999-12-31T23:59:59-14:00"}""")] // DateTimeOffset UTC overflow
+        [InlineData("""{"resourceType":"Patient","id":"p1","deceasedDateTime":"9999-12-31T23:59:59.99999995Z"}""")] // fractional-second rounding past DateTimeOffset.MaxValue
+        [InlineData("""{"resourceType":"Patient","id":"p1","birthDate":"9999-12-31T23:59:59.99999999Z"}""")] // fractional-second rounding overflow on truncated date
+        public void GivenInvalidRequiredCodesLeapSecondsOrOutOfRangeTemporals_WhenWritten_ThenBothFirelyAndIgnixaReject(string json)
+        {
+            Assert.NotNull(Record.Exception(() => _firelyParser.Parse<Resource>(json)));
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            Assert.Throws<FormatException>(() => IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema));
+        }
+
+        [Fact]
+        public void GivenAllRequiredBoundCodeElements_WhenComparedAgainstFirelyModel_ThenAllowedCodesMatchFirelyExactly()
+        {
+            IFhirSchemaProvider schema = _schemaContext.Schema;
+            ModelInspector inspector = ModelInspector.ForAssembly(typeof(Patient).Assembly);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var mismatches = new List<string>();
+            int checkedCount = 0;
+
+            void Walk(IType type, ClassMapping mapping, string path)
+            {
+                if (type is null || mapping is null || !visited.Add($"{type.Info.Name}|{mapping.NativeType.FullName}"))
+                {
+                    return;
+                }
+
+                foreach (IType child in type.Children)
+                {
+                    if (child is not ITypeExtended meta || child.Info.IsChoiceElement)
+                    {
+                        continue;
+                    }
+
+                    string childName = child.Info.Name;
+                    PropertyMapping prop = mapping.FindMappedElementByName(childName);
+                    if (prop is null)
+                    {
+                        continue;
+                    }
+
+                    string childPath = $"{path}.{childName}";
+                    IType target = meta.ContentReference is { Length: > 0 } contentRef
+                        ? schema.GetTypeDefinition(contentRef.TrimStart('#'))
+                        : meta.DefaultTypeName is "BackboneElement" or "BackboneType" or "Element"
+                            && schema.GetTypeDefinition($"{type.Info.Name}.{childName}") is IType backbone
+                            ? backbone
+                            : meta.DefaultTypeName is null ? null : schema.GetTypeDefinition(meta.DefaultTypeName);
+
+                    if (target is null)
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(target.Info.Name, "code", StringComparison.Ordinal))
+                    {
+                        FrozenSet<string> ignixaAllowed = IgnixaResourceJsonWriter.GetAllowedCodes(schema, type, childName);
+                        Type implType = prop.ImplementingType;
+                        Type enumType = implType is not null && implType.IsGenericType && implType.GetGenericTypeDefinition() == typeof(Code<>)
+                            ? implType.GetGenericArguments()[0]
+                            : null;
+
+                        if (enumType is null)
+                        {
+                            if (ignixaAllowed is not null)
+                            {
+                                mismatches.Add($"{childPath}: Firely has no enum ({implType?.Name}) but Ignixa restricts to {ignixaAllowed.Count} codes");
+                            }
+                        }
+                        else
+                        {
+                            checkedCount++;
+                            HashSet<string> firelyCodes = Enum.GetValues(enumType)
+                                .Cast<Enum>()
+                                .Select(e => e.GetLiteral())
+                                .Where(l => !string.IsNullOrEmpty(l))
+                                .ToHashSet(StringComparer.Ordinal);
+
+                            if (ignixaAllowed is null)
+                            {
+                                mismatches.Add($"{childPath}: Firely enforces Code<{enumType.Name}> ({firelyCodes.Count} codes) but Ignixa has no allowed set");
+                            }
+                            else
+                            {
+                                string[] missing = firelyCodes.Except(ignixaAllowed, StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                                string[] extra = ignixaAllowed.Except(firelyCodes, StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                                if (missing.Length > 0 || extra.Length > 0)
+                                {
+                                    mismatches.Add($"{childPath}: missing=[{string.Join(",", missing)}] extra=[{string.Join(",", extra)}]");
+                                }
+                            }
+                        }
+                    }
+                    else if (prop.ImplementingType is not null)
+                    {
+                        ClassMapping childMapping = inspector.FindOrImportClassMapping(prop.ImplementingType);
+                        if (childMapping is not null)
+                        {
+                            Walk(target, childMapping, childPath);
+                        }
+                    }
+                }
+            }
+
+            foreach (string resourceName in schema.ResourceTypeNames)
+            {
+                IType resourceType = schema.GetTypeDefinition(resourceName);
+                ClassMapping classMapping = inspector.FindClassMapping(resourceName);
+                if (resourceType is not null && classMapping is not null)
+                {
+                    Walk(resourceType, classMapping, resourceName);
+                }
+            }
+
+            Assert.True(checkedCount > 250, $"Expected to verify >250 Firely Code<T> elements, verified {checkedCount}");
+            Assert.True(mismatches.Count == 0, $"Required-code parity mismatches ({mismatches.Count}):\n" + string.Join("\n", mismatches));
+        }
+
+        [Theory]
+        [InlineData("""{"resourceType":"Patient","id":"p1","gender":""}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","gender":"   "}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","gender":" male "}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","telecom":[{"rank":0}]}""")]
+        [InlineData("""{"resourceType":"Bundle","id":"b1","type":"collection","total":-1}""")]
+        [InlineData("""{"resourceType":"Bundle","id":"b1","type":"subscription-notification"}""")]
+        [InlineData("""{"resourceType":"OperationOutcome","id":"oo1","issue":[{"severity":"success","code":"success"}]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","deceasedDateTime":"9999-12-31T23:59:59.99999994Z"}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","managingOrganization":[]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","managingOrganization":[null]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","managingOrganization":[[]]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","managingOrganization":[null,{"reference":"Organization/1"}]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","meta":[]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","meta":[null]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","meta":[[]]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","meta":[null,{"profile":["http://example.org/p"]}]}""")]
+        [InlineData("""{"resourceType":"Patient","id":"p1","meta":{"lastUpdated":null}}""")]
+        public void GivenPermissiveEdgeCases_WhenWritten_ThenMatchesFirely(string json)
+        {
+            Resource firelyPoco = _firelyParser.Parse<Resource>(json);
+            RawResource firelyRaw = _firelyRawFactory.Create(firelyPoco.ToResourceElement(), keepMeta: true, keepVersion: true);
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema);
+
+            string diff = FindFirstJsonDiff("$", JsonNode.Parse(firelyRaw.Data), JsonNode.Parse(ignixaJson));
+            Assert.True(diff is null, $"Permissive edge-case mismatch at {diff}\nFirely: {firelyRaw.Data}\nIgnixa: {ignixaJson}");
+        }
+
+        [Fact]
+        public void GivenDeeplyNestedDuplicateKeys_WhenWritten_ThenCompletesInLinearTimeAndMatchesFirely()
+        {
+            // A duplicate key appearing AFTER a nested child at every level caused O(2^depth) rewinds
+            // (2^29 = 536M visits on a ~3 KB payload) when duplicate detection happened mid-emission.
+            const int depth = 29;
+            string current = """{"url":"http://example.org/leaf","valueString":"ok"}""";
+            for (int i = 0; i < depth; i++)
+            {
+                current = $$"""{"url":"http://example.org/lvl-{{i}}-old","extension":[{{current}}],"url":"http://example.org/lvl-{{i}}-new"}""";
+            }
+
+            string json = $$"""{"resourceType":"Patient","id":"dup-deep","extension":[{{current}}],"id":"dup-deep-final"}""";
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            Stopwatch sw = Stopwatch.StartNew();
+            string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema, out bool diverged);
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Expected linear-time duplicate resolution, took {sw.Elapsed}");
+            Assert.True(diverged);
+            AssertNoDuplicateJsonKeys(ignixaJson);
+
+            Resource firelyPoco = _firelyParser.Parse<Resource>(json);
+            RawResource firelyRaw = _firelyRawFactory.Create(firelyPoco.ToResourceElement(), keepMeta: true, keepVersion: true);
+            string diff = FindFirstJsonDiff("$", JsonNode.Parse(firelyRaw.Data), JsonNode.Parse(ignixaJson));
+            Assert.True(diff is null, $"Deep duplicate-key mismatch at {diff}");
+        }
+
+        [Fact]
+        public void GivenLargePrimitiveExtensionArray_WhenWritten_ThenCompletesInLinearTime()
+        {
+            // Indexed JsonElement[i] lookup on arrays of objects is O(i), making large _given arrays O(N^2).
+            const int count = 20_000;
+            var sb = new StringBuilder((count * 12) + 64);
+            sb.Append("""{"resourceType":"Patient","id":"p1","name":[{"_given":[""");
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
+                sb.Append("""{"id":"a"}""");
+            }
+
+            sb.Append("]}]}");
+
+            using JsonDocument doc = JsonDocument.Parse(sb.ToString());
+            Stopwatch sw = Stopwatch.StartNew();
+            string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema);
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Expected linear-time primitive extension array emission, took {sw.Elapsed}");
+            Assert.StartsWith("""{"resourceType":"Patient","id":"p1","name":[{"_given":[{"id":"a"}""", ignixaJson, StringComparison.Ordinal);
         }
 
         private static void AssertNoDuplicateJsonKeys(string json)

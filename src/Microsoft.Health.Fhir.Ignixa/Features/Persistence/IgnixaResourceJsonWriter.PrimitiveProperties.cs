@@ -37,7 +37,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 if (!metadataOnly && TryGetJsonPrimitiveScalar(value, out bool isString, out string stringLiteral))
                 {
                     WriteKnownPropertyName(binding.QuotedName, objectStart);
-                    WriteJsonPrimitiveValue(value, isString, stringLiteral, type, valueErrorSegment, -1, normalizeInstant);
+                    WriteJsonPrimitiveValue(value, isString, stringLiteral, type, valueErrorSegment, -1, normalizeInstant, binding.AllowedCodes);
                 }
 
                 if (hasMetadata)
@@ -77,10 +77,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 Writer metadataWriter = null;
                 bool hasValues = false;
                 bool hasMetadata = false;
+                bool isValuesArray = values.ValueKind == JsonValueKind.Array;
+                bool isCompanionsArray = companions.ValueKind == JsonValueKind.Array;
+                JsonElement.ArrayEnumerator valuesEnumerator = isValuesArray ? values.EnumerateArray() : default;
+                JsonElement.ArrayEnumerator companionsEnumerator = isCompanionsArray ? companions.EnumerateArray() : default;
+
                 for (int i = 0; i < count; i++)
                 {
-                    JsonElement input = JsonSlot(values, i);
-                    JsonElement companion = JsonSlot(companions, i);
+                    JsonElement input = isValuesArray
+                        ? (valuesEnumerator.MoveNext() ? valuesEnumerator.Current : default)
+                        : (i == 0 ? values : default);
+                    JsonElement companion = isCompanionsArray
+                        ? (companionsEnumerator.MoveNext() ? companionsEnumerator.Current : default)
+                        : (i == 0 ? companions : default);
                     bool hasItemMetadata = TryGetJsonPrimitiveMetadata(input, companion, valueErrorSegment, binding.CompanionName, i, out JsonElement metadata);
                     bool hasScalar = TryGetJsonPrimitiveScalar(input, out bool isString, out string stringLiteral);
                     int metadataStart = 0;
@@ -134,7 +143,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         }
                         else
                         {
-                            WriteJsonPrimitiveValue(slot.Value, slot.IsString, slot.StringLiteral, type, valueErrorSegment, slot.SlotIndex);
+                            WriteJsonPrimitiveValue(slot.Value, slot.IsString, slot.StringLiteral, type, valueErrorSegment, slot.SlotIndex, allowedCodes: binding.AllowedCodes);
                         }
                     }
 
@@ -253,9 +262,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             private static int JsonSlotCount(JsonElement node) =>
                 node.ValueKind == JsonValueKind.Array ? node.GetArrayLength() : IsNullOrUndefined(node) ? 0 : 1;
-
-            private static JsonElement JsonSlot(JsonElement node, int index) =>
-                node.ValueKind == JsonValueKind.Array ? (index < node.GetArrayLength() ? node[index] : default) : (index == 0 ? node : default);
 
             private readonly record struct JsonPrimitiveSlot(bool HasValue, JsonElement Value, bool IsString, string StringLiteral, int SlotIndex, int MetadataStart, int MetadataLength);
         }

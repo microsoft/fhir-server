@@ -57,6 +57,24 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             "extension",
         };
 
+        // Subset of StrictOnEmptyFunctions whose output items come directly from the focus collection
+        // without changing element context. Walking right-to-left past these preserves the trailing
+        // child property name; re-rooting functions (select, resolve) must clear it, and extension()
+        // explicitly maps to the "extension" child property on its focus.
+        private static readonly HashSet<string> StrictFocusPreservingFunctions = new(StringComparer.Ordinal)
+        {
+            "where",
+            "ofType",
+            "as",
+            "first",
+            "last",
+            "tail",
+            "skip",
+            "take",
+            "single",
+            "distinct",
+        };
+
         private readonly ISupportedSearchParameterDefinitionManager _searchParameterDefinitionManager;
         private readonly IgnixaElementToSearchValueConverterManager _converterManager;
         private readonly IgnixaLightweightReferenceResolver _referenceResolver;
@@ -873,7 +891,15 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                         lastChildName = child.ChildName;
                         current = child.Focus;
                         break;
+                    case FunctionCallExpression func when func.Focus is not null && string.Equals(func.FunctionName, "extension", StringComparison.Ordinal):
+                        lastChildName = "extension";
+                        current = func.Focus;
+                        break;
+                    case FunctionCallExpression func when func.Focus is not null && StrictFocusPreservingFunctions.Contains(func.FunctionName):
+                        current = func.Focus;
+                        break;
                     case FunctionCallExpression func when func.Focus is not null && StrictOnEmptyFunctions.Contains(func.FunctionName):
+                        lastChildName = null;
                         current = func.Focus;
                         break;
                     case ScopeExpression scope when string.Equals(scope.ScopeName, "that", StringComparison.Ordinal):

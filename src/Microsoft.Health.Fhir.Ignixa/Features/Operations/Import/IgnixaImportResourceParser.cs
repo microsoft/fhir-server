@@ -36,6 +36,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
     {
         private const int MaxSoftDeleteExtensionRemovals = 1000;
 
+        // Match Newtonsoft.Json's permissive JSON reader used by Firely's FhirJsonParser.
+        private static readonly JsonDocumentOptions PermissiveJsonDocumentOptions = new()
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip,
+        };
+
         private readonly IgnixaSchemaContext _schemaContext;
         private readonly IIgnixaElementSearchIndexer _searchIndexer;
         private readonly ICompartmentIndexer _compartmentIndexer;
@@ -191,7 +198,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
 
             try
             {
-                return JsonDocument.Parse(rawResource);
+                return JsonDocument.Parse(rawResource, PermissiveJsonDocumentOptions);
             }
             catch (JsonException exception)
             {
@@ -222,13 +229,23 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 return (null, null);
             }
 
+            if (metaElement.ValueKind == JsonValueKind.Array && IgnixaResourceJsonWriter.TryUnwrapSingletonObjectArray(metaElement, out JsonElement unwrappedMeta))
+            {
+                if (unwrappedMeta.ValueKind == JsonValueKind.Undefined)
+                {
+                    return (null, null);
+                }
+
+                metaElement = unwrappedMeta;
+            }
+
             if (metaElement.ValueKind != JsonValueKind.Object)
             {
                 throw new FormatException($"Expected a Meta object at '{resourceType}.meta'.");
             }
 
             DateTimeOffset? parsedLastUpdated = null;
-            if (metaElement.TryGetProperty("lastUpdated", out JsonElement luElement))
+            if (metaElement.TryGetProperty("lastUpdated", out JsonElement luElement) && luElement.ValueKind != JsonValueKind.Null)
             {
                 if (luElement.ValueKind != JsonValueKind.String)
                 {
@@ -271,8 +288,17 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         /// </summary>
         private static bool IsSoftDeleted(JsonElement root, string resourceType, IFhirSchemaProvider schema)
         {
-            if (!root.TryGetProperty("meta", out JsonElement meta) ||
-                meta.ValueKind != JsonValueKind.Object ||
+            if (!root.TryGetProperty("meta", out JsonElement meta))
+            {
+                return false;
+            }
+
+            if (meta.ValueKind == JsonValueKind.Array && IgnixaResourceJsonWriter.TryUnwrapSingletonObjectArray(meta, out JsonElement unwrappedMeta))
+            {
+                meta = unwrappedMeta;
+            }
+
+            if (meta.ValueKind != JsonValueKind.Object ||
                 !meta.TryGetProperty("extension", out JsonElement extensionElement) ||
                 extensionElement.ValueKind == JsonValueKind.Null)
             {
