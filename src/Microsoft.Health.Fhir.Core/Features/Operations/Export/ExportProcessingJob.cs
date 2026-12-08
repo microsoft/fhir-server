@@ -338,6 +338,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             IReadOnlyList<(long StartId, long EndId, int Count)> subRanges;
             using (IScoped<ISearchService> searchService = _searchServiceFactory.Invoke())
             {
+                // Count all rows, not only active ones, the same as the orchestrator. The ranged export query also returns
+                // versions that became history or were deleted after the export started. If those rows weren't counted,
+                // a sub-range could hold more rows than the batch size. The search would then return a continuation token
+                // that the ranged query ignores, and the export would read the same page again.
                 subRanges = await searchService.Value.GetSurrogateIdRanges(
                     resourceType,
                     failedRange.StartId,
@@ -346,7 +350,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     numberOfRanges,
                     true,
                     cancellationToken,
-                    true);
+                    activeOnly: false);
             }
 
             if (subRanges == null || subRanges.Count == 0)
@@ -359,9 +363,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 ThrowOomJobFailure(record, oomEx);
             }
 
-            // Sub-range boundaries come from active resources only, but the ranged export query also returns
-            // resources that became history after the export started. Stretch the sub-ranges so together they
-            // cover the whole failed range with no gaps.
+            // Together the sub-ranges must cover the whole failed range with no gaps, so stretch each one up to the next.
             List<(long StartId, long EndId, int Count)> orderedRanges = subRanges.OrderBy(range => range.StartId).ToList();
             long nextStartId = failedRange.StartId;
             for (int i = 0; i < orderedRanges.Count && nextStartId <= failedRange.EndId; i++)

@@ -504,7 +504,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<int>(),
                 true,
                 Arg.Any<CancellationToken>(),
-                true);
+                false);
 
             // Verify sub-ranges were processed with reduced batch size (100 / 10 = 10)
             Assert.Single(capturedStartIds);
@@ -519,7 +519,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             // Arrange
             var runs = new List<SubRangeRun>();
             var mediator = Substitute.For<IMediator>();
-            var processingJob = CreateSplitTestProcessingJob(runs, mediator, subRange => OperationStatus.Completed, null, (100, 133, 10), (134, 166, 10), (167, 200, 10));
+            var processingJob = CreateSplitTestProcessingJob(runs, mediator, subRange => OperationStatus.Completed, null, null, (100, 133, 10), (134, 166, 10), (167, 200, 10));
 
             // Act
             string result = await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
@@ -546,6 +546,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 runs,
                 mediator,
                 subRange => subRange == 2 ? OperationStatus.Failed : OperationStatus.Completed,
+                null,
                 null,
                 (100, 133, 10),
                 (134, 166, 10),
@@ -574,6 +575,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 mediator,
                 subRange => OperationStatus.Completed,
                 subRange => cancellationTokenSource.Cancel(),
+                null,
                 (100, 133, 10),
                 (134, 166, 10),
                 (167, 200, 10));
@@ -593,13 +595,46 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         {
             // Arrange
             var runs = new List<SubRangeRun>();
-            var processingJob = CreateSplitTestProcessingJob(runs, Substitute.For<IMediator>(), subRange => OperationStatus.Completed, null, (150, 180, 10), (110, 130, 10));
+            var processingJob = CreateSplitTestProcessingJob(runs, Substitute.For<IMediator>(), subRange => OperationStatus.Completed, null, null, (150, 180, 10), (110, 130, 10));
 
             // Act
             await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
 
             // Assert
             Assert.Equal(new[] { ("100", "130"), ("131", "200") }, runs.Select(run => (run.StartSurrogateId, run.EndSurrogateId)));
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenALaterSubRangeOomsAgain_ThenEarlierOutputIsKeptAndTheFailedAttemptIsDropped()
+        {
+            // Arrange
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => OperationStatus.Completed,
+                null,
+                subRange => subRange == 2,
+                (100, 133, 10),
+                (134, 150, 10),
+                (151, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            string result = await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
+
+            // Assert
+            // Sub-range 2 writes 500 bytes and runs out of memory, then is retried last as sub-range 5.
+            Assert.Equal(("134", "150"), (runs[^1].StartSurrogateId, runs[^1].EndSurrogateId));
+            Assert.Equal(10 + 30 + 40, runs[^1].DataSizeAtStart);
+
+            var resultRecord = JsonConvert.DeserializeObject<ExportJobRecord>(result);
+            Assert.Equal(4, resultRecord.Output[KnownResourceTypes.Patient].Count);
+            Assert.Equal(10 + 30 + 40 + 50, GetTotalBytes(resultRecord));
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Completed) && n.DataSize == 130),
+                Arg.Any<CancellationToken>());
         }
 
         [Fact]
@@ -640,13 +675,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
         /// <summary>
         /// Creates a processing job whose first task writes data, leaves a progress bookmark, and then throws OOM.
-        /// Each sub-range task after the split writes 10 bytes times its 1-based index.
+        /// Each sub-range task after the split writes 10 bytes times its 1-based index. A sub-range selected by
+        /// <paramref name="oomOnSubRange"/> writes 500 bytes and then throws OOM instead.
         /// </summary>
         private static ExportProcessingJob CreateSplitTestProcessingJob(
             List<SubRangeRun> runs,
             IMediator mediator,
             Func<int, OperationStatus> statusForSubRange,
             Action<int> onSubRange,
+            Func<int, bool> oomOnSubRange,
             params (long StartId, long EndId, int Count)[] splitRanges)
         {
             int callCount = 0;
@@ -671,6 +708,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                     runs.Add(new SubRangeRun(record.StartSurrogateId, record.EndSurrogateId, record.Progress, GetTotalBytes(record), mockJob.SuppressMetricsNotification));
                     onSubRange?.Invoke(subRange);
 
+                    if (oomOnSubRange?.Invoke(subRange) == true)
+                    {
+                        AddOutputBytes(record, 500);
+                        throw new OutOfMemoryException("Simulated OOM in a sub-range");
+                    }
+
                     AddOutputBytes(record, subRange * 10);
                     record.Progress = new ExportJobProgress(null, 1);
                     record.Status = statusForSubRange(subRange);
@@ -694,7 +737,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<int>(),
                 Arg.Any<bool>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<bool>()).Returns(splitRanges.ToList());
+                Arg.Any<bool>()).Returns(x => (IReadOnlyList<(long StartId, long EndId, int Count)>)splitRanges
+                    .Where(range => range.EndId >= x.ArgAt<long>(1) && range.StartId <= x.ArgAt<long>(2))
+                    .ToList());
 
             var scoped = Substitute.For<IScoped<ISearchService>>();
             scoped.Value.Returns(searchService);
