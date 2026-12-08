@@ -7,7 +7,6 @@ using System;
 using System.Buffers;
 using System.Collections.Frozen;
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -341,69 +340,131 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             private void WriteBase64(string text, string errorSegment, int errorIndex)
             {
-                string compact = text;
-                if (text.AsSpan().IndexOfAny(Base64Whitespace) >= 0)
-                {
-                    var sb = new StringBuilder(text.Length);
-                    foreach (char c in text)
-                    {
-                        if (c is not (' ' or '\t' or '\r' or '\n'))
-                        {
-                            sb.Append(c);
-                        }
-                    }
+                const int ChunkChars = 4096;
+                const int ChunkBytes = ChunkChars / 4 * 3;
+                ReadOnlySpan<char> span = text.AsSpan();
+                Span<byte> decodeBuf = stackalloc byte[ChunkBytes];
 
-                    compact = sb.ToString();
-                }
-
-                if ((compact.Length & 3) != 0)
+                if (span.IndexOfAny(Base64Whitespace) < 0)
                 {
-                    throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
-                }
-
-                int decodedMaxLength = compact.Length / 4 * 3;
-                byte[] rented = decodedMaxLength > 0 ? ArrayPool<byte>.Shared.Rent(decodedMaxLength) : Array.Empty<byte>();
-                try
-                {
-                    if (!Convert.TryFromBase64String(compact, rented.AsSpan(0, decodedMaxLength), out int written))
+                    if ((span.Length & 3) != 0)
                     {
                         throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
                     }
 
-                    // Only the final 4-character quantum can contain non-zero unused padding bits.
-                    if (compact.Length >= 4 && compact[^1] == '=')
+                    for (int offset = 0; offset < span.Length; offset += ChunkChars)
                     {
-                        int tailBytes = compact[^2] == '=' ? 1 : 2;
-                        Span<char> canonicalTail = stackalloc char[4];
-                        if (!Convert.TryToBase64Chars(rented.AsSpan(written - tailBytes, tailBytes), canonicalTail, out int charsWritten)
-                            || charsWritten != 4
-                            || !canonicalTail.SequenceEqual(compact.AsSpan(compact.Length - 4, 4)))
+                        int chunkLen = Math.Min(ChunkChars, span.Length - offset);
+                        ReadOnlySpan<char> chunk = span.Slice(offset, chunkLen);
+                        bool isFinalChunk = offset + chunkLen == span.Length;
+
+                        if (!Convert.TryFromBase64Chars(chunk, decodeBuf, out int written)
+                            || (!isFinalChunk && written != chunkLen / 4 * 3))
                         {
-                            throw Invalid("Invalid base64Binary padding bits", errorSegment, errorIndex);
+                            throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
+                        }
+
+                        if (isFinalChunk && chunkLen >= 4 && chunk[^1] == '=')
+                        {
+                            ValidateBase64PaddingBits(chunk[^4..], decodeBuf, written, errorSegment, errorIndex);
+                        }
+                    }
+
+                    // Validated base64 characters are strictly ASCII [A-Za-z0-9+/=] and need no JSON escaping.
+                    _output.Append('"');
+                    _output.Append(span);
+                    _output.Append('"');
+                    return;
+                }
+
+                Span<char> charBuf = stackalloc char[ChunkChars];
+                int bufLen = 0;
+                bool sawPadding = false;
+                _output.Append('"');
+
+                while (!span.IsEmpty)
+                {
+                    int wsIndex = span.IndexOfAny(Base64Whitespace);
+                    ReadOnlySpan<char> run = wsIndex < 0 ? span : span.Slice(0, wsIndex);
+                    span = wsIndex < 0 ? ReadOnlySpan<char>.Empty : span.Slice(wsIndex + 1);
+
+                    while (!run.IsEmpty)
+                    {
+                        if (sawPadding)
+                        {
+                            throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
+                        }
+
+                        int take = Math.Min(ChunkChars - bufLen, run.Length);
+                        run.Slice(0, take).CopyTo(charBuf.Slice(bufLen));
+                        bufLen += take;
+                        run = run.Slice(take);
+
+                        if (bufLen == ChunkChars)
+                        {
+                            if (!Convert.TryFromBase64Chars(charBuf, decodeBuf, out int written))
+                            {
+                                throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
+                            }
+
+                            if (written < ChunkBytes)
+                            {
+                                sawPadding = true;
+                                ValidateBase64PaddingBits(charBuf.Slice(ChunkChars - 4, 4), decodeBuf, written, errorSegment, errorIndex);
+                            }
+
+                            _output.Append(charBuf);
+                            bufLen = 0;
                         }
                     }
                 }
-                finally
+
+                if (bufLen > 0)
                 {
-                    if (rented.Length > 0)
+                    if (sawPadding || (bufLen & 3) != 0)
                     {
-                        ArrayPool<byte>.Shared.Return(rented);
+                        throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
                     }
+
+                    ReadOnlySpan<char> tail = charBuf.Slice(0, bufLen);
+                    if (!Convert.TryFromBase64Chars(tail, decodeBuf, out int written))
+                    {
+                        throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
+                    }
+
+                    if (tail[^1] == '=')
+                    {
+                        ValidateBase64PaddingBits(tail[^4..], decodeBuf, written, errorSegment, errorIndex);
+                    }
+
+                    _output.Append(tail);
                 }
 
-                if (!ReferenceEquals(compact, text))
+                _output.Append('"');
+            }
+
+            private void ValidateBase64PaddingBits(
+                ReadOnlySpan<char> finalQuantum,
+                ReadOnlySpan<byte> decodedChunk,
+                int decodedLength,
+                string errorSegment,
+                int errorIndex)
+            {
+                int tailBytes = finalQuantum[2] == '=' ? 1 : 2;
+                Span<char> canonicalTail = stackalloc char[4];
+                if (!Convert.TryToBase64Chars(decodedChunk.Slice(decodedLength - tailBytes, tailBytes), canonicalTail, out int charsWritten)
+                    || charsWritten != 4
+                    || !canonicalTail.SequenceEqual(finalQuantum))
                 {
-                    NormalizedDivergedFromInput = true;
+                    throw Invalid("Invalid base64Binary padding bits", errorSegment, errorIndex);
                 }
-
-                WriteString(compact);
             }
 
             private void WriteString(string value)
             {
                 ReadOnlySpan<char> span = value.AsSpan();
-                int firstSpecial = span.IndexOfAnyExcept(SafeAsciiJsonChars);
-                if (firstSpecial < 0)
+                int pos = span.IndexOfAnyExcept(SafeAsciiJsonChars);
+                if (pos < 0)
                 {
                     _output.Append('"');
                     _output.Append(span);
@@ -412,10 +473,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 }
 
                 _output.Append('"');
+                Span<char> hex = stackalloc char[6];
+                hex[0] = '\\';
+                hex[1] = 'u';
                 int runStart = 0;
-                for (int i = firstSpecial; i < span.Length; i++)
+                while (pos < span.Length)
                 {
-                    char character = span[i];
+                    char character = span[pos];
                     string escape = character switch
                     {
                         '"' => "\\\"",
@@ -430,33 +494,52 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                     if (escape is not null)
                     {
-                        if (i > runStart)
+                        if (pos > runStart)
                         {
-                            _output.Append(span.Slice(runStart, i - runStart));
+                            _output.Append(span.Slice(runStart, pos - runStart));
                         }
 
                         _output.Append(escape);
-                        runStart = i + 1;
+                        runStart = ++pos;
                     }
                     else if (character is < '\u0020' or '\u0085' or '\u2028' or '\u2029')
                     {
-                        if (i > runStart)
+                        if (pos > runStart)
                         {
-                            _output.Append(span.Slice(runStart, i - runStart));
+                            _output.Append(span.Slice(runStart, pos - runStart));
                         }
 
-                        _output.Append("\\u");
-                        _output.Append(((int)character).ToString("x4", CultureInfo.InvariantCulture));
-                        runStart = i + 1;
+                        const string HexDigits = "0123456789abcdef";
+                        hex[2] = HexDigits[(character >> 12) & 0xF];
+                        hex[3] = HexDigits[(character >> 8) & 0xF];
+                        hex[4] = HexDigits[(character >> 4) & 0xF];
+                        hex[5] = HexDigits[character & 0xF];
+                        _output.Append(hex);
+                        runStart = ++pos;
                     }
                     else if (char.IsSurrogate(character))
                     {
-                        if (i + 1 == span.Length || !char.IsSurrogatePair(character, span[i + 1]))
+                        if (pos + 1 == span.Length || !char.IsSurrogatePair(character, span[pos + 1]))
                         {
                             throw new FormatException("Cannot write an unpaired UTF-16 surrogate to JSON.");
                         }
 
-                        i++;
+                        pos += 2;
+                    }
+                    else
+                    {
+                        pos++;
+                    }
+
+                    if (pos < span.Length)
+                    {
+                        int next = span.Slice(pos).IndexOfAnyExcept(SafeAsciiJsonChars);
+                        if (next < 0)
+                        {
+                            break;
+                        }
+
+                        pos += next;
                     }
                 }
 

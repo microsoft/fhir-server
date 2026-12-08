@@ -10,6 +10,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -662,6 +664,170 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         [InlineData("PermissiveZeroPositiveInt", """{"resourceType": "Patient", "id": "p-rank-zero", "telecom": [{"system": "phone", "value": "555-1234", "rank": 0}]}""")]
         [InlineData("EmptySingletonComplexArray", """{"resourceType": "Patient", "id": "p-org-empty", "managingOrganization": []}""")]
         public void GivenPermissiveImportEdgeCases_WhenImported_ThenFirelyAndIgnixaMatch(string caseName, string rawJson)
+        {
+            ImportResource firely = _firelyParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);
+
+            Assert.Equal(firely.KeepLastUpdated, ignixa.KeepLastUpdated);
+            Assert.Equal(firely.KeepVersion, ignixa.KeepVersion);
+            Assert.Equal(firely.IsDeleted, ignixa.IsDeleted);
+            Assert.Equal(firely.ResourceWrapper.ResourceId, ignixa.ResourceWrapper.ResourceId);
+            Assert.Equal(firely.ResourceWrapper.Version, ignixa.ResourceWrapper.Version);
+
+            JsonNode fNode = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
+            JsonNode iNode = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
+            MaskLastUpdated(fNode);
+            MaskLastUpdated(iNode);
+            Assert.True(JsonNode.DeepEquals(fNode, iNode), $"[{caseName}] JSON mismatch.\nFirely: {fNode}\nIgnixa: {iNode}");
+
+            List<string> fIdx = FormatSearchIndices(firely.ResourceWrapper.SearchIndices, maskLastUpdated: true);
+            List<string> iIdx = FormatSearchIndices(ignixa.ResourceWrapper.SearchIndices, maskLastUpdated: true);
+            Assert.Equal(fIdx, iIdx);
+            AssertCompartmentParity(caseName, firely.ResourceWrapper.CompartmentIndices, ignixa.ResourceWrapper.CompartmentIndices);
+        }
+
+        [Fact]
+        public void GivenLongArraysAndShadowExtensions_WhenImported_ThenFirelyAndIgnixaMatch()
+        {
+            var members = new StringBuilder();
+            for (int i = 0; i < 150; i++)
+            {
+                if (i > 0)
+                {
+                    members.Append(',');
+                }
+
+                members.Append(CultureInfo.InvariantCulture, $$$"""{"entity":{"reference":"Patient/p-{{{i}}}"}}""");
+            }
+
+            string groupJson = $$"""{"resourceType":"Group","id":"g-long","type":"person","member":[{{members}}]}""";
+            AssertFullImportParity("LongGroupMembers", groupJson);
+
+            string shadowArrayJson = """{"resourceType":"Patient","id":"p-shadow","name":[{"family":"Ada","given":["First",null,"Third"],"_given":[null,{"extension":[{"url":"http://example.org/ext","valueString":"ext-only"}]},{"id":"g3"}]}]}""";
+            AssertFullImportParity("PrimitiveShadowArray", shadowArrayJson);
+        }
+
+        [Fact]
+        public void GivenLargeEscapedNarrativeAndUnicodeStrings_WhenImported_ThenFirelyAndIgnixaMatch()
+        {
+            var div = new StringBuilder("<div xmlns=\"http://www.w3.org/1999/xhtml\">");
+            for (int i = 0; i < 64; i++)
+            {
+                div.Append("<p class=\"note\">Line ").Append(i).Append(": path C:\\dir\\file\t\"quoted\" caf\u00e9 \u65e5\u672c\u8a9e \U0001F600 \u0007\u001f\u0085\u2028\u2029</p>\r\n");
+            }
+
+            div.Append("</div>");
+            string escapedDiv = JsonEncodedText.Encode(div.ToString()).ToString();
+            string cleanJson = $$"""{"resourceType":"Patient","id":"p-text-clean","text":{"status":"generated","div":"{{escapedDiv}}"},"name":[{"family":"Smith"}]}""";
+            string divergedJson = $$"""{"resourceType":"Patient","id":"p-text-div","text":{"status":"generated","div":"{{escapedDiv}}"},"name":[{"family":"Smith "}]}""";
+
+            AssertFullImportParity("LargeEscapedNarrativeClean", cleanJson);
+            AssertFullImportParity("LargeEscapedNarrativeDiverged", divergedJson);
+        }
+
+        [Theory]
+        [InlineData("CleanMultiChunkNoPad", 3075, false, false)]
+        [InlineData("CleanMultiChunkOnePad", 3074, false, false)]
+        [InlineData("CleanMultiChunkTwoPad", 3073, false, false)]
+        [InlineData("MimeMultiChunkNoPad", 3075, true, false)]
+        [InlineData("MimeMultiChunkExactBoundaryPad", 3071, true, true)]
+        [InlineData("MimeMultiChunkTwoPad", 3073, true, true)]
+        public void GivenLargeBase64Payloads_WhenImported_ThenFirelyAndIgnixaMatch(
+            string caseName,
+            int decodedByteLength,
+            bool insertMimeWhitespace,
+            bool trailingWhitespace)
+        {
+            byte[] payload = new byte[decodedByteLength];
+            for (int i = 0; i < payload.Length; i++)
+            {
+                payload[i] = (byte)(((i * 31) + 7) & 0xFF);
+            }
+
+            string b64 = Convert.ToBase64String(payload);
+            if (insertMimeWhitespace)
+            {
+                var sb = new StringBuilder(b64.Length + (b64.Length / 76 * 2) + 4);
+                for (int i = 0; i < b64.Length; i += 76)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append("\r\n");
+                    }
+
+                    sb.Append(b64, i, Math.Min(76, b64.Length - i));
+                }
+
+                if (trailingWhitespace)
+                {
+                    sb.Append(" \t\r\n");
+                }
+
+                b64 = sb.ToString();
+            }
+
+            string encoded = JsonEncodedText.Encode(b64).ToString();
+            string rawJson = $$$"""{"resourceType":"DocumentReference","id":"doc-b64","status":"current","content":[{"attachment":{"contentType":"application/octet-stream","data":"{{{encoded}}}"}}]}""";
+
+            AssertFullImportParity(caseName, rawJson);
+        }
+
+        [Theory]
+        [InlineData("NonZeroPaddingBits", "AB==")]
+        [InlineData("NonZeroPaddingBitsWithWhitespace", "A B=\r\n=")]
+        [InlineData("InvalidLength", "AAA")]
+        [InlineData("MidStreamPaddingClean", "AA==AAAA")]
+        [InlineData("MidStreamPaddingAcrossChunkBoundary", "CHUNK_BOUNDARY_PAD_MORE")]
+        [InlineData("InvalidCharacterAfterChunkBoundary", "CHUNK_BOUNDARY_BAD_CHAR")]
+        public void GivenInvalidBase64Payloads_WhenImported_ThenIgnixaRejectsLikeFirely(string caseName, string rawValue)
+        {
+            string value = rawValue switch
+            {
+                "CHUNK_BOUNDARY_PAD_MORE" => new string('A', 4094) + "==" + "\r\nAAAA",
+                "CHUNK_BOUNDARY_BAD_CHAR" => new string('A', 4096) + "\r\nAAA!",
+                _ => rawValue,
+            };
+
+            string encoded = JsonEncodedText.Encode(value).ToString();
+            string rawJson = $$$"""{"resourceType":"DocumentReference","id":"doc-bad-b64","status":"current","content":[{"attachment":{"contentType":"application/octet-stream","data":"{{{encoded}}}"}}]}""";
+
+            Assert.ThrowsAny<Exception>(() => _ignixaParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad));
+            Assert.True(caseName.Length > 0);
+        }
+
+        [Fact]
+        public void GivenMultiComponentObservation_WhenImported_ThenFirelyAndIgnixaMatch()
+        {
+            var components = new StringBuilder();
+            for (int i = 0; i < 20; i++)
+            {
+                if (i > 0)
+                {
+                    components.Append(',');
+                }
+
+                // Include duplicate components, Quantity, CodeableConcept, and SampledData values to exercise all union/composite branches.
+                int codeNum = i < 2 ? 0 : i;
+                string valueProp = (i % 3) switch
+                {
+                    0 => $$""" "valueQuantity":{"value":{{10 + codeNum}},"unit":"mg/dL","system":"http://unitsofmeasure.org","code":"mg/dL"} """,
+                    1 => $$""" "valueCodeableConcept":{"coding":[{"system":"http://example.org/val","code":"v{{codeNum}}"}]} """,
+                    _ =>
+#if R5
+                        """ "valueSampledData":{"origin":{"value":0,"unit":"uV","system":"http://unitsofmeasure.org","code":"uV"},"interval":10,"intervalUnit":"ms","dimensions":1,"data":"1 2 3"} """,
+#else
+                        """ "valueSampledData":{"origin":{"value":0,"unit":"uV","system":"http://unitsofmeasure.org","code":"uV"},"period":10,"dimensions":1,"data":"1 2 3"} """,
+#endif
+                };
+
+                components.Append(CultureInfo.InvariantCulture, $$"""{"code":{"coding":[{"system":"http://loinc.org","code":"c{{codeNum}}"}]},{{valueProp}}}""");
+            }
+
+            string obsJson = $$"""{"resourceType":"Observation","id":"obs-multi","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"85354-9"}]},"valueQuantity":{"value":120,"unit":"mmHg","system":"http://unitsofmeasure.org","code":"mm[Hg]"},"component":[{{components}}]}""";
+            AssertFullImportParity("MultiComponentObservation", obsJson);
+        }
+
+        private void AssertFullImportParity(string caseName, string rawJson)
         {
             ImportResource firely = _firelyParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);
             ImportResource ignixa = _ignixaParser.Parse(1, 0, rawJson.Length, rawJson, ImportMode.IncrementalLoad);

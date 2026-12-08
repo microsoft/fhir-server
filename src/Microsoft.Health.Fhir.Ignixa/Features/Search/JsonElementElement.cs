@@ -464,10 +464,12 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 }
 
                 var list = new List<IElement>(count);
+                JsonElement.ArrayEnumerator vEnum = vLen > 0 ? val.EnumerateArray() : default;
+                JsonElement.ArrayEnumerator sEnum = sLen > 0 ? shadow.EnumerateArray() : default;
                 for (int i = 0; i < count; i++)
                 {
-                    JsonElement vi = i < vLen ? val[i] : default;
-                    JsonElement si = i < sLen ? shadow[i] : default;
+                    JsonElement vi = i < vLen && vEnum.MoveNext() ? vEnum.Current : default;
+                    JsonElement si = i < sLen && sEnum.MoveNext() ? sEnum.Current : default;
                     if (IsNullOrUndefined(vi) && IsNullOrUndefined(si))
                     {
                         continue;
@@ -494,10 +496,12 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 int vLen = val.ValueKind == JsonValueKind.Array ? val.GetArrayLength() : 0;
                 int sLen = shadow.ValueKind == JsonValueKind.Array ? shadow.GetArrayLength() : 0;
                 int count = Math.Max(vLen, sLen);
+                JsonElement.ArrayEnumerator vEnum = vLen > 0 ? val.EnumerateArray() : default;
+                JsonElement.ArrayEnumerator sEnum = sLen > 0 ? shadow.EnumerateArray() : default;
                 for (int i = 0; i < count; i++)
                 {
-                    JsonElement vi = i < vLen ? val[i] : default;
-                    JsonElement si = i < sLen ? shadow[i] : default;
+                    JsonElement vi = i < vLen && vEnum.MoveNext() ? vEnum.Current : default;
+                    JsonElement si = i < sLen && sEnum.MoveNext() ? sEnum.Current : default;
                     if (IsNullOrUndefined(vi) && IsNullOrUndefined(si))
                     {
                         continue;

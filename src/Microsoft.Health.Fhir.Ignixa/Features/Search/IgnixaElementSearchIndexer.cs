@@ -167,7 +167,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                     searchParameter.Url,
                     resourceType,
                     searchParameter.Expression,
-                    allowMultiBranchDelegates: !isComposite,
+                    allowMultiBranch: true,
                     out CompiledExpression compiled) || compiled.IsEmpty)
                 {
                     continue;
@@ -327,86 +327,155 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Debug.Assert(searchParameter?.Type == SearchParamType.Composite, "The search parameter must be composite.");
             Uri searchParameterUrl = EnsureArg.IsNotNull(searchParameter.Url, nameof(searchParameter.Url));
 
-            IEnumerable<IElement> rootValues = EvaluateCompiled(compiledRoot, resource, context, searchParameterUrl);
-            IEnumerator<IElement> rootEnumerator = GetEnumeratorOrThrow(rootValues, searchParameterUrl);
-            using (rootEnumerator)
+            if (compiledRoot.Branches is not null)
             {
-                while (TryMoveNextOrThrow(rootEnumerator, searchParameterUrl, out IElement rootObject))
+                CompiledBranch[] branches = compiledRoot.Branches;
+                string singleSeenLocation = null;
+                HashSet<string> seenLocations = null;
+
+                for (int b = 0; b < branches.Length; b++)
                 {
-                    int numberOfComponents = searchParameter.Component.Count;
-                    bool skip = false;
-                    var componentValues = new IReadOnlyList<ISearchValue>[numberOfComponents];
-                    bool isRootResource = ReferenceEquals(rootObject, resource);
-                    FhirEvaluationContext componentContext = isRootResource
-                        ? context
-                        : context with { ContextNode = rootObject };
-
-                    for (int i = 0; i < numberOfComponents; i++)
+                    bool recordLocations = b < branches.Length - 1;
+                    IEnumerable<IElement> branchValues = EvaluateBranch(branches[b], resource, context, searchParameterUrl);
+                    IEnumerator<IElement> rootEnumerator = GetEnumeratorOrThrow(branchValues, searchParameterUrl);
+                    using (rootEnumerator)
                     {
-                        SearchParameterComponentInfo component = searchParameter.Component[i];
-                        SearchParameterInfo componentDef = component.ResolvedSearchParameter;
-
-                        if (!TryCompileExpression(
-                            componentDef.Url,
-                            isRootResource ? resource.InstanceType : null,
-                            component.Expression,
-                            allowMultiBranchDelegates: false,
-                            out CompiledExpression compiledComponent) || compiledComponent.IsEmpty)
+                        while (TryMoveNextOrThrow(rootEnumerator, searchParameterUrl, out IElement rootObject))
                         {
-                            skip = true;
-                            break;
-                        }
-
-                        if (isRootResource && rootJson.HasValue && !HasAnyRequiredRootKey(rootJson.Value, compiledComponent.RequiredRootJsonKeys))
-                        {
-                            skip = true;
-                            break;
-                        }
-
-                        valueBuffer.Clear();
-                        ExtractSearchValues(
-                            compiledComponent,
-                            componentDef.Type,
-                            componentDef.TargetResourceTypes,
-                            rootObject,
-                            component.Expression,
-                            componentContext,
-                            searchParameterUrl,
-                            valueBuffer);
-
-                        int validCount = 0;
-                        for (int j = 0; j < valueBuffer.Count; j++)
-                        {
-                            if (valueBuffer[j].IsValidAsCompositeComponent)
+                            string location = rootObject.Location;
+                            if (!string.IsNullOrEmpty(location))
                             {
-                                validCount++;
+                                if (seenLocations is not null)
+                                {
+                                    if (seenLocations.Contains(location))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (recordLocations)
+                                    {
+                                        seenLocations.Add(location);
+                                    }
+                                }
+                                else if (singleSeenLocation is not null)
+                                {
+                                    if (string.Equals(singleSeenLocation, location, StringComparison.Ordinal))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (recordLocations)
+                                    {
+                                        seenLocations = new HashSet<string>(StringComparer.Ordinal) { singleSeenLocation, location };
+                                    }
+                                }
+                                else if (recordLocations)
+                                {
+                                    singleSeenLocation = location;
+                                }
                             }
+
+                            ProcessCompositeRootObject(searchParameter, searchParameterUrl, rootObject, resource, rootJson, context, valueBuffer, entries);
                         }
-
-                        if (validCount == 0)
-                        {
-                            skip = true;
-                            break;
-                        }
-
-                        var filtered = new ISearchValue[validCount];
-                        int writeIndex = 0;
-                        for (int j = 0; j < valueBuffer.Count; j++)
-                        {
-                            if (valueBuffer[j].IsValidAsCompositeComponent)
-                            {
-                                filtered[writeIndex++] = valueBuffer[j];
-                            }
-                        }
-
-                        componentValues[i] = filtered;
-                    }
-
-                    if (!skip)
-                    {
-                        entries.Add(new SearchIndexEntry(searchParameter, new CompositeSearchValue(componentValues)));
                     }
                 }
+
+                return;
+            }
+
+            IEnumerable<IElement> rootValues = EvaluateCompiled(compiledRoot, resource, context, searchParameterUrl);
+            IEnumerator<IElement> singleEnumerator = GetEnumeratorOrThrow(rootValues, searchParameterUrl);
+            using (singleEnumerator)
+            {
+                while (TryMoveNextOrThrow(singleEnumerator, searchParameterUrl, out IElement rootObject))
+                {
+                    ProcessCompositeRootObject(searchParameter, searchParameterUrl, rootObject, resource, rootJson, context, valueBuffer, entries);
+                }
+            }
+        }
+
+        private void ProcessCompositeRootObject(
+            SearchParameterInfo searchParameter,
+            Uri searchParameterUrl,
+            IElement rootObject,
+            IElement resource,
+            JsonElement? rootJson,
+            FhirEvaluationContext context,
+            List<ISearchValue> valueBuffer,
+            List<SearchIndexEntry> entries)
+        {
+            int numberOfComponents = searchParameter.Component.Count;
+            bool skip = false;
+            var componentValues = new IReadOnlyList<ISearchValue>[numberOfComponents];
+            bool isRootResource = ReferenceEquals(rootObject, resource);
+            FhirEvaluationContext componentContext = isRootResource
+                ? context
+                : context with { ContextNode = rootObject };
+
+            for (int i = 0; i < numberOfComponents; i++)
+            {
+                SearchParameterComponentInfo component = searchParameter.Component[i];
+                SearchParameterInfo componentDef = component.ResolvedSearchParameter;
+
+                if (!TryCompileExpression(
+                    componentDef.Url,
+                    isRootResource ? resource.InstanceType : null,
+                    component.Expression,
+                    allowMultiBranch: false,
+                    out CompiledExpression compiledComponent) || compiledComponent.IsEmpty)
+                {
+                    skip = true;
+                    break;
+                }
+
+                if (isRootResource && rootJson.HasValue && !HasAnyRequiredRootKey(rootJson.Value, compiledComponent.RequiredRootJsonKeys))
+                {
+                    skip = true;
+                    break;
+                }
+
+                valueBuffer.Clear();
+                ExtractSearchValues(
+                    compiledComponent,
+                    componentDef.Type,
+                    componentDef.TargetResourceTypes,
+                    rootObject,
+                    component.Expression,
+                    componentContext,
+                    searchParameterUrl,
+                    valueBuffer);
+
+                int validCount = 0;
+                for (int j = 0; j < valueBuffer.Count; j++)
+                {
+                    if (valueBuffer[j].IsValidAsCompositeComponent)
+                    {
+                        validCount++;
+                    }
+                }
+
+                if (validCount == 0)
+                {
+                    skip = true;
+                    break;
+                }
+
+                var filtered = new ISearchValue[validCount];
+                int writeIndex = 0;
+                for (int j = 0; j < valueBuffer.Count; j++)
+                {
+                    if (valueBuffer[j].IsValidAsCompositeComponent)
+                    {
+                        filtered[writeIndex++] = valueBuffer[j];
+                    }
+                }
+
+                componentValues[i] = filtered;
+            }
+
+            if (!skip)
+            {
+                entries.Add(new SearchIndexEntry(searchParameter, new CompositeSearchValue(componentValues)));
             }
         }
 
@@ -426,12 +495,12 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 ? allowedReferenceResourceTypes[0]
                 : null;
 
-            if (compiled.BranchDelegates is not null)
+            if (compiled.Branches is not null)
             {
-                Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branches = compiled.BranchDelegates;
+                CompiledBranch[] branches = compiled.Branches;
                 for (int b = 0; b < branches.Length; b++)
                 {
-                    IEnumerable<IElement> branchValues = InvokeDelegateOrThrow(branches[b], element, context, evaluationErrorSearchParameterUrl);
+                    IEnumerable<IElement> branchValues = EvaluateBranch(branches[b], element, context, evaluationErrorSearchParameterUrl);
                     ConsumeExtractedValues(
                         branchValues,
                         fhirPathExpression,
@@ -529,7 +598,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Uri searchParameterDefinitionUrl,
             string contextTypeKey,
             string fhirPathExpression,
-            bool allowMultiBranchDelegates,
+            bool allowMultiBranch,
             out CompiledExpression compiled)
         {
             if (string.IsNullOrWhiteSpace(fhirPathExpression))
@@ -543,7 +612,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 return false;
             }
 
-            compiled = GetOrCompileExpression(searchParameterDefinitionUrl, contextTypeKey, fhirPathExpression, allowMultiBranchDelegates);
+            compiled = GetOrCompileExpression(searchParameterDefinitionUrl, contextTypeKey, fhirPathExpression, allowMultiBranch);
             return !compiled.IsFailed;
         }
 
@@ -558,14 +627,23 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 return Array.Empty<IElement>();
             }
 
-            if (compiled.CompiledDelegate is not null)
+            return EvaluateBranch(compiled.SingleBranch, element, context, evaluationErrorSearchParameterUrl);
+        }
+
+        private IEnumerable<IElement> EvaluateBranch(
+            CompiledBranch branch,
+            IElement element,
+            FhirEvaluationContext context,
+            Uri evaluationErrorSearchParameterUrl)
+        {
+            if (branch.CompiledDelegate is not null)
             {
-                return InvokeDelegateOrThrow(compiled.CompiledDelegate, element, context, evaluationErrorSearchParameterUrl);
+                return InvokeDelegateOrThrow(branch.CompiledDelegate, element, context, evaluationErrorSearchParameterUrl);
             }
 
             try
             {
-                return _evaluator.Evaluate(element, compiled.Ast, context);
+                return _evaluator.Evaluate(element, branch.Ast, context);
             }
             catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
             {
@@ -593,9 +671,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Uri searchParameterDefinitionUrl,
             string contextTypeKey,
             string expression,
-            bool allowMultiBranchDelegates)
+            bool allowMultiBranch)
         {
-            var key = new ExpressionCacheKey(contextTypeKey, expression, allowMultiBranchDelegates);
+            var key = new ExpressionCacheKey(contextTypeKey, expression, allowMultiBranch);
             if (_expressionCache.TryGetValue(key, out CompiledExpression cached))
             {
                 return cached;
@@ -631,7 +709,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                     ? _schemaContext.Schema.GetTypeDefinition(contextTypeKey)
                     : null;
 
-                cached = CompileSpecialized(parsed, contextTypeKey, resolvedSchemaType, allowMultiBranchDelegates);
+                cached = CompileSpecialized(parsed, contextTypeKey, resolvedSchemaType, allowMultiBranch);
                 CacheCompiledExpressionLocked(key, cached);
                 return cached;
             }
@@ -654,7 +732,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Expression parsed,
             string contextTypeKey,
             IType contextSchemaType,
-            bool allowMultiBranchDelegates)
+            bool allowMultiBranch)
         {
             if (string.IsNullOrEmpty(contextTypeKey))
             {
@@ -704,30 +782,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 return CompiledExpression.Single(single, _delegateCompiler.TryCompile(single), requiredRootJsonKeys);
             }
 
-            // Non-composite search parameters deduplicate across the resource in Distinct(), so evaluating
-            // surviving union branches via individual compiled delegates matches union semantics without
-            // falling back to the interpreter (which is skipped for composites where duplicate root elements
-            // or component counts would alter emitted CompositeSearchValue tuples).
-            if (allowMultiBranchDelegates)
+            // Evaluate surviving top-level union branches individually rather than through Ignixa.FhirPath's
+            // O(N^2) deep-equality union operator. Final SearchIndexEntry deduplication runs in Distinct(),
+            // and composite roots additionally deduplicate identical root nodes by Location.
+            if (allowMultiBranch)
             {
-                var compiledBranches = new Func<IElement, EvaluationContext, IEnumerable<IElement>>[activeBranches.Count];
-                bool allCompiled = true;
+                var compiledBranches = new CompiledBranch[activeBranches.Count];
                 for (int i = 0; i < activeBranches.Count; i++)
                 {
-                    Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledBranch = _delegateCompiler.TryCompile(activeBranches[i]);
-                    if (compiledBranch is null)
-                    {
-                        allCompiled = false;
-                        break;
-                    }
-
-                    compiledBranches[i] = compiledBranch;
+                    Expression branch = activeBranches[i];
+                    compiledBranches[i] = new CompiledBranch(branch, _delegateCompiler.TryCompile(branch));
                 }
 
-                if (allCompiled)
-                {
-                    return CompiledExpression.Branches(compiledBranches, requiredRootJsonKeys);
-                }
+                return CompiledExpression.MultiBranch(compiledBranches, requiredRootJsonKeys);
             }
 
             // Rebuild a smaller union AST containing only the surviving branches.
@@ -969,34 +1036,34 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
         }
 
-        private readonly record struct ExpressionCacheKey(string ContextTypeKey, string Expression, bool AllowMultiBranchDelegates);
+        private readonly record struct ExpressionCacheKey(string ContextTypeKey, string Expression, bool AllowMultiBranch);
+
+        private readonly record struct CompiledBranch(
+            Expression Ast,
+            Func<IElement, EvaluationContext, IEnumerable<IElement>> CompiledDelegate);
 
         private sealed class CompiledExpression
         {
-            private static readonly CompiledExpression EmptyInstance = new(null, null, null, null, isEmpty: true, isFailed: false);
-            private static readonly CompiledExpression FailedInstance = new(null, null, null, null, isEmpty: true, isFailed: true);
+            private static readonly CompiledExpression EmptyInstance = new(default, null, null, isEmpty: true, isFailed: false);
+            private static readonly CompiledExpression FailedInstance = new(default, null, null, isEmpty: true, isFailed: true);
 
             private CompiledExpression(
-                Expression ast,
-                Func<IElement, EvaluationContext, IEnumerable<IElement>> compiledDelegate,
-                Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branchDelegates,
+                CompiledBranch singleBranch,
+                CompiledBranch[] branches,
                 string[] requiredRootJsonKeys,
                 bool isEmpty,
                 bool isFailed)
             {
-                Ast = ast;
-                CompiledDelegate = compiledDelegate;
-                BranchDelegates = branchDelegates;
+                SingleBranch = singleBranch;
+                Branches = branches;
                 RequiredRootJsonKeys = requiredRootJsonKeys;
                 IsEmpty = isEmpty;
                 IsFailed = isFailed;
             }
 
-            public Expression Ast { get; }
+            public CompiledBranch SingleBranch { get; }
 
-            public Func<IElement, EvaluationContext, IEnumerable<IElement>> CompiledDelegate { get; }
-
-            public Func<IElement, EvaluationContext, IEnumerable<IElement>>[] BranchDelegates { get; }
+            public CompiledBranch[] Branches { get; }
 
             public string[] RequiredRootJsonKeys { get; }
 
@@ -1014,15 +1081,15 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 string[] requiredRootJsonKeys)
             {
                 EnsureArg.IsNotNull(ast, nameof(ast));
-                return new CompiledExpression(ast, compiledDelegate, null, requiredRootJsonKeys, isEmpty: false, isFailed: false);
+                return new CompiledExpression(new CompiledBranch(ast, compiledDelegate), null, requiredRootJsonKeys, isEmpty: false, isFailed: false);
             }
 
-            public static CompiledExpression Branches(
-                Func<IElement, EvaluationContext, IEnumerable<IElement>>[] branchDelegates,
+            public static CompiledExpression MultiBranch(
+                CompiledBranch[] branches,
                 string[] requiredRootJsonKeys)
             {
-                EnsureArg.IsNotNull(branchDelegates, nameof(branchDelegates));
-                return new CompiledExpression(null, null, branchDelegates, requiredRootJsonKeys, isEmpty: false, isFailed: false);
+                EnsureArg.IsNotNull(branches, nameof(branches));
+                return new CompiledExpression(default, branches, requiredRootJsonKeys, isEmpty: false, isFailed: false);
             }
         }
     }

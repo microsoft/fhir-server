@@ -82,79 +82,98 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         /// <inheritdoc />
         public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode)
         {
-            using JsonDocument inputDoc = ParseJsonDocument(rawResource);
-            JsonElement root = inputDoc.RootElement;
-
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                throw new FormatException("Expected a FHIR resource JSON object.");
-            }
-
-            if (!root.TryGetProperty("resourceType", out JsonElement resourceTypeElement)
-                || resourceTypeElement.ValueKind != JsonValueKind.String
-                || !_schemaContext.IsConcreteResourceType(resourceTypeElement.GetString()))
-            {
-                throw new FormatException($"Unknown or missing FHIR resourceType '{(resourceTypeElement.ValueKind == JsonValueKind.Undefined ? string.Empty : resourceTypeElement.ToString())}'.");
-            }
-
-            string resourceType = resourceTypeElement.GetString();
-
-            string resourceId = ReadAndValidateRawId(root, resourceType);
-            ImportResourceIdValidator.Validate(resourceId, _resourceIdPolicy);
-
-            (DateTimeOffset? parsedLastUpdated, string rawVersionId) = ReadAndValidateRawMeta(root, resourceType);
-
-            bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || parsedLastUpdated == null;
-            DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : parsedLastUpdated.Value;
-            DateTimeOffset truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
-            if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
-            {
-                throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
-            }
-
-            bool keepVersion = true;
-            string versionId = rawVersionId;
-            if (lastUpdatedIsNull || string.IsNullOrEmpty(rawVersionId) || !int.TryParse(rawVersionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-            {
-                versionId = "1";
-                keepVersion = false;
-            }
-
-            bool isDeleted = IsSoftDeleted(root, resourceType, _schemaContext.Schema);
-            string lastUpdatedString = truncatedLastUpdated.ToInstantString();
-
-            string serializedJson = IgnixaResourceJsonWriter.Write(
-                root,
-                _schemaContext.Schema,
-                out bool normalizedDivergedFromInput,
-                versionIdOverride: versionId,
-                lastUpdatedOverride: lastUpdatedString,
-                initialCapacity: rawResource.Length + 64,
-                rejectConditionalReferences: importMode == ImportMode.InitialLoad,
-                stripSoftDeleteExtensions: isDeleted);
-
-            var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
-
-            // When canonicalization dropped blank/empty nodes, trimmed strings, normalized dates/numbers/duplicate keys,
-            // or stripped soft-delete extensions, index the canonical JSON so search indices always match
-            // the stored resource representation.
+            JsonDocument inputDoc = ParseJsonDocument(rawResource);
+            string resourceType;
+            string resourceId;
+            bool lastUpdatedIsNull;
+            DateTimeOffset truncatedLastUpdated;
+            string versionId;
+            bool keepVersion;
+            bool isDeleted;
+            RawResource raw;
             IReadOnlyCollection<SearchIndexEntry> searchIndices;
-            if (normalizedDivergedFromInput)
+
+            try
             {
-                using JsonDocument canonicalDoc = ParseJsonDocument(serializedJson);
-                searchIndices = _searchIndexer.Extract(
-                    canonicalDoc.RootElement,
-                    resourceType,
-                    truncatedLastUpdated,
-                    versionId);
-            }
-            else
-            {
-                searchIndices = _searchIndexer.Extract(
+                JsonElement root = inputDoc.RootElement;
+
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    throw new FormatException("Expected a FHIR resource JSON object.");
+                }
+
+                if (!root.TryGetProperty("resourceType", out JsonElement resourceTypeElement)
+                    || resourceTypeElement.ValueKind != JsonValueKind.String
+                    || !_schemaContext.IsConcreteResourceType(resourceTypeElement.GetString()))
+                {
+                    throw new FormatException($"Unknown or missing FHIR resourceType '{(resourceTypeElement.ValueKind == JsonValueKind.Undefined ? string.Empty : resourceTypeElement.ToString())}'.");
+                }
+
+                resourceType = resourceTypeElement.GetString();
+
+                resourceId = ReadAndValidateRawId(root, resourceType);
+                ImportResourceIdValidator.Validate(resourceId, _resourceIdPolicy);
+
+                (DateTimeOffset? parsedLastUpdated, string rawVersionId) = ReadAndValidateRawMeta(root, resourceType);
+
+                lastUpdatedIsNull = importMode == ImportMode.InitialLoad || parsedLastUpdated == null;
+                DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : parsedLastUpdated.Value;
+                truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
+                if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
+                {
+                    throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
+                }
+
+                keepVersion = true;
+                versionId = rawVersionId;
+                if (lastUpdatedIsNull || string.IsNullOrEmpty(rawVersionId) || !int.TryParse(rawVersionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                {
+                    versionId = "1";
+                    keepVersion = false;
+                }
+
+                isDeleted = IsSoftDeleted(root, resourceType, _schemaContext.Schema);
+                string lastUpdatedString = truncatedLastUpdated.ToInstantString();
+
+                string serializedJson = IgnixaResourceJsonWriter.Write(
                     root,
-                    resourceType,
-                    truncatedLastUpdated,
-                    versionId);
+                    _schemaContext.Schema,
+                    out bool normalizedDivergedFromInput,
+                    versionIdOverride: versionId,
+                    lastUpdatedOverride: lastUpdatedString,
+                    initialCapacity: rawResource.Length + 64,
+                    rejectConditionalReferences: importMode == ImportMode.InitialLoad,
+                    stripSoftDeleteExtensions: isDeleted);
+
+                raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
+
+                // When canonicalization dropped blank/empty nodes, trimmed strings, normalized dates/numbers/duplicate keys,
+                // or stripped soft-delete extensions, index the canonical JSON so search indices always match
+                // the stored resource representation. Dispose inputDoc first so both documents are not pinned simultaneously.
+                if (normalizedDivergedFromInput)
+                {
+                    inputDoc.Dispose();
+                    inputDoc = null;
+
+                    using JsonDocument canonicalDoc = ParseJsonDocument(serializedJson);
+                    searchIndices = _searchIndexer.Extract(
+                        canonicalDoc.RootElement,
+                        resourceType,
+                        truncatedLastUpdated,
+                        versionId);
+                }
+                else
+                {
+                    searchIndices = _searchIndexer.Extract(
+                        root,
+                        resourceType,
+                        truncatedLastUpdated,
+                        versionId);
+                }
+            }
+            finally
+            {
+                inputDoc?.Dispose();
             }
 
             if (isDeleted)
