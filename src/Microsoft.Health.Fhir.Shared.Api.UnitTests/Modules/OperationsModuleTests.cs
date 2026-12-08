@@ -24,32 +24,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
     public class OperationsModuleTests
     {
         [Fact]
-        public void GivenDefaultConfiguration_WhenModuleLoads_ThenFirelyParserIsRegistered()
+        public void GivenDefaultConfiguration_WhenModuleLoads_ThenIgnixaParserIsRegistered()
         {
             var configuration = new FhirServerConfiguration();
-            var services = new ServiceCollection();
-
-            new OperationsModule(configuration).Load(services);
-
-            ServiceDescriptor descriptor = Assert.Single(
-                services, x => x.ServiceType == typeof(IImportResourceParser));
-            Assert.Equal("FirelyImportResourceParser", descriptor.ImplementationType.Name);
-
-            ServiceDescriptor errorSerializer = Assert.Single(
-                services, x => x.ServiceType == typeof(IImportErrorSerializer));
-            Assert.Equal("ImportErrorSerializer", errorSerializer.ImplementationType.Name);
-
-            Assert.Contains(
-                services,
-                x => x.ServiceType == typeof(IHostedService) &&
-                    x.ImplementationType == typeof(FhirSdkProviderStartupLogger));
-        }
-
-        [Fact]
-        public void GivenIgnixaConfiguration_WhenModuleLoads_ThenIgnixaParserIsRegistered()
-        {
-            var configuration = new FhirServerConfiguration();
-            configuration.CoreFeatures.FhirSdkProvider.Import = FhirSdkProvider.Ignixa;
             var services = new ServiceCollection();
 
             new OperationsModule(configuration).Load(services);
@@ -83,6 +60,29 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
                 services, x => x.ServiceType == typeof(IIgnixaElementSearchIndexer));
             Assert.NotNull(indexer.ImplementationFactory);
             Assert.Equal(ServiceLifetime.Singleton, indexer.Lifetime);
+
+            Assert.Contains(
+                services,
+                x => x.ServiceType == typeof(IHostedService) &&
+                    x.ImplementationType == typeof(FhirSdkProviderStartupLogger));
+        }
+
+        [Fact]
+        public void GivenFirelyConfiguration_WhenModuleLoads_ThenFirelyParserIsRegistered()
+        {
+            var configuration = new FhirServerConfiguration();
+            configuration.CoreFeatures.FhirSdkProvider.Import = FhirSdkProvider.Firely;
+            var services = new ServiceCollection();
+
+            new OperationsModule(configuration).Load(services);
+
+            ServiceDescriptor descriptor = Assert.Single(
+                services, x => x.ServiceType == typeof(IImportResourceParser));
+            Assert.Equal("FirelyImportResourceParser", descriptor.ImplementationType.Name);
+
+            ServiceDescriptor errorSerializer = Assert.Single(
+                services, x => x.ServiceType == typeof(IImportErrorSerializer));
+            Assert.Equal("ImportErrorSerializer", errorSerializer.ImplementationType.Name);
         }
 
         [Fact]
