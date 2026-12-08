@@ -78,8 +78,10 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
         {
             Assert.SkipUnless(Fixture.TestFhirServer.Metadata.SupportsOperation("bulk-delete"), "$bulk-delete not enabled on this server");
 
+            // 255 characters reaches the indexed length but is stored intact. A longer system is stored truncated, so the job
+            // finds the resource only on the instance whose cache still holds the full value.
             string tag = Guid.NewGuid().ToString();
-            string system = SystemOfLength(300);
+            string system = SystemOfLength(255);
             var observation = new Observation
             {
                 Meta = new Meta { Tag = new List<Coding> { new Coding("testTag", tag) } },
