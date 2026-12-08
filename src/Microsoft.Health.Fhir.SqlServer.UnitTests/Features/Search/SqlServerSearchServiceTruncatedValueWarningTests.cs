@@ -67,6 +67,34 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.DoesNotContain(system, logMessage, StringComparison.Ordinal);
         }
 
+        [Fact]
+        public void GivenLongValuesOfEachKind_WhenSearching_ThenTheWarningAndLogNameTheParametersButNotTheValues()
+        {
+            // Arrange
+            var valueQuantity = new SearchParameterInfo("value-quantity", "value-quantity", SearchParamType.Quantity, new Uri("http://hl7.org/fhir/SearchParameter/Observation-value-quantity"));
+            var subject = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"));
+            Expression expression = Expression.And(
+                Expression.SearchParameter(Identifier, Expression.StringEquals(FieldName.TokenSystem, null, "urn:SYSMARKER:" + new string('s', 250), false)),
+                Expression.SearchParameter(valueQuantity, Expression.StringEquals(FieldName.QuantityCode, null, "CODEMARKER" + new string('c', 250), false)),
+                Expression.SearchParameter(subject, Expression.StringEquals(FieldName.ReferenceBaseUri, null, "https://baseuri-marker.example/" + new string('b', 97) + "/", false)));
+
+            // Act
+            SqlServerSearchService.AddTruncatedSearchValueWarning(expression, _requestContext, _logger);
+
+            // Assert
+            OperationOutcomeIssue issue = Assert.Single(_bundleIssues);
+            string logMessage = Assert.Single(_logger.Messages);
+            foreach (string text in new[] { issue.Diagnostics, logMessage })
+            {
+                Assert.Contains("identifier", text, StringComparison.Ordinal);
+                Assert.Contains("value-quantity", text, StringComparison.Ordinal);
+                Assert.Contains("subject", text, StringComparison.Ordinal);
+                Assert.DoesNotContain("SYSMARKER", text, StringComparison.Ordinal);
+                Assert.DoesNotContain("CODEMARKER", text, StringComparison.Ordinal);
+                Assert.DoesNotContain("baseuri-marker", text, StringComparison.Ordinal);
+            }
+        }
+
         private static Expression CreateSystemExpression(int length) =>
             Expression.SearchParameter(Identifier, Expression.StringEquals(FieldName.TokenSystem, null, "urn:system:" + new string('s', length - 11), false));
 

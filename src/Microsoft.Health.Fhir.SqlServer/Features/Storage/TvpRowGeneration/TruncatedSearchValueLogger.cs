@@ -16,7 +16,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 {
     /// <summary>
-    /// Logs identifier systems, quantity codes, and reference base URIs that are longer than the SQL data store keeps.
+    /// Logs token and quantity systems, quantity codes, and reference base URIs that are longer than the SQL data store keeps.
     /// SQL Server truncates them when they are passed to dbo.GetSystemId, dbo.GetQuantityCodeId, or the reference base URI
     /// column, so they share an index entry with other values that have the same prefix.
     /// </summary>
@@ -67,7 +67,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             foreach (var item in truncated)
             {
                 logger.LogWarning(
-                    "Search values longer than the SQL data store keeps were truncated. ResourceType={ResourceType}, SearchParameter={SearchParameter}, ValueKind={ValueKind}, Count={Count}, MaxLength={MaxLength}, IndexedLength={IndexedLength}",
+                    "Search values longer than the SQL data store keeps may be truncated. ResourceType={ResourceType}, SearchParameter={SearchParameter}, ValueKind={ValueKind}, Count={Count}, MaxLength={MaxLength}, IndexedLength={IndexedLength}",
                     item.Key.ResourceType,
                     item.Key.SearchParameter,
                     item.Key.ValueKind,
@@ -85,7 +85,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             {
                 switch (component)
                 {
-                    case TokenSearchValue token when token.System?.Length > TruncatedSearchValueFinder.SystemComparedLength:
+                    // Tokens without a code are not stored, so their systems are never truncated.
+                    case TokenSearchValue token when !string.IsNullOrWhiteSpace(token.Code) && token.System?.Length > TruncatedSearchValueFinder.SystemComparedLength:
                         yield return ("System", token.System.Length, TruncatedSearchValueFinder.SystemComparedLength);
                         break;
                     case QuantitySearchValue quantity:
@@ -101,11 +102,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
                         break;
 
-                    // BaseUri is varchar(128) in a single-byte collation, where each UTF-16 code unit becomes at most one byte,
-                    // so a UTF-16 length within 128 always fits. Longer values are reported by UTF-16 length; the byte count
+                    // BaseUri uses a single-byte collation, where each UTF-16 code unit becomes at most one byte, so a UTF-16
+                    // length within BaseUriComparedBytes always fits. Longer values are reported by UTF-16 length; the byte count
                     // stored can be lower only for characters outside the Basic Multilingual Plane.
-                    case ReferenceSearchValue reference when reference.BaseUri?.ToString().Length > TruncatedSearchValueFinder.BaseUriComparedBytes:
-                        yield return ("ReferenceBaseUri", reference.BaseUri.ToString().Length, TruncatedSearchValueFinder.BaseUriComparedBytes);
+                    case ReferenceSearchValue { BaseUri: { } baseUri }:
+                        int baseUriLength = baseUri.ToString().Length;
+                        if (baseUriLength > TruncatedSearchValueFinder.BaseUriComparedBytes)
+                        {
+                            yield return ("ReferenceBaseUri", baseUriLength, TruncatedSearchValueFinder.BaseUriComparedBytes);
+                        }
+
                         break;
                 }
             }

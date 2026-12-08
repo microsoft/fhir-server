@@ -66,9 +66,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         public void GivenOverlongValues_WhenWritten_ThenEachKindIsLoggedWithoutItsValue()
         {
             // Arrange
-            string system = SystemOfLength(300);
-            string code = new string('c', 256);
-            var baseUri = new Uri("https://example.org/" + new string('b', 108) + "/");
+            string system = "urn:SYSMARKER:" + new string('s', 286);
+            string code = "CODEMARKER" + new string('c', 246);
+            var baseUri = new Uri("https://baseuri-marker.example/" + new string('b', 97) + "/");
             var resources = Wrap(
                 false,
                 Token(system),
@@ -84,9 +84,36 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
             Assert.Contains(_logger.Messages, m => m.Contains("Observation-value-quantity, ValueKind=System, Count=1, MaxLength=300", StringComparison.Ordinal));
             Assert.Contains(_logger.Messages, m => m.Contains("ValueKind=QuantityCode, Count=1, MaxLength=256, IndexedLength=255", StringComparison.Ordinal));
             Assert.Contains(_logger.Messages, m => m.Contains("ValueKind=ReferenceBaseUri, Count=1, MaxLength=129, IndexedLength=128", StringComparison.Ordinal));
-            Assert.All(_logger.Messages, m => Assert.DoesNotContain("ssss", m, StringComparison.Ordinal));
-            Assert.All(_logger.Messages, m => Assert.DoesNotContain("cccc", m, StringComparison.Ordinal));
-            Assert.All(_logger.Messages, m => Assert.DoesNotContain("example.org", m, StringComparison.Ordinal));
+            Assert.All(_logger.Messages, m => Assert.DoesNotContain("SYSMARKER", m, StringComparison.Ordinal));
+            Assert.All(_logger.Messages, m => Assert.DoesNotContain("CODEMARKER", m, StringComparison.Ordinal));
+            Assert.All(_logger.Messages, m => Assert.DoesNotContain("baseuri-marker", m, StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public void GivenATokenWithALongSystemAndNoCode_WhenWritten_ThenNothingIsLogged()
+        {
+            // Arrange: tokens without a code are not stored, so their system is never truncated.
+            var resources = Wrap(false, new SearchIndexEntry(Identifier, new TokenSearchValue(SystemOfLength(300), null, null)));
+
+            // Act
+            TruncatedSearchValueLogger.Log(resources, _logger);
+
+            // Assert
+            Assert.Empty(_logger.Messages);
+        }
+
+        [Fact]
+        public void GivenTwoResourcesWithOverlongSystemsForTheSameParameter_WhenWritten_ThenOneWarningCountsBoth()
+        {
+            // Arrange: the longer value comes first, so the maximum must not be overwritten by the shorter one.
+            var resources = Wrap(false, Token(SystemOfLength(300))).Concat(Wrap(false, Token(SystemOfLength(260)))).ToList();
+
+            // Act
+            TruncatedSearchValueLogger.Log(resources, _logger);
+
+            // Assert
+            string message = Assert.Single(_logger.Messages);
+            Assert.Contains("ValueKind=System, Count=2, MaxLength=300, IndexedLength=255", message, StringComparison.Ordinal);
         }
 
         [Fact]

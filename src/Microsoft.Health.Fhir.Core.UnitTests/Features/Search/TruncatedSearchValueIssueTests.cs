@@ -33,7 +33,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(2, issues.Count);
             Assert.Equal(OperationOutcomeConstants.IssueSeverity.Warning, issues[0].Severity);
             Assert.Equal(OperationOutcomeConstants.IssueType.Informational, issues[0].Code);
-            Assert.StartsWith("Search parameter 'identifier, subject' has an identifier system", issues[0].Diagnostics, System.StringComparison.Ordinal);
+            Assert.StartsWith("Truncated search value for parameter 'identifier, subject': ", issues[0].Diagnostics, System.StringComparison.Ordinal);
             Assert.Same(other, issues[1]);
         }
 
@@ -49,6 +49,20 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.True(PartiallyComparedSearchValueIssue.IsMatch(issues[0]));
             Assert.False(TruncatedSearchValueIssue.IsMatch(new OperationOutcomeIssue(OperationOutcomeConstants.IssueSeverity.Error, OperationOutcomeConstants.IssueType.Informational, issues[0].Diagnostics)));
             Assert.False(PartiallyComparedSearchValueIssue.IsMatch(new OperationOutcomeIssue(OperationOutcomeConstants.IssueSeverity.Warning, OperationOutcomeConstants.IssueType.NotSupported, "other")));
+        }
+
+        [Fact]
+        public void GivenAnotherInformationalWarningAboutASearchParameter_WhenCheckedAsAPartialComparison_ThenItIsNotMatched()
+        {
+            // Arrange: same severity and code, and an opening that generic search parameter messages use.
+            var issue = new OperationOutcomeIssue(
+                OperationOutcomeConstants.IssueSeverity.Warning,
+                OperationOutcomeConstants.IssueType.Informational,
+                "Search parameter 'identifier' is not supported.");
+
+            // Act and Assert
+            Assert.False(TruncatedSearchValueIssue.IsMatch(issue));
+            Assert.False(PartiallyComparedSearchValueIssue.IsMatch(issue));
         }
     }
 }

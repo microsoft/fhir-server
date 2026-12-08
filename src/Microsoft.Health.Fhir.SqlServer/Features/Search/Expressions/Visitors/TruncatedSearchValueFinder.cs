@@ -12,8 +12,9 @@ using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
-    /// Finds identifier system, quantity code, and reference base URI search values that are at least as long as the part
-    /// the SQL data store compares. Such values can also match resources whose stored value shares that prefix.
+    /// Finds token or quantity system, quantity code, and reference base URI search values that are at least as long as the
+    /// prefix the SQL data store indexes. Such values can match resources whose stored value shares that prefix, or miss
+    /// resources whose stored value was truncated.
     /// Returns the codes of the affected search parameters, or <c>null</c> if there are none.
     /// </summary>
     internal sealed class TruncatedSearchValueFinder : DefaultExpressionVisitor<SearchParameterInfo, IReadOnlyCollection<string>>
@@ -26,7 +27,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         }
 
         /// <summary>
-        /// Gets the number of characters of an identifier or quantity system that dbo.GetSystemId stores (its nvarchar(255) parameter).
+        /// Gets the number of characters of a token or quantity system that dbo.GetSystemId stores (its nvarchar(255) parameter).
         /// </summary>
         /// <remarks>
         /// This and <see cref="QuantityCodeComparedLength"/> are hard-coded, unlike <see cref="BaseUriComparedBytes"/>, because
@@ -57,8 +58,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 FieldName.TokenSystem or FieldName.QuantitySystem => SystemComparedLength,
                 FieldName.QuantityCode => QuantityCodeComparedLength,
 
-                // BaseUri is varchar(128) in a single-byte collation, where each UTF-16 code unit becomes at most one byte.
-                // Comparing UTF-16 length is therefore conservative: it never misses a value that reaches 128 bytes.
+                // BaseUri uses a single-byte collation, where each UTF-16 code unit becomes at most one byte. Comparing UTF-16
+                // length is therefore conservative: it never misses a value that reaches BaseUriComparedBytes.
                 FieldName.ReferenceBaseUri => BaseUriComparedBytes,
                 _ => null,
             };

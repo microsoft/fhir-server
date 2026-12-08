@@ -1040,7 +1040,7 @@
     <comment>{0} is the resource type reached through the chained or reverse-chained search.</comment>
   </data>
   <data name="TruncatedSearchValue" xml:space="preserve">
-    <value>Search parameter '{0}' has an identifier system, quantity code, or reference base URI at or beyond the length the data store compares. Evaluation is limited to the compared prefix, which may return broader search results.</value>
+    <value>Truncated search value for parameter '{0}': a system, quantity code, or reference base URI is at or beyond the length the data store indexes. Evaluation is limited to the indexed prefix, which may return broader or incomplete search results.</value>
     <comment>{0} is a comma-separated list of search parameter codes.</comment>
   </data>
   <data name="LongUriSearchValue" xml:space="preserve">
