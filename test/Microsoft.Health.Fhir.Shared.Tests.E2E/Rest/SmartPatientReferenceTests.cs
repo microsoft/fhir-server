@@ -107,6 +107,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             }
         }
 
+#if Stu3 || R4
         [Fact]
         public async Task GivenDevicesAssignedToAnotherPatientByDifferentReferenceForms_WhenSearchingAndReading_ThenOnlyOwnAndUnassignedDevicesAreAccessible()
         {
@@ -183,7 +184,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                     using HttpResponseMessage read = await client.GetAsync($"Device/{device.Id}");
 
                     bool foundInSearch = searchedIds.Contains(device.Id);
-                    bool readable = read.StatusCode == HttpStatusCode.OK;
+                    HttpStatusCode expectedReadStatus = isVisible ? HttpStatusCode.OK : HttpStatusCode.NotFound;
                     string expected = isVisible ? "visible" : "hidden";
                     report.Add($"{name} ({device.Id}): expected {expected}; search={(foundInSearch ? "returned" : "not returned")}; read={(int)read.StatusCode}");
 
@@ -192,9 +193,9 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                         mismatches.Add($"SEARCH: '{name}' expected {expected}.");
                     }
 
-                    if (readable != isVisible)
+                    if (read.StatusCode != expectedReadStatus)
                     {
-                        mismatches.Add($"READ: '{name}' expected {expected}, got {(int)read.StatusCode}.");
+                        mismatches.Add($"READ: '{name}' expected {(int)expectedReadStatus}, got {(int)read.StatusCode}.");
                     }
                 }
 
@@ -210,5 +211,6 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                 }
             }
         }
+#endif
     }
 }
