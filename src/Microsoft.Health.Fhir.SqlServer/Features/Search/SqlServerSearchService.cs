@@ -551,13 +551,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             var sorted = sortOrder == SortOrder.Ascending
                 ? matches.OrderBy(item => item.Entry.Resource.ResourceSurrogateId).ThenBy(item => item.Shard)
                 : matches.OrderByDescending(item => item.Entry.Resource.ResourceSurrogateId).ThenBy(item => item.Shard);
-            bool truncated = shardResults.Sum(result => result.Results.LongCount()) > searchOptions.MaxItemCount || shardResults.Any(result => result.ContinuationToken != null);
             var resultPage = sorted.Take(searchOptions.MaxItemCount).Select(item => item.Entry).ToList();
             var issues = shardResults.SelectMany(result => result.SearchIssues).ToList();
-            if (truncated)
-            {
-                issues.Add(new OperationOutcomeIssue(OperationOutcomeConstants.IssueSeverity.Warning, OperationOutcomeConstants.IssueType.Incomplete, "Additional results are unavailable because sharded search does not support continuation tokens."));
-            }
 
             var result = new SearchResult(resultPage, null, searchOptions.Sort, searchOptions.UnsupportedSearchParams, issues);
             if (searchOptions.IncludeTotal == TotalType.Accurate)

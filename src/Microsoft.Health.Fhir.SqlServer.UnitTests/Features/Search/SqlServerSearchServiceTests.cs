@@ -957,7 +957,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Theory]
         [InlineData(SortOrder.Ascending, new long[] { 1, 2, 3 })]
         [InlineData(SortOrder.Descending, new long[] { 5, 4, 3 })]
-        public void GivenShardPages_WhenMerged_ThenResultsAreGloballyOrderedAndTruncationIsReported(SortOrder sortOrder, long[] expected)
+        public void GivenShardPages_WhenMerged_ThenResultsAreGloballyOrderedWithoutTruncationWarning(SortOrder sortOrder, long[] expected)
         {
             var options = CreateShardSearchOptions();
             options.MaxItemCount = 3;
@@ -973,11 +973,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Equal(expected, result.Results.Select(entry => entry.Resource.ResourceSurrogateId));
             Assert.Equal(5, result.TotalCount);
             Assert.Null(result.ContinuationToken);
-            Assert.Contains(result.SearchIssues, issue => issue.Code == OperationOutcomeConstants.IssueType.Incomplete);
+            Assert.Empty(result.SearchIssues);
         }
 
         [Fact]
-        public void GivenShardContinuation_WhenMerged_ThenTruncationIsReported()
+        public void GivenShardContinuation_WhenMerged_ThenNoTruncationWarningIsAdded()
         {
             var options = CreateShardSearchOptions();
             var shards = new[] { CreateShardResult(new long[] { 1 }, continuationToken: "more") };
@@ -985,7 +985,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var result = SqlServerSearchService.MergeShardResults(options, shards, SortOrder.Ascending);
 
             Assert.Single(result.Results);
-            Assert.Contains(result.SearchIssues, issue => issue.Code == OperationOutcomeConstants.IssueType.Incomplete);
+            Assert.Null(result.ContinuationToken);
+            Assert.Empty(result.SearchIssues);
         }
 
         [Fact]
