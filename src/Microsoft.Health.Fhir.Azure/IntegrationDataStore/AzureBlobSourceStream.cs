@@ -22,12 +22,13 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         private const int BlobSizeThresholdWarningInBytes = 1000000; // 1MB threshold.
         private const int DefaultConcurrentCount = 3;
         public const int DefaultBlockBufferSize = 8 * 1024 * 1024;
+        private static readonly RecyclableMemoryStreamManager RecyclableMemoryStreamManager = new RecyclableMemoryStreamManager();
 
         private Func<Task<BlobClient>> _blobClientFactory;
         private long _startOffset;
         private long _position;
         private ILogger _logger;
-        private RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
+        private long? _totalLength;
 
         private BlobClient _blobClient;
         private readonly Queue<Task<Stream>> _downloadTasks = new Queue<Task<Stream>>();
@@ -41,8 +42,6 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _startOffset = startOffset ?? 0;
             _position = _startOffset;
             _logger = logger;
-
-            _recyclableMemoryStreamManager = new RecyclableMemoryStreamManager();
         }
 
         public int ConcurrentCount
@@ -147,7 +146,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         private (long offset, long? length) NextRange()
         {
-            long totalLength = _blobClient.GetProperties().Value.ContentLength;
+            long totalLength = _totalLength ??= _blobClient.GetProperties().Value.ContentLength;
             long? length = null;
             long nextPosition = _startOffset;
             if (totalLength > _startOffset)
@@ -175,7 +174,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         private async Task<Stream> DownloadDataFunc(long offset, long length)
         {
             // Stream is returned to the method caller, unable to dispose it under the current scope.
-            var stream = new RecyclableMemoryStream(_recyclableMemoryStreamManager, tag: nameof(AzureBlobSourceStream));
+            var stream = new RecyclableMemoryStream(RecyclableMemoryStreamManager, tag: nameof(AzureBlobSourceStream));
             var options = new BlobDownloadOptions { Range = new HttpRange(offset, length) };
 
             var response = await _blobClient.DownloadStreamingAsync(options);

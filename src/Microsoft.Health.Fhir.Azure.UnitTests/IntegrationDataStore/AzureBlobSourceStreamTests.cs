@@ -269,6 +269,36 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             Assert.Equal(10, bytesRead);
         }
 
+        [Fact]
+        public void GivenMultiBlockBlob_WhenReadingAllBlocks_ThenGetPropertiesIsCalledOnce()
+        {
+            // Arrange
+            byte[] blobData = Encoding.UTF8.GetBytes(new string('x', 250));
+            SetupBlobClient(blobData);
+
+            Func<Task<BlobClient>> blobClientFactory = () => Task.FromResult(_blobClient);
+            using var stream = new AzureBlobSourceStream(blobClientFactory, 0, _logger)
+            {
+                BlockBufferSize = 50,
+                ConcurrentCount = 2,
+            };
+
+            byte[] buffer = new byte[blobData.Length];
+
+            // Act
+            int totalRead = 0;
+            int read;
+            while ((read = stream.Read(buffer, totalRead, buffer.Length - totalRead)) > 0)
+            {
+                totalRead += read;
+            }
+
+            // Assert
+            Assert.Equal(blobData.Length, totalRead);
+            Assert.Equal(blobData, buffer);
+            _blobClient.Received(1).GetProperties(default, default);
+        }
+
         private void SetupBlobClient(byte[] blobData)
         {
             var blobProperties = BlobsModelFactory.BlobProperties(contentLength: blobData.Length);

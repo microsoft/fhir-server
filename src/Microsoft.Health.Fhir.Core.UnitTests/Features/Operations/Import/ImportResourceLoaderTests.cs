@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -443,6 +444,139 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             await importTask;
 
             Assert.Equal(resourcCount, currentIndex);
+        }
+
+        [Fact]
+        public async Task GivenConcurrentParser_WhenParseLatenciesVaryAndErrorsOccur_ThenOutputPreservesInputOrder()
+        {
+            const int lineCount = 64;
+            using MemoryStream stream = new MemoryStream();
+            using StreamWriter writer = new StreamWriter(stream);
+            for (int i = 1; i <= lineCount; i++)
+            {
+                await writer.WriteLineAsync($"line-{i}");
+            }
+
+            await writer.FlushAsync();
+            stream.Position = 0;
+
+            IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
+            integrationDataStoreClient.DownloadResource(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
+
+            int inFlight = 0;
+            int maxInFlight = 0;
+            using CountdownEvent concurrencyReached = new CountdownEvent(2);
+            IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
+            importResourceParser.Parse(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>())
+                .Returns(callInfo =>
+                {
+                    int current = Interlocked.Increment(ref inFlight);
+                    int observed;
+                    do
+                    {
+                        observed = maxInFlight;
+                        if (current <= observed)
+                        {
+                            break;
+                        }
+                    }
+                    while (Interlocked.CompareExchange(ref maxInFlight, current, observed) != observed);
+
+                    try
+                    {
+                        long index = (long)callInfo[0];
+                        string content = (string)callInfo[3];
+                        if (index <= 2)
+                        {
+                            concurrencyReached.Signal();
+                            concurrencyReached.Wait(TimeSpan.FromSeconds(5));
+                        }
+
+                        if (index % 7 == 0)
+                        {
+                            throw new FormatException($"bad-{index}");
+                        }
+
+                        if (index % 2 == 1)
+                        {
+                            Thread.Sleep(5);
+                        }
+
+                        var wrapper = new ResourceWrapper(
+                            content,
+                            "0",
+                            "Patient",
+                            new RawResource(content, Core.Models.FhirResourceFormat.Json, true),
+                            new ResourceRequest("POST"),
+                            DateTimeOffset.UtcNow,
+                            false,
+                            null,
+                            null,
+                            null,
+                            "SearchParam");
+                        return new ImportResource(index, 0, content.Length, false, false, false, wrapper);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref inFlight);
+                    }
+                });
+
+            IImportErrorSerializer serializer = Substitute.For<IImportErrorSerializer>();
+            serializer.Serialize(Arg.Any<long>(), Arg.Any<Exception>(), Arg.Any<long>())
+                .Returns(callInfo => $"{callInfo[0]}:{((Exception)callInfo[1]).Message}");
+
+            var loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance)
+            {
+                ParseConcurrency = 4,
+            };
+
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, "Patient", ImportMode.InitialLoad, CancellationToken.None);
+
+            var results = new List<ImportResource>();
+            await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
+            {
+                results.Add(resource);
+            }
+
+            await importTask;
+
+            Assert.True(maxInFlight >= 2, $"Expected concurrent parsing with >= 2 in-flight parses, observed {maxInFlight}.");
+            Assert.Equal(lineCount, results.Count);
+            for (int i = 0; i < lineCount; i++)
+            {
+                long expectedIndex = i + 1;
+                Assert.Equal(expectedIndex, results[i].Index);
+                if (expectedIndex % 7 == 0)
+                {
+                    Assert.Equal($"{expectedIndex}:bad-{expectedIndex}", results[i].ImportError);
+                }
+                else
+                {
+                    Assert.Null(results[i].ImportError);
+                    Assert.Equal($"line-{expectedIndex}", results[i].ResourceWrapper.ResourceId);
+                }
+            }
+        }
+
+        [Fact]
+        public void GivenLinesSpanningReadBufferBoundary_WhenReadLines_ThenCrLfAndLengthsArePreserved()
+        {
+            string boundaryLine = new string('a', 16383);
+            string secondLine = "after-boundary\rwith-lone-cr";
+            string thirdLine = "trailing-without-newline";
+            string content = boundaryLine + "\r\n" + secondLine + "\n" + thirdLine;
+
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(content));
+            using var reader = new StreamReader(stream);
+
+            var lines = new List<(string Line, int Length)>(ImportResourceLoader.ReadLines(0, content.Length + 100, reader));
+
+            Assert.Equal(3, lines.Count);
+            Assert.Equal((boundaryLine, 16385), lines[0]);
+            Assert.Equal((secondLine, Encoding.UTF8.GetByteCount(secondLine) + 1), lines[1]);
+            Assert.Equal((thirdLine, Encoding.UTF8.GetByteCount(thirdLine)), lines[2]);
         }
     }
 }

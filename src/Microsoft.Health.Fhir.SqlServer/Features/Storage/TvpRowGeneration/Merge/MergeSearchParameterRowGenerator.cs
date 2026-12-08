@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using System.Threading;
 using EnsureThat;
@@ -33,7 +32,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             Model = model;
             _searchParameterTypeMap = searchParameterTypeMap;
             _rowComparer = rowComparer;
-            _isConvertSearchValueOverridden = GetType().GetMethod(nameof(ConvertSearchValue), BindingFlags.Instance | BindingFlags.NonPublic).DeclaringType != typeof(SearchParameterRowGenerator<TSearchValue, TRow>);
+            _isConvertSearchValueOverridden = GetType().GetMethod(nameof(ConvertSearchValue), BindingFlags.Instance | BindingFlags.NonPublic).DeclaringType != typeof(MergeSearchParameterRowGenerator<TSearchValue, TRow>);
         }
 
         protected SqlServerFhirModel Model { get; }
@@ -42,18 +41,33 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
         {
             EnsureInitialized();
 
-            foreach (var merge in resources.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
+            var resultsForDedupping = new HashSet<TRow>(_rowComparer);
+
+            for (int i = 0; i < resources.Count; i++)
             {
-                var typeId = Model.GetResourceTypeId(merge.ResourceWrapper.ResourceTypeName);
-                var resourceMetadata = new ResourceMetadata(
-                        merge.ResourceWrapper.CompartmentIndices,
-                        merge.ResourceWrapper.SearchIndices?.Where(e => e.SearchParameter.VectorConfig == null).ToLookup(e => _searchParameterTypeMap.GetSearchValueType(e)),
-                        merge.ResourceWrapper.LastModifiedClaims);
-
-                var resultsForDedupping = new HashSet<TRow>(_rowComparer);
-
-                foreach (SearchIndexEntry v in resourceMetadata.GetSearchIndexEntriesByType(typeof(TSearchValue)))
+                MergeResourceWrapper merge = resources[i];
+                if (merge.ResourceWrapper.IsHistory)
                 {
+                    continue;
+                }
+
+                IReadOnlyCollection<SearchIndexEntry> searchIndices = merge.ResourceWrapper.SearchIndices;
+                if (searchIndices == null || searchIndices.Count == 0)
+                {
+                    continue;
+                }
+
+                short typeId = Model.GetResourceTypeId(merge.ResourceWrapper.ResourceTypeName);
+                long resourceSurrogateId = merge.ResourceWrapper.ResourceSurrogateId;
+                resultsForDedupping.Clear();
+
+                foreach (SearchIndexEntry v in searchIndices)
+                {
+                    if (v.SearchParameter.VectorConfig != null || _searchParameterTypeMap.GetSearchValueType(v) != typeof(TSearchValue))
+                    {
+                        continue;
+                    }
+
                     short searchParamId = Model.GetSearchParamId(v.SearchParameter.Url);
 
                     if (!_isConvertSearchValueOverridden)
@@ -61,7 +75,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
                         var searchValue = (TSearchValue)v.Value;
 
                         // save an array allocation
-                        if (TryGenerateRow(typeId, merge.ResourceWrapper.ResourceSurrogateId, searchParamId, searchValue, resultsForDedupping, out TRow row))
+                        if (TryGenerateRow(typeId, resourceSurrogateId, searchParamId, searchValue, resultsForDedupping, out TRow row))
                         {
                             yield return row;
                         }
@@ -70,7 +84,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
                     {
                         foreach (var searchValue in ConvertSearchValue(v))
                         {
-                            if (TryGenerateRow(typeId, merge.ResourceWrapper.ResourceSurrogateId, searchParamId, searchValue, resultsForDedupping, out TRow row))
+                            if (TryGenerateRow(typeId, resourceSurrogateId, searchParamId, searchValue, resultsForDedupping, out TRow row))
                             {
                                 yield return row;
                             }

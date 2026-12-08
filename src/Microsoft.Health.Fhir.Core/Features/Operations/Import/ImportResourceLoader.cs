@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -17,7 +18,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 {
     public class ImportResourceLoader : IImportResourceLoader
     {
-        private const int DefaultChannelMaxCapacity = 500;
+        private const int DefaultChannelMaxCapacity = 2000;
+        private const int LineReadBufferSize = 16384;
+        private static readonly int DefaultParseConcurrency = Math.Clamp(Environment.ProcessorCount, 1, 4);
 
         private IIntegrationDataStoreClient _integrationDataStoreClient;
         private IImportResourceParser _importResourceParser;
@@ -38,11 +41,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
         public int ChannelMaxCapacity { get; set; } = DefaultChannelMaxCapacity;
 
+        /// <summary>
+        /// Maximum number of lines parsed concurrently while preserving input FIFO order.
+        /// </summary>
+        public int ParseConcurrency { get; set; } = DefaultParseConcurrency;
+
         public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotEmptyOrWhiteSpace(resourceLocation, nameof(resourceLocation));
 
-            var outputChannel = Channel.CreateBounded<ImportResource>(ChannelMaxCapacity);
+            var outputChannel = Channel.CreateBounded<ImportResource>(new BoundedChannelOptions(ChannelMaxCapacity)
+            {
+                SingleWriter = true,
+                SingleReader = true,
+            });
 
             var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
 
@@ -64,10 +76,84 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 using var stream = _integrationDataStoreClient.DownloadResource(new Uri(resourceLocation), offset, cancellationToken);
                 using var reader = new StreamReader(stream);
 
-                foreach (var item in ReadLines(offset, bytesToRead, reader))
+                int concurrency = Math.Min(Math.Max(1, ParseConcurrency), Math.Max(1, ChannelMaxCapacity));
+                if (concurrency == 1)
                 {
-                    currentIndex++;
-                    await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode), cancellationToken);
+                    foreach (var item in ReadLines(offset, bytesToRead, reader))
+                    {
+                        currentIndex++;
+                        await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode), cancellationToken);
+                    }
+                }
+                else
+                {
+                    var inputChannel = Channel.CreateBounded<(string Line, long Index, int Length, TaskCompletionSource<ImportResource> Completion)>(new BoundedChannelOptions(ChannelMaxCapacity)
+                    {
+                        SingleWriter = true,
+                        SingleReader = false,
+                    });
+                    var pendingChannel = Channel.CreateBounded<Task<ImportResource>>(new BoundedChannelOptions(ChannelMaxCapacity)
+                    {
+                        SingleWriter = true,
+                        SingleReader = true,
+                    });
+
+                    var workers = new Task[concurrency];
+                    for (int w = 0; w < concurrency; w++)
+                    {
+                        workers[w] = Task.Run(
+                            async () =>
+                            {
+                                await foreach (var work in inputChannel.Reader.ReadAllAsync(CancellationToken.None))
+                                {
+                                    ImportResource parsed = ParseImportRawContent(resourceType, (work.Line, work.Index, work.Length), offset, importMode);
+                                    work.Completion.TrySetResult(parsed);
+                                }
+                            },
+                            CancellationToken.None);
+                    }
+
+                    Task drainTask = Task.Run(
+                        async () =>
+                        {
+                            await foreach (Task<ImportResource> parseTask in pendingChannel.Reader.ReadAllAsync(cancellationToken))
+                            {
+                                ImportResource parsed = await parseTask.WaitAsync(cancellationToken);
+                                await outputChannel.Writer.WriteAsync(parsed, cancellationToken);
+                            }
+                        },
+                        CancellationToken.None);
+
+                    try
+                    {
+                        foreach (var item in ReadLines(offset, bytesToRead, reader))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            currentIndex++;
+                            var completion = new TaskCompletionSource<ImportResource>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            await pendingChannel.Writer.WriteAsync(completion.Task, cancellationToken);
+                            await inputChannel.Writer.WriteAsync((item.Line, currentIndex, item.Length, completion), cancellationToken);
+                        }
+
+                        inputChannel.Writer.TryComplete();
+                        pendingChannel.Writer.TryComplete();
+                        await drainTask;
+                        await Task.WhenAll(workers);
+                    }
+                    catch
+                    {
+                        inputChannel.Writer.TryComplete();
+                        pendingChannel.Writer.TryComplete();
+                        try
+                        {
+                            await drainTask;
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                        }
+
+                        throw;
+                    }
                 }
             }
             finally
@@ -88,24 +174,114 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         internal static IEnumerable<(string Line, int Length)> ReadLines(long offset, long bytesToRead, StreamReader reader)
         {
             long currentBytesRead = 0;
-            var skipFirstLine = true;
-            while ((currentBytesRead <= bytesToRead) && !reader.EndOfStream)
+            bool skipFirstLine = true;
+            char[] buffer = ArrayPool<char>.Shared.Rent(LineReadBufferSize);
+            StringBuilder lineBuilder = null;
+
+            try
             {
-                var (line, endOfLineLength) = ReadLine(reader);
+                int pos = 0;
+                int charsRead = 0;
 
-                var length = Encoding.UTF8.GetByteCount(line) + endOfLineLength;
-                currentBytesRead += length;
-
-                if (offset > 0 && skipFirstLine) // skip first line but make sure that its length is counted above to avoid processing same records twice
+                while (currentBytesRead <= bytesToRead)
                 {
-                    skipFirstLine = false;
-                    continue;
-                }
+                    if (pos >= charsRead)
+                    {
+                        charsRead = reader.Read(buffer, 0, buffer.Length);
+                        pos = 0;
+                        if (charsRead == 0)
+                        {
+                            if (lineBuilder != null && lineBuilder.Length > 0)
+                            {
+                                string trailingLine = lineBuilder.ToString();
+                                lineBuilder.Clear();
+                                int trailingLength = Encoding.UTF8.GetByteCount(trailingLine);
+                                currentBytesRead += trailingLength;
 
-                if (line.Length > 0) // skip empty lines
-                {
-                    yield return (line, length);
+                                if (offset > 0 && skipFirstLine)
+                                {
+                                    skipFirstLine = false;
+                                }
+                                else if (trailingLine.Length > 0)
+                                {
+                                    yield return (trailingLine, trailingLength);
+                                }
+                            }
+
+                            yield break;
+                        }
+                    }
+
+                    int newlineOffset = buffer.AsSpan(pos, charsRead - pos).IndexOf('\n');
+                    if (newlineOffset < 0)
+                    {
+                        lineBuilder ??= new StringBuilder();
+                        lineBuilder.Append(buffer, pos, charsRead - pos);
+                        pos = charsRead;
+                        continue;
+                    }
+
+                    int newlineIndex = pos + newlineOffset;
+                    int endOfLineLength = 1;
+                    string line;
+
+                    if (lineBuilder == null || lineBuilder.Length == 0)
+                    {
+                        int lineCharLength = newlineOffset;
+                        if (lineCharLength > 0 && buffer[newlineIndex - 1] == '\r')
+                        {
+                            lineCharLength--;
+                            endOfLineLength = 2;
+                        }
+
+                        line = lineCharLength == 0 ? string.Empty : new string(buffer, pos, lineCharLength);
+                    }
+                    else
+                    {
+                        if (newlineOffset > 0)
+                        {
+                            int segmentLength = newlineOffset;
+                            if (buffer[newlineIndex - 1] == '\r')
+                            {
+                                segmentLength--;
+                                endOfLineLength = 2;
+                            }
+
+                            if (segmentLength > 0)
+                            {
+                                lineBuilder.Append(buffer, pos, segmentLength);
+                            }
+                        }
+                        else if (lineBuilder[^1] == '\r')
+                        {
+                            lineBuilder.Length--;
+                            endOfLineLength = 2;
+                        }
+
+                        line = lineBuilder.ToString();
+                        lineBuilder.Clear();
+                    }
+
+                    pos = newlineIndex + 1;
+
+                    int length = Encoding.UTF8.GetByteCount(line) + endOfLineLength;
+                    currentBytesRead += length;
+
+                    if (offset > 0 && skipFirstLine) // skip first line but make sure that its length is counted above to avoid processing same records twice
+                    {
+                        skipFirstLine = false;
+                        continue;
+                    }
+
+                    if (line.Length > 0) // skip empty lines
+                    {
+                        yield return (line, length);
+                    }
                 }
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
             }
         }
 
