@@ -426,6 +426,57 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         }
 #endif
 
+        [Theory]
+        [InlineData(254, false)]
+        [InlineData(255, true)]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenAnIdentifierScopeWithASystemOfAGivenLength_WhenSearching_ThenMatchesAreUnchangedAndAWarningIsReturnedExactlyAtTheIndexedLength(int systemLength, bool expectWarning)
+        {
+            const string prefix = "urn:truncated-scope:";
+            const string code = "TRUNCATED-SCOPE-CODE";
+            string system = prefix + new string('s', systemLength - prefix.Length);
+            string allowedId = Guid.NewGuid().ToString("N");
+            string otherId = Guid.NewGuid().ToString("N");
+
+            await _smartFixture.UpsertResource(new Observation { Id = allowedId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://loinc.org", "1234-5"), Identifier = new List<Identifier> { new Identifier(system, code) } });
+            await _smartFixture.UpsertResource(new Observation { Id = otherId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://loinc.org", "1234-5"), Identifier = new List<Identifier> { new Identifier(prefix + "unrelated", code) } });
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("identifier", $"{system}|{code}"))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+                var bundleIssues = new List<OperationOutcomeIssue>();
+                _contextAccessor.RequestContext.BundleIssues.Returns(bundleIssues);
+
+                SearchResult results = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Observation,
+                    new List<Tuple<string, string>> { Tuple.Create("_count", "1000") },
+                    CancellationToken.None);
+
+                Assert.Equal(allowedId, Assert.Single(results.Results).Resource.ResourceId);
+                if (expectWarning)
+                {
+                    OperationOutcomeIssue issue = Assert.Single(bundleIssues);
+                    Assert.Equal(OperationOutcomeConstants.IssueSeverity.Warning, issue.Severity);
+                    Assert.StartsWith("Truncated search value for parameter 'identifier'", issue.Diagnostics, StringComparison.Ordinal);
+                    Assert.DoesNotContain(system, issue.Diagnostics, StringComparison.Ordinal);
+                }
+                else
+                {
+                    Assert.Empty(bundleIssues);
+                }
+            }
+            finally
+            {
+                foreach (string id in new[] { allowedId, otherId })
+                {
+                    await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Observation, id), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+                }
+            }
+        }
+
         [Fact]
         public async Task GivenScopesWithReadForAllResources_WhenRevIncludeObservations_PatientAndObservationReturned()
         {
