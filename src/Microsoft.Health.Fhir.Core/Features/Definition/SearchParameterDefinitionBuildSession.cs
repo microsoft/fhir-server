@@ -367,26 +367,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 return null;
             }
 
-            List<SearchParameterInfo> accepted = null;
-            foreach (var incoming in candidates)
+            var firstCandidate = candidates[0];
+            ValidateUrl(firstCandidate);
+            if (candidates.Length == 1)
             {
-                if (string.IsNullOrWhiteSpace(incoming.Url?.OriginalString))
-                {
-                    _logger.LogError("Search parameter has no URL. ResourceType={ResourceType}, Code={Code}, Type={Type}", type, incoming.Code, incoming.Type);
-                    throw new InvalidOperationException($"Search parameter '{incoming.Code}' on resource type '{type}' has no URL.");
-                }
+                return new ConcurrentQueue<string>(new[] { firstCandidate.Url.OriginalString });
+            }
 
-                if (candidates.Length == 1)
-                {
-                    return new ConcurrentQueue<string>(new[] { incoming.Url.OriginalString });
-                }
-
-                if (accepted == null)
-                {
-                    accepted = new List<SearchParameterInfo> { incoming };
-                    continue;
-                }
-
+            var accepted = new List<SearchParameterInfo> { firstCandidate };
+            for (int i = 1; i < candidates.Length; i++)
+            {
+                var incoming = candidates[i];
+                ValidateUrl(incoming);
                 var first = accepted[0];
                 bool baseType = first.IsBaseTypeSearchParameter() || incoming.IsBaseTypeSearchParameter();
                 if (EffectiveType(first) != EffectiveType(incoming))
@@ -412,6 +404,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             return new ConcurrentQueue<string>(accepted.Select(p => p.Url.OriginalString));
+
+            void ValidateUrl(SearchParameterInfo candidate)
+            {
+                if (string.IsNullOrWhiteSpace(candidate.Url?.OriginalString))
+                {
+                    _logger.LogError("Search parameter has no URL. ResourceType={ResourceType}, Code={Code}, Type={Type}", type, candidate.Code, candidate.Type);
+                    throw new InvalidOperationException($"Search parameter '{candidate.Code}' on resource type '{type}' has no URL.");
+                }
+            }
 
             static List<(string, string)> Components(SearchParameterInfo p) =>
                 p.Component?.Select(c => (c.DefinitionUrl.OriginalString, c.Expression)).ToList() ?? [];
