@@ -251,6 +251,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         public override async Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
         {
             AddLongUriSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+            AddTruncatedSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
 
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
@@ -504,6 +505,36 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             logger.LogWarning(
                 "Search used URI values of at least {IndexedLength} characters. SearchParameters={SearchParameters}",
                 LongUriSearchValueFinder.IndexedUriMaxLength,
+                string.Join(", ", parameterCodes));
+        }
+
+        /// <summary>
+        /// Warns the caller when a token or quantity system, quantity code, or reference base URI search value is at least as
+        /// long as the prefix the data store indexes, so results can be broader or incomplete. The search still runs.
+        /// </summary>
+        /// <param name="expression">The search expression, including any SMART scope restrictions.</param>
+        /// <param name="requestContext">The current request context, or <c>null</c> outside of a request.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void AddTruncatedSearchValueWarning(Expression expression, IFhirRequestContext requestContext, ILogger logger)
+        {
+            IList<OperationOutcomeIssue> bundleIssues = requestContext?.BundleIssues;
+            IReadOnlyCollection<string> parameterCodes = expression?.AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+            if (bundleIssues == null || parameterCodes == null || parameterCodes.Count == 0)
+            {
+                return;
+            }
+
+            if (!TruncatedSearchValueIssue.AddOrMerge(bundleIssues, parameterCodes))
+            {
+                return;
+            }
+
+            logger.LogWarning(
+                "Search used system values of at least {SystemLength} characters, quantity codes of at least {QuantityCodeLength} characters, or reference base URIs of at least {BaseUriBytes} UTF-16 code units, the byte width the base URI index compares. SearchParameters={SearchParameters}",
+                TruncatedSearchValueFinder.SystemComparedLength,
+                TruncatedSearchValueFinder.QuantityCodeComparedLength,
+                TruncatedSearchValueFinder.BaseUriComparedBytes,
                 string.Join(", ", parameterCodes));
         }
 
