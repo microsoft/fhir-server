@@ -347,6 +347,33 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public void GivenDuplicateCompositeWithOverlongReferenceComponent_WhenMerged_ThenKeepsLargestOverlongLength()
+        {
+            string prefix64 = new string('b', 64);
+            var code = new TokenSearchValue("http://loinc.org", "8480-6", null);
+            var keptRef = new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Practitioner", prefix64)
+            {
+                OverlongResourceIdLength = 70,
+                MaxResourceIdLength = 64,
+            };
+            var duplicateRef = new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Practitioner", prefix64)
+            {
+                OverlongResourceIdLength = 78,
+                MaxResourceIdLength = 64,
+            };
+
+            var keptComposite = new CompositeSearchValue(new IReadOnlyList<ISearchValue>[] { new ISearchValue[] { code }, new ISearchValue[] { keptRef } });
+            var duplicateComposite = new CompositeSearchValue(new IReadOnlyList<ISearchValue>[] { new ISearchValue[] { code }, new ISearchValue[] { duplicateRef } });
+
+            CompositeSearchValue merged = Assert.IsType<CompositeSearchValue>(
+                IgnixaElementSearchIndexer.MergeOverlongResourceIdLength(keptComposite, duplicateComposite));
+            ReferenceSearchValue mergedRef = Assert.IsType<ReferenceSearchValue>(Assert.Single(merged.Components[1]));
+            Assert.Equal(prefix64, mergedRef.ResourceId);
+            Assert.Equal(78, mergedRef.OverlongResourceIdLength);
+            Assert.Equal(64, mergedRef.MaxResourceIdLength);
+        }
+
+        [Fact]
         public async Task GivenConcurrentExtractCalls_WhenSharedIndexerRunsAcrossThreads_ThenResultsAreDeterministic()
         {
             var sp = CreateSearchParam("name-or-id", SearchParamType.Token, "Patient.name.family | Practitioner.name.family | Resource.id");

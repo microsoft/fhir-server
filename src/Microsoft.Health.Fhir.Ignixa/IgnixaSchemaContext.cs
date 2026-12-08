@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
 using Ignixa.Abstractions;
 using Ignixa.Specification.Generated;
 using Microsoft.Health.Fhir.Core.Models;
@@ -16,6 +17,8 @@ namespace Microsoft.Health.Fhir.Ignixa
     /// </summary>
     public sealed class IgnixaSchemaContext
     {
+        private readonly FrozenSet<string> _supportedResourceTypes;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaSchemaContext"/> class.
         /// </summary>
@@ -24,6 +27,7 @@ namespace Microsoft.Health.Fhir.Ignixa
         {
             ArgumentNullException.ThrowIfNull(modelInfoProvider);
 
+            _supportedResourceTypes = modelInfoProvider.GetResourceTypeNames().ToFrozenSet(StringComparer.Ordinal);
             Schema = GetSchemaProvider(modelInfoProvider.Version);
         }
 
@@ -34,11 +38,12 @@ namespace Microsoft.Health.Fhir.Ignixa
 
         /// <summary>
         /// Resolves <paramref name="resourceType"/> to its concrete FHIR resource type definition, or <c>null</c>
-        /// when the name is missing, unknown, abstract (<c>Resource</c>, <c>DomainResource</c>), or a datatype.
+        /// when the name is missing, unknown, unsupported by <see cref="IModelInfoProvider.GetResourceTypeNames"/>,
+        /// abstract (<c>Resource</c>, <c>DomainResource</c>), or a datatype.
         /// </summary>
         internal IType GetConcreteResourceType(string resourceType)
         {
-            if (string.IsNullOrEmpty(resourceType))
+            if (string.IsNullOrEmpty(resourceType) || !_supportedResourceTypes.Contains(resourceType))
             {
                 return null;
             }

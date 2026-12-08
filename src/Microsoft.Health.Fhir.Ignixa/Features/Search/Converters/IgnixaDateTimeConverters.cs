@@ -46,7 +46,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
                 return;
             }
 
-            DateTimeOffset parsed = DateTimeOffset.Parse(stringValue, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal);
+            DateTimeStyles styles = stringValue.Contains('T', StringComparison.Ordinal)
+                ? DateTimeStyles.AssumeLocal
+                : DateTimeStyles.AssumeUniversal;
+            DateTimeOffset parsed = DateTimeOffset.Parse(stringValue, CultureInfo.InvariantCulture, styles);
             results.Add(new DateTimeSearchValue(parsed));
         }
 

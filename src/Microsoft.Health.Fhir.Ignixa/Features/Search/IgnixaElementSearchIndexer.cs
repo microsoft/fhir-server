@@ -154,20 +154,40 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             return result;
         }
 
-        private static ISearchValue MergeOverlongResourceIdLength(ISearchValue kept, ISearchValue duplicate)
+        internal static ISearchValue MergeOverlongResourceIdLength(ISearchValue kept, ISearchValue duplicate)
         {
-            if (kept is ReferenceSearchValue keptReference
-                && duplicate is ReferenceSearchValue duplicateReference
-                && duplicateReference.OverlongResourceIdLength.GetValueOrDefault() > keptReference.OverlongResourceIdLength.GetValueOrDefault())
+            switch (kept)
             {
-                return new ReferenceSearchValue(keptReference.Kind, keptReference.BaseUri, keptReference.ResourceType, keptReference.ResourceId)
-                {
-                    OverlongResourceIdLength = duplicateReference.OverlongResourceIdLength,
-                    MaxResourceIdLength = duplicateReference.MaxResourceIdLength,
-                };
-            }
+                case ReferenceSearchValue keptReference when duplicate is ReferenceSearchValue duplicateReference
+                    && duplicateReference.OverlongResourceIdLength.GetValueOrDefault() > keptReference.OverlongResourceIdLength.GetValueOrDefault():
+                    return new ReferenceSearchValue(keptReference.Kind, keptReference.BaseUri, keptReference.ResourceType, keptReference.ResourceId)
+                    {
+                        OverlongResourceIdLength = duplicateReference.OverlongResourceIdLength,
+                        MaxResourceIdLength = duplicateReference.MaxResourceIdLength,
+                    };
+                case CompositeSearchValue keptComposite when duplicate is CompositeSearchValue duplicateComposite
+                    && keptComposite.Components.Count == duplicateComposite.Components.Count:
+                    bool changed = false;
+                    var components = new List<IReadOnlyList<ISearchValue>>(keptComposite.Components.Count);
+                    for (int i = 0; i < keptComposite.Components.Count; i++)
+                    {
+                        IReadOnlyList<ISearchValue> keptValues = keptComposite.Components[i];
+                        IReadOnlyList<ISearchValue> duplicateValues = duplicateComposite.Components[i];
+                        var values = new List<ISearchValue>(keptValues.Count);
+                        for (int j = 0; j < keptValues.Count; j++)
+                        {
+                            ISearchValue merged = j < duplicateValues.Count ? MergeOverlongResourceIdLength(keptValues[j], duplicateValues[j]) : keptValues[j];
+                            changed |= !ReferenceEquals(merged, keptValues[j]);
+                            values.Add(merged);
+                        }
 
-            return kept;
+                        components.Add(values);
+                    }
+
+                    return changed ? new CompositeSearchValue(components) : kept;
+                default:
+                    return kept;
+            }
         }
 
         private static bool ContainsTargetResourceType(IReadOnlyList<string> targetResourceTypes, string reference)

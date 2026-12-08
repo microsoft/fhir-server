@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
@@ -15,6 +16,7 @@ using System.Text.RegularExpressions;
 using Ignixa.Abstractions;
 using Ignixa.Serialization.SourceNodes;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 {
@@ -39,6 +41,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
         private static readonly Regex TimePattern = new(
             @"\A([01][0-9]|2[0-3]):[0-5][0-9](?::([0-5][0-9]|60)(?:\.[0-9]+)?)?\z",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly SearchValues<char> Base64Whitespace = SearchValues.Create(" \t\r\n");
 
         private static readonly ConditionalWeakTable<IFhirSchemaProvider, ConcurrentDictionary<string, FrozenDictionary<string, ChildBinding>>> ChildCache = new();
 
@@ -78,6 +82,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
         /// <param name="omitVersionId">When <c>true</c>, omits <c>meta.versionId</c> from the serialized output.</param>
         /// <param name="initialCapacity">Optional initial output buffer capacity in characters.</param>
         /// <param name="truncateDateTimeToDate">When <c>true</c>, truncates time components on <c>date</c> primitives to match Firely's parser.</param>
+        /// <param name="rejectConditionalReferences">When <c>true</c>, throws <see cref="NotSupportedException"/> if any top-level or nested non-contained <c>Reference.reference</c> contains <c>'?'</c>.</param>
         /// <returns>The canonical JSON string.</returns>
         internal static string Write(
             ResourceJsonNode resource,
@@ -86,14 +91,15 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             string versionIdOverride = null,
             bool omitVersionId = false,
             int initialCapacity = 0,
-            bool truncateDateTimeToDate = true)
+            bool truncateDateTimeToDate = true,
+            bool rejectConditionalReferences = false)
         {
             if (resource.ToSourceNavigator().Meta<JsonNode>() is not JsonObject root)
             {
                 throw new FormatException("Expected a FHIR resource JSON object at ''.");
             }
 
-            var writer = new Writer(schema, versionIdOverride, omitVersionId, initialCapacity > 0 ? initialCapacity : 512, truncateDateTimeToDate);
+            var writer = new Writer(schema, versionIdOverride, omitVersionId, initialCapacity > 0 ? initialCapacity : 512, truncateDateTimeToDate, rejectConditionalReferences);
             writer.WriteObject(root, null, root: true);
             normalizedDivergedFromInput = writer.NormalizedDivergedFromInput;
             return writer.Output.ToString();
@@ -107,7 +113,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
         {
             IType extensionType = schema.GetTypeDefinition("Extension")
                 ?? throw new InvalidOperationException("The active FHIR schema does not define 'Extension'.");
-            var writer = new Writer(schema, versionIdOverride: null, omitVersionId: false, initialCapacity: 128, truncateDateTimeToDate: true);
+            var writer = new Writer(schema, versionIdOverride: null, omitVersionId: false, initialCapacity: 128, truncateDateTimeToDate: true, rejectConditionalReferences: false);
             writer.ValidateComplexElement(extension, extensionType, pathPrefix);
         }
 
@@ -319,16 +325,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             private readonly string _versionIdOverride;
             private readonly bool _omitVersionId;
             private readonly bool _truncateDateTimeToDate;
+            private readonly bool _rejectConditionalReferences;
             private readonly IType _metaType;
             private readonly IType _elementType;
             private readonly List<PathFrame> _path = new(16);
+            private int _nestedResourceDepth;
 
-            public Writer(IFhirSchemaProvider schema, string versionIdOverride, bool omitVersionId, int initialCapacity, bool truncateDateTimeToDate)
+            public Writer(IFhirSchemaProvider schema, string versionIdOverride, bool omitVersionId, int initialCapacity, bool truncateDateTimeToDate, bool rejectConditionalReferences)
             {
                 _schema = schema;
                 _versionIdOverride = versionIdOverride;
                 _omitVersionId = omitVersionId;
                 _truncateDateTimeToDate = truncateDateTimeToDate;
+                _rejectConditionalReferences = rejectConditionalReferences;
                 _metaType = schema.GetTypeDefinition("Meta");
                 _elementType = schema.GetTypeDefinition("Element");
                 Output = new StringBuilder(initialCapacity);
@@ -348,6 +357,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             public void WriteObject(JsonObject node, IType type, bool root = false, bool editVersion = false)
             {
                 bool isResource = root || type.Info.Name is "Resource" or "DomainResource";
+                bool enteredNestedResource = isResource && !root;
                 string resourceType = null;
                 bool pushedRoot = false;
                 if (isResource)
@@ -371,71 +381,97 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         throw Invalid($"Unknown resource type '{resourceType}'", "resourceType");
                     }
                 }
-
-                FrozenDictionary<string, ChildBinding> children = GetChildMap(_schema, type);
-
-                int start = Output.Length;
-                Output.Append('{');
-
-                if (root)
+                else if (_rejectConditionalReferences
+                    && _nestedResourceDepth == 0
+                    && string.Equals(type.Info.Name, "Reference", StringComparison.Ordinal)
+                    && node.TryGetPropertyValue("reference", out JsonNode refNode)
+                    && TryGetPrimitiveScalar(refNode, out _, out bool refIsString, out string refText)
+                    && refIsString
+                    && !string.IsNullOrWhiteSpace(refText)
+                    && refText.Contains('?', StringComparison.Ordinal))
                 {
-                    WritePropertyName("resourceType", start);
-                    WriteString(resourceType);
-                    WriteProperty(node, type, children, start, "id", node["id"]);
-                    WriteMeta(start, node["meta"], editVersion: true);
+                    throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");
                 }
 
-                bool replaceVersion = editVersion && _versionIdOverride is not null;
-                bool removeVersion = editVersion && _omitVersionId;
-                if (editVersion)
+                if (enteredNestedResource)
                 {
-                    if (replaceVersion)
-                    {
-                        WriteVersion(start);
-                    }
-                    else if (!removeVersion)
-                    {
-                        WriteRootMetaScalar(node, start, "versionId", "id");
-                    }
-
-                    WriteRootMetaScalar(node, start, "lastUpdated", "instant");
+                    _nestedResourceDepth++;
                 }
 
-                HashSet<string> writtenChoices = null;
-                foreach ((string name, JsonNode value) in node)
+                try
                 {
-                    if ((root && name is "resourceType" or "id" or "_id" or "meta")
-                        || ((removeVersion || replaceVersion) && name is "versionId" or "_versionId"))
-                    {
-                        continue;
-                    }
+                    FrozenDictionary<string, ChildBinding> children = GetChildMap(_schema, type);
 
-                    if (isResource && name == "resourceType")
+                    int start = Output.Length;
+                    Output.Append('{');
+
+                    if (root)
                     {
-                        WritePropertyName(name, start);
+                        WritePropertyName("resourceType", start);
                         WriteString(resourceType);
+                        WriteProperty(node, type, children, start, "id", node["id"]);
+                        WriteMeta(start, node["meta"], editVersion: true);
                     }
-                    else if (isResource && name == "meta")
+
+                    bool replaceVersion = editVersion && _versionIdOverride is not null;
+                    bool removeVersion = editVersion && _omitVersionId;
+                    if (editVersion)
                     {
-                        WriteMeta(start, value, editVersion: false);
-                    }
-                    else
-                    {
-                        int before = Output.Length;
-                        ITypeExtended definition = WriteProperty(node, type, children, start, name, value, rootMeta: editVersion);
-                        if (definition is not null && Output.Length != before && definition.Info.IsChoiceElement && !definition.IsCollection
-                            && !(writtenChoices ??= new HashSet<string>(StringComparer.Ordinal)).Add(definition.Info.Name))
+                        if (replaceVersion)
                         {
-                            throw Invalid("Multiple values for a singleton choice", definition.Info.Name);
+                            WriteVersion(start);
+                        }
+                        else if (!removeVersion)
+                        {
+                            WriteRootMetaScalar(node, start, "versionId", "id");
+                        }
+
+                        WriteRootMetaScalar(node, start, "lastUpdated", "instant");
+                    }
+
+                    HashSet<string> writtenChoices = null;
+                    foreach ((string name, JsonNode value) in node)
+                    {
+                        if ((root && name is "resourceType" or "id" or "_id" or "meta")
+                            || ((removeVersion || replaceVersion) && name is "versionId" or "_versionId"))
+                        {
+                            continue;
+                        }
+
+                        if (isResource && name == "resourceType")
+                        {
+                            WritePropertyName(name, start);
+                            WriteString(resourceType);
+                        }
+                        else if (isResource && name == "meta")
+                        {
+                            WriteMeta(start, value, editVersion: false);
+                        }
+                        else
+                        {
+                            int before = Output.Length;
+                            ITypeExtended definition = WriteProperty(node, type, children, start, name, value, rootMeta: editVersion);
+                            if (definition is not null && Output.Length != before && definition.Info.IsChoiceElement && !definition.IsCollection
+                                && !(writtenChoices ??= new HashSet<string>(StringComparer.Ordinal)).Add(definition.Info.Name))
+                            {
+                                throw Invalid("Multiple values for a singleton choice", definition.Info.Name);
+                            }
                         }
                     }
+
+                    Output.Append('}');
                 }
-
-                Output.Append('}');
-
-                if (pushedRoot)
+                finally
                 {
-                    _path.RemoveAt(_path.Count - 1);
+                    if (enteredNestedResource)
+                    {
+                        _nestedResourceDepth--;
+                    }
+
+                    if (pushedRoot)
+                    {
+                        _path.RemoveAt(_path.Count - 1);
+                    }
                 }
             }
 
@@ -702,7 +738,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     int metadataLength = 0;
                     if (metadata is not null)
                     {
-                        metadataWriter ??= new Writer(_schema, _versionIdOverride, _omitVersionId, 128, _truncateDateTimeToDate);
+                        metadataWriter ??= new Writer(_schema, _versionIdOverride, _omitVersionId, 128, _truncateDateTimeToDate, _rejectConditionalReferences && _nestedResourceDepth == 0);
                         metadataWriter._path.Clear();
                         metadataWriter._path.AddRange(_path);
                         metadataStart = metadataWriter.Output.Length;
@@ -907,7 +943,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         throw Invalid(normalizeInstant ? "Expected a FHIR instant or a full date" : "Invalid instant primitive", errorSegment, errorIndex);
                     }
 
-                    WriteString(parsed.ToInstantString());
+                    string formattedInstant = parsed.ToInstantString();
+                    if (!string.Equals(formattedInstant, text, StringComparison.Ordinal))
+                    {
+                        NormalizedDivergedFromInput = true;
+                    }
+
+                    WriteString(formattedInstant);
                     return;
                 }
 
@@ -1006,28 +1048,62 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
             private void WriteBase64(string text, string errorSegment, int errorIndex)
             {
-                string compact = text.Replace(" ", string.Empty, StringComparison.Ordinal)
-                    .Replace("\t", string.Empty, StringComparison.Ordinal)
-                    .Replace("\r", string.Empty, StringComparison.Ordinal)
-                    .Replace("\n", string.Empty, StringComparison.Ordinal);
-                byte[] bytes = new byte[compact.Length / 4 * 3];
-                if (!Convert.TryFromBase64String(compact, bytes, out int written))
+                string compact = text;
+                if (text.AsSpan().IndexOfAny(Base64Whitespace) >= 0)
+                {
+                    var sb = new StringBuilder(text.Length);
+                    foreach (char c in text)
+                    {
+                        if (c is not (' ' or '\t' or '\r' or '\n'))
+                        {
+                            sb.Append(c);
+                        }
+                    }
+
+                    compact = sb.ToString();
+                }
+
+                if ((compact.Length & 3) != 0)
                 {
                     throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
                 }
 
-                string canonical = Convert.ToBase64String(bytes.AsSpan(0, written));
-                if (canonical != compact)
+                int decodedMaxLength = compact.Length / 4 * 3;
+                byte[] rented = decodedMaxLength > 0 ? ArrayPool<byte>.Shared.Rent(decodedMaxLength) : Array.Empty<byte>();
+                try
                 {
-                    throw Invalid("Invalid base64Binary padding bits", errorSegment, errorIndex);
+                    if (!Convert.TryFromBase64String(compact, rented.AsSpan(0, decodedMaxLength), out int written))
+                    {
+                        throw Invalid("Invalid base64Binary primitive", errorSegment, errorIndex);
+                    }
+
+                    // Only the final 4-character quantum can contain non-zero unused padding bits.
+                    if (compact.Length >= 4 && compact[^1] == '=')
+                    {
+                        int tailBytes = compact[^2] == '=' ? 1 : 2;
+                        Span<char> canonicalTail = stackalloc char[4];
+                        if (!Convert.TryToBase64Chars(rented.AsSpan(written - tailBytes, tailBytes), canonicalTail, out int charsWritten)
+                            || charsWritten != 4
+                            || !canonicalTail.SequenceEqual(compact.AsSpan(compact.Length - 4, 4)))
+                        {
+                            throw Invalid("Invalid base64Binary padding bits", errorSegment, errorIndex);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (rented.Length > 0)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
                 }
 
-                if (!string.Equals(canonical, text, StringComparison.Ordinal))
+                if (!ReferenceEquals(compact, text))
                 {
                     NormalizedDivergedFromInput = true;
                 }
 
-                WriteString(canonical);
+                WriteString(compact);
             }
 
             private FormatException Invalid(string message, string trailingSegment = null, int trailingIndex = -1)

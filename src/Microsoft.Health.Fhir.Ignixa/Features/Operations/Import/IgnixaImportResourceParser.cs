@@ -4,10 +4,8 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EnsureThat;
@@ -40,8 +38,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
     public sealed class IgnixaImportResourceParser : IImportResourceParser
     {
         private const int MaxSoftDeleteExtensionRemovals = 1000;
-
-        private static readonly ConditionalWeakTable<IFhirSchemaProvider, ConcurrentDictionary<string, string[][]>> ReferencePathCache = new();
 
         private readonly IgnixaSchemaContext _schemaContext;
         private readonly IIgnixaElementSearchIndexer _searchIndexer;
@@ -89,40 +85,43 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 throw new FormatException("Expected a FHIR resource JSON object.");
             }
 
-            string resourceType = resource.ResourceType;
-            if (!_schemaContext.IsConcreteResourceType(resourceType))
+            if (!root.TryGetPropertyValue("resourceType", out JsonNode resourceTypeNode)
+                || resourceTypeNode is not JsonValue resourceTypeValue
+                || !resourceTypeValue.TryGetValue<string>(out string resourceType)
+                || !_schemaContext.IsConcreteResourceType(resourceType))
             {
-                throw new FormatException($"Unknown or missing FHIR resourceType '{resourceType}'.");
+                throw new FormatException($"Unknown or missing FHIR resourceType '{resourceTypeNode}'.");
             }
 
             string resourceId = ReadAndValidateRawId(root, resourceType);
             ImportResourceIdValidator.Validate(resourceId, _resourceIdPolicy);
-            CheckConditionalReferenceInResource(root, resourceType, importMode);
 
-            // Inspect raw meta before touching resource.Meta, because Ignixa's Meta getter replaces
-            // non-object meta nodes and LastUpdatedOffset returns null for unparseable timestamps.
+            // Inspect raw meta before updating root["meta"], because Ignixa's Meta setter normalizes
+            // LastUpdatedOffset to UTC and LastUpdatedOffset returns null for unparseable timestamps.
             (DateTimeOffset? parsedLastUpdated, string rawVersionId, bool versionIdNeedsRewrite) = ReadAndValidateRawMeta(root, resourceType);
 
             bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || parsedLastUpdated == null;
             DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : parsedLastUpdated.Value;
             DateTimeOffset truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
-            resource.Meta.LastUpdatedOffset = truncatedLastUpdated;
-            if (!lastUpdatedIsNull && lastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
+            if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
             {
                 throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
             }
+
+            JsonObject metaObj = GetOrCreateMetaObject(root);
+            metaObj["lastUpdated"] = truncatedLastUpdated.ToInstantString();
 
             bool keepVersion = true;
             string versionId = rawVersionId;
             if (lastUpdatedIsNull || string.IsNullOrEmpty(rawVersionId) || !int.TryParse(rawVersionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
                 versionId = "1";
-                resource.Meta.VersionId = versionId;
+                metaObj["versionId"] = versionId;
                 keepVersion = false;
             }
             else if (versionIdNeedsRewrite)
             {
-                resource.Meta.VersionId = rawVersionId;
+                metaObj["versionId"] = rawVersionId;
             }
 
             bool isDeleted = IsSoftDeletedAndStrip(root, resourceType, _schemaContext.Schema);
@@ -131,7 +130,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 resource,
                 _schemaContext.Schema,
                 out bool normalizedDivergedFromInput,
-                initialCapacity: rawResource.Length + 64);
+                initialCapacity: rawResource.Length + 64,
+                rejectConditionalReferences: importMode == ImportMode.InitialLoad);
 
             var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
 
@@ -179,10 +179,22 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             {
                 return JsonSourceNodeFactory.Parse<ResourceJsonNode>(rawResource);
             }
-            catch (JsonException exception)
+            catch (Exception exception) when (exception is JsonException or InvalidOperationException)
             {
                 throw new FormatException($"Failed to parse import resource JSON: {exception.Message}", exception);
             }
+        }
+
+        private static JsonObject GetOrCreateMetaObject(JsonObject root)
+        {
+            if (root["meta"] is JsonObject existing)
+            {
+                return existing;
+            }
+
+            var created = new JsonObject();
+            root["meta"] = created;
+            return created;
         }
 
         private static string ReadAndValidateRawId(JsonObject root, string resourceType)
@@ -250,205 +262,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             }
 
             return (parsedLastUpdated, rawVersionId, versionIdNeedsRewrite);
-        }
-
-        /// <summary>
-        /// Rejects conditional references (a "reference" value containing '?') found in any direct or
-        /// nested Reference-typed element declared by the schema for <paramref name="resourceType"/>.
-        /// </summary>
-        private void CheckConditionalReferenceInResource(JsonObject root, string resourceType, ImportMode importMode)
-        {
-            if (importMode == ImportMode.IncrementalLoad)
-            {
-                return;
-            }
-
-            string[][] referencePaths = GetReferencePaths(_schemaContext.Schema, resourceType);
-            for (int i = 0; i < referencePaths.Length; i++)
-            {
-                CheckReferencePathSegment(root, referencePaths[i], 0);
-            }
-        }
-
-        private static string[][] GetReferencePaths(IFhirSchemaProvider schema, string resourceType)
-        {
-            ConcurrentDictionary<string, string[][]> schemaCache = ReferencePathCache.GetOrCreateValue(schema);
-            return schemaCache.GetOrAdd(
-                resourceType,
-                static (typeName, s) =>
-                {
-                    var paths = new List<string[]>();
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
-
-                    foreach (ReferenceFieldMetadata field in s.ReferenceMetadataProvider.GetMetadata(typeName))
-                    {
-                        string path = field.ElementPath.EndsWith("[x]", StringComparison.Ordinal)
-                            ? string.Concat(field.ElementPath.AsSpan(0, field.ElementPath.Length - 3), "Reference")
-                            : field.ElementPath;
-
-                        if (seen.Add(path))
-                        {
-                            paths.Add(path.Split('.'));
-                        }
-                    }
-
-                    IType rootType = s.GetTypeDefinition(typeName);
-                    if (rootType is not null)
-                    {
-                        var prefix = new List<string>(4);
-                        var activeTypes = new HashSet<string>(StringComparer.Ordinal);
-                        CollectBackboneReferencePaths(s, rootType, prefix, activeTypes, seen, paths);
-                    }
-
-                    return paths.ToArray();
-                },
-                schema);
-        }
-
-        private static void CollectBackboneReferencePaths(
-            IFhirSchemaProvider schema,
-            IType parent,
-            List<string> prefix,
-            HashSet<string> activeTypes,
-            HashSet<string> seenPaths,
-            List<string[]> results)
-        {
-            if (!activeTypes.Add(parent.Info.Name))
-            {
-                return;
-            }
-
-            try
-            {
-                foreach (IType child in parent.Children)
-                {
-                    if (child is not ITypeExtended metadata)
-                    {
-                        continue;
-                    }
-
-                    string childName = child.Info.Name;
-                    if (child.Info.IsChoiceElement)
-                    {
-                        foreach (ITypeReference candidate in metadata.Types)
-                        {
-                            if (string.Equals(candidate.Code, "Reference", StringComparison.Ordinal))
-                            {
-                                prefix.Add(childName + "Reference");
-                                AddReferencePath(prefix, seenPaths, results);
-                                prefix.RemoveAt(prefix.Count - 1);
-                                break;
-                            }
-                        }
-
-                        continue;
-                    }
-
-                    string defaultType = metadata.DefaultTypeName;
-                    if (string.Equals(defaultType, "Reference", StringComparison.Ordinal))
-                    {
-                        prefix.Add(childName);
-                        AddReferencePath(prefix, seenPaths, results);
-                        prefix.RemoveAt(prefix.Count - 1);
-                        continue;
-                    }
-
-                    // Recurse into BackboneElement / BackboneType / ContentReference sub-structures on this
-                    // resource, intentionally stopping at embedded Resource / DomainResource containers (such
-                    // as `contained` and `Bundle.entry.resource`).
-                    IType backbone = null;
-                    if (metadata.ContentReference is { Length: > 0 } contentRef)
-                    {
-                        backbone = schema.GetTypeDefinition(contentRef.TrimStart('#'));
-                    }
-                    else if (defaultType is "BackboneElement" or "BackboneType" or "Element")
-                    {
-                        backbone = schema.GetTypeDefinition($"{parent.Info.Name}.{childName}");
-                    }
-
-                    if (backbone is not null && !backbone.Info.IsResource && backbone.Info.Name is not ("Resource" or "DomainResource"))
-                    {
-                        prefix.Add(childName);
-                        CollectBackboneReferencePaths(schema, backbone, prefix, activeTypes, seenPaths, results);
-                        prefix.RemoveAt(prefix.Count - 1);
-                    }
-                }
-            }
-            finally
-            {
-                activeTypes.Remove(parent.Info.Name);
-            }
-        }
-
-        private static void AddReferencePath(List<string> segments, HashSet<string> seenPaths, List<string[]> results)
-        {
-            string key = string.Join('.', segments);
-            if (seenPaths.Add(key))
-            {
-                results.Add(segments.ToArray());
-            }
-        }
-
-        private static void CheckReferencePathSegment(JsonNode current, string[] segments, int segmentIndex)
-        {
-            if (current is null)
-            {
-                return;
-            }
-
-            if (current is JsonArray array)
-            {
-                for (int i = 0; i < array.Count; i++)
-                {
-                    CheckReferencePathSegment(array[i], segments, segmentIndex);
-                }
-
-                return;
-            }
-
-            if (segmentIndex == segments.Length)
-            {
-                ThrowIfConditionalReference(current);
-                return;
-            }
-
-            if (current is JsonObject obj &&
-                obj.TryGetPropertyValue(segments[segmentIndex], out JsonNode child) &&
-                child is not null)
-            {
-                CheckReferencePathSegment(child, segments, segmentIndex + 1);
-            }
-        }
-
-        /// <summary>
-        /// Validates that a schema-typed Reference object does not contain a conditional reference ('?').
-        /// A missing "reference" property (identifier-only or display-only reference) is skipped, while
-        /// a non-object Reference node or non-string "reference" scalar throws <see cref="FormatException"/>.
-        /// </summary>
-        private static void ThrowIfConditionalReference(JsonNode referenceNode)
-        {
-            if (referenceNode is null)
-            {
-                return;
-            }
-
-            JsonObject referenceObject = referenceNode as JsonObject
-                ?? throw new FormatException($"Expected a Reference object but found {referenceNode.GetValueKind()}.");
-
-            if (!referenceObject.TryGetPropertyValue("reference", out JsonNode refNode) || refNode is null)
-            {
-                return;
-            }
-
-            if (refNode is not JsonValue refVal || !refVal.TryGetValue<string>(out string reference))
-            {
-                throw new FormatException("Expected a string 'reference' value on Reference object.");
-            }
-
-            if (!string.IsNullOrWhiteSpace(reference) && reference.Contains('?', StringComparison.Ordinal))
-            {
-                throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");
-            }
         }
 
         /// <summary>

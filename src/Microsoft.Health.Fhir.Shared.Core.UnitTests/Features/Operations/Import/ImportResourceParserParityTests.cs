@@ -11,6 +11,7 @@ using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
 using Microsoft.Health.Fhir.Core;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Compartment;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
@@ -961,5 +962,207 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.NotNull(formatException.InnerException);
             Assert.IsType<System.Text.Json.JsonException>(formatException.InnerException);
         }
+
+        [Fact]
+        public void GivenNonUtcMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenBothProvidersPreserveOffsetInRawJson()
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-tz",
+                  "meta":{"versionId":"2","lastUpdated":"2024-06-01T12:34:56.789123+02:00"}
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+
+            Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
+            Assert.Equal(TimeSpan.FromHours(2), ignixa.ResourceWrapper.LastModified.Offset);
+            Assert.Contains("+02:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Equal(firely.ResourceWrapper.RawResource.Data, ignixa.ResourceWrapper.RawResource.Data);
+        }
+
+        [Fact]
+        public void GivenDateOnlyObservationIssued_WhenParsed_ThenBothProvidersNormalizeAndIndexUtcInstant()
+        {
+            const string json = """
+                {
+                  "resourceType":"Observation",
+                  "id":"obs-issued-dateonly",
+                  "status":"final",
+                  "code":{"coding":[{"system":"http://loinc.org","code":"123"}]},
+                  "issued":"2024-01-15"
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad);
+
+            Assert.Contains("2024-01-15T00:00:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Contains("+00:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Equal(
+                firely.ResourceWrapper.RawResource.Data.Replace(firely.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal),
+                ignixa.ResourceWrapper.RawResource.Data.Replace(ignixa.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal));
+        }
+
+        [Theory]
+        [InlineData("""{"resourceType":123,"id":"p1"}""")]
+        [InlineData("""{"resourceType":{},"id":"p1"}""")]
+        [InlineData("""{"resourceType":"foo/Patient","id":"p1"}""")]
+        public void GivenInvalidResourceTypeShape_WhenParsed_ThenIgnixaRejectsWithFormatException(string json)
+        {
+            Assert.Throws<FormatException>(
+                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+        }
+
+        [Fact]
+        public void GivenExtensionAndNestedExtensionConditionalReference_WhenParsedOnInitialLoad_ThenBothProvidersReject()
+        {
+            const string directExtJson = """
+                {
+                  "resourceType":"Patient",
+                  "id":"p-ext-cond",
+                  "extension":[{
+                    "url":"http://example.org/ext",
+                    "valueReference":{"reference":"Organization?name=Acme"}
+                  }]
+                }
+                """;
+
+            const string nestedExtJson = """
+                {
+                  "resourceType":"Patient",
+                  "id":"p-nested-ext-cond",
+                  "extension":[{
+                    "url":"http://example.org/outer",
+                    "extension":[{
+                      "url":"inner",
+                      "valueReference":{"reference":"Practitioner?family=Smith"}
+                    }]
+                  }]
+                }
+                """;
+
+            const string primitiveExtJson = """
+                {
+                  "resourceType":"Patient",
+                  "id":"p-prim-ext-cond",
+                  "_birthDate":{
+                    "extension":[{
+                      "url":"http://example.org/prim-ext",
+                      "valueReference":{"reference":"Practitioner?family=Jones"}
+                    }]
+                  }
+                }
+                """;
+
+            foreach (string json in new[] { directExtJson, nestedExtJson, primitiveExtJson })
+            {
+                Assert.Throws<NotSupportedException>(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+                Assert.Throws<NotSupportedException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+
+                // Allowed in IncrementalLoad.
+                Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
+            }
+        }
+
+        [Fact]
+        public void GivenComplexDatatypeConditionalReference_WhenParsedOnInitialLoad_ThenBothProvidersReject()
+        {
+#if R5
+            const string json = """
+                {
+                  "resourceType":"MedicationRequest",
+                  "id":"mr-codeable-ref",
+                  "status":"active",
+                  "intent":"order",
+                  "subject":{"reference":"Patient/p1"},
+                  "medication":{"reference":{"reference":"Medication?code=1234"}}
+                }
+                """;
+#elif Stu3
+            const string json = """
+                {
+                  "resourceType":"Provenance",
+                  "id":"prov-sig-cond",
+                  "target":[{"reference":"Patient/p1"}],
+                  "recorded":"2020-01-01T00:00:00Z",
+                  "agent":[{"whoReference":{"reference":"Practitioner/pr1"}}],
+                  "signature":[{
+                    "type":[{"system":"urn:iso-astm:E1762-95:2013","code":"1.2.840.10065.1.12.1.1"}],
+                    "when":"2020-01-01T00:00:00Z",
+                    "whoReference":{"reference":"Practitioner?family=Smith"}
+                  }]
+                }
+                """;
+#else
+            const string json = """
+                {
+                  "resourceType":"Library",
+                  "id":"lib-datareq-cond",
+                  "status":"active",
+                  "type":{"text":"logic-library"},
+                  "dataRequirement":[{
+                    "type":"Patient",
+                    "subjectReference":{"reference":"Group?code=cohort"}
+                  }]
+                }
+                """;
+#endif
+
+            Assert.Throws<NotSupportedException>(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+            Assert.Throws<NotSupportedException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+            Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
+        }
+
+        [Fact]
+        public void GivenBase64BinaryWithWhitespaceAndPadding_WhenParsed_ThenBothProvidersAgree()
+        {
+#if Stu3
+            const string dataField = "content";
+#else
+            const string dataField = "data";
+#endif
+            string validWithWhitespace = $$"""
+                {
+                  "resourceType":"Binary",
+                  "id":"bin-1",
+                  "contentType":"application/octet-stream",
+                  "{{dataField}}":"SGVs\n bG8=\r\n"
+                }
+                """;
+
+            ImportResource firely = _firelyParser.Parse(0, 0, validWithWhitespace.Length, validWithWhitespace, ImportMode.InitialLoad);
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, validWithWhitespace.Length, validWithWhitespace, ImportMode.InitialLoad);
+
+            Assert.Contains($"\"{dataField}\":\"SGVsbG8=\"", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Equal(
+                firely.ResourceWrapper.RawResource.Data.Replace(firely.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal),
+                ignixa.ResourceWrapper.RawResource.Data.Replace(ignixa.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal));
+
+            // Non-zero trailing padding bits ("AB==" has bottom 4 bits of 'B' set).
+            string badPadding = $$"""
+                {
+                  "resourceType":"Binary",
+                  "id":"bin-bad",
+                  "contentType":"application/octet-stream",
+                  "{{dataField}}":"AB=="
+                }
+                """;
+
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, badPadding.Length, badPadding, ImportMode.InitialLoad));
+        }
+
+#if R5
+        [Fact]
+        public void GivenUnsupportedR5CitationResource_WhenParsed_ThenIgnixaRejectsConsistentlyWithModelInfoProvider()
+        {
+            const string json = """{"resourceType":"Citation","id":"cit-1","status":"active"}""";
+
+            Assert.Throws<FormatException>(
+                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+        }
+#endif
     }
 }
