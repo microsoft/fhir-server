@@ -630,6 +630,43 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Fact]
+        public async Task GivenSqlExportJob_WhenCanceledDuringANestedSplit_ThenJobIsCanceledAndReportedOnce()
+        {
+            // Arrange
+            using var cancellationTokenSource = new CancellationTokenSource();
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+
+            // Sub-range 2 is canceled, then runs out of memory, so the second split query throws on the canceled token.
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => OperationStatus.Completed,
+                subRange =>
+                {
+                    if (subRange == 2)
+                    {
+                        cancellationTokenSource.Cancel();
+                    }
+                },
+                subRange => subRange == 2,
+                true,
+                (100, 133, 10),
+                (134, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), cancellationTokenSource.Token));
+
+            // Assert
+            Assert.Equal(2, runs.Count);
+            await mediator.Received(1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Canceled) && n.DataSize == 10),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
         public async Task GivenSqlExportJob_WhenOomRecoveryIsExhaustedAfterASplit_ThenJobFailsAndIsReportedOnce()
         {
             // Arrange
@@ -782,6 +819,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Func<int, bool> oomOnSubRange,
             params (long StartId, long EndId, int Count)[] splitRanges)
         {
+            return CreateSplitTestProcessingJob(runs, mediator, statusForSubRange, onSubRange, oomOnSubRange, false, splitRanges);
+        }
+
+        private static ExportProcessingJob CreateSplitTestProcessingJob(
+            List<SubRangeRun> runs,
+            IMediator mediator,
+            Func<int, OperationStatus> statusForSubRange,
+            Action<int> onSubRange,
+            Func<int, bool> oomOnSubRange,
+            bool splitQueryHonorsCancellation,
+            params (long StartId, long EndId, int Count)[] splitRanges)
+        {
             int callCount = 0;
 
             IExportJobTask MakeMockJob()
@@ -834,9 +883,17 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<int>(),
                 Arg.Any<bool>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<bool>()).Returns(x => (IReadOnlyList<(long StartId, long EndId, int Count)>)splitRanges
-                    .Where(range => range.EndId >= x.ArgAt<long>(1) && range.StartId <= x.ArgAt<long>(2))
-                    .ToList());
+                Arg.Any<bool>()).Returns(x =>
+                {
+                    if (splitQueryHonorsCancellation)
+                    {
+                        x.ArgAt<CancellationToken>(6).ThrowIfCancellationRequested();
+                    }
+
+                    return (IReadOnlyList<(long StartId, long EndId, int Count)>)splitRanges
+                        .Where(range => range.EndId >= x.ArgAt<long>(1) && range.StartId <= x.ArgAt<long>(2))
+                        .ToList();
+                });
 
             var scoped = Substitute.For<IScoped<ISearchService>>();
             scoped.Value.Returns(searchService);

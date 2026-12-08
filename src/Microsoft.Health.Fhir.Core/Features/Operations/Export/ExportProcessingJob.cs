@@ -152,9 +152,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     {
                         await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
                     }
-                    catch (JobExecutionException) when (rangeWasSplit)
+                    catch (Exception ex) when (rangeWasSplit && (ex is JobExecutionException || (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)))
                     {
-                        // Earlier sub-ranges ran without publishing, so report the failed job once before giving up.
+                        // Earlier sub-ranges ran without publishing, so report the job once before it ends.
+                        if (ex is OperationCanceledException)
+                        {
+                            record.Status = OperationStatus.Canceled;
+                        }
+
                         await PublishMetricsNotificationAsync(jobInfo, record);
                         throw;
                     }
