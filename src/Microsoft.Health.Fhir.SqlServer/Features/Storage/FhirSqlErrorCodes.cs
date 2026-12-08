@@ -22,5 +22,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// This is a transient error and retrying the operation may succeed.
         /// </summary>
         public const int SurrogateIdCollision = 50424;
+
+        /// <summary>
+        /// Client-side execution timeout.
+        /// </summary>
+        public const int ExecutionTimeout = -2;
+
+        /// <summary>
+        /// Lock request time out period exceeded.
+        /// </summary>
+        public const int LockTimeout = 1222;
+
+        /// <summary>
+        /// Transaction was chosen as a deadlock victim.
+        /// </summary>
+        public const int Deadlock = 1205;
+
+        /// <summary>
+        /// The distributed transaction was cancelled by the transaction coordinator (for example on timeout).
+        /// </summary>
+        public const int DistributedTransactionCancelled = 1206;
     }
 }

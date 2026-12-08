@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -1016,6 +1016,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                             continue;
                         }
 
+                        // A cross-shard deadlock is invisible to each shard's deadlock detector, so it only ends when the
+                        // distributed transaction times out. The whole 2PC batch rolled back, so it is safe to rerun it.
+                        if (IsAbortedDistributedTransaction(e) && !cancellationToken.IsCancellationRequested && outerRetries++ < outerMaxRetries)
+                        {
+                            var delayMs = RandomNumberGenerator.GetInt32(100, 2000);
+                            _logger.LogWarning(e, $"Aborted cross-shard transaction on {nameof(ImportResourcesAsync)}, retrying retries={{Retries}} resources={{Resources}} delayMs={{DelayMs}}", outerRetries, resources.Count, delayMs);
+                            await Task.Delay(delayMs, cancellationToken);
+                            continue;
+                        }
+
                         throw;
                     }
                 }
@@ -1049,6 +1059,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             }
 
             return (combinedErrors, maxDatabaseMilliseconds, combinedOverlongReferenceIds);
+        }
+
+        /// <summary>
+        /// Returns true when an Elastic 2PC batch failed because the distributed transaction was aborted
+        /// (timeout, MS DTC cancellation, deadlock or lock timeout) rather than because of the data itself.
+        /// </summary>
+        internal static bool IsAbortedDistributedTransaction(Exception exception)
+        {
+            for (Exception current = exception; current != null; current = current.InnerException)
+            {
+                if (current is TransactionAbortedException)
+                {
+                    return true;
+                }
+
+                if (current is SqlException sqlException
+                    && (sqlException.Number == FhirSqlErrorCodes.DistributedTransactionCancelled
+                        || sqlException.Number == FhirSqlErrorCodes.Deadlock
+                        || sqlException.Number == FhirSqlErrorCodes.LockTimeout
+                        || sqlException.Number == FhirSqlErrorCodes.ExecutionTimeout))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static int GetImportMaxRetries(IReadOnlyList<ImportResource> resources, ImportMode importMode)

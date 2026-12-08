@@ -1139,6 +1139,27 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
             Assert.All(shardRetries, retry => Assert.Empty(retry.ReceivedCalls()));
         }
 
+        [Theory]
+        [InlineData(FhirSqlErrorCodes.DistributedTransactionCancelled, true)]
+        [InlineData(FhirSqlErrorCodes.Deadlock, true)]
+        [InlineData(FhirSqlErrorCodes.LockTimeout, true)]
+        [InlineData(FhirSqlErrorCodes.ExecutionTimeout, true)]
+        [InlineData(SqlErrorCodes.Conflict, false)]
+        public void GivenSqlFailure_WhenClassifyingCrossShardAbort_ThenOnlyTransactionAbortsAreRetried(int errorNumber, bool expected)
+        {
+            SqlException sqlException = SqlExceptionFactory.GetSqlException(errorNumber, "failure");
+
+            Assert.Equal(expected, SqlServerFhirDataStore.IsAbortedDistributedTransaction(sqlException));
+            Assert.Equal(expected, SqlServerFhirDataStore.IsAbortedDistributedTransaction(new InvalidOperationException("wrapped", sqlException)));
+        }
+
+        [Fact]
+        public void GivenTransactionAbortedException_WhenClassifyingCrossShardAbort_ThenItIsRetried()
+        {
+            Assert.True(SqlServerFhirDataStore.IsAbortedDistributedTransaction(new TransactionAbortedException("timeout", new TimeoutException())));
+            Assert.False(SqlServerFhirDataStore.IsAbortedDistributedTransaction(new InvalidOperationException("data error")));
+        }
+
         private static List<string> FindResourceIdsForAllShards(IShardRouter router, int shardCount)
         {
             var byShard = new Dictionary<int, string>();
