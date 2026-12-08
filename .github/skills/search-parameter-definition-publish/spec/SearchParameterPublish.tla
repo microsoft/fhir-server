@@ -7,7 +7,7 @@
  *
  * Source files modeled:
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs
- *       GetOrCreate(): 61-79, Apply(): 93-125, Publish(): 127-175, BuildBuckets(): 187-348
+ *       GetOrCreate(): 61-79, Apply(): 93-125, Publish(): 127-175, BuildBuckets(): 187-389
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs
  *       ValidateAndGetFlattenedList(): 105-310, ValidationResult.PublishResolutions(): 335-351
  *   - src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionManager.cs

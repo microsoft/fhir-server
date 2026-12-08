@@ -15,7 +15,7 @@ Unit tests check single-threaded outcomes, not every interleaving between multi-
 
 ## Coverage record
 
-Last confirmed in sync at commit: `fcef30f88`
+Last confirmed in sync at commit: `7674b32c0`
 
 | Code file | Covered symbols | Modeled contract |
 |---|---|---|
@@ -28,7 +28,7 @@ Last confirmed in sync at commit: `fcef30f88`
 Run from the repository root:
 
 ```bash
-git diff fcef30f88 -- \
+git diff 7674b32c0 -- \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuildSession.cs \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionBuilder.cs \
   src/Microsoft.Health.Fhir.Core/Features/Definition/SearchParameterDefinitionManager.cs
@@ -82,4 +82,5 @@ Requires either `java` on `PATH` or Docker with `eclipse-temurin:21-jre`. Both s
 - **Not covered by this model:**
   - Exact FHIRPath expression comparison, `List.Sort` collision tie-break ordering, and full R4/STU3/R4B/R5 hierarchy traversal (covered by the cross-version incremental-vs-full-rebuild equivalence tests and the captured legacy tie-order golden test `GivenManyEqualPriorityUrls_...` in `SearchParameterDefinitionBuildSessionTests`).
   - Cross-type snapshot atomicity during `Publish()` (a reader scanning `Patient` and `Observation` in sequence mid-`Publish()` can observe one type's updated bucket before the other's; only per-bucket/URL referential integrity is promised).
+  - Deleting a component target URL (`u_comp_target`) while a published composite (`u_comp`) still points to it (component deletion lifecycle is outside the publish protocol).
   - Multi-pod SQL/Cosmos cache propagation lag (separate concern outside `SearchParameterDefinitionManager`).
