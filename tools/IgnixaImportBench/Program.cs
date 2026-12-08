@@ -71,6 +71,7 @@ namespace IgnixaImportBench
             string provider = "firely";
             int count = 10000;
             int warmup = 500;
+            int threads = 1;
             bool verifyCounts = false;
             bool profilePhases = false;
 
@@ -86,6 +87,9 @@ namespace IgnixaImportBench
                         break;
                     case "--warmup" when i + 1 < args.Length:
                         warmup = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                        break;
+                    case "--threads" when i + 1 < args.Length:
+                        threads = Math.Max(1, int.Parse(args[++i], CultureInfo.InvariantCulture));
                         break;
                     case "--verify-counts":
                         verifyCounts = true;
@@ -109,10 +113,10 @@ namespace IgnixaImportBench
 
             if (verifyCounts)
             {
-                BenchResult f = RunPass(pipeline.FirelyParser, lines, warmup);
-                BenchResult ig = RunPass(pipeline.IgnixaParser, lines, warmup);
-                PrintResult("firely", f);
-                PrintResult("ignixa", ig);
+                BenchResult f = RunPass(pipeline.FirelyParser, lines, warmup, threads);
+                BenchResult ig = RunPass(pipeline.IgnixaParser, lines, warmup, threads);
+                PrintResult("firely", threads, f);
+                PrintResult("ignixa", threads, ig);
                 if (f.Errors != 0 || ig.Errors != 0 || f.SearchIndices != ig.SearchIndices || f.Compartments != ig.Compartments)
                 {
                     await Console.Error.WriteLineAsync(
@@ -131,12 +135,12 @@ namespace IgnixaImportBench
                 _ => throw new ArgumentException($"Unknown provider '{provider}'. Use 'firely' or 'ignixa'."),
             };
 
-            BenchResult result = RunPass(selected, lines, warmup);
-            PrintResult(provider, result);
+            BenchResult result = RunPass(selected, lines, warmup, threads);
+            PrintResult(provider, threads, result);
             return result.Errors == 0 ? 0 : 1;
         }
 
-        private static BenchResult RunPass(IImportResourceParser parser, string[] lines, int warmup)
+        private static BenchResult RunPass(IImportResourceParser parser, string[] lines, int warmup, int threads)
         {
             for (int i = 0; i < Math.Min(warmup, lines.Length); i++)
             {
@@ -161,26 +165,80 @@ namespace IgnixaImportBench
             Exception firstError = null;
             int firstErrorIndex = -1;
 
-            for (int i = 0; i < lines.Length; i++)
+            if (threads <= 1)
             {
-                try
+                for (int i = 0; i < lines.Length; i++)
                 {
-                    ImportResource res = parser.Parse(i, 0, lines[i].Length, lines[i], ImportMode.IncrementalLoad);
-                    ResourceWrapper w = res.ResourceWrapper;
-                    totalSearchIndices += w.SearchIndices?.Count ?? 0;
-                    totalCompartments += CountCompartments(w.CompartmentIndices);
-                    totalRawBytes += w.RawResource?.Data?.Length ?? 0;
-                    succeeded++;
-                }
-                catch (Exception ex)
-                {
-                    errors++;
-                    if (firstError is null)
+                    try
                     {
-                        firstError = ex;
-                        firstErrorIndex = i;
+                        ImportResource res = parser.Parse(i, 0, lines[i].Length, lines[i], ImportMode.IncrementalLoad);
+                        ResourceWrapper w = res.ResourceWrapper;
+                        totalSearchIndices += w.SearchIndices?.Count ?? 0;
+                        totalCompartments += CountCompartments(w.CompartmentIndices);
+                        totalRawBytes += w.RawResource?.Data?.Length ?? 0;
+                        succeeded++;
+                    }
+                    catch (Exception ex)
+                    {
+                        errors++;
+                        if (firstError is null)
+                        {
+                            firstError = ex;
+                            firstErrorIndex = i;
+                        }
                     }
                 }
+            }
+            else
+            {
+                int nextIndex = -1;
+                var workers = new Task[threads];
+                for (int t = 0; t < threads; t++)
+                {
+                    workers[t] = Task.Run(() =>
+                    {
+                        long localSearchIndices = 0;
+                        long localCompartments = 0;
+                        long localRawBytes = 0;
+                        int localSucceeded = 0;
+                        int localErrors = 0;
+
+                        while (true)
+                        {
+                            int i = Interlocked.Increment(ref nextIndex);
+                            if (i >= lines.Length)
+                            {
+                                break;
+                            }
+
+                            try
+                            {
+                                ImportResource res = parser.Parse(i, 0, lines[i].Length, lines[i], ImportMode.IncrementalLoad);
+                                ResourceWrapper w = res.ResourceWrapper;
+                                localSearchIndices += w.SearchIndices?.Count ?? 0;
+                                localCompartments += CountCompartments(w.CompartmentIndices);
+                                localRawBytes += w.RawResource?.Data?.Length ?? 0;
+                                localSucceeded++;
+                            }
+                            catch (Exception ex)
+                            {
+                                localErrors++;
+                                if (Interlocked.CompareExchange(ref firstError, ex, null) is null)
+                                {
+                                    firstErrorIndex = i;
+                                }
+                            }
+                        }
+
+                        Interlocked.Add(ref totalSearchIndices, localSearchIndices);
+                        Interlocked.Add(ref totalCompartments, localCompartments);
+                        Interlocked.Add(ref totalRawBytes, localRawBytes);
+                        Interlocked.Add(ref succeeded, localSucceeded);
+                        Interlocked.Add(ref errors, localErrors);
+                    });
+                }
+
+                Task.WaitAll(workers);
             }
 
             if (firstError is not null)
@@ -207,14 +265,14 @@ namespace IgnixaImportBench
                 gen2After - gen2Before);
         }
 
-        private static void PrintResult(string provider, BenchResult r)
+        private static void PrintResult(string provider, int threads, BenchResult r)
         {
             double rps = r.Resources > 0 ? r.Resources / (r.ElapsedMs / 1000.0) : 0;
             double allocMb = r.AllocatedBytes / (1024.0 * 1024.0);
             double bytesPerRes = r.Resources > 0 ? (double)r.AllocatedBytes / r.Resources : 0;
             Console.WriteLine(string.Create(
                 CultureInfo.InvariantCulture,
-                $"RESULT provider={provider} resources={r.Resources} indices={r.SearchIndices} compartments={r.Compartments} rawChars={r.RawChars} errors={r.Errors} elapsedMs={r.ElapsedMs:F2} rps={rps:F1} allocMB={allocMb:F2} bytesPerRes={bytesPerRes:F0} gen0={r.Gen0} gen1={r.Gen1} gen2={r.Gen2}"));
+                $"RESULT provider={provider} threads={threads} resources={r.Resources} indices={r.SearchIndices} compartments={r.Compartments} rawChars={r.RawChars} errors={r.Errors} elapsedMs={r.ElapsedMs:F2} rps={rps:F1} allocMB={allocMb:F2} bytesPerRes={bytesPerRes:F0} gen0={r.Gen0} gen1={r.Gen1} gen2={r.Gen2}"));
         }
 
         private static long CountCompartments(CompartmentIndices c)
