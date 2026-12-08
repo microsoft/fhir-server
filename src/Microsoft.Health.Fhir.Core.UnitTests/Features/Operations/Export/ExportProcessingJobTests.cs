@@ -5,10 +5,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Medino;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export;
@@ -48,7 +50,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         {
             var expectedResults = GenerateJobRecord(OperationStatus.Completed);
 
-            var processingJob = new ExportProcessingJob(MakeMockJob, CreateMockSearchServiceFactory(), new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJob, CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var taskResult = await processingJob.ExecuteAsync(GenerateJobInfo(expectedResults), CancellationToken.None);
             Assert.Equal(expectedResults, taskResult);
         }
@@ -59,7 +61,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             var exceptionMessage = "Test job failed";
             var expectedResults = GenerateJobRecord(OperationStatus.Failed, exceptionMessage);
 
-            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJob), CreateMockSearchServiceFactory(), new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJob), CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(GenerateJobInfo(expectedResults), CancellationToken.None));
             Assert.Equal(exceptionMessage, exception.Message);
         }
@@ -69,7 +71,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         {
             var expectedResults = GenerateJobRecord(OperationStatus.Canceled);
 
-            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJob), CreateMockSearchServiceFactory(), new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJob), CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             await Assert.ThrowsAsync<OperationCanceledException>(() => processingJob.ExecuteAsync(GenerateJobInfo(expectedResults), CancellationToken.None));
         }
 
@@ -86,7 +88,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 record["failureDetails"]["isCustomerCaused"] = isCustomerCaused.Value;
             }
 
-            var processingJob = new ExportProcessingJob(MakeMockJob, CreateMockSearchServiceFactory(), new TestQueueClient(), NullLogger<ExportProcessingJob>.Instance);
+            var processingJob = new ExportProcessingJob(MakeMockJob, CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), NullLogger<ExportProcessingJob>.Instance);
 
             // Act
             var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(GenerateJobInfo(record.ToString()), CancellationToken.None));
@@ -111,7 +113,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         {
             var expectedResults = GenerateJobRecord(status);
 
-            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJobThatReturnsImmediately), CreateMockSearchServiceFactory(), new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(new Func<IExportJobTask>(MakeMockJobThatReturnsImmediately), CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(GenerateJobInfo(expectedResults), CancellationToken.None));
         }
 
@@ -121,7 +123,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             var expectedResults = GenerateJobRecord(OperationStatus.Running);
 
             var queueClient = new TestQueueClient();
-            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             await processingJob.ExecuteAsync(GenerateJobInfo(expectedResults), CancellationToken.None);
 
             Assert.Single(queueClient.JobInfos);
@@ -134,7 +136,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             var expectedResults = GenerateJobRecord(OperationStatus.Running);
 
             var queueClient = new TestQueueClient();
-            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
 
             var runningJob = GenerateJobInfo(expectedResults);
             var followUpJob = GenerateJobInfo(expectedResults);
@@ -154,7 +156,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         public async Task GivenAnExportJob_WhenItFinishesAPageAndNewerParallelJobExists_ThenANewProgressJobIsQueued(string testRunningJobResourceType, string laterParallelJobResourceType, string testRunningJobFeedRange, string laterParallelJobFeedRange)
         {
             var queueClient = new TestQueueClient();
-            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
 
             // Note: Feed ranges are different which means testRunningJob should queue the next job even though.
             var testRunningJob = GenerateJobInfo(GenerateJobRecord(OperationStatus.Running, resourceType: testRunningJobResourceType, feedRange: testRunningJobFeedRange));
@@ -182,7 +184,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         public async Task GivenAnExportJob_WhenItFinishesAPageOfResultAndCanceledGroupJobInQueue_ThenANewProgressJobIsNotQueued(JobStatus existingJobStatus, bool cancellationRequested)
         {
             var queueClient = new TestQueueClient();
-            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithProgressUpdate, CreateMockSearchServiceFactory(), queueClient, Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
 
             var runningJob = GenerateJobInfo(GenerateJobRecord(OperationStatus.Running));
 
@@ -319,7 +321,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             scoped.Value.Returns(searchService);
             IScopeProvider<ISearchService> factory = scoped.CreateMockScopeProviderFromScoped();
 
-            var processingJob = new ExportProcessingJob(MakeMockJobThatAlwaysOoms, factory, new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobThatAlwaysOoms, factory, new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var jobRecord = GenerateJobRecord(OperationStatus.Completed, resourceType: "Patient", startSurrogateId: startSurrogateId, endSurrogateId: endSurrogateId, maximumNumberOfResourcesPerQuery: maxCount);
             var jobInfo = GenerateJobInfo(jobRecord);
 
@@ -383,7 +385,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             scoped.Value.Returns(searchService);
             IScopeProvider<ISearchService> factory = scoped.CreateMockScopeProviderFromScoped();
 
-            var processingJob = new ExportProcessingJob(MakeMockJobCapturingBatchSize, factory, new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobCapturingBatchSize, factory, new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var jobRecord = GenerateJobRecord(OperationStatus.Completed, resourceType: "Patient", startSurrogateId: startSurrogateId, endSurrogateId: endSurrogateId);
             var jobInfo = GenerateJobInfo(jobRecord);
 
@@ -420,7 +422,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 return mockJob;
             }
 
-            var processingJob = new ExportProcessingJob(MakeMockJobWithOomThenSuccess, CreateMockSearchServiceFactory(), new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithOomThenSuccess, CreateMockSearchServiceFactory(), new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var jobInfo = GenerateJobInfo(GenerateJobRecord(OperationStatus.Completed, exportJobType: exportJobType, groupId: groupId));
 
             var result = await processingJob.ExecuteAsync(jobInfo, CancellationToken.None);
@@ -484,7 +486,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             scoped.Value.Returns(searchService);
             IScopeProvider<ISearchService> factory = scoped.CreateMockScopeProviderFromScoped();
 
-            var processingJob = new ExportProcessingJob(MakeMockJobWithOomOnFirstRange, factory, new TestQueueClient(), new NullLogger<ExportProcessingJob>());
+            var processingJob = new ExportProcessingJob(MakeMockJobWithOomOnFirstRange, factory, new TestQueueClient(), Substitute.For<IMediator>(), new NullLogger<ExportProcessingJob>());
             var jobRecord = GenerateJobRecord(OperationStatus.Completed, exportJobType: exportJobType, resourceType: resourceType, startSurrogateId: startId, endSurrogateId: endId);
             var jobInfo = GenerateJobInfo(jobRecord);
 
@@ -511,21 +513,145 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(10u, capturedBatchSize);
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task GivenSqlExportJob_WhenOomSplitsRange_ThenSubRangesStartCleanAndEachByteIsReportedOnce(bool secondSubRangeFails)
+        [Fact]
+        public async Task GivenSqlExportJob_WhenOomSplitsRange_ThenSubRangesStartCleanAndOneNotificationReportsTheManifest()
         {
             // Arrange
-            const int bytesWrittenBeforeOom = 1000;
-            var bytesWrittenPerSubRange = new[] { 10, 20, 30 };
-            var previouslyReportedDataSizes = new List<long>();
-            var progressAtSubRangeStart = new List<ExportJobProgress>();
-            var dataSizeAtSubRangeStart = new List<long>();
-            long billedDataSize = 0;
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+            var processingJob = CreateSplitTestProcessingJob(runs, mediator, subRange => OperationStatus.Completed, null, (100, 133, 10), (134, 166, 10), (167, 200, 10));
+
+            // Act
+            string result = await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
+
+            // Assert
+            Assert.Equal(3, runs.Count);
+            Assert.All(runs, run => Assert.Null(run.Progress));
+            Assert.All(runs, run => Assert.True(run.SuppressMetricsNotification));
+            Assert.Equal(new long[] { 0, 10, 30 }, runs.Select(run => run.DataSizeAtStart));
+            Assert.Equal(60, GetTotalBytes(JsonConvert.DeserializeObject<ExportJobRecord>(result)));
+            await mediator.Received(1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Completed) && n.DataSize == 60),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenSubRangeFailsAfterOomSplit_ThenJobFailsAndLaterSubRangesDoNotRun()
+        {
+            // Arrange
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => subRange == 2 ? OperationStatus.Failed : OperationStatus.Completed,
+                null,
+                (100, 133, 10),
+                (134, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None));
+
+            // Assert
+            Assert.Equal(2, runs.Count);
+            await mediator.Received(1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Failed)),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenCanceledBetweenSubRanges_ThenJobIsCanceled()
+        {
+            // Arrange
+            using var cancellationTokenSource = new CancellationTokenSource();
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => OperationStatus.Completed,
+                subRange => cancellationTokenSource.Cancel(),
+                (100, 133, 10),
+                (134, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            await Assert.ThrowsAsync<OperationCanceledException>(() => processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), cancellationTokenSource.Token));
+
+            // Assert
+            Assert.Single(runs);
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Canceled)),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenSplitRangesHaveGaps_ThenSubRangesCoverTheWholeFailedRange()
+        {
+            // Arrange
+            var runs = new List<SubRangeRun>();
+            var processingJob = CreateSplitTestProcessingJob(runs, Substitute.For<IMediator>(), subRange => OperationStatus.Completed, null, (150, 180, 10), (110, 130, 10));
+
+            // Act
+            await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new[] { ("100", "130"), ("131", "200") }, runs.Select(run => (run.StartSurrogateId, run.EndSurrogateId)));
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenNoOomOccurs_ThenTheTaskPublishesMetricsAsBefore()
+        {
+            // Arrange
+            bool? suppressed = null;
+            var mediator = Substitute.For<IMediator>();
+
+            IExportJobTask MakeMockJobThatCompletes()
+            {
+                var mockJob = Substitute.For<IExportJobTask>();
+                mockJob.ExecuteAsync(Arg.Any<ExportJobRecord>(), Arg.Any<WeakETag>(), Arg.Any<CancellationToken>()).Returns(x =>
+                {
+                    suppressed = mockJob.SuppressMetricsNotification;
+                    var record = x.ArgAt<ExportJobRecord>(0);
+                    record.Status = OperationStatus.Completed;
+                    return mockJob.UpdateExportJob(record, x.ArgAt<WeakETag>(1), x.ArgAt<CancellationToken>(2));
+                });
+
+                return mockJob;
+            }
+
+            var processingJob = new ExportProcessingJob(MakeMockJobThatCompletes, CreateMockSearchServiceFactory(), new TestQueueClient(), mediator, new NullLogger<ExportProcessingJob>());
+
+            // Act
+            await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
+
+            // Assert
+            Assert.False(suppressed);
+            await mediator.DidNotReceive().PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+        }
+
+        private string GenerateSplitTestJobRecord()
+        {
+            return GenerateJobRecord(OperationStatus.Completed, exportJobType: ExportJobType.Patient, startSurrogateId: "100", endSurrogateId: "200");
+        }
+
+        /// <summary>
+        /// Creates a processing job whose first task writes data, leaves a progress bookmark, and then throws OOM.
+        /// Each sub-range task after the split writes 10 bytes times its 1-based index.
+        /// </summary>
+        private static ExportProcessingJob CreateSplitTestProcessingJob(
+            List<SubRangeRun> runs,
+            IMediator mediator,
+            Func<int, OperationStatus> statusForSubRange,
+            Action<int> onSubRange,
+            params (long StartId, long EndId, int Count)[] splitRanges)
+        {
             int callCount = 0;
 
-            IExportJobTask MakeMockJobThatWritesDataThenOoms()
+            IExportJobTask MakeMockJob()
             {
                 var mockJob = Substitute.For<IExportJobTask>();
                 mockJob.ExecuteAsync(Arg.Any<ExportJobRecord>(), Arg.Any<WeakETag>(), Arg.Any<CancellationToken>()).Returns(async x =>
@@ -535,25 +661,22 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
                     if (callCount == 1)
                     {
-                        // The failed attempt writes data and leaves a bookmark for the patient in progress.
-                        AddOutputBytes(record, bytesWrittenBeforeOom);
+                        AddOutputBytes(record, 1000);
                         record.Progress = new ExportJobProgress(null, 0);
                         record.Progress.NewSubSearch("patient-in-progress");
                         throw new OutOfMemoryException("Simulated OOM after writing data");
                     }
 
-                    progressAtSubRangeStart.Add(record.Progress);
-                    dataSizeAtSubRangeStart.Add(ExportTaskMetricsNotification.GetTotalDataSize(record));
-                    previouslyReportedDataSizes.Add(mockJob.PreviouslyReportedDataSize);
+                    int subRange = callCount - 1;
+                    runs.Add(new SubRangeRun(record.StartSurrogateId, record.EndSurrogateId, record.Progress, GetTotalBytes(record), mockJob.SuppressMetricsNotification));
+                    onSubRange?.Invoke(subRange);
 
-                    AddOutputBytes(record, bytesWrittenPerSubRange[callCount - 2]);
+                    AddOutputBytes(record, subRange * 10);
                     record.Progress = new ExportJobProgress(null, 1);
-                    record.Status = secondSubRangeFails && callCount == 3 ? OperationStatus.Failed : OperationStatus.Completed;
-
-                    // Mirror ExportJobTask: only completed notifications are billed, and only bytes beyond the previous report.
-                    if (record.Status == OperationStatus.Completed)
+                    record.Status = statusForSubRange(subRange);
+                    if (record.Status == OperationStatus.Failed)
                     {
-                        billedDataSize += ExportTaskMetricsNotification.GetTotalDataSize(record) - mockJob.PreviouslyReportedDataSize;
+                        record.FailureDetails = new JobFailureDetails("Sub-range failed.", HttpStatusCode.InternalServerError);
                     }
 
                     await mockJob.UpdateExportJob(record, x.ArgAt<WeakETag>(1), x.ArgAt<CancellationToken>(2));
@@ -571,33 +694,17 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<int>(),
                 Arg.Any<bool>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<bool>()).Returns(new List<(long StartId, long EndId, int Count)>
-                {
-                    (100, 133, 10),
-                    (134, 166, 10),
-                    (167, 200, 10),
-                });
+                Arg.Any<bool>()).Returns(splitRanges.ToList());
 
             var scoped = Substitute.For<IScoped<ISearchService>>();
             scoped.Value.Returns(searchService);
-            IScopeProvider<ISearchService> factory = scoped.CreateMockScopeProviderFromScoped();
 
-            var processingJob = new ExportProcessingJob(MakeMockJobThatWritesDataThenOoms, factory, new TestQueueClient(), new NullLogger<ExportProcessingJob>());
-            var jobRecord = GenerateJobRecord(OperationStatus.Completed, exportJobType: ExportJobType.Patient, startSurrogateId: "100", endSurrogateId: "200");
+            return new ExportProcessingJob(MakeMockJob, scoped.CreateMockScopeProviderFromScoped(), new TestQueueClient(), mediator, new NullLogger<ExportProcessingJob>());
+        }
 
-            // Act
-            string result = await processingJob.ExecuteAsync(GenerateJobInfo(jobRecord), CancellationToken.None);
-
-            // Assert
-            Assert.All(progressAtSubRangeStart, progress => Assert.Null(progress));
-            Assert.Equal(new long[] { 0, 10, 30 }, dataSizeAtSubRangeStart);
-
-            long[] expectedPreviouslyReported = secondSubRangeFails
-                ? new long[] { 0, 10, 10 }
-                : new long[] { 0, 10, 30 };
-            Assert.Equal(expectedPreviouslyReported, previouslyReportedDataSizes);
-            Assert.Equal(60, billedDataSize);
-            Assert.Equal(60, ExportTaskMetricsNotification.GetTotalDataSize(JsonConvert.DeserializeObject<ExportJobRecord>(result)));
+        private static long GetTotalBytes(ExportJobRecord record)
+        {
+            return record.Output.Values.Sum(files => files.Sum(file => file.CommittedBytes));
         }
 
         private static void AddOutputBytes(ExportJobRecord record, int numberOfBytes)
@@ -612,5 +719,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             file.IncrementCount(numberOfBytes);
             files.Add(file);
         }
+
+        private sealed record SubRangeRun(string StartSurrogateId, string EndSurrogateId, ExportJobProgress Progress, long DataSizeAtStart, bool SuppressMetricsNotification);
     }
 }

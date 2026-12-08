@@ -19,10 +19,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <summary>
-        /// Gets or sets the number of output bytes of the export job record that were already reported
-        /// in a completed metrics notification. Only bytes written beyond this value are reported when the task completes.
+        /// Gets or sets a value indicating whether the task skips publishing <see cref="ExportTaskMetricsNotification"/> when it completes.
+        /// The processing job sets this when it publishes a single notification for several tasks that share one job record.
         /// </summary>
-        long PreviouslyReportedDataSize
+        bool SuppressMetricsNotification
         {
             get; set;
         }

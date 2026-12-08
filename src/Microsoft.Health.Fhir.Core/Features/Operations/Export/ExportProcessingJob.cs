@@ -11,6 +11,7 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
+using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
@@ -31,6 +32,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         private readonly Func<IExportJobTask> _exportJobTaskFactory;
         private readonly IScopeProvider<ISearchService> _searchServiceFactory;
         private readonly IQueueClient _queueClient;
+        private readonly IMediator _mediator;
         private readonly ILogger<ExportProcessingJob> _logger;
 
         private const int OomReductionFactor = 10;
@@ -47,11 +49,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             Func<IExportJobTask> exportJobTaskFactory,
             IScopeProvider<ISearchService> searchServiceFactory,
             IQueueClient queueClient,
+            IMediator mediator,
             ILogger<ExportProcessingJob> logger)
         {
             _exportJobTaskFactory = EnsureArg.IsNotNull(exportJobTaskFactory, nameof(exportJobTaskFactory));
             _searchServiceFactory = EnsureArg.IsNotNull(searchServiceFactory, nameof(searchServiceFactory));
             _queueClient = EnsureArg.IsNotNull(queueClient, nameof(queueClient));
+            _mediator = EnsureArg.IsNotNull(mediator, nameof(mediator));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -97,9 +101,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 initialEndId,
                 _effectiveBatchSize);
 
-            // Every sub-range reuses the same record, so its Output is cumulative.
-            // Track what was already reported so each sub-range reports only the bytes it adds.
-            long reportedDataSize = 0;
+            // Every sub-range reuses the same record, so each sub-range's notification would report the cumulative output.
+            // After a split, the tasks don't publish; this job publishes one notification for the whole record instead,
+            // the same as a processing job that never split.
+            bool rangeWasSplit = false;
 
             while (rangeQueue.Count > 0 && !cancellationToken.IsCancellationRequested)
             {
@@ -115,6 +120,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 // because the ranged search does not guarantee result order.
                 if (workItem.OomReductionCount > 0)
                 {
+                    rangeWasSplit = true;
                     record.Progress = null;
                 }
 
@@ -127,7 +133,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     exportJobTask = _exportJobTaskFactory();
                     exportJobTask.UpdateExportJob = CreateUpdateExportJobCallback(jobInfo);
-                    exportJobTask.PreviouslyReportedDataSize = reportedDataSize;
+                    exportJobTask.SuppressMetricsNotification = rangeWasSplit;
                     await exportJobTask.ExecuteAsync(record, WeakETag.FromVersionId("0"), cancellationToken);
                 }
                 catch (OutOfMemoryException oomEx)
@@ -141,10 +147,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     continue;
                 }
 
-                // Only completed notifications are billed, so bytes from a failed or canceled sub-range stay unreported.
-                if (record.Status == OperationStatus.Completed)
+                // A failed or canceled range ends the job, as it does for a job that never split.
+                // A later range would otherwise overwrite the status and report success with this range's data missing.
+                if (record.Status != OperationStatus.Completed)
                 {
-                    reportedDataSize = ExportTaskMetricsNotification.GetTotalDataSize(record);
+                    break;
                 }
 
                 _logger.LogJobInformation(
@@ -157,6 +164,31 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     jobInfo.Data = record.Output.Values.Sum(infos => infos.Sum(info => info.Count));
                 }
+            }
+
+            if (rangeQueue.Count > 0 && cancellationToken.IsCancellationRequested && record.Status != OperationStatus.Failed)
+            {
+                _logger.LogJobInformation(jobInfo, "Export canceled with {RemainingRanges} sub-ranges not processed.", rangeQueue.Count);
+                record.Status = OperationStatus.Canceled;
+            }
+
+            if (rangeWasSplit)
+            {
+                await PublishMetricsNotificationAsync(jobInfo, record);
+            }
+        }
+
+        private async Task PublishMetricsNotificationAsync(JobInfo jobInfo, ExportJobRecord record)
+        {
+            try
+            {
+                // The job's own token may already be canceled; the notification still needs to go out.
+                await _mediator.PublishAsync(new ExportTaskMetricsNotification(record), CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogJobError(ex, jobInfo, "Unable to publish {Notification}.", nameof(ExportTaskMetricsNotification));
+                throw;
             }
         }
 
@@ -327,9 +359,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 ThrowOomJobFailure(record, oomEx);
             }
 
-            foreach (var range in subRanges)
+            // Sub-range boundaries come from active resources only, but the ranged export query also returns
+            // resources that became history after the export started. Stretch the sub-ranges so together they
+            // cover the whole failed range with no gaps.
+            List<(long StartId, long EndId, int Count)> orderedRanges = subRanges.OrderBy(range => range.StartId).ToList();
+            long nextStartId = failedRange.StartId;
+            for (int i = 0; i < orderedRanges.Count && nextStartId <= failedRange.EndId; i++)
             {
-                rangeQueue.Enqueue((range.StartId, range.EndId, reductionCount));
+                long endId = i == orderedRanges.Count - 1
+                    ? failedRange.EndId
+                    : Math.Min(Math.Max(orderedRanges[i].EndId, nextStartId), failedRange.EndId);
+
+                rangeQueue.Enqueue((nextStartId, endId, reductionCount));
+                nextStartId = endId + 1;
             }
         }
 

@@ -451,39 +451,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(endTimestamp, _lastExportJobOutcome.JobRecord.EndTime);
         }
 
-        [Fact]
-        public async Task GivenPreviouslyReportedDataSize_WhenJobCompletes_ThenOnlyNewBytesAreReported()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSuppressMetricsNotification_WhenJobCompletes_ThenNotificationIsPublishedOnlyWhenNotSuppressed(bool suppress)
         {
             // Arrange
-            ExportTaskMetricsNotification notification = null;
             var mediator = Substitute.For<IMediator>();
-            await mediator.PublishAsync(Arg.Do<ExportTaskMetricsNotification>(n => notification = n), Arg.Any<CancellationToken>());
-
-            SetupExportJobRecordAndOperationDataStore(CreateExportJobRecord(maximumNumberOfResourcesPerQuery: 10));
-
             _searchService.SearchAsync(
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
                 _cancellationToken,
                 true)
-                .Returns(x => CreateSearchResult(new[]
-                {
-                    CreateSearchResultEntry("1", KnownResourceTypes.Patient),
-                    CreateSearchResultEntry("2", KnownResourceTypes.Patient),
-                }));
+                .Returns(x => CreateSearchResult());
 
             var exportJobTask = CreateExportJobTask(mediator: mediator);
-            exportJobTask.PreviouslyReportedDataSize = 1;
+            exportJobTask.SuppressMetricsNotification = suppress;
 
             // Act
             await exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
 
             // Assert
-            long totalDataSize = ExportTaskMetricsNotification.GetTotalDataSize(_exportJobRecord);
-            Assert.NotNull(notification);
-            Assert.Equal(OperationStatus.Completed.ToString(), notification.Status);
-            Assert.Equal(2, totalDataSize);
-            Assert.Equal(1, notification.DataSize);
+            Assert.Equal(OperationStatus.Completed, _exportJobRecord.Status);
+            await mediator.Received(suppress ? 0 : 1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
         }
 
         [Theory]
@@ -970,6 +960,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 () => exportJobTask,
                 _searchService.CreateMockScopeProvider(),
                 Substitute.For<IQueueClient>(),
+                Substitute.For<IMediator>(),
                 NullLogger<ExportProcessingJob>.Instance);
         }
 
