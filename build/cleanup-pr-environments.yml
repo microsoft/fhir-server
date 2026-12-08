@@ -1,7 +1,6 @@
-# DESCRIPTION: 	
-# Removes resource groups used in PRs.
-# The Exclude variable can be used to preserve specific resource groups. It is a comma seperated list of the full resource group names. 
-# The DeleteRecent variable can be used to delete recent runs. Otherwise only resource groups with no deployments in the last week will be deleted.
+# Removes abandoned SQL servers and old resource groups from completed, closed PR builds.
+# Exclude is a comma-separated list of resource groups to preserve. DeleteRecent bypasses
+# age limits, but never the PR, build, and resource ownership checks.
 
 variables:
 - template: build-variables.yml
@@ -18,112 +17,18 @@ stages:
       demands:
         - ImageOverride -equals $(InternalLinuxImage)
     steps:
+    - pwsh: '& "$(System.DefaultWorkingDirectory)/build/jobs/scripts/tests/Test-PrCleanup.ps1"'
+      displayName: 'Verify PR cleanup safety'
     - task: AzurePowerShell@5
-      displayName: 'Delete resource group'
+      displayName: 'Clean up closed PR environments'
       inputs:
         azureSubscription: $(ConnectedServiceName)
         azurePowerShellVersion: latestVersion
         pwsh: true
-        ScriptType: InlineScript
-        Inline: |
-          Write-Host "Starting"
-
-          # Function to clean up Network Security Perimeter resources
-          # NSP associations block resource group deletion if not removed first
-          function Remove-NspResources {
-            param([string]$ResourceGroupName)
-            
-            Write-Host "  Cleaning up Network Security Perimeters in $ResourceGroupName"
-            try {
-              $nsps = Get-AzNetworkSecurityPerimeter -ResourceGroupName $ResourceGroupName -ErrorAction Stop
-              
-              if ($nsps) {
-                foreach ($nsp in $nsps) {
-                  Write-Host "    Found NSP: $($nsp.Name)"
-                  
-                  # Remove associations first
-                  $associations = Get-AzNetworkSecurityPerimeterAssociation -ResourceGroupName $ResourceGroupName -SecurityPerimeterName $nsp.Name -ErrorAction Stop
-                  if ($associations) {
-                    foreach ($assoc in $associations) {
-                      Write-Host "      Removing association: $($assoc.Name)"
-                      Remove-AzNetworkSecurityPerimeterAssociation -ResourceGroupName $ResourceGroupName -SecurityPerimeterName $nsp.Name -Name $assoc.Name -ErrorAction Stop
-                    }
-                  }
-                  
-                  # Delete the NSP itself
-                  Write-Host "    Deleting NSP: $($nsp.Name)"
-                  Remove-AzNetworkSecurityPerimeter -ResourceGroupName $ResourceGroupName -Name $nsp.Name -ErrorAction Stop
-                }
-                return $true
-              }
-            }
-            catch {
-              Write-Warning "  Error cleaning up NSPs in $ResourceGroupName : $($_.Exception.Message)"
-              throw
-            }
-            return $false
-          }
-
-          Write-Host ${env:Exclude}
-          try {
-            $excludeList = ${env:Exclude}.Split(',').Trim()
-          }
-          catch {
-          }
-
-          Write-Host "Getting resource groups"
-          $resourceGroups = Get-AzResourceGroup -Name "$(resourceGroupRoot)*" -Location "$(ResourceGroupRegion)" | Where ResourceGroupName -NotIn $excludeList 
-
-          Write-Host "Finding cutoff time"
-          $cutoffTime = Get-Date
-          If (${env:DeleteRecent} -ne $true)
-          {
-            $cutoffTime = $cutoffTime.AddDays(-7)
-          }
-
-          $successCount = 0
-          $failedCount = 0
-          $skippedCount = 0
-          $failedGroups = @()
-
-          ForEach ($group in $resourceGroups)
-          {
-            try {
-              $deploymentTimes = Get-AzResourceGroupDeployment -ResourceGroupName $group.ResourceGroupName -ErrorAction SilentlyContinue | Select Timestamp | Where Timestamp -lt $cutoffTime
-              If ($deploymentTimes.Count -gt 0)
-              {
-                Write-Host "Deleting $($group.ResourceGroupName)"
-                Remove-NspResources -ResourceGroupName $group.ResourceGroupName | Out-Null
-                Remove-AzResourceGroup -Name $group.ResourceGroupName -Verbose -Force -ErrorAction Stop
-                $successCount++
-                Write-Host "Successfully deleted $($group.ResourceGroupName)"
-              }
-              else
-              {
-                $skippedCount++
-                Write-Host "Skipping $($group.ResourceGroupName) - has recent deployments"
-              }
-            }
-            catch {
-              $failedCount++
-              $failedGroups += $group.ResourceGroupName
-              Write-Warning "Failed to delete $($group.ResourceGroupName): $($_.Exception.Message)"
-              # Continue processing remaining resource groups
-            }
-          }
-
-          Write-Host ""
-          Write-Host "=========================================="
-          Write-Host "Cleanup Summary:"
-          Write-Host "  Successfully deleted: $successCount"
-          Write-Host "  Skipped (recent deployments): $skippedCount"
-          Write-Host "  Failed: $failedCount"
-          if ($failedGroups.Count -gt 0) {
-            Write-Host "  Failed groups: $($failedGroups -join ', ')"
-          }
-          Write-Host "=========================================="
-
-          # Exit with error if any deletions failed, but only after processing all groups
-          if ($failedCount -gt 0) {
-            Write-Error "Failed to delete $failedCount resource group(s). See warnings above for details."
-          }
+        ScriptType: FilePath
+        ScriptPath: '$(System.DefaultWorkingDirectory)/build/jobs/scripts/Cleanup-PrEnvironments.ps1'
+        ScriptArguments: >-
+          -ResourceGroupRoot "$(resourceGroupRoot)"
+          -Location "$(ResourceGroupRegion)"
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
