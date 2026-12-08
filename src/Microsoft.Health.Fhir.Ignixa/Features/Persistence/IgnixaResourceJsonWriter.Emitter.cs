@@ -81,7 +81,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 {
                     if (!node.TryGetProperty("resourceType", out JsonElement discriminator)
                         || discriminator.ValueKind != JsonValueKind.String
-                        || string.IsNullOrEmpty(resourceType = discriminator.GetString()))
+                        || string.IsNullOrEmpty(resourceType = GetStringAllowingLoneSurrogates(discriminator)))
                     {
                         throw Invalid("Expected a resource type name", "resourceType");
                     }
@@ -104,7 +104,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     && node.TryGetProperty("reference", out JsonElement refElement)
                     && refElement.ValueKind == JsonValueKind.String)
                 {
-                    string refText = refElement.GetString();
+                    string refText = GetStringAllowingLoneSurrogates(refElement);
                     if (!string.IsNullOrWhiteSpace(refText) && refText.Contains('?', StringComparison.Ordinal))
                     {
                         throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");

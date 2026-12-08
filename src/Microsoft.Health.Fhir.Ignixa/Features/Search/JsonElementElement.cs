@@ -10,8 +10,10 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Ignixa.Abstractions;
+using Microsoft.Health.Fhir.Ignixa.Features.Persistence;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 {
@@ -199,12 +201,17 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             {
                 if (meta.Choices is not null)
                 {
+                    if (meta.Choices.Length > 12)
+                    {
+                        return GetLargeChoiceChildren(container, index, name);
+                    }
+
                     for (int i = 0; i < meta.Choices.Length; i++)
                     {
                         ChoiceEntry ce = meta.Choices[i];
-                        bool hasV = container.TryGetProperty(ce.ConcreteName, out JsonElement v);
+                        bool hasV = container.TryGetProperty(ce.ConcreteNameUtf8, out JsonElement v);
                         JsonElement s = default;
-                        bool hasS = ce.ShadowName != null && container.TryGetProperty(ce.ShadowName, out s);
+                        bool hasS = ce.ShadowNameUtf8 != null && container.TryGetProperty(ce.ShadowNameUtf8, out s);
                         if (hasV || hasS)
                         {
                             TypeChildIndex childIndex = ce.TargetChildIndex ??= ce.Target.Info.IsPrimitive ? null : GetTypeChildIndex(_schema, ce.Target);
@@ -230,9 +237,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             // Also support direct concrete choice name lookups (e.g. Children("valueQuantity")).
             if (index.ByConcreteChoice.TryGetValue(name, out ChoiceEntry directChoice))
             {
-                bool hasV = container.TryGetProperty(directChoice.ConcreteName, out JsonElement v);
+                bool hasV = container.TryGetProperty(directChoice.ConcreteNameUtf8, out JsonElement v);
                 JsonElement s = default;
-                bool hasS = directChoice.ShadowName != null && container.TryGetProperty(directChoice.ShadowName, out s);
+                bool hasS = directChoice.ShadowNameUtf8 != null && container.TryGetProperty(directChoice.ShadowNameUtf8, out s);
                 if (!hasV && !hasS)
                 {
                     return Array.Empty<IElement>();
@@ -243,6 +250,75 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
 
             return Array.Empty<IElement>();
+        }
+
+        private IReadOnlyList<IElement> GetLargeChoiceChildren(JsonElement container, TypeChildIndex index, string choiceGroupName)
+        {
+            byte[][] skipUtf8 = index.NonChoicePropertyNamesUtf8;
+            ChoiceEntry matched = null;
+            JsonElement val = default;
+            JsonElement shadow = default;
+            bool hasVal = false;
+            bool hasShadow = false;
+
+            foreach (JsonProperty prop in container.EnumerateObject())
+            {
+                if (skipUtf8 is not null && MatchesAnyUtf8Name(prop, skipUtf8))
+                {
+                    continue;
+                }
+
+                string propName = prop.Name;
+                if (propName.Length > choiceGroupName.Length
+                    && propName[0] == '_'
+                    && index.ByShadowConcreteChoice.TryGetValue(propName, out ChoiceEntry shadowCe)
+                    && string.Equals(shadowCe.ChoiceGroupName, choiceGroupName, StringComparison.Ordinal))
+                {
+                    if (matched is not null && !ReferenceEquals(matched, shadowCe))
+                    {
+                        hasVal = false;
+                        val = default;
+                    }
+
+                    matched = shadowCe;
+                    shadow = prop.Value;
+                    hasShadow = true;
+                }
+                else if (index.ByConcreteChoice.TryGetValue(propName, out ChoiceEntry ce)
+                    && string.Equals(ce.ChoiceGroupName, choiceGroupName, StringComparison.Ordinal))
+                {
+                    if (matched is not null && !ReferenceEquals(matched, ce))
+                    {
+                        hasShadow = false;
+                        shadow = default;
+                    }
+
+                    matched = ce;
+                    val = prop.Value;
+                    hasVal = true;
+                }
+            }
+
+            if (matched is null)
+            {
+                return Array.Empty<IElement>();
+            }
+
+            TypeChildIndex childIndex = matched.TargetChildIndex ??= matched.Target.Info.IsPrimitive ? null : GetTypeChildIndex(_schema, matched.Target);
+            return MaterializeProperty(matched.ConcreteName, matched.Target, hasVal ? val : default, hasShadow ? shadow : default, childIndex);
+        }
+
+        private static bool MatchesAnyUtf8Name(JsonProperty prop, byte[][] namesUtf8)
+        {
+            for (int i = 0; i < namesUtf8.Length; i++)
+            {
+                if (prop.NameEquals(namesUtf8[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private IReadOnlyList<IElement> GetAllChildren(JsonElement container, TypeChildIndex index)
@@ -529,7 +605,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 val.TryGetProperty("resourceType", out JsonElement rt) &&
                 rt.ValueKind == JsonValueKind.String)
             {
-                string rtName = rt.GetString();
+                string rtName = IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(rt);
                 if (!string.IsNullOrEmpty(rtName))
                 {
                     IType rtType = _schema.GetTypeDefinition(rtName);
@@ -555,7 +631,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             switch (_element.ValueKind)
             {
                 case JsonValueKind.String:
-                    string s = _element.GetString();
+                    string s = IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(_element);
                     if (_instanceType == "boolean")
                     {
                         if (string.Equals(s, "true", StringComparison.Ordinal))
@@ -644,6 +720,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
         {
             var byName = new Dictionary<string, ChildMeta>(StringComparer.Ordinal);
             var byChoice = new Dictionary<string, ChoiceEntry>(StringComparer.Ordinal);
+            var byShadowChoice = new Dictionary<string, ChoiceEntry>(StringComparer.Ordinal);
+            var nonChoiceNames = new List<string>(8);
+            bool hasLargeChoice = false;
 
             foreach (IType child in parent.Children)
             {
@@ -672,9 +751,18 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
                         string concreteName = string.Concat(childName, char.ToUpperInvariant(code[0]).ToString(), code.AsSpan(1));
                         string shadow = target.Info.IsPrimitive ? "_" + concreteName : null;
-                        var ce = new ChoiceEntry(concreteName, target, shadow);
+                        var ce = new ChoiceEntry(childName, concreteName, target, shadow);
                         choices.Add(ce);
                         byChoice.TryAdd(concreteName, ce);
+                        if (shadow != null)
+                        {
+                            byShadowChoice.TryAdd(shadow, ce);
+                        }
+                    }
+
+                    if (choices.Count > 12)
+                    {
+                        hasLargeChoice = true;
                     }
 
                     byName[childName] = new ChildMeta(null, null, choices.ToArray());
@@ -686,13 +774,30 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                     {
                         string shadow = target.Info.IsPrimitive || target.Info.Name == "xhtml" ? "_" + childName : null;
                         byName[childName] = new ChildMeta(target, shadow, null);
+                        nonChoiceNames.Add(childName);
+                        if (shadow != null)
+                        {
+                            nonChoiceNames.Add(shadow);
+                        }
                     }
+                }
+            }
+
+            byte[][] nonChoiceNamesUtf8 = null;
+            if (hasLargeChoice && nonChoiceNames.Count is > 0 and <= 8)
+            {
+                nonChoiceNamesUtf8 = new byte[nonChoiceNames.Count][];
+                for (int i = 0; i < nonChoiceNames.Count; i++)
+                {
+                    nonChoiceNamesUtf8[i] = Encoding.UTF8.GetBytes(nonChoiceNames[i]);
                 }
             }
 
             return new TypeChildIndex(
                 byName.ToFrozenDictionary(StringComparer.Ordinal),
-                byChoice.ToFrozenDictionary(StringComparer.Ordinal));
+                byChoice.ToFrozenDictionary(StringComparer.Ordinal),
+                byShadowChoice.ToFrozenDictionary(StringComparer.Ordinal),
+                nonChoiceNamesUtf8);
         }
 
         private static IType ResolveNonChoiceTarget(IFhirSchemaProvider schema, IType parent, string childName, ITypeExtended metadata)
@@ -714,7 +819,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
         private sealed record TypeChildIndex(
             FrozenDictionary<string, ChildMeta> ByName,
-            FrozenDictionary<string, ChoiceEntry> ByConcreteChoice);
+            FrozenDictionary<string, ChoiceEntry> ByConcreteChoice,
+            FrozenDictionary<string, ChoiceEntry> ByShadowConcreteChoice,
+            byte[][] NonChoicePropertyNamesUtf8);
 
         private sealed class ChildMeta
         {
@@ -736,18 +843,24 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
         private sealed class ChoiceEntry
         {
-            public ChoiceEntry(string concreteName, IType target, string shadowName)
+            public ChoiceEntry(string choiceGroupName, string concreteName, IType target, string shadowName)
             {
+                ChoiceGroupName = choiceGroupName;
                 ConcreteName = concreteName;
+                ConcreteNameUtf8 = Encoding.UTF8.GetBytes(concreteName);
                 Target = target;
-                ShadowName = shadowName;
+                ShadowNameUtf8 = shadowName != null ? Encoding.UTF8.GetBytes(shadowName) : null;
             }
+
+            public string ChoiceGroupName { get; }
 
             public string ConcreteName { get; }
 
+            public byte[] ConcreteNameUtf8 { get; }
+
             public IType Target { get; }
 
-            public string ShadowName { get; }
+            public byte[] ShadowNameUtf8 { get; }
 
             public TypeChildIndex TargetChildIndex { get; set; }
         }

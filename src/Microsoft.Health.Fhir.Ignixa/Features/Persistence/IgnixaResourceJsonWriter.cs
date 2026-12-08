@@ -142,7 +142,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             return extension.ValueKind == JsonValueKind.Object
                 && extension.TryGetProperty("url", out JsonElement urlElement)
                 && urlElement.ValueKind == JsonValueKind.String
-                && urlElement.GetString().AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
+                && GetStringAllowingLoneSurrogates(urlElement).AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
         }
 
         private static FrozenDictionary<string, ChildBinding> BuildChildMap(IFhirSchemaProvider schema, IType parent)

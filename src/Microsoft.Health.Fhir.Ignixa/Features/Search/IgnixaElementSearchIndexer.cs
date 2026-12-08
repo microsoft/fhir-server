@@ -7,6 +7,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using EnsureThat;
 using Ignixa.Abstractions;
@@ -139,6 +140,34 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             return ExtractCore(resource, root.ValueKind == JsonValueKind.Object ? root : null);
         }
 
+        internal IReadOnlyList<Expression> GetSurvivingBranches(string resourceType, string expression, out bool failedToParse)
+        {
+            CompiledExpression compiled = GetOrCompileExpression(
+                searchParameterDefinitionUrl: null,
+                resourceType,
+                expression,
+                allowMultiBranch: true);
+
+            failedToParse = compiled.IsFailed;
+            if (compiled.IsEmpty)
+            {
+                return Array.Empty<Expression>();
+            }
+
+            if (compiled.Branches is not null)
+            {
+                var result = new Expression[compiled.Branches.Length];
+                for (int i = 0; i < compiled.Branches.Length; i++)
+                {
+                    result[i] = compiled.Branches[i].Ast;
+                }
+
+                return result;
+            }
+
+            return new[] { compiled.SingleBranch.Ast };
+        }
+
         private List<SearchIndexEntry> ExtractCore(IElement resource, JsonElement? rootJson)
         {
             var entries = new List<SearchIndexEntry>(32);
@@ -154,6 +183,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 RootResource = resource,
                 ElementResolver = _elementResolver,
             };
+
+            Span<int> runStarts = stackalloc int[64];
+            int runCount = 0;
+            bool hasCrossParamDuplicate = false;
 
             foreach (SearchParameterInfo searchParameter in _searchParameterDefinitionManager.GetSearchParameters(resourceType))
             {
@@ -178,6 +211,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                     continue;
                 }
 
+                int paramStart = entries.Count;
                 if (isComposite)
                 {
                     ProcessCompositeSearchParameter(searchParameter, compiled, resource, rootJson, context, valueBuffer, entries);
@@ -186,9 +220,88 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 {
                     ProcessNonCompositeSearchParameter(searchParameter, compiled, resource, context, valueBuffer, entries);
                 }
+
+                int added = entries.Count - paramStart;
+                if (added == 0)
+                {
+                    continue;
+                }
+
+                if (!hasCrossParamDuplicate)
+                {
+                    if (runCount < runStarts.Length)
+                    {
+                        for (int i = 0; i < runCount; i++)
+                        {
+                            SearchParameterInfo previous = entries[runStarts[i]].SearchParameter;
+                            if (previous.Url == searchParameter.Url
+                                && previous.Code.Equals(searchParameter.Code, StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasCrossParamDuplicate = true;
+                                break;
+                            }
+                        }
+
+                        if (!hasCrossParamDuplicate)
+                        {
+                            runStarts[runCount++] = paramStart;
+                        }
+                    }
+                    else
+                    {
+                        hasCrossParamDuplicate = true;
+                    }
+                }
+
+                if (added == 2)
+                {
+                    if (entries[paramStart].Value.Equals(entries[paramStart + 1].Value))
+                    {
+                        entries[paramStart] = new SearchIndexEntry(
+                            searchParameter,
+                            MergeOverlongResourceIdLength(entries[paramStart].Value, entries[paramStart + 1].Value));
+                        entries.RemoveAt(paramStart + 1);
+                    }
+                }
+                else if (added > 2)
+                {
+                    DeduplicateParameterEntriesInPlace(entries, paramStart, searchParameter);
+                }
             }
 
-            return entries.Count <= 1 ? entries : Distinct(entries);
+            return hasCrossParamDuplicate ? Distinct(entries) : entries;
+        }
+
+        private static void DeduplicateParameterEntriesInPlace(
+            List<SearchIndexEntry> entries,
+            int startIndex,
+            SearchParameterInfo searchParameter)
+        {
+            int count = entries.Count - startIndex;
+            var indexes = new Dictionary<ISearchValue, int>(count);
+            int writeIndex = startIndex;
+
+            for (int readIndex = startIndex; readIndex < entries.Count; readIndex++)
+            {
+                SearchIndexEntry entry = entries[readIndex];
+                ref int keptIndex = ref CollectionsMarshal.GetValueRefOrAddDefault(indexes, entry.Value, out bool exists);
+                if (!exists)
+                {
+                    keptIndex = writeIndex;
+                    entries[writeIndex++] = entry;
+                }
+                else
+                {
+                    entries[keptIndex] = new SearchIndexEntry(
+                        searchParameter,
+                        MergeOverlongResourceIdLength(entries[keptIndex].Value, entry.Value));
+                }
+            }
+
+            if (writeIndex < entries.Count)
+            {
+                entries.RemoveRange(writeIndex, entries.Count - writeIndex);
+            }
         }
 
         // Deduplicates identical search index entries while keeping the largest OverlongResourceIdLength
@@ -199,9 +312,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             var result = new List<SearchIndexEntry>(entries.Count);
             foreach (SearchIndexEntry entry in entries)
             {
-                if (!indexes.TryGetValue(entry, out int index))
+                ref int index = ref CollectionsMarshal.GetValueRefOrAddDefault(indexes, entry, out bool exists);
+                if (!exists)
                 {
-                    indexes.Add(entry, result.Count);
+                    index = result.Count;
                     result.Add(entry);
                 }
                 else
@@ -330,49 +444,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             if (compiledRoot.Branches is not null)
             {
                 CompiledBranch[] branches = compiledRoot.Branches;
-                string singleSeenLocation = null;
-                HashSet<string> seenLocations = null;
+                CompositeRootDeduplicator deduplicator = default;
 
                 for (int b = 0; b < branches.Length; b++)
                 {
-                    bool recordLocations = b < branches.Length - 1;
                     IEnumerable<IElement> branchValues = EvaluateBranch(branches[b], resource, context, searchParameterUrl);
                     IEnumerator<IElement> rootEnumerator = GetEnumeratorOrThrow(branchValues, searchParameterUrl);
                     using (rootEnumerator)
                     {
                         while (TryMoveNextOrThrow(rootEnumerator, searchParameterUrl, out IElement rootObject))
                         {
-                            string location = rootObject.Location;
-                            if (!string.IsNullOrEmpty(location))
+                            if (!deduplicator.TryAdd(rootObject))
                             {
-                                if (seenLocations is not null)
-                                {
-                                    if (seenLocations.Contains(location))
-                                    {
-                                        continue;
-                                    }
-
-                                    if (recordLocations)
-                                    {
-                                        seenLocations.Add(location);
-                                    }
-                                }
-                                else if (singleSeenLocation is not null)
-                                {
-                                    if (string.Equals(singleSeenLocation, location, StringComparison.Ordinal))
-                                    {
-                                        continue;
-                                    }
-
-                                    if (recordLocations)
-                                    {
-                                        seenLocations = new HashSet<string>(StringComparer.Ordinal) { singleSeenLocation, location };
-                                    }
-                                }
-                                else if (recordLocations)
-                                {
-                                    singleSeenLocation = location;
-                                }
+                                continue;
                             }
 
                             ProcessCompositeRootObject(searchParameter, searchParameterUrl, rootObject, resource, rootJson, context, valueBuffer, entries);
@@ -784,7 +868,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
             // Evaluate surviving top-level union branches individually rather than through Ignixa.FhirPath's
             // O(N^2) deep-equality union operator. Final SearchIndexEntry deduplication runs in Distinct(),
-            // and composite roots additionally deduplicate identical root nodes by Location.
+            // and composite roots additionally deduplicate structurally equal root nodes in O(N).
             if (allowMultiBranch)
             {
                 var compiledBranches = new CompiledBranch[activeBranches.Count];
@@ -834,7 +918,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 return false;
             }
 
-            if (!_schemaContext.IsConcreteResourceType(leadingIdentifier))
+            if (!_schemaContext.IsSchemaConcreteResourceType(leadingIdentifier))
             {
                 return false;
             }
@@ -969,7 +1053,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                         lastChildName = null;
                         current = func.Focus;
                         break;
-                    case ScopeExpression scope when string.Equals(scope.ScopeName, "that", StringComparison.Ordinal):
+                    case ScopeExpression scope when string.Equals(scope.ScopeName, "this", StringComparison.Ordinal):
                         return lastChildName;
                     case PropertyAccessExpression prop when prop.Focus is null:
                         if (string.Equals(prop.PropertyName, resourceType, StringComparison.Ordinal) ||
@@ -1042,6 +1126,86 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             Expression Ast,
             Func<IElement, EvaluationContext, IEnumerable<IElement>> CompiledDelegate);
 
+        // Deduplicates multi-branch composite roots by deep structural FHIRPath equality (matching '|' union semantics)
+        // in O(N) while deferring hashing per InstanceType so singleton roots (e.g. root Observation) are never hashed.
+        private struct CompositeRootDeduplicator
+        {
+            private string _firstType;
+            private IElement _firstElement;
+            private HashSet<IElement> _firstSet;
+            private string _secondType;
+            private IElement _secondElement;
+            private HashSet<IElement> _secondSet;
+            private Dictionary<string, object> _overflow;
+
+            public bool TryAdd(IElement element)
+            {
+                string typeKey = element.InstanceType ?? string.Empty;
+
+                if (_firstType is null)
+                {
+                    _firstType = typeKey;
+                    _firstElement = element;
+                    return true;
+                }
+
+                if (string.Equals(_firstType, typeKey, StringComparison.Ordinal))
+                {
+                    return TryAddToSlot(element, ref _firstElement, ref _firstSet);
+                }
+
+                if (_secondType is null)
+                {
+                    _secondType = typeKey;
+                    _secondElement = element;
+                    return true;
+                }
+
+                if (string.Equals(_secondType, typeKey, StringComparison.Ordinal))
+                {
+                    return TryAddToSlot(element, ref _secondElement, ref _secondSet);
+                }
+
+                _overflow ??= new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!_overflow.TryGetValue(typeKey, out object existing))
+                {
+                    _overflow.Add(typeKey, element);
+                    return true;
+                }
+
+                if (existing is HashSet<IElement> set)
+                {
+                    return set.Add(element);
+                }
+
+                var first = (IElement)existing;
+                if (ElementStructuralEqualityComparer.Instance.Equals(first, element))
+                {
+                    return false;
+                }
+
+                var promoted = new HashSet<IElement>(ElementStructuralEqualityComparer.Instance) { first, element };
+                _overflow[typeKey] = promoted;
+                return true;
+            }
+
+            private static bool TryAddToSlot(IElement element, ref IElement firstElement, ref HashSet<IElement> set)
+            {
+                if (set is not null)
+                {
+                    return set.Add(element);
+                }
+
+                if (ElementStructuralEqualityComparer.Instance.Equals(firstElement, element))
+                {
+                    return false;
+                }
+
+                set = new HashSet<IElement>(ElementStructuralEqualityComparer.Instance) { firstElement, element };
+                return true;
+            }
+        }
+
         private sealed class CompiledExpression
         {
             private static readonly CompiledExpression EmptyInstance = new(default, null, null, isEmpty: true, isFailed: false);
@@ -1090,6 +1254,213 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             {
                 EnsureArg.IsNotNull(branches, nameof(branches));
                 return new CompiledExpression(default, branches, requiredRootJsonKeys, isEmpty: false, isFailed: false);
+            }
+        }
+
+        private sealed class ElementStructuralEqualityComparer : IEqualityComparer<IElement>
+        {
+            public static readonly ElementStructuralEqualityComparer Instance = new();
+
+            public bool Equals(IElement x, IElement y)
+            {
+                if (ReferenceEquals(x, y))
+                {
+                    return true;
+                }
+
+                if (x is null || y is null)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(x.Location)
+                    && string.Equals(x.Location, y.Location, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                if (!Equals(x.Value, y.Value))
+                {
+                    return false;
+                }
+
+                IReadOnlyList<IElement> xc = x.Children();
+                IReadOnlyList<IElement> yc = y.Children();
+                int count = xc.Count;
+                if (count != yc.Count)
+                {
+                    return false;
+                }
+
+                if (count == 0)
+                {
+                    return true;
+                }
+
+                int i = 0;
+                for (; i < count; i++)
+                {
+                    if (!string.Equals(xc[i].Name, yc[i].Name, StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+
+                    if (!Equals(xc[i], yc[i]))
+                    {
+                        return false;
+                    }
+                }
+
+                if (i == count)
+                {
+                    return true;
+                }
+
+                // JSON object keys can appear in different orders across structurally identical elements,
+                // while repeated array items with the same property name remain order-sensitive.
+                int remaining = count - i;
+                if (remaining <= 64)
+                {
+                    ulong matched = 0;
+                    for (int xi = i; xi < count; xi++)
+                    {
+                        IElement xChild = xc[xi];
+                        string xName = xChild.Name;
+                        bool found = false;
+                        for (int yi = i; yi < count; yi++)
+                        {
+                            ulong bit = 1UL << (yi - i);
+                            if ((matched & bit) != 0)
+                            {
+                                continue;
+                            }
+
+                            if (string.Equals(xName, yc[yi].Name, StringComparison.Ordinal))
+                            {
+                                if (!Equals(xChild, yc[yi]))
+                                {
+                                    return false;
+                                }
+
+                                matched |= bit;
+                                found = true;
+                                break;
+                            }
+                        }
+
+                        if (!found)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                var yByName = new Dictionary<string, Queue<IElement>>(remaining, StringComparer.Ordinal);
+                for (int yi = i; yi < count; yi++)
+                {
+                    IElement yChild = yc[yi];
+                    if (!yByName.TryGetValue(yChild.Name, out Queue<IElement> queue))
+                    {
+                        queue = new Queue<IElement>(2);
+                        yByName.Add(yChild.Name, queue);
+                    }
+
+                    queue.Enqueue(yChild);
+                }
+
+                for (int xi = i; xi < count; xi++)
+                {
+                    IElement xChild = xc[xi];
+                    if (!yByName.TryGetValue(xChild.Name, out Queue<IElement> queue)
+                        || queue.Count == 0
+                        || !Equals(xChild, queue.Dequeue()))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            public int GetHashCode(IElement obj)
+            {
+                if (obj is null)
+                {
+                    return 0;
+                }
+
+                int valueHash = obj.HasPrimitiveValue && obj.Value is not null ? obj.Value.GetHashCode() : 0;
+                IReadOnlyList<IElement> children = obj.Children();
+                int count = children.Count;
+                if (count == 0)
+                {
+                    return valueHash;
+                }
+
+                int childHashSum = 0;
+                string prevName = null;
+                int occurrence = 0;
+                Dictionary<string, int> nonConsecutiveCounts = null;
+
+                for (int i = 0; i < count; i++)
+                {
+                    IElement child = children[i];
+                    string childName = child.Name;
+                    int occ;
+                    if (nonConsecutiveCounts is not null)
+                    {
+                        nonConsecutiveCounts.TryGetValue(childName, out occ);
+                        nonConsecutiveCounts[childName] = occ + 1;
+                    }
+                    else if (string.Equals(childName, prevName, StringComparison.Ordinal))
+                    {
+                        occ = ++occurrence;
+                    }
+                    else
+                    {
+                        if (i > 0 && obj is not JsonElementElement && HasEarlierName(children, i, childName))
+                        {
+                            nonConsecutiveCounts = new Dictionary<string, int>(count, StringComparer.Ordinal);
+                            for (int j = 0; j < i; j++)
+                            {
+                                string n = children[j].Name;
+                                nonConsecutiveCounts[n] = nonConsecutiveCounts.TryGetValue(n, out int c) ? c + 1 : 1;
+                            }
+
+                            nonConsecutiveCounts.TryGetValue(childName, out occ);
+                            nonConsecutiveCounts[childName] = occ + 1;
+                        }
+                        else
+                        {
+                            prevName = childName;
+                            occurrence = 0;
+                            occ = 0;
+                        }
+                    }
+
+                    int contribution = HashCode.Combine(
+                        StringComparer.Ordinal.GetHashCode(childName),
+                        occ,
+                        GetHashCode(child));
+                    childHashSum = unchecked(childHashSum + contribution);
+                }
+
+                return HashCode.Combine(valueHash, count, childHashSum);
+            }
+
+            private static bool HasEarlierName(IReadOnlyList<IElement> children, int beforeIndex, string name)
+            {
+                for (int i = 0; i < beforeIndex; i++)
+                {
+                    if (string.Equals(children[i].Name, name, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
             }
         }
     }

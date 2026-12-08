@@ -17,10 +17,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
+using Ignixa.Abstractions;
+using Ignixa.FhirPath.Expressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
 using Microsoft.Health.Fhir.Core;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Compartment;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -44,6 +47,7 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using FhirPathExpression = Ignixa.FhirPath.Expressions.Expression;
 
 namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 {
@@ -69,6 +73,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         private IImportResourceParser _firelyParser;
         private IImportResourceParser _firelyWithIgnixaFhirPathParser;
         private IImportResourceParser _ignixaParser;
+        private IgnixaElementSearchIndexer _ignixaIndexer;
         private IgnixaSchemaContext _schemaContext;
         private FhirJsonParser _firelyJsonParser;
         private IModelInfoProvider _modelInfoProvider;
@@ -165,7 +170,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 _referenceSearchValueParser,
                 modelInfoProvider);
             var ignixaRefResolver = new IgnixaLightweightReferenceResolver(_referenceSearchValueParser, _schemaContext);
-            var ignixaIndexer = new IgnixaElementSearchIndexer(
+            _ignixaIndexer = new IgnixaElementSearchIndexer(
                 supportedSearchParameterDefinitionManager,
                 ignixaConverterManager,
                 ignixaRefResolver,
@@ -174,7 +179,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             _ignixaParser = new IgnixaImportResourceParser(
                 _schemaContext,
-                ignixaIndexer,
+                _ignixaIndexer,
                 _compartmentIndexer,
                 _searchParameterDefinitionManager,
                 requestContextAccessor,
@@ -825,6 +830,234 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             string obsJson = $$"""{"resourceType":"Observation","id":"obs-multi","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"85354-9"}]},"valueQuantity":{"value":120,"unit":"mmHg","system":"http://unitsofmeasure.org","code":"mm[Hg]"},"component":[{{components}}]}""";
             AssertFullImportParity("MultiComponentObservation", obsJson);
+        }
+
+        [Fact]
+        public void GivenProductionEdgeShapes_WhenImported_ThenFirelyAndIgnixaMatch()
+        {
+            // 1. Large extension array (>12 properties) with choice elements (M1 large choice object path).
+            var extBuilder = new StringBuilder();
+            for (int i = 0; i < 200; i++)
+            {
+                if (i > 0)
+                {
+                    extBuilder.Append(',');
+                }
+
+                extBuilder.Append(CultureInfo.InvariantCulture, $$"""{"url":"http://example.org/ext/{{i}}","valueString":"v{{i}}"}""");
+            }
+
+            string largeExtPatient = $$"""{"resourceType":"Patient","id":"p-ext-200","extension":[{{extBuilder}}],"active":true,"deceasedBoolean":true,"multipleBirthInteger":2,"name":[{"family":"Smith"}]}""";
+            AssertFullImportParity("LargeExtensionPatientWithChoices", largeExtPatient);
+
+            // 2. Duplicate identical vs distinct-id Observation components (M2 multi-branch composite root dedup).
+            const string dupComponentsObs = """{"resourceType":"Observation","id":"obs-m2-dup","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"root"}]},"component":[{"code":{"coding":[{"system":"http://loinc.org","code":"c1"}]},"valueQuantity":{"value":10,"unit":"mg"}},{"code":{"coding":[{"system":"http://loinc.org","code":"c1"}]},"valueQuantity":{"value":10,"unit":"mg"}}]}""";
+            const string distinctIdComponentsObs = """{"resourceType":"Observation","id":"obs-m2-id","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"root"}]},"component":[{"id":"a","code":{"coding":[{"system":"http://loinc.org","code":"c1"}]},"valueQuantity":{"value":10,"unit":"mg"}},{"id":"b","code":{"coding":[{"system":"http://loinc.org","code":"c1"}]},"valueQuantity":{"value":10,"unit":"mg"}}]}""";
+            AssertFullImportParity("DuplicateIdenticalComponents", dupComponentsObs);
+            AssertFullImportParity("DistinctIdIdenticalComponents", distinctIdComponentsObs);
+
+            // 3. Lone UTF-16 surrogates in strings match Firely U+FFFD replacement; lone surrogate in id rejects with BadRequestException.
+            const string loneSurrogatePatient = """{"resourceType":"Patient","id":"p-m3","name":[{"family":"bad\uD83Dhigh\uDE00low\uDE00\uD83Dswap"}],"text":{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">note \uD800 end</div>"}}""";
+            AssertFullImportParity("LoneSurrogateStrings", loneSurrogatePatient);
+
+            const string loneSurrogateId = """{"resourceType":"Patient","id":"bad\uD83Did"}""";
+            Assert.Throws<BadRequestException>(() => _ignixaParser.Parse(1, 0, loneSurrogateId.Length, loneSurrogateId, ImportMode.IncrementalLoad));
+            Assert.ThrowsAny<Exception>(() => _firelyParser.Parse(1, 0, loneSurrogateId.Length, loneSurrogateId, ImportMode.IncrementalLoad));
+
+            // 4. Scientific decimal underflow / negative zero (L8) and normalized instants (H1).
+            const string underflowAndInstantObs = """{"resourceType":"Observation","id":"obs-l8-h1","status":"final","issued":"2024-06-15T10:30:00.1234567+02:00","code":{"coding":[{"system":"http://loinc.org","code":"29463-7"}]},"valueQuantity":{"value":1e-29,"unit":"kg"}}""";
+            AssertFullImportParity("UnderflowDecimalAndInstant", underflowAndInstantObs);
+        }
+
+        [Fact]
+        public void GivenAllVersionSearchParametersAndSchemaTypes_WhenAuditedStatically_ThenAllCompilationAndPruningInvariantsHold()
+        {
+            var violations = new List<string>();
+            int checkedPairs = 0;
+            int checkedConcreteResources = 0;
+
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("Resource"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("DomainResource"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("CodeableConcept"));
+
+            foreach (string resourceType in _modelInfoProvider.GetResourceTypeNames())
+            {
+                if (resourceType is "Resource" or "DomainResource")
+                {
+                    continue;
+                }
+
+                if (!_schemaContext.IsSchemaConcreteResourceType(resourceType))
+                {
+                    violations.Add($"Supported resource type '{resourceType}' is not recognized as a concrete schema resource.");
+                }
+            }
+
+            foreach (string resourceType in _schemaContext.Schema.ResourceTypeNames)
+            {
+                if (!_schemaContext.IsSchemaConcreteResourceType(resourceType))
+                {
+                    continue;
+                }
+
+                checkedConcreteResources++;
+
+                // Some schema-defined concrete resources (e.g. R5 Citation) are excluded from
+                // ModelInfoProvider.GetResourceTypeNames() and have no SearchParameterDefinitionManager entry.
+                if (!_schemaContext.IsConcreteResourceType(resourceType))
+                {
+                    continue;
+                }
+
+                IType schemaType = _schemaContext.Schema.GetTypeDefinition(resourceType);
+                HashSet<string> childNames = schemaType.Children.Select(c => c.Info.Name).ToHashSet(StringComparer.Ordinal);
+
+                foreach (SearchParameterInfo sp in _searchParameterDefinitionManager.GetSearchParameters(resourceType))
+                {
+                    if (string.IsNullOrEmpty(sp.Expression))
+                    {
+                        continue;
+                    }
+
+                    checkedPairs++;
+                    IReadOnlyList<FhirPathExpression> branches = _ignixaIndexer.GetSurvivingBranches(resourceType, sp.Expression, out bool failedToParse);
+                    if (failedToParse)
+                    {
+                        violations.Add($"[{resourceType}/{sp.Code}] Failed to parse expression: {sp.Expression}");
+                        continue;
+                    }
+
+                    foreach (FhirPathExpression branch in branches)
+                    {
+                        string leadingId = GetStrictLeadingRootIdentifier(branch);
+                        if (!string.IsNullOrEmpty(leadingId)
+                            && !string.Equals(leadingId, resourceType, StringComparison.Ordinal)
+                            && leadingId is not ("Resource" or "DomainResource")
+                            && _schemaContext.IsSchemaConcreteResourceType(leadingId)
+                            && !childNames.Contains(leadingId))
+                        {
+                            violations.Add($"[{resourceType}/{sp.Code}] Unpruned foreign concrete-resource union branch '{leadingId}' in '{sp.Expression}'.");
+                        }
+
+                        string unboundedFunc = FindUnboundedRecursionFunction(branch);
+                        if (unboundedFunc is not null)
+                        {
+                            violations.Add($"[{resourceType}/{sp.Code}] Unexpected unbounded FHIRPath function '{unboundedFunc}()' in '{sp.Expression}'.");
+                        }
+                    }
+
+                    if (sp.Type == ValueSets.SearchParamType.Composite && sp.Component is not null)
+                    {
+                        foreach (SearchParameterComponentInfo component in sp.Component)
+                        {
+                            if (string.IsNullOrEmpty(component.Expression))
+                            {
+                                continue;
+                            }
+
+                            _ = _ignixaIndexer.GetSurvivingBranches(string.Empty, component.Expression, out bool compFailed);
+                            if (compFailed)
+                            {
+                                violations.Add($"[{resourceType}/{sp.Code}] Failed to parse composite component expression: {component.Expression}");
+                            }
+                        }
+                    }
+                }
+
+                string minimalJson = $$"""{"resourceType":"{{resourceType}}","id":"static-audit-1"}""";
+                using JsonDocument doc = JsonDocument.Parse(minimalJson);
+                _ = _ignixaIndexer.Extract(doc.RootElement, resourceType);
+            }
+
+            _output.WriteLine(
+                $"Static Schema x SearchParameter audit ({_modelInfoProvider.Version}): " +
+                $"{checkedConcreteResources} concrete resource types, {checkedPairs} (resourceType, SP) pairs audited, {violations.Count} violations.");
+            Assert.True(checkedConcreteResources > 100, $"Expected >100 concrete resource types, audited {checkedConcreteResources}.");
+            Assert.True(checkedPairs > 1000, $"Expected >1000 (resourceType, SP) pairs, audited {checkedPairs}.");
+            Assert.True(violations.Count == 0, $"Static audit violations ({violations.Count}):\n" + string.Join("\n", violations.Take(30)));
+        }
+
+        private static string GetStrictLeadingRootIdentifier(FhirPathExpression expression)
+        {
+            FhirPathExpression current = expression;
+            while (current is not null)
+            {
+                switch (current)
+                {
+                    case ParenthesizedExpression paren:
+                        current = paren.InnerExpression;
+                        break;
+                    case BinaryExpression binary when string.Equals(binary.Operator, "as", StringComparison.Ordinal):
+                        current = binary.Left;
+                        break;
+                    case IndexerExpression indexer:
+                        current = indexer.Collection;
+                        break;
+                    case ChildExpression child:
+                        current = child.Focus;
+                        break;
+                    case FunctionCallExpression func when func.Focus is not null && func.FunctionName is "where" or "select" or "ofType" or "as" or "first" or "last" or "tail" or "skip" or "take" or "single" or "distinct" or "resolve" or "extension":
+                        current = func.Focus;
+                        break;
+                    case PropertyAccessExpression prop when prop.Focus is null:
+                        return prop.PropertyName;
+                    case PropertyAccessExpression prop:
+                        current = prop.Focus;
+                        break;
+                    default:
+                        return null;
+                }
+            }
+
+            return null;
+        }
+
+        private static string FindUnboundedRecursionFunction(FhirPathExpression expression)
+        {
+            if (expression is null)
+            {
+                return null;
+            }
+
+            switch (expression)
+            {
+                case BinaryExpression binary:
+                    return FindUnboundedRecursionFunction(binary.Left) ?? FindUnboundedRecursionFunction(binary.Right);
+                case UnaryExpression unary:
+                    return FindUnboundedRecursionFunction(unary.Operand);
+                case ChildExpression child:
+                    return FindUnboundedRecursionFunction(child.Focus);
+                case IndexerExpression indexer:
+                    return FindUnboundedRecursionFunction(indexer.Collection) ?? FindUnboundedRecursionFunction(indexer.Index);
+                case FunctionCallExpression func:
+                    if (func.FunctionName is "descendants" or "repeat")
+                    {
+                        return func.FunctionName;
+                    }
+
+                    string focusHit = FindUnboundedRecursionFunction(func.Focus);
+                    if (focusHit is not null)
+                    {
+                        return focusHit;
+                    }
+
+                    foreach (FhirPathExpression arg in func.Arguments)
+                    {
+                        string argHit = FindUnboundedRecursionFunction(arg);
+                        if (argHit is not null)
+                        {
+                            return argHit;
+                        }
+                    }
+
+                    return null;
+                case ParenthesizedExpression paren:
+                    return FindUnboundedRecursionFunction(paren.InnerExpression);
+                case PropertyAccessExpression prop:
+                    return FindUnboundedRecursionFunction(prop.Focus);
+                default:
+                    return null;
+            }
         }
 
         private void AssertFullImportParity(string caseName, string rawJson)

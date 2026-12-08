@@ -211,7 +211,12 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                         stringLiteral = null;
                         return false;
                     case JsonValueKind.String:
-                        string text = value.GetString();
+                        string text = GetStringAllowingLoneSurrogates(value, out bool replacedLoneSurrogate);
+                        if (replacedLoneSurrogate)
+                        {
+                            NormalizedDivergedFromInput = true;
+                        }
+
                         if (string.IsNullOrWhiteSpace(text))
                         {
                             NormalizedDivergedFromInput = true;

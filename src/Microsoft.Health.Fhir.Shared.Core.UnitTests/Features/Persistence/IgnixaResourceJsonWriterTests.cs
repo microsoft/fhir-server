@@ -306,9 +306,20 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Persistence
         [InlineData("""{"resourceType":"Observation","id":"num-2","status":"final","code":{"text":"x"},"valueQuantity":{"value":1.5E-2,"unit":"mg"}}""")]
         [InlineData("""{"resourceType":"Observation","id":"num-3","status":"final","code":{"text":"x"},"valueQuantity":{"value":-0.0,"unit":"mg"}}""")]
         [InlineData("""{"resourceType":"Observation","id":"num-4","status":"final","code":{"text":"x"},"valueQuantity":{"value":72.50,"unit":"kg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-5","status":"final","code":{"text":"x"},"valueQuantity":{"value":1e-30,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-6","status":"final","code":{"text":"x"},"valueQuantity":{"value":1e-29,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-7","status":"final","code":{"text":"x"},"valueQuantity":{"value":-1e-29,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-8","status":"final","code":{"text":"x"},"valueQuantity":{"value":1e-28,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-9","status":"final","code":{"text":"x"},"valueQuantity":{"value":0e-5,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-10","status":"final","code":{"text":"x"},"valueQuantity":{"value":0.0e-5,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-11","status":"final","code":{"text":"x"},"valueQuantity":{"value":-0e-3,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-12","status":"final","code":{"text":"x"},"valueQuantity":{"value":1.00e-2,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-13","status":"final","code":{"text":"x"},"valueQuantity":{"value":1.500e+2,"unit":"mg"}}""")]
+        [InlineData("""{"resourceType":"Observation","id":"num-14","status":"final","code":{"text":"x"},"valueQuantity":{"value":0.000,"unit":"mg"}}""")]
         [InlineData("""{"resourceType":"Observation","id":"inst-1","status":"final","code":{"text":"x"},"issued":"2024-06-15T10:30:00Z"}""")]
         [InlineData("""{"resourceType":"Observation","id":"inst-2","status":"final","code":{"text":"x"},"issued":"2024-06-15T10:30:00.123000+02:00"}""")]
         [InlineData("""{"resourceType":"Observation","id":"inst-3","status":"final","code":{"text":"x"},"issued":"2024-06-15T10:30:00.123456+02:00"}""")]
+        [InlineData("""{"resourceType":"Observation","id":"inst-4","status":"final","code":{"text":"x"},"issued":"2024-06-15T10:30:00.1234567+02:00"}""")]
         public void GivenScientificDecimalsNegativeZeroAndInstants_WhenWritten_ThenMatchesFirely(string json)
         {
             Resource firelyPoco = _firelyParser.Parse<Resource>(json);
@@ -552,6 +563,102 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Persistence
 
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Expected linear-time primitive extension array emission, took {sw.Elapsed}");
             Assert.StartsWith("""{"resourceType":"Patient","id":"p1","name":[{"_given":[{"id":"a"}""", ignixaJson, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData("2024-06-15T10:30:00Z", false)]
+        [InlineData("2024-06-15T10:30:00+02:00", false)]
+        [InlineData("2024-06-15T10:30:00-05:00", false)]
+        [InlineData("2024-06-15T10:30:00.123Z", false)]
+        [InlineData("2024-06-15T10:30:00.123+00:00", false)]
+        [InlineData("2024-06-15T10:30:00.123000+02:00", false)]
+        [InlineData("2024-06-15T10:30:00.1234567+02:00", false)]
+        [InlineData(" 2024-06-15T10:30:00Z ", true)]
+        public void GivenInstantLiterals_WhenWritten_ThenDivergedFlagAndOutputMatchFirely(string instant, bool expectedDiverged)
+        {
+            string json = $$"""{"resourceType":"Observation","id":"obs-inst","status":"final","code":{"text":"x"},"issued":"{{instant}}"}""";
+
+            Resource firelyPoco = _firelyParser.Parse<Resource>(json);
+            RawResource firelyRaw = _firelyRawFactory.Create(firelyPoco.ToResourceElement(), keepMeta: true, keepVersion: true);
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema, out bool diverged);
+
+            Assert.Equal(expectedDiverged, diverged);
+            string diff = FindFirstJsonDiff("$", JsonNode.Parse(firelyRaw.Data), JsonNode.Parse(ignixaJson));
+            Assert.True(diff is null, $"Instant mismatch at {diff}\nFirely: {firelyRaw.Data}\nIgnixa: {ignixaJson}");
+        }
+
+        [Theory]
+        [InlineData("LoneHigh", """{"resourceType":"Patient","id":"p-sur-1","name":[{"family":"bad\uD83Dchar"}]}""")]
+        [InlineData("LoneLow", """{"resourceType":"Patient","id":"p-sur-2","name":[{"family":"bad\uDE00char"}]}""")]
+        [InlineData("SwappedPair", """{"resourceType":"Patient","id":"p-sur-3","name":[{"family":"\uDE00\uD83D"}]}""")]
+        [InlineData("TrailingHigh", """{"resourceType":"Patient","id":"p-sur-4","name":[{"family":"abc\uD800"}]}""")]
+        [InlineData("HighHighLow", """{"resourceType":"Patient","id":"p-sur-5","name":[{"family":"\uD83D\uD83D\uDE00"}]}""")]
+        [InlineData("ValidPair", """{"resourceType":"Patient","id":"p-sur-6","name":[{"family":"ok\uD83D\uDE00end"}]}""")]
+        public void GivenSurrogateEscapesInStrings_WhenWritten_ThenReplacesLoneSurrogatesLikeFirely(string caseName, string json)
+        {
+            Resource firelyPoco = _firelyParser.Parse<Resource>(json);
+            RawResource firelyRaw = _firelyRawFactory.Create(firelyPoco.ToResourceElement(), keepMeta: true, keepVersion: true);
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema);
+
+            string diff = FindFirstJsonDiff("$", JsonNode.Parse(firelyRaw.Data), JsonNode.Parse(ignixaJson));
+            Assert.True(diff is null, $"[{caseName}] Surrogate mismatch at {diff}\nFirely: {firelyRaw.Data}\nIgnixa: {ignixaJson}");
+        }
+
+        [Fact]
+        public void GivenNonAsciiStringsWithSpecialCharsAtVectorBoundaries_WhenWritten_ThenMatchesFirely()
+        {
+            string[] scripts =
+            {
+                "患者の経過記録：血圧および心拍数は安定しています。",
+                "سجل متابعة المريض ضغط الدم ومعدل النبض مستقر",
+                "Evolución clínica del paciente con señal estable",
+                "Emoji \U0001F600 mixed with ASCII and 日本語",
+            };
+
+            string[] specials = { "\"", "\\", "\n", "\t", "\u001f", "\u0085", "\u2028", "\u2029", "<script>&" };
+            int[] offsets = { 0, 1, 7, 8, 15, 16, 31, 32, 63, 64 };
+
+            foreach (string script in scripts)
+            {
+                var sb = new StringBuilder(256);
+                while (sb.Length < 128)
+                {
+                    sb.Append(script);
+                }
+
+                string baseText = sb.ToString();
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    int pos = offsets[i];
+                    if (pos < baseText.Length && char.IsLowSurrogate(baseText[pos]))
+                    {
+                        pos++;
+                    }
+
+                    string special = specials[i % specials.Length];
+                    string text = baseText.Insert(pos, special);
+                    string encoded = JsonEncodedText.Encode(text).ToString();
+
+                    string cleanJson = $$"""{"resourceType":"Patient","id":"p-uni-{{i}}","name":[{"family":"{{encoded}}"}]}""";
+                    string divergedJson = $$"""{"resourceType":"Patient","id":"p-uni-d-{{i}}","name":[{"family":"{{encoded}}","given":[" padded "]}]}""";
+
+                    foreach (string json in new[] { cleanJson, divergedJson })
+                    {
+                        Resource firelyPoco = _firelyParser.Parse<Resource>(json);
+                        RawResource firelyRaw = _firelyRawFactory.Create(firelyPoco.ToResourceElement(), keepMeta: true, keepVersion: true);
+
+                        using JsonDocument doc = JsonDocument.Parse(json);
+                        string ignixaJson = IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema);
+
+                        string diff = FindFirstJsonDiff("$", JsonNode.Parse(firelyRaw.Data), JsonNode.Parse(ignixaJson));
+                        Assert.True(diff is null, $"Vector-boundary mismatch at offset {pos} ({diff})");
+                    }
+                }
+            }
         }
 
         private static void AssertNoDuplicateJsonKeys(string json)

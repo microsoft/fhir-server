@@ -103,13 +103,16 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 }
 
                 if (!root.TryGetProperty("resourceType", out JsonElement resourceTypeElement)
-                    || resourceTypeElement.ValueKind != JsonValueKind.String
-                    || !_schemaContext.IsConcreteResourceType(resourceTypeElement.GetString()))
+                    || resourceTypeElement.ValueKind != JsonValueKind.String)
                 {
                     throw new FormatException($"Unknown or missing FHIR resourceType '{(resourceTypeElement.ValueKind == JsonValueKind.Undefined ? string.Empty : resourceTypeElement.ToString())}'.");
                 }
 
-                resourceType = resourceTypeElement.GetString();
+                resourceType = IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(resourceTypeElement);
+                if (!_schemaContext.IsConcreteResourceType(resourceType))
+                {
+                    throw new FormatException($"Unknown or missing FHIR resourceType '{resourceType}'.");
+                }
 
                 resourceId = ReadAndValidateRawId(root, resourceType);
                 ImportResourceIdValidator.Validate(resourceId, _resourceIdPolicy);
@@ -237,7 +240,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 throw new FormatException($"Invalid id primitive at '{resourceType}.id'.");
             }
 
-            string trimmed = idElement.GetString().Trim();
+            string trimmed = IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(idElement).Trim();
             return trimmed.Length > 0 ? trimmed : null;
         }
 
@@ -271,7 +274,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                     throw new FormatException($"Expected a FHIR instant or a full date at '{resourceType}.meta.lastUpdated'.");
                 }
 
-                string trimmedLu = luElement.GetString().Trim();
+                string trimmedLu = IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(luElement).Trim();
                 if (trimmedLu.Length > 0)
                 {
                     if (!IgnixaResourceJsonWriter.TryParseInstant(trimmedLu, out DateTimeOffset offset))
@@ -291,7 +294,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                     throw new FormatException($"Invalid id primitive at '{resourceType}.meta.versionId'.");
                 }
 
-                string verText = verElement.ValueKind == JsonValueKind.String ? verElement.GetString() : verElement.GetRawText();
+                string verText = verElement.ValueKind == JsonValueKind.String ? IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(verElement) : verElement.GetRawText();
                 string trimmedVer = verText.Trim();
                 rawVersionId = trimmedVer.Length > 0 ? trimmedVer : null;
             }
@@ -365,7 +368,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         {
             return extension.TryGetProperty("url", out JsonElement urlElement) &&
                 urlElement.ValueKind == JsonValueKind.String &&
-                urlElement.GetString().AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
+                IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(urlElement).AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
         }
 
         private static bool HasCanonicalSoftDeleteValue(JsonElement extension)
@@ -375,7 +378,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 if (property.Name.Length > 5 &&
                     property.Name.StartsWith("value", StringComparison.Ordinal) &&
                     property.Value.ValueKind == JsonValueKind.String &&
-                    property.Value.GetString().AsSpan().Trim().Equals("soft-deleted", StringComparison.Ordinal))
+                    IgnixaResourceJsonWriter.GetStringAllowingLoneSurrogates(property.Value).AsSpan().Trim().Equals("soft-deleted", StringComparison.Ordinal))
                 {
                     return true;
                 }

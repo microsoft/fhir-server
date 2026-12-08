@@ -57,6 +57,22 @@ namespace Microsoft.Health.Fhir.Ignixa
         /// </summary>
         internal bool IsConcreteResourceType(string resourceType) => GetConcreteResourceType(resourceType) is not null;
 
+        /// <summary>
+        /// Returns <c>true</c> when <paramref name="resourceType"/> is a concrete FHIR resource type defined by
+        /// <see cref="Schema"/>, including types omitted from <see cref="IModelInfoProvider.GetResourceTypeNames"/>
+        /// (such as <c>Citation</c> in R5) for union-branch pruning.
+        /// </summary>
+        internal bool IsSchemaConcreteResourceType(string resourceType)
+        {
+            if (string.IsNullOrEmpty(resourceType))
+            {
+                return false;
+            }
+
+            IType type = Schema.GetTypeDefinition(resourceType);
+            return type is { Info.IsResource: true, Info.IsAbstract: false };
+        }
+
         private static IFhirSchemaProvider GetSchemaProvider(FhirSpecification version)
         {
             return version switch

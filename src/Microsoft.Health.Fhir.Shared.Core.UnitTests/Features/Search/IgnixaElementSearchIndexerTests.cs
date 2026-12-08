@@ -776,6 +776,180 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search
             Assert.False(provider.IsKnownResource("patient", ignoreCase: false));
         }
 
+        [Fact]
+        public void GivenMultiBranchCompositeWithDuplicateAndDistinctComponents_WhenExtract_ThenMatchesUnionSemantics()
+        {
+            var codeParam = CreateSearchParam("code", SearchParamType.Token, "Observation.code");
+            var valQtyParam = CreateSearchParam("value-quantity", SearchParamType.Quantity, "Observation.value.as(Quantity)");
+            var comboParam = new SearchParameterInfo(
+                "combo-code-value-quantity",
+                "combo-code-value-quantity",
+                SearchParamType.Composite,
+                new Uri("http://example.org/SearchParameter/combo-code-value-quantity"),
+                expression: "Observation | Observation.component",
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(codeParam.Url, "code") { ResolvedSearchParameter = codeParam },
+                    new SearchParameterComponentInfo(valQtyParam.Url, "value.as(Quantity)") { ResolvedSearchParameter = valQtyParam },
+                });
+            var componentOnlyParam = new SearchParameterInfo(
+                "component-code-value-quantity",
+                "component-code-value-quantity",
+                SearchParamType.Composite,
+                new Uri("http://example.org/SearchParameter/component-code-value-quantity"),
+                expression: "Observation.component",
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(codeParam.Url, "code") { ResolvedSearchParameter = codeParam },
+                    new SearchParameterComponentInfo(valQtyParam.Url, "value.as(Quantity)") { ResolvedSearchParameter = valQtyParam },
+                });
+
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { comboParam, componentOnlyParam });
+
+            // Structurally identical components collapse under union '|' (combo=1) while single-branch preserves both (component=2).
+            const string duplicateComponentsJson = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-dup-comp",
+                  "status": "final",
+                  "code": { "coding": [{ "system": "http://loinc.org", "code": "root" }] },
+                  "component": [
+                    {
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "c1" }] },
+                      "valueQuantity": { "value": 10, "unit": "mg" }
+                    },
+                    {
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "c1" }] },
+                      "valueQuantity": { "value": 10, "unit": "mg" }
+                    }
+                  ]
+                }
+                """;
+
+            // Distinct ids make the two component nodes structurally unequal under FHIRPath '|', so both survive (combo=2, component=2).
+            const string distinctIdComponentsJson = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-id-comp",
+                  "status": "final",
+                  "code": { "coding": [{ "system": "http://loinc.org", "code": "root" }] },
+                  "component": [
+                    {
+                      "id": "cmp-1",
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "c1" }] },
+                      "valueQuantity": { "value": 10, "unit": "mg" }
+                    },
+                    {
+                      "id": "cmp-2",
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "c1" }] },
+                      "valueQuantity": { "value": 10, "unit": "mg" }
+                    }
+                  ]
+                }
+                """;
+
+            (string Json, int ExpectedComboCount, int ExpectedComponentCount)[] cases =
+            {
+                (duplicateComponentsJson, 1, 2),
+                (distinctIdComponentsJson, 2, 2),
+            };
+
+            foreach ((string json, int expectedComboCount, int expectedComponentCount) in cases)
+            {
+                IReadOnlyCollection<SearchIndexEntry> fromElement = indexer.Extract(ParseElement(json));
+                using JsonDocument doc = JsonDocument.Parse(json);
+                IReadOnlyCollection<SearchIndexEntry> fromJson = indexer.Extract(doc.RootElement, "Observation");
+
+                AssertSearchIndicesEqual(fromElement, fromJson);
+                Assert.Equal(expectedComboCount, fromJson.Count(e => e.SearchParameter.Code == "combo-code-value-quantity"));
+                Assert.Equal(expectedComponentCount, fromJson.Count(e => e.SearchParameter.Code == "component-code-value-quantity"));
+            }
+        }
+
+        [Fact]
+        public void GivenUnionBranchStartingWithDollarThis_WhenExtract_ThenBranchIsNotPruned()
+        {
+            var sp = CreateSearchParam("this-family", SearchParamType.String, "Observation.code | $this.name.family");
+            IgnixaElementSearchIndexer indexer = CreateIndexer(new[] { sp });
+
+            const string json = """{"resourceType":"Patient","id":"p-this","name":[{"family":"Curie"}]}""";
+
+            IReadOnlyCollection<SearchIndexEntry> fromElement = indexer.Extract(ParseElement(json));
+            using JsonDocument doc = JsonDocument.Parse(json);
+            IReadOnlyCollection<SearchIndexEntry> fromJson = indexer.Extract(doc.RootElement, "Patient");
+
+            AssertSearchIndicesEqual(fromElement, fromJson);
+            Assert.Equal("Curie", Assert.IsType<StringSearchValue>(Assert.Single(fromJson).Value).String);
+        }
+
+        [Fact]
+        public void GivenSchemaConcreteResourceCheck_WhenCheckingConcreteAndAbstractTypes_ThenExcludesAbstractAndDatatypes()
+        {
+            Assert.True(_schemaContext.IsSchemaConcreteResourceType("Patient"));
+            Assert.True(_schemaContext.IsSchemaConcreteResourceType("Observation"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("Resource"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("DomainResource"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType("CodeableConcept"));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType(string.Empty));
+            Assert.False(_schemaContext.IsSchemaConcreteResourceType(null));
+#if R5
+            Assert.True(_schemaContext.IsSchemaConcreteResourceType("Citation"));
+
+            IgnixaElementSearchIndexer indexer = CreateIndexer(Array.Empty<SearchParameterInfo>());
+            var surviving = indexer.GetSurvivingBranches(
+                "Patient",
+                "Citation.title | Patient.name.family",
+                out bool failed);
+            Assert.False(failed);
+            Assert.Single(surviving);
+#endif
+        }
+
+        [Fact]
+        public void GivenDuplicateSearchParametersAndManyEmittingParameters_WhenExtract_ThenDeduplicatesAndMergesOverlongIds()
+        {
+            string prefix64 = new string('z', 64);
+            string id70 = prefix64 + "123456";
+            string id80 = prefix64 + "1234567890123456";
+
+            // 1. Two distinct SearchParameterInfo instances sharing identical (Url, Code) must trigger cross-parameter dedup fallback
+            // and merge OverlongResourceIdLength (80 > 70).
+            var sharedUrl = new Uri("http://example.org/SearchParameter/dup-ref");
+            var spA = new SearchParameterInfo("dup-ref", "dup-ref", SearchParamType.Reference, sharedUrl, expression: "Observation.subject");
+            var spB = new SearchParameterInfo("dup-ref", "dup-ref", SearchParamType.Reference, sharedUrl, expression: "Observation.performer");
+
+            IgnixaElementSearchIndexer dupParamIndexer = CreateIndexer(new[] { spA, spB });
+            string obsJson = $$"""
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-dup-sp",
+                  "status": "final",
+                  "code": { "coding": [{ "code": "1" }] },
+                  "subject": { "reference": "Patient/{{id70}}" },
+                  "performer": [
+                    { "reference": "Patient/{{id80}}" },
+                    { "reference": "Patient/{{id70}}" },
+                    { "reference": "Patient/{{prefix64}}99" }
+                  ]
+                }
+                """;
+
+            IReadOnlyCollection<SearchIndexEntry> dupEntries = dupParamIndexer.Extract(ParseElement(obsJson));
+            ReferenceSearchValue merged = Assert.IsType<ReferenceSearchValue>(Assert.Single(dupEntries).Value);
+            Assert.Equal(prefix64, merged.ResourceId);
+            Assert.Equal(80, merged.OverlongResourceIdLength);
+
+            // 2. More than 64 emitting search parameters exercises the stackalloc overflow fallback path cleanly.
+            var manyParams = Enumerable.Range(0, 70)
+                .Select(i => CreateSearchParam($"p-{i}", SearchParamType.String, "Patient.name.family"))
+                .ToArray();
+            IgnixaElementSearchIndexer manyIndexer = CreateIndexer(manyParams);
+            const string patJson = """{"resourceType":"Patient","id":"p-many","name":[{"family":"Dup"},{"family":"Dup"}]}""";
+
+            IReadOnlyCollection<SearchIndexEntry> manyEntries = manyIndexer.Extract(ParseElement(patJson));
+            Assert.Equal(70, manyEntries.Count);
+        }
+
         private static void AssertSearchIndicesEqual(
             IReadOnlyCollection<SearchIndexEntry> expected,
             IReadOnlyCollection<SearchIndexEntry> actual)
