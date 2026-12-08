@@ -574,7 +574,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 runs,
                 mediator,
                 subRange => OperationStatus.Completed,
-                subRange => cancellationTokenSource.Cancel(),
+                subRange =>
+                {
+                    if (subRange == 1)
+                    {
+                        cancellationTokenSource.Cancel();
+                    }
+                },
                 null,
                 (100, 133, 10),
                 (134, 166, 10),
@@ -587,6 +593,70 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Single(runs);
             await mediator.Received(1).PublishAsync(
                 Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Canceled)),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenCanceledRightAfterTheSplit_ThenJobIsCanceledAndReportedOnce()
+        {
+            // Arrange
+            using var cancellationTokenSource = new CancellationTokenSource();
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => OperationStatus.Completed,
+                subRange =>
+                {
+                    if (subRange == 0)
+                    {
+                        cancellationTokenSource.Cancel();
+                    }
+                },
+                null,
+                (100, 133, 10),
+                (134, 200, 10));
+
+            // Act
+            await Assert.ThrowsAsync<OperationCanceledException>(() => processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), cancellationTokenSource.Token));
+
+            // Assert
+            Assert.Empty(runs);
+            await mediator.Received(1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Canceled)),
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenSqlExportJob_WhenOomRecoveryIsExhaustedAfterASplit_ThenJobFailsAndIsReportedOnce()
+        {
+            // Arrange
+            var runs = new List<SubRangeRun>();
+            var mediator = Substitute.For<IMediator>();
+
+            // Sub-range 2 runs out of memory and is split with batch size 1. Its retry (sub-range 4) runs out of memory again,
+            // and the batch size can't be reduced further, so the job fails.
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                mediator,
+                subRange => OperationStatus.Completed,
+                null,
+                subRange => subRange == 2 || subRange == 4,
+                (100, 133, 10),
+                (134, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, ((ExportJobRecord)exception.Error).FailureDetails.FailureStatusCode);
+            Assert.Equal(4, runs.Count);
+            await mediator.Received(1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+            await mediator.Received(1).PublishAsync(
+                Arg.Is<ExportTaskMetricsNotification>(n => n.Status == nameof(OperationStatus.Failed) && n.DataSize == 10 + 30),
                 Arg.Any<CancellationToken>());
         }
 
@@ -727,6 +797,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                         AddOutputBytes(record, 1000);
                         record.Progress = new ExportJobProgress(null, 0);
                         record.Progress.NewSubSearch("patient-in-progress");
+                        onSubRange?.Invoke(0);
                         throw new OutOfMemoryException("Simulated OOM after writing data");
                     }
 

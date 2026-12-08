@@ -125,7 +125,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 // because the ranged search does not guarantee result order.
                 if (workItem.OomReductionCount > 0)
                 {
-                    rangeWasSplit = true;
                     record.Progress = null;
                 }
 
@@ -148,7 +147,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     // The sub-ranges export this range again from the start, so drop the files written by the failed attempt.
                     // Otherwise the manifest would list those resources twice.
                     RestoreOutput(record, outputBeforeAttempt);
-                    await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
+
+                    try
+                    {
+                        await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
+                    }
+                    catch (JobExecutionException) when (rangeWasSplit)
+                    {
+                        // Earlier sub-ranges ran without publishing, so report the failed job once before giving up.
+                        await PublishMetricsNotificationAsync(jobInfo, record);
+                        throw;
+                    }
+
+                    rangeWasSplit = true;
                     continue;
                 }
 
