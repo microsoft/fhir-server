@@ -956,12 +956,83 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
         private ExportProcessingJob CreateProcessingJob(IExportJobTask exportJobTask)
         {
+            return CreateProcessingJob(() => exportJobTask);
+        }
+
+        private ExportProcessingJob CreateProcessingJob(Func<IExportJobTask> exportJobTaskFactory)
+        {
             return new ExportProcessingJob(
-                () => exportJobTask,
+                exportJobTaskFactory,
                 _searchService.CreateMockScopeProvider(),
                 Substitute.For<IQueueClient>(),
                 Substitute.For<IMediator>(),
                 NullLogger<ExportProcessingJob>.Instance);
+        }
+
+        [Fact]
+        public async Task GivenSqlExportRunsOutOfMemoryAfterCommittingAFile_WhenTheRangeIsSplitAndRetried_ThenStoredFilesMatchTheManifestWithoutDuplicates()
+        {
+            // Arrange
+            // Commit every non-empty file at each page change, so the failed attempt commits a file before it runs out of memory.
+            _exportJobConfiguration.RollingFileSizeInMB = 0;
+            var record = CreateExportJobRecord(exportJobType: ExportJobType.All, resourceType: KnownResourceTypes.Patient, maximumNumberOfResourcesPerQuery: 100);
+            record.StartSurrogateId = "100";
+            record.EndSurrogateId = "200";
+
+            int searchCount = 0;
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns(x =>
+                {
+                    searchCount++;
+                    return searchCount switch
+                    {
+                        // Failed attempt: the first page is written and committed, the second page runs out of memory.
+                        1 => CreateSearchResult(
+                            new[] { CreateSearchResultEntry("1", KnownResourceTypes.Patient), CreateSearchResultEntry("2", KnownResourceTypes.Patient) },
+                            continuationToken: "ct"),
+                        2 => throw new OutOfMemoryException("Simulated OOM on the second page"),
+
+                        // Retry of the split sub-range: exports the whole range from the start.
+                        _ => CreateSearchResult(new[]
+                        {
+                            CreateSearchResultEntry("1", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("2", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("3", KnownResourceTypes.Patient),
+                        }),
+                    };
+                });
+
+            _searchService.GetSurrogateIdRanges(
+                Arg.Any<string>(),
+                Arg.Any<long>(),
+                Arg.Any<long>(),
+                Arg.Any<int>(),
+                Arg.Any<int>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()).Returns(new List<(long StartId, long EndId, int Count)> { (100, 200, 3) });
+
+            // Each attempt gets a new task and destination client, as in production; committed files are shared storage.
+            var storage = new Dictionary<string, System.Text.StringBuilder>();
+            var processingJob = CreateProcessingJob(() => CreateExportJobTask(exportDestinationClient: new InMemoryExportDestinationClient(storage)));
+
+            // Act
+            string result = await processingJob.ExecuteAsync(new JobInfo { Id = 1, Definition = JsonConvert.SerializeObject(record) }, _cancellationToken);
+
+            // Assert
+            var manifest = JsonConvert.DeserializeObject<ExportJobRecord>(result).Output;
+            ExportFileInfo file = Assert.Single(Assert.Single(manifest).Value);
+            Assert.Equal(PatientFileName, file.FileUri.OriginalString);
+            Assert.Equal(3, file.Count);
+
+            // The retry overwrote the file the failed attempt committed, so storage holds each resource once.
+            Assert.Equal(PatientFileName, Assert.Single(storage.Keys));
+            Assert.Equal("123", storage[PatientFileName].ToString());
         }
 
         [Fact]
