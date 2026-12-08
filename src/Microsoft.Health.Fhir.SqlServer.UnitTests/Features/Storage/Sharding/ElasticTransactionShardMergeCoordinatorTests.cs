@@ -312,6 +312,54 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.Sharding
         }
 
         [Fact]
+        public async Task GivenParallelExecutionMode_WhenExecutingMultipleShards_ThenPreEnlistsEachShardInOrderBeforeAnyWrite()
+        {
+            // Arrange
+            IShardSqlClientFactory factory = CreatePatchedShardFactory(shardCount: 3);
+            var events = new ConcurrentQueue<string>();
+            for (int shardId = 0; shardId < 3; shardId++)
+            {
+                int id = shardId;
+                factory.GetSqlRetryService(id).ExecuteReaderAsync(
+                        Arg.Any<SqlCommand>(),
+                        Arg.Any<Func<SqlDataReader, int>>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<string>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<bool>())
+                    .Returns(callInfo =>
+                    {
+                        events.Enqueue($"enlist{id}:{Transaction.Current != null}:{callInfo.ArgAt<bool>(5)}");
+                        return Task.FromResult<IReadOnlyList<int>>(new[] { 1 });
+                    });
+            }
+
+            using var coordinator = CreateCoordinator(shardCount: 3, executionMode: Elastic2PCShardExecutionMode.Parallel, shardFactory: factory);
+            var batches = new[]
+            {
+                new ShardBatch<string>(2, new[] { "r2" }),
+                new ShardBatch<string>(0, new[] { "r0" }),
+                new ShardBatch<string>(1, new[] { "r1" }),
+            };
+
+            // Act
+            await coordinator.ExecuteAsync(
+                batches,
+                (batch, context, _) =>
+                {
+                    events.Enqueue($"write{batch.ShardId}");
+                    return Task.FromResult(batch.ShardId);
+                },
+                CancellationToken.None);
+
+            // Assert
+            string[] ordered = events.ToArray();
+            Assert.Equal(new[] { "enlist0:True:False", "enlist1:True:False", "enlist2:True:False" }, ordered.Take(3));
+            Assert.All(ordered.Skip(3), e => Assert.StartsWith("write", e));
+            Assert.Equal(6, ordered.Length);
+        }
+
+        [Fact]
         public async Task GivenParallelExecutionMode_WhenOneShardFails_ThenAbortsAllShardsAndRunsAbortCleanupsOutsideScope()
         {
             // Arrange

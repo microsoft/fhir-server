@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
@@ -144,6 +145,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
                 {
                     if (_shardExecutionMode == Elastic2PCShardExecutionMode.Parallel)
                     {
+                        await PreEnlistShardsAsync(shardBatches, cancellationToken);
+
                         results = await ExecuteShardsInParallelAsync(
                             shardBatches,
                             shardOperation,
@@ -274,6 +277,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Sharding
             finally
             {
                 _patchVerificationLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Enlists every shard in the ambient transaction one at a time before parallel writes start.
+        /// When a second shard enlists, SqlClient promotes the transaction by sending a command on the first
+        /// shard's connection. If that connection is busy with a concurrent write, promotion fails with
+        /// "There is already an open DataReader". Enlisting sequentially while connections are idle completes
+        /// promotion up front; the parallel writes then reuse the enlisted pooled connections.
+        /// </summary>
+        private async Task PreEnlistShardsAsync<TItem>(IReadOnlyList<ShardBatch<TItem>> shardBatches, CancellationToken cancellationToken)
+        {
+            foreach (ShardBatch<TItem> batch in shardBatches.OrderBy(b => b.ShardId))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                ISqlRetryService retryService = _shardSqlClientFactory.GetSqlRetryService(batch.ShardId);
+                await using var cmd = new SqlCommand("SELECT 1") { CommandType = CommandType.Text };
+                await retryService.ExecuteReaderAsync(
+                    cmd,
+                    reader => reader.GetInt32(0),
+                    _logger,
+                    logMessage: null,
+                    cancellationToken,
+                    isReadOnly: false);
             }
         }
 
