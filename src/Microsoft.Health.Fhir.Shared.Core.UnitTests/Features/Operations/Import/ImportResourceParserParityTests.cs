@@ -960,7 +960,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             var formatException = Assert.IsType<FormatException>(ignixa);
             Assert.NotNull(formatException.InnerException);
-            Assert.IsType<System.Text.Json.JsonException>(formatException.InnerException);
+            Assert.IsAssignableFrom<System.Text.Json.JsonException>(formatException.InnerException);
         }
 
         [Fact]

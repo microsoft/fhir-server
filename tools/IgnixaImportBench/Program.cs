@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -74,6 +75,7 @@ namespace IgnixaImportBench
             int threads = 1;
             bool verifyCounts = false;
             bool profilePhases = false;
+            string ndjsonDir = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -97,11 +99,16 @@ namespace IgnixaImportBench
                     case "--profile-phases":
                         profilePhases = true;
                         break;
+                    case "--ndjson-dir" when i + 1 < args.Length:
+                        ndjsonDir = args[++i];
+                        break;
                 }
             }
 
             string repoRoot = FindRepoRoot();
-            string[] lines = BuildCorpus(repoRoot, count);
+            string[] lines = ndjsonDir is not null
+                ? LoadNdjsonCorpus(ndjsonDir, count)
+                : BuildCorpus(repoRoot, count);
 
             var pipeline = await BuildPipelineAsync();
 
@@ -289,6 +296,31 @@ namespace IgnixaImportBench
                 + (c.RelatedPersonCompartmentEntry?.Count ?? 0);
         }
 
+        private static string[] LoadNdjsonCorpus(string dir, int maxCount)
+        {
+            var result = new List<string>(maxCount > 0 ? maxCount : 16384);
+            string[] files = Directory.GetFiles(dir, "*.ndjson");
+            Array.Sort(files, StringComparer.Ordinal);
+            foreach (string file in files)
+            {
+                foreach (string line in File.ReadLines(file))
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    result.Add(line);
+                    if (maxCount > 0 && result.Count >= maxCount)
+                    {
+                        return result.ToArray();
+                    }
+                }
+            }
+
+            return result.ToArray();
+        }
+
         private static string[] BuildCorpus(string repoRoot, int count)
         {
             string testFilesRoot = Path.Combine(repoRoot, "src", "Microsoft.Health.Fhir.Tests.Common", "TestFiles");
@@ -439,70 +471,65 @@ namespace IgnixaImportBench
 
         private static void RunPhaseProfile(Pipeline pipeline, string[] lines, int warmup)
         {
-            // Inspect delegate compilation rate across all R4 search parameter expressions used by the corpus.
-            var resourceTypes = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string line in lines.Take(20))
-            {
-                ResourceJsonNode n = JsonSourceNodeFactory.Parse<ResourceJsonNode>(line);
-                if (!string.IsNullOrEmpty(n.ResourceType))
-                {
-                    resourceTypes.Add(n.ResourceType);
-                }
-            }
-
-            var fpParser = new FhirPathParser(preserveTrivia: false);
-            var fpEval = new FhirPathEvaluator();
-            var fpCompiler = new FhirPathDelegateCompiler(fpEval);
-            var fallbackExprs = new List<string>();
-            var seenExprs = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string rt in resourceTypes.OrderBy(x => x, StringComparer.Ordinal))
-            {
-                foreach (SearchParameterInfo sp in pipeline.SearchParamManager.GetSearchParameters(rt))
-                {
-                    if (sp.Code == SearchParameterNames.ResourceType || string.IsNullOrEmpty(sp.Expression))
-                    {
-                        continue;
-                    }
-
-                    if (seenExprs.Add(sp.Expression))
-                    {
-                        Expression ast = fpParser.Parse(sp.Expression);
-                        if (fpCompiler.TryCompile(ast) == null)
-                        {
-                            fallbackExprs.Add($"{rt}.{sp.Code}: {sp.Expression}");
-                        }
-                    }
-                }
-            }
-
-            Console.WriteLine($"DELEGATE_COMPILE total={seenExprs.Count} compiled={seenExprs.Count - fallbackExprs.Count} fallback={fallbackExprs.Count}");
-            foreach (string fb in fallbackExprs.Take(15))
-            {
-                Console.WriteLine($"  FALLBACK: {fb}");
-            }
-
             for (int i = 0; i < Math.Min(warmup, lines.Length); i++)
             {
                 pipeline.IgnixaParser.Parse(i, 0, lines[i].Length, lines[i], ImportMode.IncrementalLoad);
             }
 
-            // Resolve internal IgnixaResourceJsonWriter.Write once into a direct delegate so we don't widen its visibility.
-            var writerType = typeof(IgnixaImportResourceParser).Assembly.GetType(
+            // Inspect DirectJsonPlan compilation & fallback rate via reflection on _expressionCache.
+            var indexerType = typeof(IgnixaElementSearchIndexer);
+            var cacheField = indexerType.GetField("_expressionCache", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var writeType = typeof(IgnixaImportResourceParser).Assembly.GetType(
                 "Microsoft.Health.Fhir.Ignixa.Features.Persistence.IgnixaResourceJsonWriter",
                 throwOnError: true);
-            var writeMethod = writerType.GetMethod(
-                "Write",
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static,
+            var writeElemMethod = writeType.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                .Single(m => m.Name == "Write" && m.GetParameters()[0].ParameterType == typeof(JsonElement));
+            var extractElemMethod = indexerType.GetMethod(
+                "Extract",
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
                 binder: null,
-                types: new[] { typeof(ResourceJsonNode), typeof(IFhirSchemaProvider), typeof(string), typeof(bool), typeof(int), typeof(bool) },
+                types: new[] { typeof(JsonElement), typeof(string), typeof(DateTimeOffset?), typeof(string), typeof(Func<IElement>) },
                 modifiers: null);
-            var writeJson = (Func<ResourceJsonNode, IFhirSchemaProvider, string, bool, int, bool, string>)Delegate.CreateDelegate(
-                typeof(Func<ResourceJsonNode, IFhirSchemaProvider, string, bool, int, bool, string>),
-                writeMethod);
 
-            long parseTicks = 0, writeTicks = 0, toElemTicks = 0, indexTicks = 0, compTicks = 0;
-            long parseAlloc = 0, writeAlloc = 0, toElemAlloc = 0, indexAlloc = 0, compAlloc = 0;
+            if (cacheField != null)
+            {
+                var cache = (System.Collections.IDictionary)cacheField.GetValue(pipeline.IgnixaIndexer);
+                int totalPlans = 0, directPlans = 0, fallbackPlans = 0, gatedFallbackPlans = 0;
+                foreach (System.Collections.DictionaryEntry entry in cache)
+                {
+                    totalPlans++;
+                    object key = entry.Key;
+                    object val = entry.Value;
+                    object directPlan = val.GetType().GetProperty("DirectPlan")?.GetValue(val);
+                    bool canDirect = directPlan != null && directPlan.GetType().GetProperty("Branches")?.GetValue(directPlan) != null;
+                    string[] reqKeys = directPlan?.GetType().GetProperty("RequiredRootJsonKeys")?.GetValue(directPlan) as string[];
+                    if (canDirect)
+                    {
+                        directPlans++;
+                    }
+                    else
+                    {
+                        fallbackPlans++;
+                        if (reqKeys != null)
+                        {
+                            gatedFallbackPlans++;
+                        }
+
+                        var rtProp = key.GetType().GetProperty("ContextType")?.GetValue(key);
+                        var exprProp = key.GetType().GetProperty("Expression")?.GetValue(key);
+                        Console.WriteLine($"  DIRECT_FALLBACK {rtProp} keys=[{(reqKeys == null ? "*" : string.Join(",", reqKeys))}] expr={exprProp}");
+                    }
+                }
+
+                Console.WriteLine($"DIRECT_PLAN total={totalPlans} direct={directPlans} fallback={fallbackPlans} (keyGated={gatedFallbackPlans}, alwaysRun={fallbackPlans - gatedFallbackPlans})");
+            }
+
+            long parseTicks = 0, writeTicks = 0, reparseTicks = 0, indexTicks = 0, compTicks = 0;
+            long parseAlloc = 0, writeAlloc = 0, reparseAlloc = 0, indexAlloc = 0, compAlloc = 0;
             long totalIndices = 0, totalChars = 0;
+            long divergedCount = 0, lazyFallbackCount = 0;
+            var lazyByType = new Dictionary<string, int>(StringComparer.Ordinal);
+            var divergedByType = new Dictionary<string, int>(StringComparer.Ordinal);
 
             for (int i = 0; i < lines.Length; i++)
             {
@@ -510,35 +537,66 @@ namespace IgnixaImportBench
 
                 long a0 = GC.GetTotalAllocatedBytes(precise: false);
                 long t0 = Stopwatch.GetTimestamp();
-                ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(line);
+                using JsonDocument doc = JsonDocument.Parse(line);
+                JsonElement root = doc.RootElement;
+                string rt = root.GetProperty("resourceType").GetString();
                 long t1 = Stopwatch.GetTimestamp();
                 long a1 = GC.GetTotalAllocatedBytes(precise: false);
 
-                string canonical = writeJson(node, pipeline.SchemaContext.Schema, null, false, line.Length, true);
+                object[] writeArgs = { root, pipeline.SchemaContext.Schema, false, "1", "2024-06-01T12:00:00.000+00:00", false, line.Length + 64, true, false, false };
+                string canonical = (string)writeElemMethod.Invoke(null, writeArgs);
+                bool diverged = (bool)writeArgs[2];
                 long t2 = Stopwatch.GetTimestamp();
                 long a2 = GC.GetTotalAllocatedBytes(precise: false);
 
-                IElement elem = node.ToElement(pipeline.SchemaContext.Schema);
+                JsonDocument canonicalDoc = null;
+                JsonElement indexRoot = root;
+                if (diverged)
+                {
+                    divergedCount++;
+                    divergedByType[rt] = divergedByType.GetValueOrDefault(rt) + 1;
+                    canonicalDoc = JsonDocument.Parse(canonical);
+                    indexRoot = canonicalDoc.RootElement;
+                }
+
                 long t3 = Stopwatch.GetTimestamp();
                 long a3 = GC.GetTotalAllocatedBytes(precise: false);
 
-                IReadOnlyCollection<SearchIndexEntry> idx = pipeline.IgnixaIndexer.Extract(elem);
+                Func<IElement> lazyFactory = () =>
+                {
+                    lazyFallbackCount++;
+                    lazyByType[rt] = lazyByType.GetValueOrDefault(rt) + 1;
+                    return JsonSourceNodeFactory.Parse<ResourceJsonNode>(canonical).ToElement(pipeline.SchemaContext.Schema);
+                };
+
+                IReadOnlyCollection<SearchIndexEntry> idx;
+                try
+                {
+                    idx = (IReadOnlyCollection<SearchIndexEntry>)extractElemMethod.Invoke(
+                        pipeline.IgnixaIndexer,
+                        new object[] { indexRoot, rt, new DateTimeOffset(2024, 6, 1, 12, 0, 0, TimeSpan.Zero), "1", lazyFactory });
+                }
+                finally
+                {
+                    canonicalDoc?.Dispose();
+                }
+
                 long t4 = Stopwatch.GetTimestamp();
                 long a4 = GC.GetTotalAllocatedBytes(precise: false);
 
-                CompartmentIndices comp = pipeline.CompartmentIndexer.Extract(node.ResourceType, idx);
+                CompartmentIndices comp = pipeline.CompartmentIndexer.Extract(rt, idx);
                 long t5 = Stopwatch.GetTimestamp();
                 long a5 = GC.GetTotalAllocatedBytes(precise: false);
 
                 parseTicks += t1 - t0;
                 writeTicks += t2 - t1;
-                toElemTicks += t3 - t2;
+                reparseTicks += t3 - t2;
                 indexTicks += t4 - t3;
                 compTicks += t5 - t4;
 
                 parseAlloc += Math.Max(0, a1 - a0);
                 writeAlloc += Math.Max(0, a2 - a1);
-                toElemAlloc += Math.Max(0, a3 - a2);
+                reparseAlloc += Math.Max(0, a3 - a2);
                 indexAlloc += Math.Max(0, a4 - a3);
                 compAlloc += Math.Max(0, a5 - a4);
 
@@ -547,8 +605,8 @@ namespace IgnixaImportBench
             }
 
             double tickToMs = 1000.0 / Stopwatch.Frequency;
-            double totalMs = (parseTicks + writeTicks + toElemTicks + indexTicks + compTicks) * tickToMs;
-            double totalMb = (parseAlloc + writeAlloc + toElemAlloc + indexAlloc + compAlloc) / (1024.0 * 1024.0);
+            double totalMs = (parseTicks + writeTicks + reparseTicks + indexTicks + compTicks) * tickToMs;
+            double totalMb = (parseAlloc + writeAlloc + reparseAlloc + indexAlloc + compAlloc) / (1024.0 * 1024.0);
             void PrintPhase(string name, long ticks, long alloc)
             {
                 double ms = ticks * tickToMs;
@@ -558,10 +616,12 @@ namespace IgnixaImportBench
             }
 
             Console.WriteLine($"PROFILE_SUMMARY resources={lines.Length} indices={totalIndices} sink={totalChars} totalMs={totalMs:F1} totalAllocMB={totalMb:F1}");
-            PrintPhase("JsonParse", parseTicks, parseAlloc);
-            PrintPhase("JsonWrite", writeTicks, writeAlloc);
-            PrintPhase("ToElement", toElemTicks, toElemAlloc);
-            PrintPhase("SearchIndex", indexTicks, indexAlloc);
+            Console.WriteLine($"FALLBACK_STATS diverged={divergedCount}/{lines.Length} ({string.Join(", ", divergedByType.Select(kv => $"{kv.Key}={kv.Value}"))})");
+            Console.WriteLine($"LAZY_IELEMENT  calls={lazyFallbackCount}/{lines.Length} ({string.Join(", ", lazyByType.Select(kv => $"{kv.Key}={kv.Value}"))})");
+            PrintPhase("JsonDocParse", parseTicks, parseAlloc);
+            PrintPhase("JsonWriter", writeTicks, writeAlloc);
+            PrintPhase("DivergeReparse", reparseTicks, reparseAlloc);
+            PrintPhase("IndexExtract", indexTicks, indexAlloc);
             PrintPhase("Compartment", compTicks, compAlloc);
         }
 

@@ -45,8 +45,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
             EnsureArg.IsNotNull(codeSystemResolver, nameof(codeSystemResolver));
             EnsureArg.IsNotNull(referenceSearchValueParser, nameof(referenceSearchValueParser));
 
-            bool isStu3 = fhirVersion == FhirSpecification.Stu3;
-            bool isR5 = fhirVersion == FhirSpecification.R5;
+            CodeSystemResolver = codeSystemResolver;
+            ReferenceSearchValueParser = referenceSearchValueParser;
+            IsStu3 = fhirVersion == FhirSpecification.Stu3;
+            IsR5 = fhirVersion == FhirSpecification.R5;
+
+            bool isStu3 = IsStu3;
+            bool isR5 = IsR5;
 
             var registered = new List<IElementToSearchValueConverter>(32)
             {
@@ -116,6 +121,14 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
 
             _converters = lookup.ToFrozenDictionary();
         }
+
+        internal ICodeSystemResolver CodeSystemResolver { get; }
+
+        internal IReferenceSearchValueParser ReferenceSearchValueParser { get; }
+
+        internal bool IsStu3 { get; }
+
+        internal bool IsR5 { get; }
 
         /// <summary>
         /// Gets the converter for the specified FHIR element type and search value type.

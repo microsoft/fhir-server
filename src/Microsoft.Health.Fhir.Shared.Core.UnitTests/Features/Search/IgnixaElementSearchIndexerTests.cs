@@ -7,6 +7,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Ignixa.Abstractions;
@@ -407,6 +408,154 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search
 
             await Task.WhenAll(tasks);
             Assert.Empty(errors);
+        }
+
+        [Fact]
+        public void GivenDirectJsonElementExtract_WhenEvaluatingDirectPlans_ThenMatchesIElementWithoutLazyFallback()
+        {
+            string dateTypeCast = ModelInfoProvider.Version == FhirSpecification.R5 ? "dateTime" : "DateTime";
+            var codeParam = CreateSearchParam("code", SearchParamType.Token, "Observation.code");
+            var valQtyParam = CreateSearchParam("value-quantity", SearchParamType.Quantity, "Observation.value.as(Quantity)");
+            var valDateParam = CreateSearchParam("value-date", SearchParamType.Date, $"Observation.value.as({dateTypeCast})");
+
+            var compositeQty = new SearchParameterInfo(
+                "combo-code-value-quantity",
+                "combo-code-value-quantity",
+                SearchParamType.Composite,
+                new Uri("http://example.org/SearchParameter/combo-code-value-quantity"),
+                expression: "Observation | Observation.component",
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(codeParam.Url, "code") { ResolvedSearchParameter = codeParam },
+                    new SearchParameterComponentInfo(valQtyParam.Url, "value.as(Quantity)") { ResolvedSearchParameter = valQtyParam },
+                });
+
+            var compositeDate = new SearchParameterInfo(
+                "combo-code-value-date",
+                "combo-code-value-date",
+                SearchParamType.Composite,
+                new Uri("http://example.org/SearchParameter/combo-code-value-date"),
+                expression: "Observation | Observation.component",
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(codeParam.Url, "code") { ResolvedSearchParameter = codeParam },
+                    new SearchParameterComponentInfo(valDateParam.Url, $"value.as({dateTypeCast})") { ResolvedSearchParameter = valDateParam },
+                });
+
+            SearchParameterInfo[] obsParams =
+            {
+                codeParam,
+                valQtyParam,
+                valDateParam,
+                CreateSearchParam("patient", SearchParamType.Reference, "Observation.subject.where(resolve() is Patient)"),
+                CreateSearchParam("_lastUpdated", SearchParamType.Date, "Resource.meta.lastUpdated"),
+                compositeQty,
+                compositeDate,
+            };
+
+            const string obsJson = """
+                {
+                  "resourceType": "Observation",
+                  "id": "obs-bp",
+                  "meta": { "versionId": "2", "lastUpdated": "2024-06-01T12:00:00.000+00:00" },
+                  "status": "final",
+                  "code": { "coding": [{ "system": "http://loinc.org", "code": "85354-9" }] },
+                  "subject": { "reference": "Patient/p-123" },
+                  "valueDateTime": "2024-06-01T10:00:00Z",
+                  "component": [
+                    {
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "8480-6" }] },
+                      "valueQuantity": { "value": 120, "unit": "mmHg", "system": "http://unitsofmeasure.org", "code": "mm[Hg]" }
+                    },
+                    {
+                      "code": { "coding": [{ "system": "http://loinc.org", "code": "8462-4" }] },
+                      "valueDateTime": "2024-06-01T11:00:00Z"
+                    }
+                  ]
+                }
+                """;
+
+            IgnixaElementSearchIndexer obsIndexer = CreateIndexer(obsParams);
+            IReadOnlyCollection<SearchIndexEntry> expectedObs = obsIndexer.Extract(ParseElement(obsJson));
+
+            int lazyCalls = 0;
+            using JsonDocument obsDoc = JsonDocument.Parse(obsJson);
+            IReadOnlyCollection<SearchIndexEntry> actualObs = obsIndexer.Extract(
+                obsDoc.RootElement,
+                "Observation",
+                new DateTimeOffset(2024, 6, 1, 12, 0, 0, TimeSpan.Zero),
+                "2",
+                () =>
+                {
+                    Interlocked.Increment(ref lazyCalls);
+                    return ParseElement(obsJson);
+                });
+
+            Assert.Equal(0, lazyCalls);
+            AssertSearchIndicesEqual(expectedObs, actualObs);
+
+            SearchParameterInfo[] patientParams =
+            {
+                CreateSearchParam("language", SearchParamType.Token, "Patient.communication.language"),
+                CreateSearchParam("deceased", SearchParamType.Token, "Patient.deceased.exists() and Patient.deceased != false"),
+                CreateSearchParam("official-family", SearchParamType.String, "Patient.name.where(use = 'official').family"),
+            };
+
+            string[] patientCases =
+            {
+                """{"resourceType":"Patient","id":"p1","name":[{"use":"official","family":"Smith"},{"use":"nickname","family":"Smitty"}],"communication":[{"language":{"coding":[{"system":"urn:ietf:bcp:47","code":"en"}]}}]}""",
+                """{"resourceType":"Patient","id":"p2","deceasedBoolean":false}""",
+                """{"resourceType":"Patient","id":"p3","deceasedBoolean":true}""",
+                """{"resourceType":"Patient","id":"p4","deceasedDateTime":"2020-01-01"}""",
+            };
+
+            IgnixaElementSearchIndexer patientIndexer = CreateIndexer(patientParams);
+            foreach (string patientJson in patientCases)
+            {
+                IReadOnlyCollection<SearchIndexEntry> expected = patientIndexer.Extract(ParseElement(patientJson));
+                using JsonDocument doc = JsonDocument.Parse(patientJson);
+                IReadOnlyCollection<SearchIndexEntry> actual = patientIndexer.Extract(
+                    doc.RootElement,
+                    "Patient",
+                    null,
+                    null,
+                    () =>
+                    {
+                        Interlocked.Increment(ref lazyCalls);
+                        return ParseElement(patientJson);
+                    });
+
+                AssertSearchIndicesEqual(expected, actual);
+            }
+
+            Assert.Equal(0, lazyCalls);
+        }
+
+        [Fact]
+        public void GivenVersionSpecificModelInfoProvider_WhenCheckingIsKnownResource_ThenMatchesExpectedSemantics()
+        {
+            var provider = new VersionSpecificModelInfoProvider();
+
+            Assert.True(provider.IsKnownResource("Patient"));
+            Assert.True(provider.IsKnownResource("patient"));
+            Assert.True(provider.IsKnownResource("PATIENT"));
+            Assert.True(provider.IsKnownResource("Resource"));
+            Assert.True(provider.IsKnownResource("DomainResource"));
+            Assert.False(provider.IsKnownResource("NotAResource"));
+            Assert.False(provider.IsKnownResource(string.Empty));
+            Assert.Throws<ArgumentNullException>(() => provider.IsKnownResource(null));
+
+            Assert.True(provider.IsKnownResource("Patient", ignoreCase: false));
+            Assert.False(provider.IsKnownResource("patient", ignoreCase: false));
+        }
+
+        private static void AssertSearchIndicesEqual(
+            IReadOnlyCollection<SearchIndexEntry> expected,
+            IReadOnlyCollection<SearchIndexEntry> actual)
+        {
+            string[] expectedFormatted = expected.Select(e => $"{e.SearchParameter.Code}={e.Value}").OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            string[] actualFormatted = actual.Select(e => $"{e.SearchParameter.Code}={e.Value}").OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            Assert.Equal(expectedFormatted, actualFormatted);
         }
 
         private IElement ParseElement(string json)

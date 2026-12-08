@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
@@ -257,6 +258,71 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Persistence
 
             JsonObject parsed = JsonNode.Parse(json).AsObject();
             Assert.Equal("5", parsed["meta"]?["versionId"]?.GetValue<string>());
+        }
+
+        [Fact]
+        public void GivenJsonElementAndResourceJsonNode_WhenWrittenAcrossAllEmbeddedSamples_ThenByteIdenticalAndDivergedMatches()
+        {
+            List<(string Name, string Json)> samples = LoadEmbeddedSamples();
+            Assert.NotEmpty(samples);
+
+            foreach ((string name, string json) in samples)
+            {
+                ResourceJsonNode node = JsonSourceNodeFactory.Parse<ResourceJsonNode>(json);
+                string expected = IgnixaResourceJsonWriter.Write(
+                    node,
+                    _schemaContext.Schema,
+                    out bool expectedDiverged,
+                    versionIdOverride: "7",
+                    truncateDateTimeToDate: true);
+
+                using JsonDocument doc = JsonDocument.Parse(json);
+                string actual = IgnixaResourceJsonWriter.Write(
+                    doc.RootElement,
+                    _schemaContext.Schema,
+                    out bool actualDiverged,
+                    versionIdOverride: "7",
+                    truncateDateTimeToDate: true);
+
+                Assert.True(
+                    string.Equals(expected, actual, StringComparison.Ordinal),
+                    $"Sample '{name}' differed between JsonElement and ResourceJsonNode writers.");
+                Assert.True(
+                    expectedDiverged == actualDiverged,
+                    $"Sample '{name}' diverged flag mismatch: expected={expectedDiverged}, actual={actualDiverged}.");
+            }
+
+            using JsonDocument metaDoc = JsonDocument.Parse("""{"resourceType":"Patient","id":"p1"}""");
+            string synthesized = IgnixaResourceJsonWriter.Write(
+                metaDoc.RootElement,
+                _schemaContext.Schema,
+                out bool metaDiverged,
+                versionIdOverride: "9",
+                lastUpdatedOverride: "2024-06-01T12:00:00.000+00:00");
+            Assert.False(metaDiverged);
+            JsonObject metaParsed = JsonNode.Parse(synthesized).AsObject();
+            Assert.Equal("9", metaParsed["meta"]?["versionId"]?.GetValue<string>());
+            Assert.Equal("2024-06-01T12:00:00.000+00:00", metaParsed["meta"]?["lastUpdated"]?.GetValue<string>());
+        }
+
+        [Fact]
+        public void GivenInvalidJsonElement_WhenWritten_ThenThrowsFormatExceptionWithElementPath()
+        {
+            const string json = """
+                {
+                  "resourceType": "Patient",
+                  "id": "p1",
+                  "name": [
+                    { "family": "Ok", "given": ["A"] },
+                    { "family": "Ok2", "given": ["B", "C", ["nested"]] }
+                  ]
+                }
+                """;
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            FormatException ex = Assert.Throws<FormatException>(() => IgnixaResourceJsonWriter.Write(doc.RootElement, _schemaContext.Schema, out _));
+
+            Assert.Contains("Patient.name[1].given[2]", ex.Message, StringComparison.Ordinal);
         }
 
         private static string FindFirstJsonDiff(string path, JsonNode expected, JsonNode actual)

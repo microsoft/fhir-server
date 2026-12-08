@@ -7,7 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using EnsureThat;
 using Ignixa.Abstractions;
 using Ignixa.Serialization;
@@ -78,27 +77,27 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         /// <inheritdoc />
         public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode)
         {
-            ResourceJsonNode resource = ParseResourceJson(rawResource);
+            using JsonDocument inputDoc = ParseJsonDocument(rawResource);
+            JsonElement root = inputDoc.RootElement;
 
-            if (resource.ToSourceNavigator().Meta<JsonNode>() is not JsonObject root)
+            if (root.ValueKind != JsonValueKind.Object)
             {
                 throw new FormatException("Expected a FHIR resource JSON object.");
             }
 
-            if (!root.TryGetPropertyValue("resourceType", out JsonNode resourceTypeNode)
-                || resourceTypeNode is not JsonValue resourceTypeValue
-                || !resourceTypeValue.TryGetValue<string>(out string resourceType)
-                || !_schemaContext.IsConcreteResourceType(resourceType))
+            if (!root.TryGetProperty("resourceType", out JsonElement resourceTypeElement)
+                || resourceTypeElement.ValueKind != JsonValueKind.String
+                || !_schemaContext.IsConcreteResourceType(resourceTypeElement.GetString()))
             {
-                throw new FormatException($"Unknown or missing FHIR resourceType '{resourceTypeNode}'.");
+                throw new FormatException($"Unknown or missing FHIR resourceType '{(resourceTypeElement.ValueKind == JsonValueKind.Undefined ? string.Empty : resourceTypeElement.ToString())}'.");
             }
+
+            string resourceType = resourceTypeElement.GetString();
 
             string resourceId = ReadAndValidateRawId(root, resourceType);
             ImportResourceIdValidator.Validate(resourceId, _resourceIdPolicy);
 
-            // Inspect raw meta before updating root["meta"], because Ignixa's Meta setter normalizes
-            // LastUpdatedOffset to UTC and LastUpdatedOffset returns null for unparseable timestamps.
-            (DateTimeOffset? parsedLastUpdated, string rawVersionId, bool versionIdNeedsRewrite) = ReadAndValidateRawMeta(root, resourceType);
+            (DateTimeOffset? parsedLastUpdated, string rawVersionId) = ReadAndValidateRawMeta(root, resourceType);
 
             bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || parsedLastUpdated == null;
             DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : parsedLastUpdated.Value;
@@ -108,38 +107,60 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
             }
 
-            JsonObject metaObj = GetOrCreateMetaObject(root);
-            metaObj["lastUpdated"] = truncatedLastUpdated.ToInstantString();
-
             bool keepVersion = true;
             string versionId = rawVersionId;
             if (lastUpdatedIsNull || string.IsNullOrEmpty(rawVersionId) || !int.TryParse(rawVersionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
                 versionId = "1";
-                metaObj["versionId"] = versionId;
                 keepVersion = false;
             }
-            else if (versionIdNeedsRewrite)
-            {
-                metaObj["versionId"] = rawVersionId;
-            }
 
-            bool isDeleted = IsSoftDeletedAndStrip(root, resourceType, _schemaContext.Schema);
+            bool isDeleted = IsSoftDeleted(root, resourceType, _schemaContext.Schema);
+            string lastUpdatedString = truncatedLastUpdated.ToInstantString();
 
             string serializedJson = IgnixaResourceJsonWriter.Write(
-                resource,
+                root,
                 _schemaContext.Schema,
                 out bool normalizedDivergedFromInput,
+                versionIdOverride: versionId,
+                lastUpdatedOverride: lastUpdatedString,
                 initialCapacity: rawResource.Length + 64,
-                rejectConditionalReferences: importMode == ImportMode.InitialLoad);
+                rejectConditionalReferences: importMode == ImportMode.InitialLoad,
+                stripSoftDeleteExtensions: isDeleted);
 
             var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
 
-            // When canonicalization dropped blank/empty nodes, trimmed strings, or normalized dates/collections,
-            // index the canonical JSON so search indices always match the stored resource representation.
-            ResourceJsonNode indexableResource = normalizedDivergedFromInput ? ParseResourceJson(serializedJson) : resource;
-            IElement element = indexableResource.ToElement(_schemaContext.Schema);
-            IReadOnlyCollection<SearchIndexEntry> searchIndices = _searchIndexer.Extract(element);
+            IReadOnlyCollection<SearchIndexEntry> searchIndices;
+            if (_searchIndexer is IgnixaElementSearchIndexer directIndexer)
+            {
+                // When canonicalization dropped blank/empty nodes, trimmed strings, normalized dates/collections,
+                // or stripped soft-delete extensions, index the canonical JSON so search indices always match
+                // the stored resource representation.
+                if (normalizedDivergedFromInput)
+                {
+                    using JsonDocument canonicalDoc = ParseJsonDocument(serializedJson);
+                    searchIndices = directIndexer.Extract(
+                        canonicalDoc.RootElement,
+                        resourceType,
+                        truncatedLastUpdated,
+                        versionId,
+                        () => ParseResourceJson(serializedJson).ToElement(_schemaContext.Schema));
+                }
+                else
+                {
+                    searchIndices = directIndexer.Extract(
+                        root,
+                        resourceType,
+                        truncatedLastUpdated,
+                        versionId,
+                        () => ParseResourceJson(serializedJson).ToElement(_schemaContext.Schema));
+                }
+            }
+            else
+            {
+                IElement element = ParseResourceJson(serializedJson).ToElement(_schemaContext.Schema);
+                searchIndices = _searchIndexer.Extract(element);
+            }
 
             if (isDeleted)
             {
@@ -173,6 +194,23 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             return new ImportResource(index, offset, length, !lastUpdatedIsNull, keepVersion, isDeleted, resourceWrapper);
         }
 
+        private static JsonDocument ParseJsonDocument(string rawResource)
+        {
+            if (rawResource is null)
+            {
+                throw new FormatException("Failed to parse import resource JSON: input is null.");
+            }
+
+            try
+            {
+                return JsonDocument.Parse(rawResource);
+            }
+            catch (JsonException exception)
+            {
+                throw new FormatException($"Failed to parse import resource JSON: {exception.Message}", exception);
+            }
+        }
+
         private static ResourceJsonNode ParseResourceJson(string rawResource)
         {
             try
@@ -185,55 +223,43 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             }
         }
 
-        private static JsonObject GetOrCreateMetaObject(JsonObject root)
+        private static string ReadAndValidateRawId(JsonElement root, string resourceType)
         {
-            if (root["meta"] is JsonObject existing)
-            {
-                return existing;
-            }
-
-            var created = new JsonObject();
-            root["meta"] = created;
-            return created;
-        }
-
-        private static string ReadAndValidateRawId(JsonObject root, string resourceType)
-        {
-            if (!root.TryGetPropertyValue("id", out JsonNode idNode) || idNode is null)
+            if (!root.TryGetProperty("id", out JsonElement idElement) || idElement.ValueKind == JsonValueKind.Null)
             {
                 return null;
             }
 
-            if (idNode is not JsonValue idValue || !idValue.TryGetValue<string>(out string rawId))
+            if (idElement.ValueKind != JsonValueKind.String)
             {
                 throw new FormatException($"Invalid id primitive at '{resourceType}.id'.");
             }
 
-            string trimmed = rawId.Trim();
+            string trimmed = idElement.GetString().Trim();
             return trimmed.Length > 0 ? trimmed : null;
         }
 
-        private static (DateTimeOffset? LastUpdated, string VersionId, bool VersionIdNeedsRewrite) ReadAndValidateRawMeta(JsonObject root, string resourceType)
+        private static (DateTimeOffset? LastUpdated, string VersionId) ReadAndValidateRawMeta(JsonElement root, string resourceType)
         {
-            if (!root.TryGetPropertyValue("meta", out JsonNode metaNode) || metaNode is null)
+            if (!root.TryGetProperty("meta", out JsonElement metaElement) || metaElement.ValueKind == JsonValueKind.Null)
             {
-                return (null, null, false);
+                return (null, null);
             }
 
-            if (metaNode is not JsonObject metaObj)
+            if (metaElement.ValueKind != JsonValueKind.Object)
             {
                 throw new FormatException($"Expected a Meta object at '{resourceType}.meta'.");
             }
 
             DateTimeOffset? parsedLastUpdated = null;
-            if (metaObj.TryGetPropertyValue("lastUpdated", out JsonNode luNode))
+            if (metaElement.TryGetProperty("lastUpdated", out JsonElement luElement))
             {
-                if (luNode is null || luNode is not JsonValue luVal || !luVal.TryGetValue<string>(out string luText))
+                if (luElement.ValueKind != JsonValueKind.String)
                 {
                     throw new FormatException($"Expected a FHIR instant or a full date at '{resourceType}.meta.lastUpdated'.");
                 }
 
-                string trimmedLu = luText.Trim();
+                string trimmedLu = luElement.GetString().Trim();
                 if (trimmedLu.Length > 0)
                 {
                     if (!IgnixaResourceJsonWriter.TryParseInstant(trimmedLu, out DateTimeOffset offset))
@@ -246,114 +272,89 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             }
 
             string rawVersionId = null;
-            bool versionIdNeedsRewrite = false;
-            if (metaObj.TryGetPropertyValue("versionId", out JsonNode verNode) && verNode is not null)
+            if (metaElement.TryGetProperty("versionId", out JsonElement verElement) && verElement.ValueKind != JsonValueKind.Null)
             {
-                if (verNode is not JsonValue verVal)
+                if (verElement.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
                 {
                     throw new FormatException($"Invalid id primitive at '{resourceType}.meta.versionId'.");
                 }
 
-                bool isString = verVal.TryGetValue<string>(out string verStr);
-                string verText = isString ? verStr : verVal.ToJsonString();
+                string verText = verElement.ValueKind == JsonValueKind.String ? verElement.GetString() : verElement.GetRawText();
                 string trimmedVer = verText.Trim();
                 rawVersionId = trimmedVer.Length > 0 ? trimmedVer : null;
-                versionIdNeedsRewrite = !isString || !string.Equals(verStr, trimmedVer, StringComparison.Ordinal);
             }
 
-            return (parsedLastUpdated, rawVersionId, versionIdNeedsRewrite);
+            return (parsedLastUpdated, rawVersionId);
         }
 
         /// <summary>
-        /// Checks <c>meta.extension</c> directly in the JSON tree for the canonical Azure soft-deleted
-        /// extension (<see cref="KnownFhirPaths.AzureSoftDeletedExtensionUrl"/> with a primitive string
-        /// <c>value[x]</c> of <c>"soft-deleted"</c>), validating matching extensions against the schema
-        /// before removing them in a single pass.
+        /// Checks <c>meta.extension</c> directly on the <see cref="JsonElement"/> for the canonical Azure
+        /// soft-deleted extension (<see cref="KnownFhirPaths.AzureSoftDeletedExtensionUrl"/> with a primitive
+        /// string <c>value[x]</c> of <c>"soft-deleted"</c>), validating matching extensions against the schema.
+        /// Actual stripping occurs during streaming JSON serialization when <c>stripSoftDeleteExtensions</c> is enabled.
         /// </summary>
-        private static bool IsSoftDeletedAndStrip(JsonObject root, string resourceType, IFhirSchemaProvider schema)
+        private static bool IsSoftDeleted(JsonElement root, string resourceType, IFhirSchemaProvider schema)
         {
-            if (root["meta"] is not JsonObject meta ||
-                !meta.TryGetPropertyValue("extension", out JsonNode extensionNode) ||
-                extensionNode is null)
+            if (!root.TryGetProperty("meta", out JsonElement meta) ||
+                meta.ValueKind != JsonValueKind.Object ||
+                !meta.TryGetProperty("extension", out JsonElement extensionElement) ||
+                extensionElement.ValueKind == JsonValueKind.Null)
             {
                 return false;
             }
 
             string extensionPath = $"{resourceType}.meta.extension";
 
-            if (extensionNode is JsonArray array)
+            if (extensionElement.ValueKind == JsonValueKind.Array)
             {
                 bool isDeleted = false;
-                for (int i = 0; i < array.Count; i++)
+                int matchingCount = 0;
+                foreach (JsonElement item in extensionElement.EnumerateArray())
                 {
-                    if (array[i] is JsonObject ext && HasSoftDeleteUrl(ext))
+                    if (item.ValueKind == JsonValueKind.Object && HasSoftDeleteUrl(item))
                     {
-                        IgnixaResourceJsonWriter.ValidateExtension(ext, schema, extensionPath);
-                        if (HasCanonicalSoftDeleteValue(ext))
+                        IgnixaResourceJsonWriter.ValidateExtension(item, schema, extensionPath);
+                        matchingCount++;
+                        if (HasCanonicalSoftDeleteValue(item))
                         {
                             isDeleted = true;
                         }
                     }
                 }
 
-                if (!isDeleted)
+                if (isDeleted && matchingCount > MaxSoftDeleteExtensionRemovals)
                 {
-                    return false;
+                    throw new FormatException(
+                        $"Resource has more than {MaxSoftDeleteExtensionRemovals} extensions matching the soft-deleted URL.");
                 }
 
-                int removed = 0;
-                for (int i = array.Count - 1; i >= 0; i--)
-                {
-                    if (array[i] is JsonObject ext && HasSoftDeleteUrl(ext))
-                    {
-                        if (++removed > MaxSoftDeleteExtensionRemovals)
-                        {
-                            throw new FormatException(
-                                $"Resource has more than {MaxSoftDeleteExtensionRemovals} extensions matching the soft-deleted URL.");
-                        }
-
-                        array.RemoveAt(i);
-                    }
-                }
-
-                if (array.Count == 0)
-                {
-                    meta.Remove("extension");
-                }
-
-                return true;
+                return isDeleted;
             }
 
-            if (extensionNode is JsonObject singleExtension && HasSoftDeleteUrl(singleExtension))
+            if (extensionElement.ValueKind == JsonValueKind.Object && HasSoftDeleteUrl(extensionElement))
             {
-                IgnixaResourceJsonWriter.ValidateExtension(singleExtension, schema, extensionPath);
-                if (HasCanonicalSoftDeleteValue(singleExtension))
-                {
-                    meta.Remove("extension");
-                    return true;
-                }
+                IgnixaResourceJsonWriter.ValidateExtension(extensionElement, schema, extensionPath);
+                return HasCanonicalSoftDeleteValue(extensionElement);
             }
 
             return false;
         }
 
-        private static bool HasSoftDeleteUrl(JsonObject extension)
+        private static bool HasSoftDeleteUrl(JsonElement extension)
         {
-            return extension.TryGetPropertyValue("url", out JsonNode urlNode) &&
-                urlNode is JsonValue urlValue &&
-                urlValue.TryGetValue<string>(out string url) &&
-                url.AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
+            return extension.TryGetProperty("url", out JsonElement urlElement) &&
+                urlElement.ValueKind == JsonValueKind.String &&
+                urlElement.GetString().AsSpan().Trim().Equals(KnownFhirPaths.AzureSoftDeletedExtensionUrl, StringComparison.Ordinal);
         }
 
-        private static bool HasCanonicalSoftDeleteValue(JsonObject extension)
+        private static bool HasCanonicalSoftDeleteValue(JsonElement extension)
         {
-            foreach (KeyValuePair<string, JsonNode> property in extension)
+            foreach (JsonProperty property in extension.EnumerateObject())
             {
-                if (property.Key.Length > 5 &&
-                    property.Key.StartsWith("value", StringComparison.Ordinal) &&
-                    property.Value is JsonValue val &&
-                    val.TryGetValue<string>(out string str) &&
-                    str.AsSpan().Trim().Equals("soft-deleted", StringComparison.Ordinal))
+                if (property.Name.Length > 5 &&
+                    property.Name.StartsWith("value", StringComparison.Ordinal) &&
+                    property.Value.ValueKind == JsonValueKind.String &&
+                    property.Value.GetString().AsSpan().Trim().Equals("soft-deleted", StringComparison.Ordinal))
                 {
                     return true;
                 }

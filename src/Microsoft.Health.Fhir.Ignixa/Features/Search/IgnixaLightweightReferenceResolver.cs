@@ -68,6 +68,28 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             return new StubResourceElement(parsed.ResourceType, parsed.ResourceId, resourceType, _idType);
         }
 
+        /// <summary>
+        /// Parses a FHIR reference string and verifies its target resource type is a concrete FHIR resource
+        /// without allocating a <see cref="StubResourceElement"/>.
+        /// </summary>
+        internal bool TryResolveConcreteReference(string reference, out ReferenceSearchValue parsed)
+        {
+            if (string.IsNullOrWhiteSpace(reference))
+            {
+                parsed = null;
+                return false;
+            }
+
+            parsed = _referenceParser.Parse(reference);
+            if (parsed?.ResourceType == null || !_schemaContext.IsConcreteResourceType(parsed.ResourceType))
+            {
+                parsed = null;
+                return false;
+            }
+
+            return true;
+        }
+
         private sealed class StubResourceElement : IElement
         {
             private readonly IReadOnlyList<IElement> _idChildren;
