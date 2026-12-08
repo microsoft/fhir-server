@@ -245,7 +245,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                             _effectiveBatchSize);
 
                         record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                        ThrowOomJobFailure(record, oomEx);
+                        throw CreateOomJobFailure(record, oomEx);
                     }
 
                     record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
@@ -282,7 +282,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     failedRange.EndId);
 
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             int previousBatchSize = _effectiveBatchSize;
@@ -299,7 +299,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     failedRange.EndId);
 
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             int rangeSize = _effectiveBatchSize;
@@ -332,7 +332,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     record.ExportType,
                     failedRange.StartId,
                     failedRange.EndId);
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             IReadOnlyList<(long StartId, long EndId, int Count)> subRanges;
@@ -360,7 +360,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     "Failed to split surrogate range after OOM. No sub-ranges returned for StartId={StartId}, EndId={EndId}.",
                     failedRange.StartId,
                     failedRange.EndId);
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             // Together the sub-ranges must cover the whole failed range with no gaps, so stretch each one up to the next.
@@ -377,14 +377,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
         }
 
-        private static void ThrowOomJobFailure(ExportJobRecord record, OutOfMemoryException oomEx)
+        private static JobExecutionException CreateOomJobFailure(ExportJobRecord record, OutOfMemoryException oomEx)
         {
             record.FailureDetails = new JobFailureDetails(
                 string.Format(Core.Resources.ExportOutOfMemoryException, record.MaximumNumberOfResourcesPerQuery),
                 HttpStatusCode.RequestEntityTooLarge,
                 string.Concat(oomEx.Message + "\n\r" + oomEx.StackTrace));
             record.Status = OperationStatus.Failed;
-            throw new JobExecutionException(record.FailureDetails.FailureReason, record, false);
+            return new JobExecutionException(record.FailureDetails.FailureReason, record, false);
         }
 
         private bool TryReduceEffectiveBatchSize()
