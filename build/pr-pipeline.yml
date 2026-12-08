@@ -308,7 +308,6 @@ stages:
   dependsOn:
   - createNsp
   - setupEnvironment
-  - cleanupOldResources
   jobs:
   - template: ./jobs/provision-sqlServer.yml
     parameters:
