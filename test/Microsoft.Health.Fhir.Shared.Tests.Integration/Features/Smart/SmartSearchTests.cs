@@ -432,6 +432,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
         public async Task GivenAnIdentifierScopeWithASystemOfAGivenLength_WhenSearching_ThenMatchesAreUnchangedAndAWarningIsReturnedExactlyAtTheIndexedLength(int systemLength, bool expectWarning)
         {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
             const string prefix = "urn:truncated-scope:";
             const string code = "TRUNCATED-SCOPE-CODE";
             string system = prefix + new string('s', systemLength - prefix.Length);
