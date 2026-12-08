@@ -39,6 +39,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
         private readonly RequestDelegate _next;
         private readonly ILogger<SmartClinicalScopesMiddleware> _logger;
         private readonly ResourceIdPolicy _resourceIdPolicy;
+        private readonly CoreFeatureConfiguration _coreFeatureConfiguration;
 
         // Regex based on SMART on FHIR clinical scopes v1.0 and v2.0
         // v1: http://hl7.org/fhir/smart-app-launch/1.0.0/scopes-and-launch-context/index.html#clinical-scope-syntax
@@ -73,20 +74,38 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
         }
 
         /// <summary>
-        /// Initializes the middleware with the configured resource id policy.
+        /// Initializes the middleware with the configured resource id policy and the default core feature settings.
         /// </summary>
         /// <param name="next">The next middleware delegate.</param>
         /// <param name="logger">The middleware logger.</param>
         /// <param name="resourceIdPolicy">The resource id validation policy.</param>
         public SmartClinicalScopesMiddleware(RequestDelegate next, ILogger<SmartClinicalScopesMiddleware> logger, ResourceIdPolicy resourceIdPolicy)
+            : this(next, logger, resourceIdPolicy, Options.Create(new CoreFeatureConfiguration()))
+        {
+        }
+
+        /// <summary>
+        /// Initializes the middleware with the configured resource id policy and core feature settings.
+        /// </summary>
+        /// <param name="next">The next middleware delegate.</param>
+        /// <param name="logger">The middleware logger.</param>
+        /// <param name="resourceIdPolicy">The resource id validation policy.</param>
+        /// <param name="coreFeatureConfiguration">The core feature settings, which hold the SMART feature flags.</param>
+        public SmartClinicalScopesMiddleware(
+            RequestDelegate next,
+            ILogger<SmartClinicalScopesMiddleware> logger,
+            ResourceIdPolicy resourceIdPolicy,
+            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration)
         {
             EnsureArg.IsNotNull(next, nameof(next));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(resourceIdPolicy, nameof(resourceIdPolicy));
+            EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
 
             _logger = logger;
             _next = next;
             _resourceIdPolicy = resourceIdPolicy;
+            _coreFeatureConfiguration = coreFeatureConfiguration.Value;
         }
 
         /// <summary>
@@ -256,12 +275,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
             HttpContext context,
             RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
             IOptions<SecurityConfiguration> securityConfigurationOptions,
-            IOptions<CoreFeatureConfiguration> coreFeatureConfigurationOptions,
             IAuthorizationService<DataActions> authorizationService)
         {
             EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
             EnsureArg.IsNotNull(securityConfigurationOptions, nameof(securityConfigurationOptions));
-            EnsureArg.IsNotNull(coreFeatureConfigurationOptions, nameof(coreFeatureConfigurationOptions));
 
             var authorizationConfiguration = securityConfigurationOptions.Value.Authorization;
 
@@ -651,7 +668,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
                     if (isPatientScope)
                     {
                         string compartmentResourceType = fhirRequestContext.AccessControlContext.CompartmentResourceType;
-                        bool usePractitionerCompartment = coreFeatureConfigurationOptions.Value.EnableSmartPatientScopePractitionerFallback
+                        bool usePractitionerCompartment = _coreFeatureConfiguration.EnableSmartPatientScopePractitionerFallback
                             && compartmentResourceType == KnownResourceTypes.Practitioner;
                         bool isAllowedCompartment = compartmentResourceType == KnownResourceTypes.Patient
                             || usePractitionerCompartment;
