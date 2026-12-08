@@ -160,7 +160,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                             record.Status = OperationStatus.Canceled;
                         }
 
-                        await PublishMetricsNotificationAsync(jobInfo, record);
+                        await PublishMetricsNotificationAsync(jobInfo, record, throwOnFailure: false);
                         throw;
                     }
 
@@ -199,7 +199,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
         }
 
-        private async Task PublishMetricsNotificationAsync(JobInfo jobInfo, ExportJobRecord record)
+        private async Task PublishMetricsNotificationAsync(JobInfo jobInfo, ExportJobRecord record, bool throwOnFailure = true)
         {
             try
             {
@@ -209,7 +209,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             catch (Exception ex)
             {
                 _logger.LogJobError(ex, jobInfo, "Unable to publish {Notification}.", nameof(ExportTaskMetricsNotification));
-                throw;
+
+                // When the job is already ending with an exception, keep that exception as the job's outcome.
+                if (throwOnFailure)
+                {
+                    throw;
+                }
             }
         }
 

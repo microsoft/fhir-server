@@ -629,13 +629,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<CancellationToken>());
         }
 
-        [Fact]
-        public async Task GivenSqlExportJob_WhenCanceledDuringANestedSplit_ThenJobIsCanceledAndReportedOnce()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSqlExportJob_WhenCanceledDuringANestedSplit_ThenJobIsCanceledAndReportedOnce(bool publishFails)
         {
             // Arrange
             using var cancellationTokenSource = new CancellationTokenSource();
             var runs = new List<SubRangeRun>();
-            var mediator = Substitute.For<IMediator>();
+            var mediator = CreateMediator(publishFails);
 
             // Sub-range 2 is canceled, then runs out of memory, so the second split query throws on the canceled token.
             var processingJob = CreateSplitTestProcessingJob(
@@ -666,12 +668,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 Arg.Any<CancellationToken>());
         }
 
-        [Fact]
-        public async Task GivenSqlExportJob_WhenOomRecoveryIsExhaustedAfterASplit_ThenJobFailsAndIsReportedOnce()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSqlExportJob_WhenOomRecoveryIsExhaustedAfterASplit_ThenJobFailsAndIsReportedOnce(bool publishFails)
         {
             // Arrange
             var runs = new List<SubRangeRun>();
-            var mediator = Substitute.For<IMediator>();
+            var mediator = CreateMediator(publishFails);
 
             // Sub-range 2 runs out of memory and is split with batch size 1. Its retry (sub-range 4) runs out of memory again,
             // and the batch size can't be reduced further, so the job fails.
@@ -804,6 +808,19 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         private string GenerateSplitTestJobRecord()
         {
             return GenerateJobRecord(OperationStatus.Completed, exportJobType: ExportJobType.Patient, startSurrogateId: "100", endSurrogateId: "200");
+        }
+
+        private static IMediator CreateMediator(bool publishFails)
+        {
+            var mediator = Substitute.For<IMediator>();
+            if (publishFails)
+            {
+                mediator
+                    .When(x => x.PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>()))
+                    .Do(_ => throw new InvalidOperationException("Publish failed."));
+            }
+
+            return mediator;
         }
 
         /// <summary>
