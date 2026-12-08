@@ -91,8 +91,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             long initialStartId = long.Parse(record.StartSurrogateId);
             long initialEndId = long.Parse(record.EndSurrogateId);
 
-            var rangeQueue = new Queue<(long StartId, long EndId, int OomReductionCount)>();
-            rangeQueue.Enqueue((initialStartId, initialEndId, 0));
+            var rangeQueue = new Queue<(long StartId, long EndId, int OomReductionCount, int BatchSize)>();
+            rangeQueue.Enqueue((initialStartId, initialEndId, 0, _effectiveBatchSize));
 
             _logger.LogJobInformation(
                 jobInfo,
@@ -109,6 +109,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             while (rangeQueue.Count > 0 && !cancellationToken.IsCancellationRequested)
             {
                 var workItem = rangeQueue.Dequeue();
+
+                // Each range holds at most as many rows as the batch size it was created with. The ranged query ignores
+                // continuation tokens, so querying a range with a smaller count would read the same page again.
+                // Use the range's own batch size, not one lowered by a later OOM in another range.
+                _effectiveBatchSize = workItem.BatchSize;
 
                 // Update record with the current sub-range so ExportJobTask queries the right window
                 record.StartSurrogateId = workItem.StartId.ToString();
@@ -262,8 +267,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         private async Task SplitAndQueueSubRangesAsync(
-            (long StartId, long EndId, int OomReductionCount) failedRange,
-            Queue<(long StartId, long EndId, int OomReductionCount)> rangeQueue,
+            (long StartId, long EndId, int OomReductionCount, int BatchSize) failedRange,
+            Queue<(long StartId, long EndId, int OomReductionCount, int BatchSize)> rangeQueue,
             JobInfo jobInfo,
             ExportJobRecord record,
             OutOfMemoryException oomEx,
@@ -372,7 +377,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     ? failedRange.EndId
                     : Math.Min(Math.Max(orderedRanges[i].EndId, nextStartId), failedRange.EndId);
 
-                rangeQueue.Enqueue((nextStartId, endId, reductionCount));
+                rangeQueue.Enqueue((nextStartId, endId, reductionCount, rangeSize));
                 nextStartId = endId + 1;
             }
         }

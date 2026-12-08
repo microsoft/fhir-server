@@ -638,6 +638,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Fact]
+        public async Task GivenSqlExportJob_WhenAnEarlierSubRangeOomsAgain_ThenQueuedSubRangesKeepTheirOwnBatchSize()
+        {
+            // Arrange
+            var runs = new List<SubRangeRun>();
+            var processingJob = CreateSplitTestProcessingJob(
+                runs,
+                Substitute.For<IMediator>(),
+                subRange => OperationStatus.Completed,
+                null,
+                subRange => subRange == 1,
+                (100, 133, 10),
+                (134, 166, 10),
+                (167, 200, 10));
+
+            // Act
+            await processingJob.ExecuteAsync(GenerateJobInfo(GenerateSplitTestJobRecord()), CancellationToken.None);
+
+            // Assert
+            // The first split lowers the batch size from 100 to 10. Sub-range 1 then runs out of memory and is split again with
+            // batch size 1, but sub-ranges 2 and 3 were created for batch size 10 and must still be queried with it.
+            Assert.Equal(
+                new[] { ("100", "133", 10u), ("134", "166", 10u), ("167", "200", 10u), ("100", "133", 1u) },
+                runs.Select(run => (run.StartSurrogateId, run.EndSurrogateId, run.BatchSize)));
+        }
+
+        [Fact]
         public async Task GivenSqlExportJob_WhenNoOomOccurs_ThenTheTaskPublishesMetricsAsBefore()
         {
             // Arrange
@@ -705,7 +731,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                     }
 
                     int subRange = callCount - 1;
-                    runs.Add(new SubRangeRun(record.StartSurrogateId, record.EndSurrogateId, record.Progress, GetTotalBytes(record), mockJob.SuppressMetricsNotification));
+                    runs.Add(new SubRangeRun(record.StartSurrogateId, record.EndSurrogateId, record.Progress, GetTotalBytes(record), mockJob.SuppressMetricsNotification, record.MaximumNumberOfResourcesPerQuery));
                     onSubRange?.Invoke(subRange);
 
                     if (oomOnSubRange?.Invoke(subRange) == true)
@@ -765,6 +791,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             files.Add(file);
         }
 
-        private sealed record SubRangeRun(string StartSurrogateId, string EndSurrogateId, ExportJobProgress Progress, long DataSizeAtStart, bool SuppressMetricsNotification);
+        private sealed record SubRangeRun(string StartSurrogateId, string EndSurrogateId, ExportJobProgress Progress, long DataSizeAtStart, bool SuppressMetricsNotification, uint BatchSize);
     }
 }
