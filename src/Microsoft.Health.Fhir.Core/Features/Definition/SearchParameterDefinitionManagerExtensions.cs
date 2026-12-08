@@ -22,8 +22,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return manager.TypeLookup
                 .Where(t => resourceTypes.Contains(t.Key))
                 .SelectMany(t => t.Value.Values.SelectMany(x => x))
-                .Where(uri => manager.UrlLookup.TryGetValue(uri, out _))
-                .Select(uri => manager.UrlLookup[uri]);
+                .Select(uri => manager.UrlLookup.GetValueOrDefault(uri))
+                .Where(info => info != null);
         }
 
         /// <summary>
@@ -35,8 +35,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         public static IEnumerable<SearchParameterInfo> GetSearchParametersByUrls(this SearchParameterDefinitionManager manager, ICollection<string> definitionUrls)
         {
             return definitionUrls
-                .Where(url => manager.UrlLookup.TryGetValue(url, out _))
-                .Select(url => manager.UrlLookup[url]);
+                .Select(url => manager.UrlLookup.GetValueOrDefault(url))
+                .Where(info => info != null);
         }
 
         /// <summary>

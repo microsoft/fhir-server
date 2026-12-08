@@ -296,8 +296,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             void IncludeStaleBuckets()
             {
-                foreach (var type in _hierarchy.Types)
+                for (int i = 0; i < _hierarchy.Types.Length; i++)
                 {
+                    string type = _hierarchy.Types[i];
                     if (!_typeLookup.TryGetValue(type, out var buckets))
                     {
                         // A missing type inherits even codes not present in this Apply's declarations.
@@ -318,6 +319,29 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         }
 
                         stale |= queue.IsEmpty || queue.Any(url => !TryGetValue(url, out var info) || info.Code != code);
+                    }
+
+                    // If an ancestor bucket has a URL this type lacks, replay the code so a prior delete
+                    // that removed a blocking head lets the inherited candidate be retried.
+                    for (int parent = _hierarchy.Parents[i]; parent >= 0; parent = _hierarchy.Parents[parent])
+                    {
+                        if (!_typeLookup.TryGetValue(_hierarchy.Types[parent], out var parentBuckets))
+                        {
+                            continue;
+                        }
+
+                        foreach (var (code, parentQueue) in parentBuckets)
+                        {
+                            if (codes.Contains(code) || parentQueue.IsEmpty)
+                            {
+                                continue;
+                            }
+
+                            if (!buckets.TryGetValue(code, out var childQueue) || !BucketContainsAll(childQueue, parentQueue))
+                            {
+                                codes.Add(code);
+                            }
+                        }
                     }
 
                     if (!stale)
@@ -343,6 +367,24 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         regrouped.TryAdd((type, oldCode), new List<SearchParameterInfo>());
                     }
                 }
+            }
+
+            static bool BucketContainsAll(ConcurrentQueue<string> child, ConcurrentQueue<string> parent)
+            {
+                if (parent.Count == 1 && child.Count == 1 && parent.TryPeek(out var parentUrl) && child.TryPeek(out var childUrl))
+                {
+                    return string.Equals(parentUrl, childUrl, StringComparison.Ordinal);
+                }
+
+                foreach (string url in parent)
+                {
+                    if (!child.Contains(url, StringComparer.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             }
         }
 

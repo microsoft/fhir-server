@@ -7,8 +7,11 @@ using System;
 using System.Globalization;
 using System.Linq;
 using Hl7.Fhir.ElementModel;
+using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
 using Hl7.Fhir.Specification;
+using Hl7.Fhir.Utility;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.FhirPath;
@@ -334,6 +337,31 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             Assert.Equal("http://example.org/SearchParameter/bad-comp", wrapper.Url);
             Assert.Equal("bad-comp", wrapper.Code);
             Assert.Throws<InvalidOperationException>(() => wrapper.Component);
+        }
+
+        [Fact]
+        public void GivenPocoBackedVectorSearchParameter_WhenWrapped_ThenVectorConfigIsParsedWithoutSourceNode()
+        {
+            // Arrange
+            const string json = "{\"resourceType\":\"SearchParameter\",\"url\":\"http://example.org/SearchParameter/vector-poco\"," +
+                "\"name\":\"vector-poco\",\"status\":\"active\",\"description\":\"Vector search\",\"code\":\"vector-poco\"," +
+                "\"base\":[\"Patient\"],\"type\":\"string\",\"expression\":\"Patient.text\"," +
+                "\"extension\":[{\"url\":\"" + VectorExtensionUrl + "\",\"extension\":[" +
+                "{\"url\":\"maxInputTokens\",\"valueInteger\":1200}," +
+                "{\"url\":\"minimumScore\",\"valueDecimal\":0.5}," +
+                "{\"url\":\"distanceMetric\",\"valueCode\":\"cosine\"}]}]}";
+            ITypedElement searchParameter = new FhirJsonParser().Parse<SearchParameter>(json).ToTypedElement();
+
+            // Act
+            var wrapper = new SearchParameterWrapper(searchParameter);
+
+            // Assert
+            Assert.Null(searchParameter.Annotation<ISourceNode>());
+            Assert.Equal("http://example.org/SearchParameter/vector-poco", wrapper.Url);
+            Assert.Equal("vector-poco", wrapper.Code);
+            Assert.Equal(1200, wrapper.VectorConfig.MaxInputTokens);
+            Assert.Equal(0.5m, wrapper.VectorConfig.MinimumScore);
+            Assert.Equal(VectorSearchConfiguration.SupportedDistanceMetric, wrapper.VectorConfig.DistanceMetric);
         }
 
         [Fact]

@@ -348,6 +348,56 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenMultiEntryBucketHeadDeleted_WhenSubsequentUnrelatedBuildRuns_ThenPreviouslyRejectedInheritedCandidateIsRetried()
+        {
+            ITypedElement head = CustomSearchParameterWithCode("head", "shared-code", ["Patient"], "Patient.id | Patient.meta");
+            ITypedElement tail = CustomSearchParameterWithCode("tail", "shared-code", ["Patient"], "Patient.id");
+            ITypedElement ancestor = CustomSearchParameterWithCode("ancestor", "shared-code", ["Resource"], "Patient.id | Patient.language");
+            ITypedElement unrelated = CustomSearchParameter("unrelated", ["Observation"], "Observation.id");
+
+            BuildSpec(_urlLookup, _typeLookup);
+            Build(_urlLookup, _typeLookup, [head, tail]);
+            Build(_urlLookup, _typeLookup, [ancestor]);
+
+            // Ancestor was blocked at Patient while head led the bucket.
+            Assert.Equal([Url("head"), Url("tail")], _typeLookup["Patient"]["shared-code"]);
+
+            // Simulate DeleteSearchParameter(head): remove head from bucket and UrlLookup, leaving singleton [tail].
+            _typeLookup["Patient"]["shared-code"] = new ConcurrentQueue<string>([Url("tail")]);
+            _urlLookup.TryRemove(Url("head"), out _);
+
+            // An unrelated build must still replay shared-code and inherit ancestor now that head is gone.
+            Build(_urlLookup, _typeLookup, [unrelated]);
+
+            var rebuilt = CreateLookups();
+            List<ITypedElement> all = SpecSearchParameters();
+            all.Add(tail);
+            all.Add(ancestor);
+            all.Add(unrelated);
+            Build(rebuilt.UrlLookup, rebuilt.TypeLookup, all, isSystemDefined: true);
+
+            Assert.Equal([Url("ancestor"), Url("tail")], _typeLookup["Patient"]["shared-code"]);
+            AssertSameLookups(rebuilt.UrlLookup, rebuilt.TypeLookup, compareSystemDefined: false);
+        }
+
+        [Fact]
+        public void GivenUriEqualUrlsWithDifferentCodes_WhenBuilt_ThenBothSearchParametersAreRegistered()
+        {
+            const string urlOne = "http://example.org/fhir/SearchParameter/shared#one";
+            const string urlTwo = "http://example.org/fhir/SearchParameter/shared#two";
+
+            ITypedElement first = ToTypedElement(
+                $"{{\"resourceType\":\"SearchParameter\",\"id\":\"one\",\"url\":\"{urlOne}\",\"name\":\"one\",\"status\":\"active\",\"description\":\"d\",\"code\":\"code-one\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.id\"}}");
+            ITypedElement second = ToTypedElement(
+                $"{{\"resourceType\":\"SearchParameter\",\"id\":\"two\",\"url\":\"{urlTwo}\",\"name\":\"two\",\"status\":\"active\",\"description\":\"d\",\"code\":\"code-two\",\"base\":[\"Patient\"],\"type\":\"token\",\"expression\":\"Patient.id\"}}");
+
+            Build(_urlLookup, _typeLookup, [first, second]);
+
+            Assert.Equal([urlOne], _typeLookup["Patient"]["code-one"]);
+            Assert.Equal([urlTwo], _typeLookup["Patient"]["code-two"]);
+        }
+
+        [Fact]
         public void GivenTheSpecSearchParameters_WhenBuiltAgain_ThenNoResourceTypeIsRebuilt()
         {
             BuildSpec(_urlLookup, _typeLookup);
