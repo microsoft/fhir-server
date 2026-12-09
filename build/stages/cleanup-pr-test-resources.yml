@@ -33,5 +33,5 @@ stages:
           -Version "${{ parameters.version }}"
           -ResourceGroupName "$(UniqueResourceGroupName)"
           -DeploymentEnvironmentName "$(DeploymentEnvironmentName)"
-          -PrNumber "$(prName)"
+          -PrName "$(prName)"
           -BuildId "$(Build.BuildId)"
