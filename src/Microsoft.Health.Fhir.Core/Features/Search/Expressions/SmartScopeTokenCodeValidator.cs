@@ -21,7 +21,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
     /// predicates are not validated here.
     /// Known limitation: a resource code that was stored as a best-fit substitute (for example <c>Ａ</c> stored as
     /// <c>A</c>) still matches a scope code equal to that substitute, because the original character is not stored.
-    /// Removing this requires storing token codes as Unicode.
+    /// Removing this requires storing token codes as Unicode, tracked by AB#216649.
     /// </summary>
     internal sealed class SmartScopeTokenCodeValidator : DefaultExpressionVisitor<SearchParameterInfo, string>
     {

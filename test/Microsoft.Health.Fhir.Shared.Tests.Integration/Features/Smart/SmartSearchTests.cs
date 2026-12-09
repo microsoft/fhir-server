@@ -734,12 +734,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             string sharpSId = Guid.NewGuid().ToString("N");
             string doubleSId = Guid.NewGuid().ToString("N");
             string trailingSpaceId = Guid.NewGuid().ToString("N");
+            string[] patientIds = { Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N") };
 
-            await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode) });
-            await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode) });
+            foreach (string patientId in patientIds)
+            {
+                await _smartFixture.UpsertResource(new Patient { Id = patientId });
+            }
+
+            await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode), Subject = new ResourceReference($"Patient/{patientIds[0]}") });
+            await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode), Subject = new ResourceReference($"Patient/{patientIds[1]}") });
 
             // SQL pads trailing spaces when comparing, so this code would otherwise match the "ss" scope code.
-            await _smartFixture.UpsertResource(new Observation { Id = trailingSpaceId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode + " ") });
+            await _smartFixture.UpsertResource(new Observation { Id = trailingSpaceId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode + " "), Subject = new ResourceReference($"Patient/{patientIds[2]}") });
 
             try
             {
@@ -766,6 +772,37 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                     await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
                 }
 
+                // A filtered wildcard scope on a direct search is a single token filter, which would otherwise use dbo.GetResourcesByTokens.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult wildcardResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                Assert.Equal(doubleSId, Assert.Single(wildcardResults.Results).Resource.ResourceId);
+
+                // A scope on the _has target applies the same exact match.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[]
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Patient, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system"),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult hasResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Patient,
+                    new List<Tuple<string, string>>
+                    {
+                        Tuple.Create("_id", string.Join(",", patientIds)),
+                        Tuple.Create("_has:Observation:subject:status", "final"),
+                    },
+                    CancellationToken.None);
+
+                Assert.Equal(patientIds[1], Assert.Single(hasResults.Results).Resource.ResourceId);
+
                 // A caller's own code keeps normal search behavior in a SMART request.
                 ConfigureFhirRequestContext(
                     _contextAccessor,
@@ -784,6 +821,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             finally
             {
                 await DeleteObservationsAsync(new[] { sharpSId, doubleSId, trailingSpaceId });
+
+                foreach (string patientId in patientIds)
+                {
+                    await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Patient, patientId), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+                }
             }
         }
 
