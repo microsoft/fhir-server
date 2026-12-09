@@ -184,7 +184,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
         [InlineData(PublicAccessType.BlobContainer)]
         public async Task GivenExistingContainerWithPublicAccess_WhenConnectAsync_ThenBadRequestIsThrown(PublicAccessType publicAccess)
         {
-            BlobContainerClient container = SetupExistingContainer(publicAccess);
+            SetupExistingContainer(publicAccess);
 
             var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => _exportDestinationClient.ConnectAsync(CancellationToken.None, "export"));
 

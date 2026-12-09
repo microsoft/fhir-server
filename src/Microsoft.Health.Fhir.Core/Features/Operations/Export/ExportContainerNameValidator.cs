@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Text.RegularExpressions;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
@@ -18,7 +19,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         private static readonly Regex ValidContainerNameRegex = new Regex(
             "^(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z",
             RegexOptions.Compiled | RegexOptions.CultureInvariant,
-            matchTimeout: System.TimeSpan.FromSeconds(1));
+            matchTimeout: TimeSpan.FromSeconds(1));
 
         /// <summary>
         /// Returns whether <paramref name="containerName"/> is a valid, non-reserved Azure Blob container name.
