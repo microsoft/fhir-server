@@ -31,13 +31,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
         [InlineData("abc頭")]
         [InlineData("Ω")]
         [InlineData("\U0001F600")]
-        public void GivenTokenCodeOutsideWindows1252_WhenVisited_ThenThrowsBadRequest(string code)
+        public void GivenSmartScopeTokenCodeOutsideWindows1252_WhenVisited_ThenThrowsBadRequest(string code)
         {
             // Arrange
-            SqlRootExpression sqlRoot = CreateRoot(Expression.StringEquals(FieldName.TokenCode, null, code, false));
+            SqlRootExpression sqlRoot = CreateSmartScopeRoot(Expression.StringEquals(FieldName.TokenCode, null, code, false));
 
             // Act
-            var exception = Assert.Throws<BadRequestException>(() => TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, null));
+            var exception = Assert.Throws<BadRequestException>(() => TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default));
 
             // Assert
             Assert.Contains("'code'", exception.Message);
@@ -48,47 +48,99 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
         [InlineData("café")]
         [InlineData("€™")]
         [InlineData("?")]
-        public void GivenTokenCodeWithinWindows1252_WhenVisited_ThenReturnsUnchanged(string code)
+        public void GivenSmartScopeTokenCodeWithinWindows1252_WhenVisited_ThenReturnsUnchanged(string code)
         {
             // Arrange
-            SqlRootExpression sqlRoot = CreateRoot(Expression.StringEquals(FieldName.TokenCode, null, code, false));
+            SqlRootExpression sqlRoot = CreateSmartScopeRoot(Expression.StringEquals(FieldName.TokenCode, null, code, false));
 
             // Act
-            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, null);
+            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default);
 
             // Assert
             Assert.Same(sqlRoot, result);
         }
 
         [Fact]
-        public void GivenCompositeTokenCodeComponentOutsideWindows1252_WhenVisited_ThenThrowsBadRequest()
+        public void GivenSmartScopeCompositeTokenCodeComponentOutsideWindows1252_WhenVisited_ThenThrowsBadRequest()
         {
             // Arrange
-            SqlRootExpression sqlRoot = CreateRoot(Expression.And(
+            SqlRootExpression sqlRoot = CreateSmartScopeRoot(Expression.And(
                 Expression.StringEquals(FieldName.TokenCode, 0, "8867-4", false),
                 Expression.StringEquals(FieldName.TokenCode, 1, "流產", false)));
 
             // Act & Assert
-            Assert.Throws<BadRequestException>(() => TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, null));
+            Assert.Throws<BadRequestException>(() => TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default));
         }
 
         [Fact]
-        public void GivenNonTokenCodeFieldOutsideWindows1252_WhenVisited_ThenReturnsUnchanged()
+        public void GivenSmartScopeNonTokenCodeFieldOutsideWindows1252_WhenVisited_ThenReturnsUnchanged()
         {
             // Arrange
-            SqlRootExpression sqlRoot = CreateRoot(Expression.StringEquals(FieldName.TokenSystem, null, "頭暈", false));
+            SqlRootExpression sqlRoot = CreateSmartScopeRoot(Expression.StringEquals(FieldName.TokenSystem, null, "頭暈", false));
 
             // Act
-            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, null);
+            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default);
 
             // Assert
             Assert.Same(sqlRoot, result);
+        }
+
+        [Theory]
+        [InlineData("頭暈")]
+        [InlineData("Ω")]
+        public void GivenNonSmartScopeTokenCodeOutsideWindows1252_WhenVisited_ThenReturnsUnchanged(string code)
+        {
+            // Arrange
+            SqlRootExpression sqlRoot = CreateRoot(new SearchParameterExpression(CodeSearchParam, Expression.StringEquals(FieldName.TokenCode, null, code, false)));
+
+            // Act
+            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default);
+
+            // Assert
+            Assert.Same(sqlRoot, result);
+        }
+
+        [Fact]
+        public void GivenUnflaggedUnionWithTokenCodeOutsideWindows1252_WhenVisited_ThenReturnsUnchanged()
+        {
+            // Arrange
+            SqlRootExpression sqlRoot = CreateRoot(Expression.Union(
+                UnionOperator.All,
+                new[] { Expression.And(new SearchParameterExpression(CodeSearchParam, Expression.StringEquals(FieldName.TokenCode, null, "頭暈", false))) }));
+
+            // Act
+            Expression result = TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default);
+
+            // Assert
+            Assert.Same(sqlRoot, result);
+        }
+
+        [Fact]
+        public void GivenFlaggedScopeAndExpression_WhenTokenCodeOutsideWindows1252_ThenThrowsBadRequest()
+        {
+            // Arrange
+            MultiaryExpression scope = Expression.And(new SearchParameterExpression(CodeSearchParam, Expression.StringEquals(FieldName.TokenCode, null, "頭暈", false)));
+            scope.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            SqlRootExpression sqlRoot = CreateRoot(scope);
+
+            // Act & Assert
+            Assert.Throws<BadRequestException>(() => TokenCodeCharacterValidationRewriter.Instance.VisitSqlRoot(sqlRoot, default));
+        }
+
+        private static SqlRootExpression CreateSmartScopeRoot(Expression predicate)
+        {
+            UnionExpression scopes = Expression.Union(
+                UnionOperator.All,
+                new[] { Expression.And(new SearchParameterExpression(CodeSearchParam, predicate)) });
+            scopes.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+            return CreateRoot(scopes);
         }
 
         private static SqlRootExpression CreateRoot(Expression predicate)
         {
             return SqlRootExpression.WithSearchParamTableExpressions(
-                new SearchParamTableExpression(null, new SearchParameterExpression(CodeSearchParam, predicate), SearchParamTableExpressionKind.Normal));
+                new SearchParamTableExpression(null, predicate, SearchParamTableExpressionKind.Normal));
         }
     }
 }

@@ -21,8 +21,8 @@ using Task = System.Threading.Tasks.Task;
 namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
 {
     /// <summary>
-    /// SQL Server stores token codes in Windows-1252 columns, so searches with token codes outside that
-    /// character set must be rejected by the search pipeline rather than reaching the database.
+    /// SQL Server stores token codes in Windows-1252 columns, so SMART scope restrictions with token codes
+    /// outside that character set must be rejected rather than reaching the database. Normal searches are unaffected.
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
@@ -45,13 +45,13 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
         [InlineData("Observation?code={1}|{0}")]
         [InlineData("Observation?code={1}|{0}&status=final")]
         [InlineData("Observation?code:not={0}")]
-        public async Task GivenTokenCodeOutsideWindows1252_WhenSearching_ThenBadRequestIsReturned(string queryFormat)
+        public async Task GivenTokenCodeOutsideWindows1252_WhenSearchingWithoutSmartScope_ThenSearchIsNotRejected(string queryFormat)
         {
             string query = string.Format(queryFormat, Uri.EscapeDataString(UnsupportedCode), Uri.EscapeDataString(CodeSystem));
 
             using HttpResponseMessage response = await _fixture.TestFhirClient.HttpClient.GetAsync(query);
 
-            await AssertUnsupportedTokenCodeAsync(response, "code");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }
 
         [Fact]

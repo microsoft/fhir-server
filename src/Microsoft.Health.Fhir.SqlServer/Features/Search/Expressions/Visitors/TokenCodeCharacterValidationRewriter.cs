@@ -10,28 +10,45 @@ using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
-    /// Rejects token code predicates containing characters that cannot be represented in the
+    /// Rejects SMART scope token code predicates containing characters that cannot be represented in the
     /// Latin1_General (Windows-1252) varchar columns that store token codes. SQL Server converts such
-    /// characters to '?' or a best-fit substitute, so different codes would compare equal and the
-    /// search would match resources it should not.
+    /// characters to '?' or a best-fit substitute, so different codes would compare equal and the scope
+    /// restriction would grant access to resources it should not.
+    /// Only predicates inside expressions flagged with <see cref="Expression.IsSmartV2UnionExpressionForScopesSearchParameters"/>
+    /// are validated; other search predicates are left unchanged.
     /// </summary>
-    internal class TokenCodeCharacterValidationRewriter : SqlExpressionRewriterWithInitialContext<SearchParameterExpression>
+    internal class TokenCodeCharacterValidationRewriter : SqlExpressionRewriterWithInitialContext<TokenCodeCharacterValidationRewriter.Context>
     {
         public static readonly TokenCodeCharacterValidationRewriter Instance = new();
 
-        public override Expression VisitSearchParameter(SearchParameterExpression expression, SearchParameterExpression context)
+        public override Expression VisitUnion(UnionExpression expression, Context context)
         {
-            return base.VisitSearchParameter(expression, expression);
+            return base.VisitUnion(expression, EnterSmartScopeIfFlagged(expression, context));
         }
 
-        public override Expression VisitString(StringExpression expression, SearchParameterExpression context)
+        public override Expression VisitMultiary(MultiaryExpression expression, Context context)
         {
-            if (expression.FieldName == FieldName.TokenCode && !IsRepresentableInTokenCodeColumn(expression.Value))
+            return base.VisitMultiary(expression, EnterSmartScopeIfFlagged(expression, context));
+        }
+
+        public override Expression VisitSearchParameter(SearchParameterExpression expression, Context context)
+        {
+            return base.VisitSearchParameter(expression, context with { Parameter = expression });
+        }
+
+        public override Expression VisitString(StringExpression expression, Context context)
+        {
+            if (context.InSmartScope && expression.FieldName == FieldName.TokenCode && !IsRepresentableInTokenCodeColumn(expression.Value))
             {
-                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.UnsupportedTokenCodeCharacters, context?.Parameter?.Code));
+                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Resources.UnsupportedTokenCodeCharacters, context.Parameter?.Parameter?.Code));
             }
 
             return expression;
+        }
+
+        private static Context EnterSmartScopeIfFlagged(Expression expression, Context context)
+        {
+            return expression.IsSmartV2UnionExpressionForScopesSearchParameters ? context with { InSmartScope = true } : context;
         }
 
         internal static bool IsRepresentableInTokenCodeColumn(string value)
@@ -94,5 +111,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                     return false;
             }
         }
+
+        /// <summary>
+        /// Visitor context tracking the enclosing search parameter and whether the visitor is inside a SMART scope expression.
+        /// </summary>
+        /// <param name="Parameter">The enclosing search parameter expression.</param>
+        /// <param name="InSmartScope">Whether the current expression is part of a SMART scope restriction.</param>
+        internal record struct Context(SearchParameterExpression Parameter, bool InSmartScope);
     }
 }
