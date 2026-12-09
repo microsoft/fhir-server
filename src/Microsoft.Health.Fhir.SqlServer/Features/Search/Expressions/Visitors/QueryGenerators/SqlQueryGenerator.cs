@@ -55,6 +55,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private int _tableExpressionCounter = -1;
         private int _smartv2ScopeUnionCTE = -1;
+
+        // CTE that a non-first predicate of a SMART scope union leg must intersect with. Union leg CTEs have no matching
+        // table expression, so the predecessor cannot be looked up by CTE index while a leg is being generated.
+        private int? _smartUnionLegPredecessorIndex;
         private SqlRootExpression _rootExpression;
         private readonly SchemaInformation _schemaInfo;
         private bool _sortVisited = false;
@@ -988,7 +992,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (searchParamTableExpression.ChainLevel == 0)
             {
-                int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+                int predecessorIndex = _smartUnionLegPredecessorIndex ?? FindRestrictingPredecessorTableExpressionIndex();
 
                 // if this is not sort mode or if it is the first cte
                 if (!IsInSortMode(context) || predecessorIndex < 0)
@@ -1083,7 +1087,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             if (UseAppendWithJoin()
                 && searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !context.SkipAppendIntersectionWithPredecessor)
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, predecessorIndexOverride: _smartUnionLegPredecessorIndex);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
@@ -1103,7 +1107,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     if (!context.SkipAppendIntersectionWithPredecessor)
                     {
                         // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression);
+                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, predecessorIndexOverride: _smartUnionLegPredecessorIndex);
                     }
                 }
 
@@ -2269,10 +2273,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                             SearchParamTableExpressionKind.Normal);
 
                         context.SkipAppendIntersectionWithPredecessor = firstQueryParamExpression;
+                        _smartUnionLegPredecessorIndex = firstQueryParamExpression ? null : _tableExpressionCounter - 1;
                         firstQueryParamExpression = false;
-                        using (StringBuilder.Indent())
+                        try
                         {
-                            childSearchParamExpression.AcceptVisitor(this, context);
+                            using (StringBuilder.Indent())
+                            {
+                                childSearchParamExpression.AcceptVisitor(this, context);
+                            }
+                        }
+                        finally
+                        {
+                            _smartUnionLegPredecessorIndex = null;
                         }
 
                         StringBuilder.AppendLine("),");

@@ -1325,38 +1325,58 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
             if (enforceableScopes.Count == 1)
             {
-                // The constraint is ANDed with the caller's query and applies across all requested resource types.
-                foreach (Tuple<string, string> param in enforceableScopes[0].SearchParameters.Parameters)
-                {
-                    searchParams.Add(param.Item1, param.Item2);
-
-                    // Remember the constraint so that, once the query has been parsed, we can verify the predicate
-                    // actually survived parsing instead of being dropped as "unsupported".
-                    injectedScopeParameters.Add(param);
-                }
-
+                MergeWildcardScopeIntoQuery(enforceableScopes[0], searchParams, injectedScopeParameters);
                 return true;
             }
 
             // Each scope becomes one leg of the union; its own parameters remain ANDed within the leg.
             string[] targetResourceTypes = requiredResourceTypes.Distinct(StringComparer.Ordinal).ToArray();
-            var scopeLegs = new List<Expression>();
+            var parsedLegs = new List<(ScopeRestriction Restriction, List<Expression> Parameters)>();
             foreach (ScopeRestriction restriction in enforceableScopes)
             {
                 var parsedParameters = new List<Expression>();
+                string withdrawnParameter = null;
                 foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
                 {
-                    // Same as a single wildcard constraint merged into the query: a wildcard scope's constraint must
-                    // hold for every requested type, so it cannot be withdrawn. A negated or :missing=true constraint
-                    // is denied because SQL does not apply a negation inside a scope union leg.
+                    // A constraint that does not apply to the requested types, or a negated or :missing=true
+                    // constraint (SQL does not apply a negation inside a scope union leg), cannot be enforced in a
+                    // leg. Scopes are alternatives, so the leg is withdrawn; the request is denied only when no
+                    // other scope authorizes the requested types.
                     if (!TryParseScopeParameter(_expressionParser, param, targetResourceTypes, parsedParameters, out string unenforceableParameter) ||
                         parsedParameters.Any(ContainsNegation))
                     {
-                        throw new InvalidSearchOperationException(
-                            string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, unenforceableParameter ?? param.Item1));
+                        withdrawnParameter = unenforceableParameter ?? param.Item1;
+                        break;
                     }
                 }
 
+                if (withdrawnParameter != null)
+                {
+                    foreach (string withdrawnResourceType in GetWithdrawnWildcardResourceTypes(requiredResourceTypes))
+                    {
+                        unenforceableScopeConstraints.Add((withdrawnResourceType, withdrawnParameter));
+                    }
+
+                    continue;
+                }
+
+                parsedLegs.Add((restriction, parsedParameters));
+            }
+
+            if (parsedLegs.Count == 0)
+            {
+                return false;
+            }
+
+            if (parsedLegs.Count == 1)
+            {
+                MergeWildcardScopeIntoQuery(parsedLegs[0].Restriction, searchParams, injectedScopeParameters);
+                return true;
+            }
+
+            var scopeLegs = new List<Expression>();
+            foreach ((ScopeRestriction _, List<Expression> parsedParameters) in parsedLegs)
+            {
                 var andedParameters = parsedParameters.Select(parsed =>
                 {
                     var parameterExpression = Expression.And(parsed);
@@ -1373,6 +1393,32 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             unionExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
             searchExpressions.Add(unionExpression);
             return true;
+        }
+
+        private static void MergeWildcardScopeIntoQuery(
+            ScopeRestriction restriction,
+            SearchParams searchParams,
+            HashSet<Tuple<string, string>> injectedScopeParameters)
+        {
+            // The constraint is ANDed with the caller's query and applies across all requested resource types.
+            foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
+            {
+                searchParams.Add(param.Item1, param.Item2);
+
+                // Remember the constraint so that, once the query has been parsed, we can verify the predicate
+                // actually survived parsing instead of being dropped as "unsupported".
+                injectedScopeParameters.Add(param);
+            }
+        }
+
+        /// <summary>
+        /// A withdrawn wildcard scope covers every requested type, so each one must still be authorized by another scope.
+        /// </summary>
+        private static IEnumerable<string> GetWithdrawnWildcardResourceTypes(List<string> requiredResourceTypes)
+        {
+            return requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*")
+                ? new[] { KnownResourceTypes.All }
+                : requiredResourceTypes.Distinct(StringComparer.Ordinal);
         }
 
         private static bool ContainsNegation(Expression expression)

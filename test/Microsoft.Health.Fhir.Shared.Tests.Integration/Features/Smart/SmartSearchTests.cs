@@ -630,6 +630,82 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenMultipleFilteredWildcardScopesAndAQuantitySearch_WhenSearching_ThenEveryScopeFilterIsEnforced(bool codeInScope)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: each union leg combines several scope parameters with a quantity search parameter; every scope
+            // parameter of a leg must still restrict that leg.
+            string labFinalId = CreateSmartV2TestResourceId("quantity-lab-final");
+            string vitalId = CreateSmartV2TestResourceId("quantity-vital");
+            string labOtherStatusId = CreateSmartV2TestResourceId("quantity-lab-other-status");
+            string otherCategoryId = CreateSmartV2TestResourceId("quantity-other-category");
+            string[] ids = { labFinalId, vitalId, labOtherStatusId, otherCategoryId };
+
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labFinalId, "laboratory", ObservationStatus.Final));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(vitalId, "vital-signs", ObservationStatus.Final));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labOtherStatusId, "laboratory", ObservationStatus.EnteredInError));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(otherCategoryId, "therapy", ObservationStatus.Final));
+
+            var firstScopeParameters = new List<(string, string)> { ("category", "laboratory"), ("status", "final") };
+            var query = new List<Tuple<string, string>>
+            {
+                Tuple.Create("_id", string.Join(",", ids)),
+                Tuple.Create("value-quantity", "gt0"),
+            };
+
+            if (codeInScope)
+            {
+                firstScopeParameters.Add(("code", "1234-5"));
+            }
+            else
+            {
+                query.Add(Tuple.Create("code", "1234-5"));
+            }
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(firstScopeParameters.ToArray())),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("category", "vital-signs"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(new[] { labFinalId, vitalId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(ids);
+            }
+        }
+
+        private static Observation CreateQuantityObservation(string id, string category, ObservationStatus status)
+        {
+            return new Observation
+            {
+                Id = id,
+                Status = status,
+                Category = new List<CodeableConcept> { new CodeableConcept("http://terminology.hl7.org/CodeSystem/observation-category", category) },
+                Code = new CodeableConcept("http://loinc.org", "1234-5"),
+                Value = new Quantity(5, "mg"),
+            };
+        }
+
         private static Observation CreateWildcardUnionObservation(string id, string effectiveDate, params Coding[] tags)
         {
             return new Observation
