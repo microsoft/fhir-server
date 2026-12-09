@@ -100,12 +100,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
             EnsureArg.IsNotNull(next, nameof(next));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(resourceIdPolicy, nameof(resourceIdPolicy));
-            EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
 
             _logger = logger;
             _next = next;
             _resourceIdPolicy = resourceIdPolicy;
-            _coreFeatureConfiguration = coreFeatureConfiguration.Value;
+            _coreFeatureConfiguration = EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
         }
 
         /// <summary>
