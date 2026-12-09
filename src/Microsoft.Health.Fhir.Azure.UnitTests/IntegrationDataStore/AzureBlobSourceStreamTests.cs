@@ -243,9 +243,12 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
 
             // Act
             int bytesRead = stream.Read(buffer, 0, buffer.Length);
+            int secondRead = stream.Read(buffer, 0, buffer.Length);
 
             // Assert
             Assert.Equal(0, bytesRead);
+            Assert.Equal(0, secondRead);
+            _blobClient.ReceivedWithAnyArgs(1).GetProperties(default, default);
         }
 
         [Fact]
@@ -267,6 +270,43 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
 
             // Assert
             Assert.Equal(10, bytesRead);
+        }
+
+        [Fact]
+        public void GivenMultiBlockBlob_WhenReadingToEofWithNonZeroOffset_ThenGetPropertiesCalledOnceAndPositionTracksBytesRead()
+        {
+            // Arrange
+            byte[] blobData = new byte[250];
+            for (int i = 0; i < blobData.Length; i++)
+            {
+                blobData[i] = (byte)(i % 251);
+            }
+
+            SetupBlobClient(blobData);
+            Func<Task<BlobClient>> blobClientFactory = () => Task.FromResult(_blobClient);
+            using var stream = new AzureBlobSourceStream(blobClientFactory, 0, _logger)
+            {
+                BlockBufferSize = 32,
+                ConcurrentCount = 3,
+            };
+
+            byte[] scratch = new byte[40];
+            using var actual = new MemoryStream();
+
+            // Act
+            int bytesRead;
+            while ((bytesRead = stream.Read(scratch, offset: 7, count: 20)) > 0)
+            {
+                actual.Write(scratch, 7, bytesRead);
+            }
+
+            int postEofRead = stream.Read(scratch, offset: 0, count: 10);
+
+            // Assert
+            Assert.Equal(0, postEofRead);
+            Assert.Equal(blobData, actual.ToArray());
+            Assert.Equal(blobData.Length, stream.Position);
+            _blobClient.ReceivedWithAnyArgs(1).GetProperties(default, default);
         }
 
         private void SetupBlobClient(byte[] blobData)
