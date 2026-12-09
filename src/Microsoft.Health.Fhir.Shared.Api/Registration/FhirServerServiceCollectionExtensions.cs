@@ -129,6 +129,7 @@ namespace Microsoft.Extensions.DependencyInjection
                 // Parsed eagerly so that invalid entries fail at startup.
                 var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ParseProxy).ToList();
                 var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ParseNetwork).ToList();
+                var allowedHosts = fhirServerConfiguration.ForwardedHeaders.AllowedHosts.Select(ParseAllowedHost).ToList();
 
                 services.Configure<ForwardedHeadersOptions>(options =>
                 {
@@ -148,6 +149,13 @@ namespace Microsoft.Extensions.DependencyInjection
                     foreach (System.Net.IPNetwork network in knownNetworks)
                     {
                         options.KnownIPNetworks.Add(network);
+                    }
+
+                    // An empty list accepts any forwarded host from a trusted caller (legacy behavior).
+                    options.AllowedHosts.Clear();
+                    foreach (string host in allowedHosts)
+                    {
+                        options.AllowedHosts.Add(host);
                     }
                 });
             }
@@ -219,6 +227,16 @@ namespace Microsoft.Extensions.DependencyInjection
             }
 
             return address;
+        }
+
+        private static string ParseAllowedHost(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                throw new InvalidOperationException("Invalid FhirServer:ForwardedHeaders:AllowedHosts entry. Entries must not be blank.");
+            }
+
+            return value.Trim();
         }
 
         private static System.Net.IPNetwork ParseNetwork(string value)
