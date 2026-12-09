@@ -9,13 +9,16 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
+using Microsoft.Data.SqlClient;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Messages.Delete;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Common.FixtureParameters;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
@@ -52,6 +55,85 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
         {
             // Clean up is handled by fixture disposal
             return ValueTask.CompletedTask;
+        }
+
+        [Fact]
+        public async Task GivenPatientsOnTwoShards_WhenSearching_ThenBothAreReturned()
+        {
+            string databaseName = SqlServerFhirStorageTestsFixture.GetDatabaseName("ShardedSearch");
+            var centralSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName);
+            var shardSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName + "_001");
+            var central = new FhirStorageTestsFixture(centralSql);
+            var shard = new FhirStorageTestsFixture(shardSql);
+
+            try
+            {
+                await central.InitializeAsync();
+                await shard.InitializeAsync();
+
+                Assert.Equal(centralSql.SqlServerFhirModel.GetResourceTypeId("Patient"), shardSql.SqlServerFhirModel.GetResourceTypeId("Patient"));
+                var shardPatient = await shard.Mediator.UpsertResourceAsync(new Patient().ToResourceElement());
+                var centralPatient = await central.Mediator.UpsertResourceAsync(new Patient().ToResourceElement());
+                string centralId = centralPatient.RawResourceElement.Id;
+                string shardId = shardPatient.RawResourceElement.Id;
+                Assert.NotEqual(centralId, shardId);
+                var centralResource = await central.DataStore.GetAsync(new ResourceKey("Patient", centralId), CancellationToken.None);
+                var shardResource = await shard.DataStore.GetAsync(new ResourceKey("Patient", shardId), CancellationToken.None);
+                Assert.NotNull(centralResource);
+                Assert.NotNull(shardResource);
+                Assert.True(shardResource.LastModified < centralResource.LastModified);
+                Assert.Null(await central.DataStore.GetAsync(new ResourceKey("Patient", shardId), CancellationToken.None));
+                Assert.Null(await shard.DataStore.GetAsync(new ResourceKey("Patient", centralId), CancellationToken.None));
+
+                await using (var connection = new SqlConnection(centralSql.TestConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = "INSERT INTO dbo.Parameters (Id, Number) VALUES ('NumberOfShards', 2)";
+                    await command.ExecuteNonQueryAsync();
+                }
+
+                SqlServerFhirDataStore.ResetShardCountCache();
+                Assert.Equal((byte)2, centralSql.SqlServerFhirDataStore.GetNumberOfShards());
+
+                var result = await central.SearchService.SearchAsync(
+                    "Patient",
+                    new List<Tuple<string, string>> { Tuple.Create("_count", "10") },
+                    CancellationToken.None);
+                var descending = await central.SearchService.SearchAsync(
+                    "Patient",
+                    new List<Tuple<string, string>> { Tuple.Create("_sort", "-_lastUpdated"), Tuple.Create("_count", "10") },
+                    CancellationToken.None);
+                var first = await central.SearchService.SearchAsync(
+                    "Patient",
+                    new List<Tuple<string, string>> { Tuple.Create("_sort", "_lastUpdated"), Tuple.Create("_count", "1") },
+                    CancellationToken.None);
+
+                Assert.Equal(new[] { shardId, centralId }, result.Results.Select(entry => entry.Resource.ResourceId));
+                Assert.Equal(new[] { centralId, shardId }, descending.Results.Select(entry => entry.Resource.ResourceId));
+                Assert.Equal(shardId, Assert.Single(first.Results).Resource.ResourceId);
+                Assert.Null(result.ContinuationToken);
+                Assert.Null(descending.ContinuationToken);
+                Assert.Null(first.ContinuationToken);
+            }
+            finally
+            {
+                SqlServerFhirDataStore.ResetShardCountCache();
+                try
+                {
+                    if (((IServiceProvider)shardSql).GetService(typeof(IFhirStorageTestHelper)) != null)
+                    {
+                        await shard.DisposeAsync();
+                    }
+                }
+                finally
+                {
+                    if (((IServiceProvider)centralSql).GetService(typeof(IFhirStorageTestHelper)) != null)
+                    {
+                        await central.DisposeAsync();
+                    }
+                }
+            }
         }
 
         [Fact]

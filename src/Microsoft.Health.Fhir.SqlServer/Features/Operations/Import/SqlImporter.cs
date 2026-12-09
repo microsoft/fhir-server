@@ -49,6 +49,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 _logger.LogInformation("Starting import to SQL data store...");
 
                 await _model.EnsureInitialized();
+                cancellationToken.ThrowIfCancellationRequested();
+                byte numberOfShards = _store.GetNumberOfShards();
 
                 long succeededCount = 0;
                 long processedBytes = 0;
@@ -69,13 +71,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                         continue;
                     }
 
-                    var resultInt = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
+                    var resultInt = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, numberOfShards, cancellationToken);
                     succeededCount += resultInt.LoadedCount;
                     processedBytes += resultInt.ProcessedBytes;
                     databaseMilliseconds += resultInt.DatabaseMilliseconds;
                 }
 
-                var result = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
+                var result = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, numberOfShards, cancellationToken);
                 succeededCount += result.LoadedCount;
                 processedBytes += result.ProcessedBytes;
                 databaseMilliseconds += result.DatabaseMilliseconds;
@@ -90,18 +92,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private async Task<(long LoadedCount, long ProcessedBytes, long? DatabaseMilliseconds)> ImportResourcesInBuffer(List<ImportResource> resources, List<string> errors, List<OverlongReferenceIdCount> overlongReferenceIds, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, CancellationToken cancellationToken)
+        private async Task<(long LoadedCount, long ProcessedBytes, long? DatabaseMilliseconds)> ImportResourcesInBuffer(List<ImportResource> resources, List<string> errors, List<OverlongReferenceIdCount> overlongReferenceIds, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, byte numberOfShards, CancellationToken cancellationToken)
         {
             errors.AddRange(resources.Where(r => !string.IsNullOrEmpty(r.ImportError)).Select(r => r.ImportError));
-            //// exclude resources with parsing error (ImportError != null)
             var validResources = resources.Where(r => string.IsNullOrEmpty(r.ImportError)).ToList();
-            var importResult = await _store.ImportResourcesAsync(validResources, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
-            errors.AddRange(importResult.Errors);
-            OverlongReferenceIdCount.Merge(overlongReferenceIds, importResult.OverlongReferenceIds);
+            long loadedCount = 0;
+            long? databaseMilliseconds = 0;
+            foreach (var shard in validResources.GroupBy(resource => SqlStoreClient.GetResourceIdHash(resource.ResourceWrapper.ResourceId) % numberOfShards))
+            {
+                var shardResources = shard.ToList();
+                var importResult = await _store.ForShard(shard.Key).ImportResourcesAsync(shardResources, importMode, allowNegativeVersions, eventualConsistency, cancellationToken);
+                errors.AddRange(importResult.Errors);
+                OverlongReferenceIdCount.Merge(overlongReferenceIds, importResult.OverlongReferenceIds);
+                loadedCount += shardResources.Count - importResult.Errors.Count;
+                databaseMilliseconds += importResult.DatabaseMilliseconds;
+            }
 
             var totalBytes = resources.Sum(_ => (long)_.Length);
             resources.Clear();
-            return (validResources.Count - importResult.Errors.Count, totalBytes, importResult.DatabaseMilliseconds);
+            return (loadedCount, totalBytes, databaseMilliseconds);
         }
 
         private async Task<ImportProcessingProgress> UploadImportErrorsAsync(IImportErrorStore importErrorStore, long succeededCount, long failedCount, string[] importErrors, long lastIndex, long processedBytes, long? databaseMilliseconds, CancellationToken cancellationToken)

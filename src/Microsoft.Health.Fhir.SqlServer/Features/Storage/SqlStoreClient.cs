@@ -9,7 +9,6 @@ using System.Data;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -41,6 +40,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
             _schemaInformation = schemaInformation;
+        }
+
+        private SqlStoreClient(SqlStoreClient source, ISqlRetryService sqlRetryService)
+        {
+            _sqlRetryService = sqlRetryService;
+            _logger = source._logger;
+            _schemaInformation = source._schemaInformation;
+        }
+
+        internal SqlStoreClient WithRetryService(ISqlRetryService sqlRetryService)
+        {
+            return new SqlStoreClient(this, EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService)));
+        }
+
+        /// <summary>
+        /// Maps a resource ID to a stable bucket from 0 through 1023 using a rolling hash over its UTF-16 code units.
+        /// </summary>
+        /// <param name="resourceId">The resource ID to hash.</param>
+        /// <returns>The resource ID's bucket number.</returns>
+        internal static short GetResourceIdHash(string resourceId)
+        {
+            EnsureArg.IsNotNull(resourceId, nameof(resourceId));
+            int hash = 0;
+            foreach (char character in resourceId)
+            {
+                hash = ((hash * 251) + character) & 1023;
+            }
+
+            return (short)hash;
         }
 
         public async Task HardDeleteAsync(short resourceTypeId, string resourceId, bool keepCurrentVersion, bool isResourceChangeCaptureEnabled, CancellationToken cancellationToken)

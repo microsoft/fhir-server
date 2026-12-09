@@ -954,6 +954,111 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.All(updated.Sort, sort => Assert.Equal(SortOrder.Ascending, sort.sortOrder));
         }
 
+        [Theory]
+        [InlineData(SortOrder.Ascending, new long[] { 1, 2, 3 })]
+        [InlineData(SortOrder.Descending, new long[] { 5, 4, 3 })]
+        public void GivenShardPages_WhenMerged_ThenResultsAreGloballyOrderedWithoutTruncationWarning(SortOrder sortOrder, long[] expected)
+        {
+            var options = CreateShardSearchOptions();
+            options.MaxItemCount = 3;
+            options.IncludeTotal = TotalType.Accurate;
+            var shards = new[]
+            {
+                CreateShardResult(new long[] { 1, 3, 5 }, totalCount: 3),
+                CreateShardResult(new long[] { 2, 4 }, totalCount: 2),
+            };
+
+            var result = SqlServerSearchService.MergeShardResults(options, shards, sortOrder);
+
+            Assert.Equal(expected, result.Results.Select(entry => entry.Resource.ResourceSurrogateId));
+            Assert.Equal(5, result.TotalCount);
+            Assert.Null(result.ContinuationToken);
+            Assert.Empty(result.SearchIssues);
+        }
+
+        [Fact]
+        public void GivenShardContinuation_WhenMerged_ThenNoTruncationWarningIsAdded()
+        {
+            var options = CreateShardSearchOptions();
+            var shards = new[] { CreateShardResult(new long[] { 1 }, continuationToken: "more") };
+
+            var result = SqlServerSearchService.MergeShardResults(options, shards, SortOrder.Ascending);
+
+            Assert.Single(result.Results);
+            Assert.Null(result.ContinuationToken);
+            Assert.Empty(result.SearchIssues);
+        }
+
+        [Fact]
+        public void GivenCompleteShardPages_WhenMerged_ThenNoTruncationIsReported()
+        {
+            var options = CreateShardSearchOptions();
+            var shards = new[] { CreateShardResult(new long[] { 1 }), CreateShardResult(new long[] { 2 }) };
+
+            var result = SqlServerSearchService.MergeShardResults(options, shards, SortOrder.Ascending);
+
+            Assert.Equal(new long[] { 1, 2 }, result.Results.Select(entry => entry.Resource.ResourceSurrogateId));
+            Assert.Empty(result.SearchIssues);
+        }
+
+        [Fact]
+        public void GivenShardCounts_WhenMerged_ThenCountsAreSummed()
+        {
+            var options = CreateShardSearchOptions();
+            options.CountOnly = true;
+            var unsupported = options.UnsupportedSearchParams;
+            var shards = new[] { new SearchResult(7, unsupported), new SearchResult(11, unsupported) };
+
+            var result = SqlServerSearchService.MergeShardResults(options, shards, SortOrder.Ascending);
+
+            Assert.Equal(18, result.TotalCount);
+            Assert.Empty(result.Results);
+        }
+
+        [Fact]
+        public void GivenMissingOrOverflowingShardCounts_WhenMerged_ThenAnErrorIsRaised()
+        {
+            var options = CreateShardSearchOptions();
+            options.CountOnly = true;
+            var missing = new[] { CreateShardResult(Array.Empty<long>()) };
+            var overflow = new[] { new SearchResult(int.MaxValue, options.UnsupportedSearchParams), new SearchResult(1, options.UnsupportedSearchParams) };
+
+            Assert.Throws<InvalidOperationException>(() => SqlServerSearchService.MergeShardResults(options, missing, SortOrder.Ascending));
+            Assert.Throws<InvalidSearchOperationException>(() => SqlServerSearchService.MergeShardResults(options, overflow, SortOrder.Ascending));
+        }
+
+        [Fact]
+        public void GivenContinuationOrUnsupportedSort_WhenValidatingShardSearch_ThenRejected()
+        {
+            var options = CreateShardSearchOptions();
+            options.ContinuationToken = "token";
+            Assert.Throws<BadRequestException>(() => SqlServerSearchService.ValidateShardedSearch(options));
+
+            options.ContinuationToken = null;
+            options.IncludesContinuationToken = "token";
+            Assert.Throws<BadRequestException>(() => SqlServerSearchService.ValidateShardedSearch(options));
+
+            options.IncludesContinuationToken = null;
+            options.Sort = new[] { (SearchParameterInfo.ResourceTypeSearchParameter, SortOrder.Ascending) };
+            Assert.Throws<BadRequestException>(() => SqlServerSearchService.ValidateShardedSearch(options));
+        }
+
+        private static SearchOptions CreateShardSearchOptions() => new SearchOptions
+        {
+            MaxItemCount = 10,
+            Sort = Array.Empty<(SearchParameterInfo, SortOrder)>(),
+            UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+        };
+
+        private static SearchResult CreateShardResult(long[] ids, int? totalCount = null, string continuationToken = null)
+        {
+            var entries = ids.Select(id => new SearchResultEntry(CreateResourceWrapper("Patient", id.ToString(), "1", id)));
+            return new SearchResult(entries, continuationToken, Array.Empty<(SearchParameterInfo, SortOrder)>(), Array.Empty<Tuple<string, string>>())
+            {
+                TotalCount = totalCount,
+            };
+        }
+
         public static IEnumerable<object[]> SingleColumnTableData()
         {
             yield return new object[] { VLatest.TokenSearchParam.TableName, VLatest.TokenSearchParam.Code.Metadata.Name };

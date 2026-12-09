@@ -188,6 +188,29 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             }
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenSearchBundle_WhenWritingResponse_ThenEntriesArePreserved(bool raw)
+        {
+            using var body = new MemoryStream();
+            var httpContext = new DefaultHttpContext();
+            httpContext.Response.Body = body;
+            var bundle = (Hl7.Fhir.Model.Bundle)CreateObject(bundle: true, raw: raw);
+            bundle.Type = BundleType.Searchset;
+            var writeContext = new OutputFormatterWriteContext(
+                httpContext,
+                (stream, encoding) => new StreamWriter(stream, encoding, leaveOpen: true),
+                typeof(Hl7.Fhir.Model.Bundle),
+                bundle);
+            var serializer = new FhirJsonSerializer();
+            var formatter = new FhirJsonOutputFormatter(serializer, Deserializers.ResourceDeserializer, ArrayPool<char>.Shared, new BundleSerializer(serializer), ModelInfoProvider.Instance);
+
+            await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
+
+            Assert.Equal(bundle.Entry.Count, Parser.Parse<Hl7.Fhir.Model.Bundle>(Encoding.UTF8.GetString(body.ToArray()).TrimStart('\uFEFF')).Entry.Count);
+        }
+
         private static SearchComponent CreateSearchMetadata(bool extendedMetadata)
         {
             var search = new SearchComponent { Mode = SearchEntryMode.Match, Score = 0.91m };
