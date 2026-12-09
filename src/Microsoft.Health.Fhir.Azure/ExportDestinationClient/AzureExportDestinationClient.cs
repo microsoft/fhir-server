@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Azure;
 using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
@@ -83,7 +84,18 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
 
             try
             {
-                await _blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+                Response<BlobContainerInfo> created = await _blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+
+                // A null response means the container already existed; never write export data into one that allows anonymous read.
+                if (created == null)
+                {
+                    BlobContainerProperties properties = (await _blobContainer.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
+                    if (properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer)
+                    {
+                        _logger.LogWarning("Rejected export to a container that allows public access.");
+                        throw new DestinationConnectionException(Resources.ExportContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
+                    }
+                }
             }
             catch (RequestFailedException se)
             {

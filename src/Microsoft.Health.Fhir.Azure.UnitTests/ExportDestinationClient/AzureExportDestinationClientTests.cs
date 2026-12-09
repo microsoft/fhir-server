@@ -175,6 +175,41 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
 
             blobClient.Received(1).GetBlobContainerClient(containerName);
             await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+            await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
+        [InlineData(PublicAccessType.Blob)]
+        [InlineData(PublicAccessType.BlobContainer)]
+        public async Task GivenExistingContainerWithPublicAccess_WhenConnectAsync_ThenBadRequestIsThrown(PublicAccessType publicAccess)
+        {
+            BlobContainerClient container = SetupExistingContainer(publicAccess);
+
+            var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => _exportDestinationClient.ConnectAsync(CancellationToken.None, "export"));
+
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+        }
+
+        [Fact]
+        public async Task GivenExistingPrivateContainer_WhenConnectAsync_ThenConnectionSucceeds()
+        {
+            BlobContainerClient container = SetupExistingContainer(PublicAccessType.None);
+
+            await _exportDestinationClient.ConnectAsync(CancellationToken.None, "export");
+
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        private BlobContainerClient SetupExistingContainer(PublicAccessType publicAccess)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+            blobClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Task.FromResult<Response<BlobContainerInfo>>(null));
+            BlobContainerProperties properties = BlobsModelFactory.BlobContainerProperties(lastModified: DateTimeOffset.UtcNow, eTag: new ETag("etag"), publicAccess: publicAccess);
+            container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(Response.FromValue(properties, Substitute.For<Response>()));
+            return container;
         }
 
         [Fact]
