@@ -345,9 +345,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 // Linguistic collations treat some distinct strings as equal (for example 'ß' and 'ss'). The predicate
                 // above keeps the index seek; this residual keeps only rows whose stored value is an exact match.
+                // SQL Server pads the shorter operand with trailing spaces before comparing (even under BIN2), so the
+                // lengths are also compared; the appended sentinel stops LEN from ignoring trailing spaces.
                 context.StringBuilder.Append(" AND ");
                 AppendColumnName(context, column, expression);
                 context.StringBuilder.Append(" COLLATE ").Append(BinaryCollation).Append(" = ").Append(equalsParameter);
+                context.StringBuilder.Append(" AND LEN(");
+                AppendColumnName(context, column, expression);
+                context.StringBuilder.Append(" + 'x') = LEN(").Append(equalsParameter).Append(" + 'x')");
             }
 
             return context;

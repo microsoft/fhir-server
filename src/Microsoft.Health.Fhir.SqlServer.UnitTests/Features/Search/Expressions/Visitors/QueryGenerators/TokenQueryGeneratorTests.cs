@@ -85,6 +85,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
             Assert.Equal(
                 requiresBinaryMatch,
                 Regex.IsMatch(sql, $@"{VLatest.TokenSearchParam.Code.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+"));
+            Assert.Equal(
+                requiresBinaryMatch,
+                Regex.IsMatch(sql, $@"LEN\(\w*\.?{VLatest.TokenSearchParam.Code.Metadata.Name}\s*\+\s*'x'\)\s*=\s*LEN\(@\w+\s*\+\s*'x'\)"));
         }
 
         [Fact]
@@ -99,6 +102,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
 
             Assert.Matches($@"{VLatest.TokenSearchParam.Code.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+", sql);
             Assert.Matches($@"{VLatest.TokenSearchParam.CodeOverflow.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+", sql);
+            Assert.Matches($@"LEN\(\w*\.?{VLatest.TokenSearchParam.CodeOverflow.Metadata.Name}\s*\+\s*'x'\)\s*=\s*LEN\(@\w+\s*\+\s*'x'\)", sql);
         }
 
         [Fact]

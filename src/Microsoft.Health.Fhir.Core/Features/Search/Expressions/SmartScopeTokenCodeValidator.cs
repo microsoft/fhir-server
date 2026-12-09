@@ -19,6 +19,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
     /// also grant access to resources with code <c>中国</c>. '?' is rejected too, because it is the substitute stored for
     /// unsupported characters, so a scope code of <c>??</c> would match a resource coded <c>日本</c>. Ordinary search
     /// predicates are not validated here.
+    /// Known limitation: a resource code that was stored as a best-fit substitute (for example <c>Ａ</c> stored as
+    /// <c>A</c>) still matches a scope code equal to that substitute, because the original character is not stored.
+    /// Removing this requires storing token codes as Unicode.
     /// </summary>
     internal sealed class SmartScopeTokenCodeValidator : DefaultExpressionVisitor<SearchParameterInfo, string>
     {

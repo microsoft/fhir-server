@@ -733,9 +733,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             string doubleSCode = $"{prefix}ss";
             string sharpSId = Guid.NewGuid().ToString("N");
             string doubleSId = Guid.NewGuid().ToString("N");
+            string trailingSpaceId = Guid.NewGuid().ToString("N");
 
             await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode) });
             await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode) });
+
+            // SQL pads trailing spaces when comparing, so this code would otherwise match the "ss" scope code.
+            await _smartFixture.UpsertResource(new Observation { Id = trailingSpaceId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode + " ") });
 
             try
             {
@@ -774,12 +778,12 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                     CancellationToken.None);
 
                 Assert.Equal(
-                    new[] { sharpSId, doubleSId }.Order(StringComparer.Ordinal),
+                    new[] { sharpSId, doubleSId, trailingSpaceId }.Order(StringComparer.Ordinal),
                     callerResults.Results.Select(entry => entry.Resource.ResourceId).Order(StringComparer.Ordinal));
             }
             finally
             {
-                await DeleteObservationsAsync(new[] { sharpSId, doubleSId });
+                await DeleteObservationsAsync(new[] { sharpSId, doubleSId, trailingSpaceId });
             }
         }
 
