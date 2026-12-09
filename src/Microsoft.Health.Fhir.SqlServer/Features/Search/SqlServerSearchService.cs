@@ -509,10 +509,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
 
             SearchResult[] shardResults = await Task.WhenAll(tasks);
-            var mergeStart = Stopwatch.GetTimestamp();
-            SearchResult result = MergeShardResults(searchOptions, shardResults, sortOrder);
-            _logger.LogInformation("Search timing: shard merge {ElapsedMs}ms, shards={ShardCount}, candidates={CandidateCount}, results={ResultCount}.", Stopwatch.GetElapsedTime(mergeStart).TotalMilliseconds, numberOfShards, shardResults.Sum(shard => shard.Results.Count()), result.Results.Count());
-            return result;
+            return MergeShardResults(searchOptions, shardResults, sortOrder);
         }
 
         internal static void ValidateShardedSearch(SearchOptions searchOptions)

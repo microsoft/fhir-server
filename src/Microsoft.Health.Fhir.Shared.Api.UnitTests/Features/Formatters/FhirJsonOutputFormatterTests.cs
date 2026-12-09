@@ -16,7 +16,6 @@ using Hl7.Fhir.Rest;
 using Hl7.Fhir.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Formatters;
-using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Api.Features.Formatters;
 using Microsoft.Health.Fhir.Api.Features.Resources.Bundle;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -192,30 +191,24 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task GivenSearchBundle_WhenWritingResponse_ThenTimingReportsEntriesAndSuccess(bool raw)
+        public async Task GivenSearchBundle_WhenWritingResponse_ThenEntriesArePreserved(bool raw)
         {
             using var body = new MemoryStream();
             var httpContext = new DefaultHttpContext();
             httpContext.Response.Body = body;
             var bundle = (Hl7.Fhir.Model.Bundle)CreateObject(bundle: true, raw: raw);
             bundle.Type = BundleType.Searchset;
-            var logger = Substitute.For<ILogger<FhirJsonOutputFormatter>>();
             var writeContext = new OutputFormatterWriteContext(
                 httpContext,
                 (stream, encoding) => new StreamWriter(stream, encoding, leaveOpen: true),
                 typeof(Hl7.Fhir.Model.Bundle),
                 bundle);
             var serializer = new FhirJsonSerializer();
-            var formatter = new FhirJsonOutputFormatter(serializer, Deserializers.ResourceDeserializer, ArrayPool<char>.Shared, new BundleSerializer(serializer), ModelInfoProvider.Instance, logger);
+            var formatter = new FhirJsonOutputFormatter(serializer, Deserializers.ResourceDeserializer, ArrayPool<char>.Shared, new BundleSerializer(serializer), ModelInfoProvider.Instance);
 
             await formatter.WriteResponseBodyAsync(writeContext, Encoding.UTF8);
 
             Assert.Equal(bundle.Entry.Count, Parser.Parse<Hl7.Fhir.Model.Bundle>(Encoding.UTF8.GetString(body.ToArray()).TrimStart('\uFEFF')).Entry.Count);
-            var call = Assert.Single(logger.ReceivedCalls());
-            var state = Assert.IsAssignableFrom<IEnumerable<KeyValuePair<string, object>>>(call.GetArguments()[2]).ToDictionary(pair => pair.Key, pair => pair.Value);
-            Assert.DoesNotContain("ByteCount", state.Keys);
-            Assert.Equal(bundle.Entry.Count, state["EntryCount"]);
-            Assert.Equal(true, state["Success"]);
         }
 
         private static SearchComponent CreateSearchMetadata(bool extendedMetadata)
