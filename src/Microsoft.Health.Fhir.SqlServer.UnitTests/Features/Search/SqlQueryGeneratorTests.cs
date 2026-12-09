@@ -1705,6 +1705,51 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     }
 
     [Fact]
+    public void GivenSmartScopeUnion_WhenDirectNumericPredicateIsSplit_ThenBothBranchesJoinTheSameInput()
+    {
+        // Arrange - RiskAssessment?probability=0.5 after a union of two filtered scopes; the predicate is split into Normal + Concatenation.
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-status");
+        var probabilityUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability");
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "RiskAssessment.status", ["RiskAssessment"]);
+        var probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, probabilityUrl, null, "RiskAssessment.prediction.probability", ["RiskAssessment"]);
+
+        UnionExpression smartUnion = Expression.Union(
+            UnionOperator.All,
+            [
+                CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false))),
+                CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "amended", false))),
+            ]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.Equals(FieldName.Number, null, 0.5m)),
+                    SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.LessThanOrEqual(SqlFieldName.NumberLow, null, 0.5m)),
+                    SearchParamTableExpressionKind.Concatenation),
+            ],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(probabilityUrl).Returns((short)43);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - the range branch must restrict the same input as the single-value branch, not the single-value branch itself.
+        string generatedSql = _strBuilder.ToString();
+        MatchCollection numberJoins = Regex.Matches(generatedSql, @"FROM dbo\.NumberSearchParam\s+WHERE EXISTS \(SELECT \* FROM (cte\d+) WHERE");
+        Assert.Equal(2, numberJoins.Count);
+        Assert.Equal(numberJoins[0].Groups[1].Value, numberJoins[1].Groups[1].Value);
+    }
+
+    [Fact]
     public void GivenSmartScopeUnionFollowedByNestedChain_WhenInnermostNumericPredicateIsSplit_ThenBothBranchesJoinTheInnermostChain()
     {
         // Arrange - Observation?subject:Patient._has:RiskAssessment:subject:probability=0.5 after a SMART union.
@@ -2180,6 +2225,15 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         Assert.All(membership.ConditionalRules, rule => Assert.Equal("Device", rule.ResourceType));
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference);
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot);
+    }
+
+    private static MultiaryExpression CreateSmartScopeAnd(Expression predicate)
+    {
+        MultiaryExpression individualAnd = Expression.And(predicate);
+        individualAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+        MultiaryExpression scopeAnd = Expression.And(individualAnd);
+        scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+        return scopeAnd;
     }
 
     private void ConfigureResourceTypeIds()

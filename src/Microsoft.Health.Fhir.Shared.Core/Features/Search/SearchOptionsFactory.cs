@@ -1323,12 +1323,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 return false;
             }
 
-            if (enforceableScopes.Count == 1)
-            {
-                MergeWildcardScopeIntoQuery(enforceableScopes[0], searchParams, injectedScopeParameters);
-                return true;
-            }
-
             // Each scope becomes one leg of the union; its own parameters remain ANDed within the leg.
             string[] targetResourceTypes = requiredResourceTypes.Distinct(StringComparer.Ordinal).ToArray();
             var parsedLegs = new List<(ScopeRestriction Restriction, List<Expression> Parameters)>();
@@ -1338,12 +1332,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 string withdrawnParameter = null;
                 foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
                 {
-                    // A constraint that does not apply to the requested types, or a negated or :missing=true
-                    // constraint (SQL does not apply a negation inside a scope union leg), cannot be enforced in a
-                    // leg. Scopes are alternatives, so the leg is withdrawn; the request is denied only when no
-                    // other scope authorizes the requested types.
+                    // A constraint that does not apply to the requested types cannot be enforced, nor can a negated
+                    // or :missing=true constraint inside a union leg (SQL does not apply a negation there; a single
+                    // scope is merged into the query instead, where negation is supported). Scopes are alternatives,
+                    // so the scope is withdrawn; the request is denied only when no other scope authorizes the
+                    // requested types.
                     if (!TryParseScopeParameter(_expressionParser, param, targetResourceTypes, parsedParameters, out string unenforceableParameter) ||
-                        parsedParameters.Any(ContainsNegation))
+                        (enforceableScopes.Count > 1 && parsedParameters.Any(ContainsNegation)))
                     {
                         withdrawnParameter = unenforceableParameter ?? param.Item1;
                         break;

@@ -396,6 +396,23 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.DoesNotContain(UnavailableParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
         }
 
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public void GivenAnUnavailableFilteredWildcardScopeAndAnUnrestrictedTypedScope_WhenCreated_ThenTheTypedScopeAuthorizes(int duplicateCount)
+        {
+            // The same unusable wildcard scope, granted once or twice, must not shadow the typed grant.
+            var scopes = Enumerable.Range(0, duplicateCount)
+                .Select(_ => new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((UnavailableParameterCode, "patient-B"))))
+                .Append(new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"))
+                .ToArray();
+            SearchOptionsFactory factory = CreateFactory(scopes);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.DoesNotContain(UnavailableParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
         [Fact]
         public void GivenOnlyUnusableFilteredWildcardScopesAndATypedScope_WhenCreated_ThenTheTypedScopeAuthorizes()
         {
