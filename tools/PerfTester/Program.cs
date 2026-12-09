@@ -13,6 +13,7 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using Azure.Identity;
 using Azure.Storage.Blobs;
@@ -68,6 +69,23 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester
             _store = new SqlStoreClient(_sqlRetryService, NullLogger<SqlStoreClient>.Instance, null);
 
             _httpClient.Timeout = TimeSpan.FromMinutes(10);
+
+            if (_callType.StartsWith("Patient"))
+            {
+                var parts = _callType.Split(':');
+                if (parts.Length != 2 || parts[0] != "Patient" || !int.TryParse(parts[1], out var count) || count < 0)
+                {
+                    throw new ArgumentException("CallType must be Patient:N, where N is a non-negative integer.");
+                }
+
+                var uri = new Uri(_endpoint + $"/Patient?_count={count}");
+                for (var repeat = 0; repeat < _repeat; repeat++)
+                {
+                    ExecuteParallelCalls(_callType, uri, count);
+                }
+
+                return;
+            }
 
             DumpResourceIds();
 
@@ -217,7 +235,7 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester
             return tranIds;
         }
 
-        private static void ExecuteParallelCalls(string callType)
+        private static void ExecuteParallelCalls(string callType, Uri searchUri = null, int expectedCount = 0)
         {
             var callList = new List<int>();
             for (var i = 0; i < _calls; i++)
@@ -234,7 +252,14 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester
             {
                 Interlocked.Increment(ref calls);
                 var swLatency = Stopwatch.StartNew();
-                if (callType == "GetDate")
+                if (searchUri != null)
+                {
+                    using var response = _httpClient.GetAsync(searchUri).GetAwaiter().GetResult();
+                    response.EnsureSuccessStatusCode();
+                    swLatency.Stop();
+                    ValidatePatientSearchResponse(response, expectedCount);
+                }
+                else if (callType == "GetDate")
                 {
                     GetDate();
                 }
@@ -261,6 +286,114 @@ namespace Microsoft.Health.Internal.Fhir.PerfTester
             });
 
             Console.WriteLine($"type={callType} threads={_threads} calls={calls} latency={sumLatency / 1000.0 / calls} ms speed={(int)(calls / sw.Elapsed.TotalSeconds)} calls/sec elapsed={(int)sw.Elapsed.TotalSeconds} sec");
+            if (searchUri != null)
+            {
+                Console.WriteLine($"Validated {calls} Patient search responses; each contained {expectedCount} Patient resources.");
+            }
+        }
+
+        private static void ValidatePatientSearchResponse(HttpResponseMessage response, int expectedCount)
+        {
+            var content = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            var reader = new Utf8JsonReader(content);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                throw new InvalidDataException("Patient search did not return a FHIR searchset Bundle.");
+            }
+
+            var isBundle = false;
+            var isSearchset = false;
+            var count = 0;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
+                var isResourceType = reader.ValueTextEquals("resourceType");
+                var isType = reader.ValueTextEquals("type");
+                var isEntry = reader.ValueTextEquals("entry");
+                reader.Read();
+                if (isResourceType)
+                {
+                    isBundle = reader.TokenType == JsonTokenType.String && reader.ValueTextEquals("Bundle");
+                }
+                else if (isType)
+                {
+                    isSearchset = reader.TokenType == JsonTokenType.String && reader.ValueTextEquals("searchset");
+                }
+                else if (isEntry)
+                {
+                    count = CountPatientSearchEntries(ref reader);
+                }
+
+                reader.Skip();
+            }
+
+            if (reader.Read() || !isBundle || !isSearchset)
+            {
+                throw new InvalidDataException("Patient search did not return a FHIR searchset Bundle.");
+            }
+
+            if (count != expectedCount)
+            {
+                throw new InvalidDataException($"Patient search returned {count} Patient resources; expected {expectedCount}.");
+            }
+        }
+
+        private static int CountPatientSearchEntries(ref Utf8JsonReader reader)
+        {
+            if (reader.TokenType != JsonTokenType.StartArray)
+            {
+                throw new InvalidDataException("Patient search Bundle entry is not an array.");
+            }
+
+            var count = 0;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject)
+                {
+                    throw new InvalidDataException("Patient search Bundle entry is not an object.");
+                }
+
+                var hasResourceType = false;
+                var isPatient = false;
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    var isResource = reader.ValueTextEquals("resource");
+                    reader.Read();
+                    if (isResource)
+                    {
+                        if (reader.TokenType != JsonTokenType.StartObject)
+                        {
+                            throw new InvalidDataException("Patient search Bundle entry resource is not an object.");
+                        }
+
+                        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                        {
+                            var isResourceType = reader.ValueTextEquals("resourceType");
+                            reader.Read();
+                            if (isResourceType)
+                            {
+                                hasResourceType = reader.TokenType == JsonTokenType.String;
+                                isPatient = hasResourceType && reader.ValueTextEquals("Patient");
+                            }
+
+                            reader.Skip();
+                        }
+                    }
+
+                    reader.Skip();
+                }
+
+                if (!hasResourceType)
+                {
+                    throw new InvalidDataException("Patient search Bundle contains an entry without a resource type.");
+                }
+
+                if (isPatient)
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
 
         private static void LogEvent()
