@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Azure;
 using Azure.Storage.Blobs;
@@ -22,17 +23,30 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         private const int BlobSizeThresholdWarningInBytes = 1000000; // 1MB threshold.
         private const int DefaultConcurrentCount = 3;
         public const int DefaultBlockBufferSize = 8 * 1024 * 1024;
+        private static readonly RecyclableMemoryStreamManager RecyclableMemoryStreamManager = new RecyclableMemoryStreamManager(
+            new RecyclableMemoryStreamManager.Options
+            {
+                MaximumSmallPoolFreeBytes = 16 * 1024 * 1024,
+                MaximumLargePoolFreeBytes = 32 * 1024 * 1024,
+            });
 
-        private Func<Task<BlobClient>> _blobClientFactory;
-        private long _startOffset;
-        private long _position;
-        private ILogger _logger;
-        private RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
-
-        private BlobClient _blobClient;
+        private readonly Func<Task<BlobClient>> _blobClientFactory;
+        private readonly ILogger _logger;
+        private readonly CancellationTokenSource _disposeCts;
         private readonly Queue<Task<Stream>> _downloadTasks = new Queue<Task<Stream>>();
 
+        private long _startOffset;
+        private long _position;
+        private BlobClient _blobClient;
+        private long? _totalLength;
+        private bool _disposed;
+
         public AzureBlobSourceStream(Func<Task<BlobClient>> blobClientFactory, long? startOffset, ILogger logger)
+            : this(blobClientFactory, startOffset, logger, CancellationToken.None)
+        {
+        }
+
+        public AzureBlobSourceStream(Func<Task<BlobClient>> blobClientFactory, long? startOffset, ILogger logger, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(blobClientFactory, nameof(blobClientFactory));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -41,8 +55,9 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _startOffset = startOffset ?? 0;
             _position = _startOffset;
             _logger = logger;
-
-            _recyclableMemoryStreamManager = new RecyclableMemoryStreamManager();
+            _disposeCts = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                : new CancellationTokenSource();
         }
 
         public int ConcurrentCount
@@ -75,8 +90,15 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _disposeCts.Token.ThrowIfCancellationRequested();
+
+            if (_blobClient == null || !_totalLength.HasValue)
+            {
+                InitializeBlobClientAsync(_disposeCts.Token).GetAwaiter().GetResult();
+            }
+
             int totalBytesRead = 0;
-            InitializeBlobClient();
 
             while (count > 0)
             {
@@ -85,14 +107,12 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 if (_downloadTasks.Count > 0)
                 {
                     Task<Stream> downloadTask = _downloadTasks.Peek();
-                    downloadTask.Wait();
-
-                    Stream contentStream = downloadTask.Result;
+                    Stream contentStream = downloadTask.WaitAsync(_disposeCts.Token).GetAwaiter().GetResult();
                     int bytesRead = contentStream.Read(buffer, offset, count);
                     if (bytesRead == 0)
                     {
                         contentStream.Dispose();
-                        _downloadTasks.Dequeue().Dispose();
+                        _ = _downloadTasks.Dequeue();
                         continue;
                     }
 
@@ -106,14 +126,109 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 }
             }
 
-            _position += offset;
+            _position += totalBytesRead;
             return totalBytesRead;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            using CancellationTokenSource linkedCts = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, cancellationToken)
+                : null;
+            CancellationToken effectiveToken = linkedCts?.Token ?? _disposeCts.Token;
+            effectiveToken.ThrowIfCancellationRequested();
+
+            if (_blobClient == null || !_totalLength.HasValue)
+            {
+                await InitializeBlobClientAsync(effectiveToken).ConfigureAwait(false);
+            }
+
+            int totalBytesRead = 0;
+
+            while (!buffer.IsEmpty)
+            {
+                TryStartNewDownloadTask();
+
+                if (_downloadTasks.Count > 0)
+                {
+                    Task<Stream> downloadTask = _downloadTasks.Peek();
+                    Stream contentStream = await downloadTask.WaitAsync(effectiveToken).ConfigureAwait(false);
+                    int bytesRead = await contentStream.ReadAsync(buffer, effectiveToken).ConfigureAwait(false);
+                    if (bytesRead == 0)
+                    {
+                        await contentStream.DisposeAsync().ConfigureAwait(false);
+                        _ = _downloadTasks.Dequeue();
+                        continue;
+                    }
+
+                    totalBytesRead += bytesRead;
+                    buffer = buffer.Slice(bytesRead);
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            _position += totalBytesRead;
+            return totalBytesRead;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_disposed)
+            {
+                _disposed = true;
+                _disposeCts.Cancel();
+
+                while (_downloadTasks.Count > 0)
+                {
+                    Task<Stream> downloadTask = _downloadTasks.Dequeue();
+                    if (downloadTask.IsCompletedSuccessfully)
+                    {
+                        downloadTask.Result?.Dispose();
+                    }
+                    else if (downloadTask.IsFaulted)
+                    {
+                        _ = downloadTask.Exception;
+                    }
+                    else if (!downloadTask.IsCanceled)
+                    {
+                        _ = downloadTask.ContinueWith(
+                            static completedTask =>
+                            {
+                                if (completedTask.IsCompletedSuccessfully)
+                                {
+                                    completedTask.Result?.Dispose();
+                                }
+                                else if (completedTask.IsFaulted)
+                                {
+                                    _ = completedTask.Exception;
+                                }
+                            },
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                    }
+                }
+
+                _disposeCts.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
 
         private int TryStartNewDownloadTask()
         {
             int newTasksStarted = 0;
-            while (_downloadTasks.Count < ConcurrentCount)
+            while (_downloadTasks.Count < ConcurrentCount && _startOffset < _totalLength)
             {
                 (long position, long? length) nextRange = NextRange();
 
@@ -140,14 +255,14 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                         {
                             _logger.LogWarning(exception, "Error while download blobs.");
 
-                            await RefreshBlobClientAsync();
+                            await RefreshBlobClientAsync().ConfigureAwait(false);
                         })
-                    .ExecuteAsync(() => DownloadDataFunc(offset, length));
+                    .ExecuteAsync(ct => DownloadDataFunc(offset, length, ct), _disposeCts.Token).ConfigureAwait(false);
         }
 
         private (long offset, long? length) NextRange()
         {
-            long totalLength = _blobClient.GetProperties().Value.ContentLength;
+            long totalLength = _totalLength.Value;
             long? length = null;
             long nextPosition = _startOffset;
             if (totalLength > _startOffset)
@@ -159,41 +274,87 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             return (nextPosition, length);
         }
 
-        private void InitializeBlobClient()
+        private async Task InitializeBlobClientAsync(CancellationToken cancellationToken)
         {
             if (_blobClient == null)
             {
-                _blobClient = _blobClientFactory().Result;
+                Task<BlobClient> blobClientTask = _blobClientFactory();
+                if (!blobClientTask.IsCompleted)
+                {
+                    _ = blobClientTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+
+                _blobClient = await blobClientTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
+
+            if (!_totalLength.HasValue)
+            {
+                _totalLength = await GetBlobLengthAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<long> GetBlobLengthAsync(CancellationToken cancellationToken)
+        {
+            return await Policy.Handle<RequestFailedException>()
+                    .WaitAndRetryAsync(
+                        retryCount: 3,
+                        sleepDurationProvider: (retryCount) => TimeSpan.FromSeconds(5 * (retryCount - 1)),
+                        onRetryAsync: async (exception, retryCount) =>
+                        {
+                            _logger.LogWarning(exception, "Error while getting blob properties.");
+
+                            await RefreshBlobClientAsync().ConfigureAwait(false);
+                        })
+                    .ExecuteAsync(
+                        async ct =>
+                        {
+                            Response<BlobProperties> response = await _blobClient.GetPropertiesAsync(cancellationToken: ct).ConfigureAwait(false);
+                            return response.Value.ContentLength;
+                        },
+                        cancellationToken).ConfigureAwait(false);
         }
 
         private async Task RefreshBlobClientAsync()
         {
-            _blobClient = await _blobClientFactory();
+            _blobClient = await _blobClientFactory().ConfigureAwait(false);
         }
 
-        private async Task<Stream> DownloadDataFunc(long offset, long length)
+        private async Task<Stream> DownloadDataFunc(long offset, long length, CancellationToken cancellationToken)
         {
-            // Stream is returned to the method caller, unable to dispose it under the current scope.
-            var stream = new RecyclableMemoryStream(_recyclableMemoryStreamManager, tag: nameof(AzureBlobSourceStream));
-            var options = new BlobDownloadOptions { Range = new HttpRange(offset, length) };
-
-            var response = await _blobClient.DownloadStreamingAsync(options);
-            await response.Value.Content.CopyToAsync(stream);
-            response.Value.Dispose();
-
-            stream.Position = 0;
-
-            if (stream.Length >= BlobSizeThresholdWarningInBytes)
+            // Stream is returned to the caller on success and disposed on error/cancellation here.
+            var stream = new RecyclableMemoryStream(RecyclableMemoryStreamManager, tag: nameof(AzureBlobSourceStream));
+            try
             {
-                _logger.LogInformation(
-                    "{Origin} - MemoryWatch - Heavy blob downloaded. Blob size: {BlobSize}. Current memory in use: {MemoryInUse}.",
-                    nameof(AzureBlobSourceStream),
-                    stream.Length,
-                    GC.GetTotalMemory(forceFullCollection: false));
-            }
+                var options = new BlobDownloadOptions { Range = new HttpRange(offset, length) };
 
-            return stream;
+                var response = await _blobClient.DownloadStreamingAsync(options, cancellationToken).ConfigureAwait(false);
+                using (response.Value)
+                {
+                    await response.Value.Content.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
+                }
+
+                stream.Position = 0;
+
+                if (stream.Length >= BlobSizeThresholdWarningInBytes)
+                {
+                    _logger.LogInformation(
+                        "{Origin} - MemoryWatch - Heavy blob downloaded. Blob size: {BlobSize}. Current memory in use: {MemoryInUse}.",
+                        nameof(AzureBlobSourceStream),
+                        stream.Length,
+                        GC.GetTotalMemory(forceFullCollection: false));
+                }
+
+                return stream;
+            }
+            catch
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
 #pragma warning disable SA1201 // Elements should appear in the correct order
