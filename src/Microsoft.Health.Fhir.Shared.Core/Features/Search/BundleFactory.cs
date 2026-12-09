@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using EnsureThat;
@@ -42,7 +43,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
         public ResourceElement CreateSearchBundle(SearchResult result)
         {
-            return CreateBundle(result, Bundle.BundleType.Searchset, r =>
+            var start = Stopwatch.GetTimestamp();
+            ResourceElement bundle = CreateBundle(result, Bundle.BundleType.Searchset, r =>
             {
                 var resource = new RawBundleEntryComponent(r.Resource);
 
@@ -55,6 +57,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
                 return resource;
             });
+            _logger.LogInformation("Search timing: bundle creation {ElapsedMs}ms, results={ResultCount}, issues={IssueCount}.", Stopwatch.GetElapsedTime(start).TotalMilliseconds, result.Results.Count(), result.SearchIssues.Count);
+            return bundle;
         }
 
         public ResourceElement CreateHistoryBundle(SearchResult result)
