@@ -34,6 +34,7 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.ValueSets;
+using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
 using NSubstitute;
@@ -451,6 +452,31 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSuppressMetricsNotification_WhenJobCompletes_ThenNotificationIsPublishedOnlyWhenNotSuppressed(bool suppress)
+        {
+            // Arrange
+            var mediator = Substitute.For<IMediator>();
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                _cancellationToken,
+                true)
+                .Returns(x => CreateSearchResult());
+
+            var exportJobTask = CreateExportJobTask(mediator: mediator);
+            exportJobTask.SuppressMetricsNotification = suppress;
+
+            // Act
+            await exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+
+            // Assert
+            Assert.Equal(OperationStatus.Completed, _exportJobRecord.Status);
+            await mediator.Received(suppress ? 0 : 1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
         [InlineData(false, false, true)]
         [InlineData(true, false, true)]
         [InlineData(false, true, true)]
@@ -757,6 +783,82 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
             // All of the ids should be present since it should have committed one last time after all the results were exported.
             CheckAllSingleIdFiles(KnownResourceTypes.Patient, 3, 0, 1);
+        }
+
+        [Fact]
+        public async Task GivenSqlExportRunsOutOfMemoryAfterCommittingAFile_WhenTheRangeIsSplitAndRetried_ThenStoredFilesMatchTheManifestWithoutDuplicates()
+        {
+            // Arrange
+            // Commit every non-empty file at each page change, so the failed attempt commits a file before it runs out of memory.
+            _exportJobConfiguration.RollingFileSizeInMB = 0;
+            var record = CreateExportJobRecord(exportJobType: ExportJobType.All, resourceType: KnownResourceTypes.Patient, maximumNumberOfResourcesPerQuery: 100);
+            record.StartSurrogateId = "100";
+            record.EndSurrogateId = "200";
+
+            int searchCount = 0;
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns(x =>
+                {
+                    searchCount++;
+                    return searchCount switch
+                    {
+                        // Failed attempt: the first page is written and committed, the second page runs out of memory.
+                        1 => CreateSearchResult(
+                            new[] { CreateSearchResultEntry("1", KnownResourceTypes.Patient), CreateSearchResultEntry("2", KnownResourceTypes.Patient) },
+                            continuationToken: "ct"),
+                        2 => throw new OutOfMemoryException("Simulated OOM on the second page"),
+
+                        // Retry of the split sub-range: exports the whole range from the start.
+                        _ => CreateSearchResult(new[]
+                        {
+                            CreateSearchResultEntry("1", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("2", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("3", KnownResourceTypes.Patient),
+                        }),
+                    };
+                });
+
+            _searchService.GetSurrogateIdRanges(
+                Arg.Any<string>(),
+                Arg.Any<long>(),
+                Arg.Any<long>(),
+                Arg.Any<int>(),
+                Arg.Any<int>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()).Returns(new List<(long StartId, long EndId, int Count)> { (100, 200, 3) });
+
+            // Each attempt gets a new task and destination client, as in production; committed files are shared storage.
+            var storage = new Dictionary<string, System.Text.StringBuilder>();
+            var processingJob = CreateProcessingJob(() => CreateExportJobTask(exportDestinationClient: new InMemoryExportDestinationClient(storage)));
+
+            // Act
+            string result = await processingJob.ExecuteAsync(new JobInfo { Id = 1, Definition = JsonConvert.SerializeObject(record) }, _cancellationToken);
+
+            // Assert
+            var manifest = JsonConvert.DeserializeObject<ExportJobRecord>(result).Output;
+            ExportFileInfo file = Assert.Single(Assert.Single(manifest).Value);
+            Assert.Equal(PatientFileName, file.FileUri.OriginalString);
+            Assert.Equal(3, file.Count);
+
+            // The retry overwrote the file the failed attempt committed, so storage holds each resource once.
+            Assert.Equal(PatientFileName, Assert.Single(storage.Keys));
+            Assert.Equal("123", storage[PatientFileName].ToString());
+        }
+
+        private ExportProcessingJob CreateProcessingJob(Func<IExportJobTask> exportJobTaskFactory)
+        {
+            return new ExportProcessingJob(
+                exportJobTaskFactory,
+                () => _searchService.CreateMockScope(),
+                Substitute.For<IQueueClient>(),
+                Substitute.For<IMediator>(),
+                NullLogger<ExportProcessingJob>.Instance);
         }
 
         [Fact]
@@ -2499,7 +2601,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             ExportJobConfiguration exportJobConfiguration = null,
             IExportDestinationClient exportDestinationClient = null,
             IScoped<IAnonymizerFactory> anonymizerFactory = null,
-            ILogger<ExportJobTask> logger = null)
+            ILogger<ExportJobTask> logger = null,
+            IMediator mediator = null)
         {
             _resourceToByteArraySerializer.StringSerialize(Arg.Any<ResourceElement>()).Returns(x => x.ArgAt<ResourceElement>(0).Instance.Value.ToString());
             _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(x => new ResourceElement(ElementNode.FromElement(ElementNode.ForPrimitive(x.ArgAt<ResourceWrapper>(0).ResourceId))));
@@ -2515,7 +2618,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 exportDestinationClient == null ? _inMemoryDestinationClient : exportDestinationClient,
                 _resourceDeserializer,
                 anonymizerFactory,
-                Substitute.For<IMediator>(),
+                mediator ?? Substitute.For<IMediator>(),
                 _contextAccessor,
                 logger ?? NullLogger<ExportJobTask>.Instance);
         }
