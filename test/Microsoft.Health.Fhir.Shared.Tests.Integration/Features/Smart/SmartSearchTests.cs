@@ -502,6 +502,134 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenMultipleFilteredWildcardScopesAndNoOtherPredicate_WhenSearchingAtSystemLevel_ThenEachMatchingResourceIsReturnedOnceAndOthersAreExcluded()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: the scope union is the only predicate of the query; the unique tag system isolates this run's resources.
+            string tagSystem = $"http://example.org/smart-wildcard-union-system/{Guid.NewGuid():N}";
+            string alphaId = CreateSmartV2TestResourceId("system-union-alpha");
+            string betaId = CreateSmartV2TestResourceId("system-union-beta");
+            string bothId = CreateSmartV2TestResourceId("system-union-both");
+            string neitherId = CreateSmartV2TestResourceId("system-union-neither");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, effectiveDate: null, new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, effectiveDate: null, new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, effectiveDate: null, new Coding(tagSystem, "gamma")));
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|alpha"))),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(null, null, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Null(results.ContinuationToken);
+                Assert.Equal(new[] { alphaId, betaId, bothId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+                Assert.DoesNotContain(neitherId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { alphaId, betaId, bothId, neitherId });
+            }
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData("_tag:not", "alpha")]
+        [InlineData("date:missing", "true")]
+        public async Task GivenOnlyANegatedScopeForTheRequestedType_WhenSearching_ThenTheSearchIsDenied(string parameter, string value)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange
+            string tagSystem = $"http://example.org/smart-negated-scope/{Guid.NewGuid():N}";
+            string scopeValue = parameter.StartsWith("_tag", StringComparison.Ordinal) ? $"{tagSystem}|{value}" : value;
+            ConfigureFhirRequestContext(
+                _contextAccessor,
+                new List<ScopeRestriction>
+                {
+                    new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams((parameter, scopeValue))),
+                },
+                applyFineGrainedAccessControlWithSearchParameters: true);
+
+            // Act
+            InvalidSearchOperationException exception = await Assert.ThrowsAsync<InvalidSearchOperationException>(
+                () => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, null, CancellationToken.None));
+
+            // Assert
+            Assert.Contains(parameter, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData("_tag:not", "alpha")]
+        [InlineData("date:missing", "true")]
+        public async Task GivenANegatedScopeAlongsideAPositiveScope_WhenSearching_ThenOnlyThePositiveScopeResourcesAreReturned(string parameter, string value)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: "excluded" is the resource the negated scope must exclude (tagged alpha, and dated). "negationOnly"
+            // matches only the negated scope, which cannot be enforced inside the union and is withdrawn (fail-closed).
+            string tagSystem = $"http://example.org/smart-negated-scope/{Guid.NewGuid():N}";
+            string positiveId = CreateSmartV2TestResourceId("negated-positive");
+            string excludedId = CreateSmartV2TestResourceId("negated-excluded");
+            string negationOnlyId = CreateSmartV2TestResourceId("negated-only");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(positiveId, "2024-01-01", new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(excludedId, "2024-01-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(negationOnlyId, effectiveDate: null, new Coding(tagSystem, "gamma")));
+
+            string scopeValue = parameter.StartsWith("_tag", StringComparison.Ordinal) ? $"{tagSystem}|{value}" : value;
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams((parameter, scopeValue))),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                var query = new List<Tuple<string, string>> { Tuple.Create("_id", string.Join(",", positiveId, excludedId, negationOnlyId)) };
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(new[] { positiveId }, returnedIds);
+                Assert.DoesNotContain(excludedId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { positiveId, excludedId, negationOnlyId });
+            }
+        }
+
         private static Observation CreateWildcardUnionObservation(string id, string effectiveDate, params Coding[] tags)
         {
             return new Observation
