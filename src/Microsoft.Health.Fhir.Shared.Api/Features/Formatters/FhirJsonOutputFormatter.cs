@@ -82,7 +82,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
             if (context.Object is Hl7.Fhir.Model.Bundle bundle && bundle.Type == Hl7.Fhir.Model.Bundle.BundleType.Searchset)
             {
                 var start = Stopwatch.GetTimestamp();
-                var body = new CountingWriteStream(context.HttpContext.Response.Body);
+                var body = context.HttpContext.Response.Body;
                 bool success = false;
                 try
                 {
@@ -91,7 +91,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
                 }
                 finally
                 {
-                    _logger.LogInformation("Search timing: JSON response serialization and writing {ElapsedMs}ms, entries={EntryCount}, bytes={ByteCount}, success={Success}.", Stopwatch.GetElapsedTime(start).TotalMilliseconds, bundle.Entry.Count, body.BytesWritten, success);
+                    _logger.LogInformation("Search timing: JSON response serialization and writing {ElapsedMs}ms, entries={EntryCount}, success={Success}.", Stopwatch.GetElapsedTime(start).TotalMilliseconds, bundle.Entry.Count, success);
                 }
 
                 return;

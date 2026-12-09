@@ -192,7 +192,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task GivenSearchBundle_WhenWritingResponse_ThenTimingReportsActualBytes(bool raw)
+        public async Task GivenSearchBundle_WhenWritingResponse_ThenTimingReportsEntriesAndSuccess(bool raw)
         {
             using var body = new MemoryStream();
             var httpContext = new DefaultHttpContext();
@@ -213,7 +213,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             Assert.Equal(bundle.Entry.Count, Parser.Parse<Hl7.Fhir.Model.Bundle>(Encoding.UTF8.GetString(body.ToArray()).TrimStart('\uFEFF')).Entry.Count);
             var call = Assert.Single(logger.ReceivedCalls());
             var state = Assert.IsAssignableFrom<IEnumerable<KeyValuePair<string, object>>>(call.GetArguments()[2]).ToDictionary(pair => pair.Key, pair => pair.Value);
-            Assert.Equal(body.Length, state["ByteCount"]);
+            Assert.DoesNotContain("ByteCount", state.Keys);
             Assert.Equal(bundle.Entry.Count, state["EntryCount"]);
             Assert.Equal(true, state["Success"]);
         }
