@@ -502,10 +502,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     // A semantic predicate ranks and thresholds rather than authorizes, so it cannot stand in for a
                     // mandatory SMART scope constraint that was merged into the query. Dropping it would widen the
                     // caller's access, so the request is denied independent of "Prefer: handling".
-                    if (smartScopeInjectedParameters.Contains(q) && ContainsVectorSearch(parsed))
+                    if (smartScopeInjectedParameters.Contains(q))
                     {
-                        throw new InvalidSearchOperationException(
-                            string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
+                        if (ContainsVectorSearch(parsed))
+                        {
+                            throw new InvalidSearchOperationException(
+                                string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
+                        }
+
+                        SmartScopeTokenCodeValidator.EnsureTokenCodesAreSupported(parsed, q.Item1);
                     }
 
                     if (restrictRelativeReferencesToLocal)
@@ -1465,6 +1470,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// Parses one scope search parameter for <paramref name="targetResourceType"/> and appends the resulting
         /// predicates to <paramref name="parsedExpressions"/>. Returns false, with the offending parameter, when the
         /// parameter is unsupported or is a semantic predicate, neither of which can be enforced as a scope constraint.
+        /// Throws a <see cref="BadRequestException"/> when the parameter compares a token code with unsupported characters.
         /// </summary>
         internal static bool TryParseScopeParameter(
             IExpressionParser expressionParser,
@@ -1509,6 +1515,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     unenforceableParameter = q.Item1;
                     return false;
                 }
+
+                SmartScopeTokenCodeValidator.EnsureTokenCodesAreSupported(parsed, q.Item1);
 
                 parsedExpressions.Add(parsed);
             }
