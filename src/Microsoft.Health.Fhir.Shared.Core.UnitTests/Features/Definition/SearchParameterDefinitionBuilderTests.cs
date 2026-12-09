@@ -598,6 +598,50 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenInvalidDefinition_WhenBuildThrows_ThenUriAndResourceTypeDictionariesAreNotMutated()
+        {
+            var valid = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/atomic-valid",
+                Code = "atomic-valid",
+                Name = "atomic-valid",
+                Type = SearchParamType.String,
+                Expression = "Patient.name",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+            };
+
+            var invalid = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/atomic-invalid",
+                Code = "atomic-invalid",
+                Name = "atomic-invalid",
+                Type = SearchParamType.String,
+                Expression = string.Empty,
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+            };
+
+            Assert.Throws<InvalidDefinitionException>(() =>
+                SearchParameterDefinitionBuilder.Build(
+                    new List<ITypedElement> { valid.ToTypedElement(), invalid.ToTypedElement() },
+                    _uriDictionary,
+                    _resourceTypeDictionary,
+                    ModelInfoProvider.Instance,
+                    _searchParameterComparer,
+                    NullLogger.Instance));
+
+            Assert.Empty(_uriDictionary);
+            Assert.Empty(_resourceTypeDictionary);
+        }
+
+        [Fact]
         public void GivenRepeatedBuildCalls_WhenBuilding_ThenBaseTypeLookupIsCachedPerModelInfoProviderAndInheritanceIsPreserved()
         {
             var model = Substitute.For<IModelInfoProvider>();

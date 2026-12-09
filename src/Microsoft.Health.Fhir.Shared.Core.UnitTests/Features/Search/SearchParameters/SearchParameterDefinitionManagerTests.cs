@@ -1181,6 +1181,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.True(manager.TryGetSearchParameter("Patient", "fallback-valid-1", out _));
             Assert.True(manager.TryGetSearchParameter("Patient", "fallback-valid-2", out _));
             Assert.False(manager.TryGetSearchParameter("Patient", "fallback-invalid", out _));
+            Assert.False(manager.TryGetSearchParameter(invalid.Url, out _));
 
             logger.Received().Log(
                 LogLevel.Warning,
@@ -1307,12 +1308,68 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
             Assert.True(manager.TryGetSearchParameter("Patient", "late-valid-1", out _));
             Assert.True(manager.TryGetSearchParameter("Patient", "late-valid-2", out _));
+            Assert.False(manager.TryGetSearchParameter(collidingInvalid.Url, out _));
             logger.Received().Log(
                 LogLevel.Error,
                 Arg.Any<EventId>(),
                 Arg.Any<object>(),
                 Arg.Any<Exception>(),
                 Arg.Any<Func<object, Exception, string>>());
+        }
+
+        [Fact]
+        public async Task GivenDataStorePageWithInvalidAndDependentCompositeSearchParameter_WhenInitialized_ThenInvalidIsNotLeakedAndCompositeIsNotLoaded()
+        {
+            var valid = CreatePatientSearchParameter("comp-sibling-valid", "Patient.name");
+            var invalid = CreatePatientSearchParameter("comp-sibling-invalid", string.Empty);
+            var composite = new SearchParameter
+            {
+                Id = "comp-referencing-invalid",
+                Url = "http://example.org/fhir/SearchParameter/comp-referencing-invalid",
+                Type = Hl7.Fhir.Model.SearchParamType.Composite,
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Expression = "Patient",
+                Name = "comp-referencing-invalid",
+                Code = "comp-referencing-invalid",
+                Component = new List<SearchParameter.ComponentComponent>
+                {
+                    new SearchParameter.ComponentComponent
+                    {
+#if Stu3
+                        Definition = new ResourceReference(invalid.Url),
+#else
+                        Definition = invalid.Url,
+#endif
+                        Expression = "name",
+                    },
+                },
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParams(new[] { valid, invalid, composite }, null));
+
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                Substitute.For<IMediator>(),
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.True(manager.TryGetSearchParameter("Patient", "comp-sibling-valid", out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "comp-sibling-invalid", out _));
+            Assert.False(manager.TryGetSearchParameter(invalid.Url, out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "comp-referencing-invalid", out _));
+            Assert.False(manager.TryGetSearchParameter(composite.Url, out _));
         }
 
         private static SearchParameter CreatePatientSearchParameter(string code, string expression)
