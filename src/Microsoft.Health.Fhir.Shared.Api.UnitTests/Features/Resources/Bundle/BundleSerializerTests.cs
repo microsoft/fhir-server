@@ -278,6 +278,144 @@ namespace Microsoft.Health.Fhir.Shared.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(resourceJson, wrapper.RawResource.Data);
         }
 
+        [Theory]
+        [InlineData(BundleType.BatchResponse)]
+        [InlineData(BundleType.TransactionResponse)]
+        public async Task GivenABatchOrTransactionResponseWithRawAndRegularEntries_WhenSerialized_ThenMatchesSerializationByBuiltInSerializer(BundleType bundleType)
+        {
+            RawResourceElement rawPatient = CreateRawPatient(out Hl7.Fhir.Model.Resource patient);
+            var searchResult = new Hl7.Fhir.Model.Bundle { Type = BundleType.Searchset, Total = 0 };
+            var created = new ResponseComponent
+            {
+                Status = "201",
+                Location = "https://localhost/Patient/raw-patient/_history/1",
+                Etag = "W/\"1\"",
+                LastModified = new DateTimeOffset(2026, 12, 1, 18, 40, 43, TimeSpan.Zero),
+            };
+            var notFound = new ResponseComponent
+            {
+                Status = "404",
+                Outcome = new Hl7.Fhir.Model.OperationOutcome
+                {
+                    Id = "outcome",
+                    Issue =
+                    {
+                        new Hl7.Fhir.Model.OperationOutcome.IssueComponent
+                        {
+                            Severity = Hl7.Fhir.Model.OperationOutcome.IssueSeverity.Error,
+                            Code = Hl7.Fhir.Model.OperationOutcome.IssueType.NotFound,
+                            Diagnostics = "Resource type 'Patient' with id 'missing' couldn't be found.",
+                        },
+                    },
+                },
+            };
+            var deleted = new ResponseComponent { Status = "204" };
+
+            var rawBundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = bundleType,
+                Entry =
+                {
+                    new RawBundleEntryComponent(rawPatient) { Response = created },
+                    new EntryComponent { Response = notFound },
+                    new EntryComponent { Response = deleted },
+                    new EntryComponent { Resource = searchResult, Response = new ResponseComponent { Status = "200" } },
+                },
+            };
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = bundleType,
+                Entry =
+                {
+                    new EntryComponent { Resource = patient, Response = created },
+                    new EntryComponent { Response = notFound },
+                    new EntryComponent { Response = deleted },
+                    new EntryComponent { Resource = searchResult, Response = new ResponseComponent { Status = "200" } },
+                },
+            };
+
+            await Validate(rawBundle, bundle);
+            Assert.Null(rawBundle.Entry[0].Resource);
+        }
+
+        [Theory]
+        [InlineData("searchset-with-response-only-entry")]
+        [InlineData("materialized-raw-entry")]
+        [InlineData("bundle-meta")]
+        [InlineData("entry-request")]
+        [InlineData("null-entry")]
+        [InlineData("response-extension")]
+        public async Task GivenABundleTheRawSerializerCannotRepresent_WhenChecked_ThenItIsRejected(string scenario)
+        {
+            RawResourceElement rawPatient = CreateRawPatient(out Hl7.Fhir.Model.Resource patient);
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.BatchResponse,
+                Entry = { new RawBundleEntryComponent(rawPatient) { Response = new ResponseComponent { Status = "201" } } },
+            };
+
+            switch (scenario)
+            {
+                case "searchset-with-response-only-entry":
+                    bundle.Type = BundleType.Searchset;
+                    bundle.Entry.Add(new EntryComponent { Response = new ResponseComponent { Status = "200" } });
+                    break;
+                case "materialized-raw-entry":
+                    bundle.Entry.Add(new EntryComponent { Response = new ResponseComponent { Status = "204" } });
+                    bundle.Entry[0].Resource = patient;
+                    break;
+                case "bundle-meta":
+                    bundle.Entry.Add(new EntryComponent { Response = new ResponseComponent { Status = "204" } });
+                    bundle.Meta = new Hl7.Fhir.Model.Meta { VersionId = "1" };
+                    break;
+                case "entry-request":
+                    bundle.Entry.Add(new EntryComponent { Request = new RequestComponent { Method = HTTPVerb.DELETE, Url = "Patient/1" }, Response = new ResponseComponent { Status = "204" } });
+                    break;
+                case "null-entry":
+                    bundle.Entry.Add(null);
+                    break;
+                case "response-extension":
+                    var response = new ResponseComponent { Status = "204" };
+                    response.Extension.Add(new Hl7.Fhir.Model.Extension("http://example.org/ext", new Hl7.Fhir.Model.FhirString("x")));
+                    bundle.Entry.Add(new EntryComponent { Response = response });
+                    break;
+            }
+
+            Assert.False(BundleSerializer.CanSerialize(bundle));
+            using var stream = new MemoryStream();
+            await Assert.ThrowsAsync<ArgumentException>(() => _bundleSerializer.Serialize(bundle, stream));
+        }
+
+        [Fact]
+        public void GivenSupportedBundles_WhenChecked_ThenTheRawSerializerCanBeUsed()
+        {
+            RawResourceElement rawPatient = CreateRawPatient(out _);
+
+            Assert.True(BundleSerializer.CanSerialize(new Hl7.Fhir.Model.Bundle { Type = BundleType.BatchResponse }));
+            Assert.True(BundleSerializer.CanSerialize(new Hl7.Fhir.Model.Bundle { Type = BundleType.Searchset, Entry = { new RawBundleEntryComponent(rawPatient) } }));
+            Assert.True(BundleSerializer.CanSerialize(new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.TransactionResponse,
+                Entry =
+                {
+                    new RawBundleEntryComponent(rawPatient) { Response = new ResponseComponent { Status = "201" } },
+                    new EntryComponent { Response = new ResponseComponent { Status = "204" } },
+                },
+            }));
+        }
+
+        private static RawResourceElement CreateRawPatient(out Hl7.Fhir.Model.Resource patient)
+        {
+            patient = Samples.GetDefaultPatient().ToPoco();
+            patient.Id = "raw-patient";
+            patient.VersionId = "1";
+            patient.Meta.LastUpdated = new DateTimeOffset(2026, 12, 1, 18, 40, 43, 560, TimeSpan.Zero);
+            string json = new FhirJsonSerializer().SerializeToString(patient);
+
+            Assert.True(RawBundleEntryResourceReader.TryCreate(Encoding.UTF8.GetBytes(json), json, out RawResourceElement element));
+            return element;
+        }
+
         private async Task Validate(Hl7.Fhir.Model.Bundle rawBundle, Hl7.Fhir.Model.Bundle bundle)
         {
             string serialized;

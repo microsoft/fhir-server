@@ -155,6 +155,75 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             Assert.Equal(4, modelStateDictionary.ErrorCount);
         }
 
+        [Fact]
+        public async Task GivenABundleEntryResource_WhenReading_ThenACopyIsReturnedWithoutReadingTheBody()
+        {
+            var entryResource = new Patient { Gender = AdministrativeGender.Female, Name = { new HumanName { Family = "Doe" } } };
+            var httpContext = new DefaultHttpContext();
+            httpContext.Items[FhirJsonInputFormatter.BundleEntryResourceKey] = entryResource;
+            var modelStateDictionary = new ModelStateDictionary();
+
+            InputFormatterResult result = await ReadRequestBody(httpContext, "this body is not JSON", modelStateDictionary);
+
+            Assert.True(result.IsModelSet);
+            Assert.Equal(0, modelStateDictionary.ErrorCount);
+            Patient bound = Assert.IsType<Patient>(result.Model);
+            Assert.NotSame(entryResource, bound);
+            Assert.True(bound.IsExactly(entryResource));
+        }
+
+        [Fact]
+        public async Task GivenABundleEntryResource_WhenAnEarlierAttemptChangedItsModel_ThenTheNextReadIsUnchanged()
+        {
+            var entryResource = new Patient { Gender = AdministrativeGender.Female, Name = { new HumanName { Family = "Doe" } } };
+            Patient original = (Patient)entryResource.DeepCopy();
+            var httpContext = new DefaultHttpContext();
+            httpContext.Items[FhirJsonInputFormatter.BundleEntryResourceKey] = entryResource;
+
+            var firstAttempt = (Patient)(await ReadRequestBody(httpContext, string.Empty, new ModelStateDictionary())).Model;
+
+            // A handler assigns server values to the bound resource before a 429.
+            firstAttempt.Id = "assigned-by-first-attempt";
+            firstAttempt.Meta = new Meta { VersionId = "1", LastUpdated = DateTimeOffset.UtcNow };
+            firstAttempt.Name[0].Family = "Changed";
+
+            var secondAttempt = (Patient)(await ReadRequestBody(httpContext, string.Empty, new ModelStateDictionary())).Model;
+
+            Assert.NotSame(firstAttempt, secondAttempt);
+            Assert.Null(secondAttempt.Id);
+            Assert.Null(secondAttempt.Meta);
+            Assert.True(secondAttempt.IsExactly(original));
+            Assert.True(entryResource.IsExactly(original));
+        }
+
+        [Fact]
+        public async Task GivenNoBundleEntryResource_WhenReading_ThenTheBodyIsParsed()
+        {
+            var modelStateDictionary = new ModelStateDictionary();
+
+            InputFormatterResult result = await ReadRequestBody(new DefaultHttpContext(), """{"resourceType":"Patient","gender":"male"}""", modelStateDictionary);
+
+            Assert.True(result.IsModelSet);
+            Assert.Equal(AdministrativeGender.Male, Assert.IsType<Patient>(result.Model).Gender);
+        }
+
+        private static async Task<InputFormatterResult> ReadRequestBody(HttpContext httpContext, string body, ModelStateDictionary modelStateDictionary)
+        {
+            var formatter = new FhirJsonInputFormatter(new FhirJsonParser(), ArrayPool<char>.Shared);
+            var metaData = new DefaultModelMetadata(
+                new EmptyModelMetadataProvider(),
+                Substitute.For<ICompositeMetadataDetailsProvider>(),
+                new DefaultMetadataDetails(ModelMetadataIdentity.ForType(typeof(Resource)), ModelAttributes.GetAttributesForType(typeof(Resource))));
+            var context = new InputFormatterContext(
+                httpContext,
+                KnownActionParameterNames.Resource,
+                modelStateDictionary,
+                metaData,
+                (stream, encoding) => new StreamReader(new MemoryStream(encoding.GetBytes(body))));
+
+            return await formatter.ReadRequestBodyAsync(context);
+        }
+
         private static async Task<InputFormatterResult> ReadRequestBody(string sampleJson, ModelStateDictionary modelStateDictionary, bool isBundle)
         {
             var formatter = new FhirJsonInputFormatter(new FhirJsonParser(), ArrayPool<char>.Shared);
