@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Azure;
 using Azure.Storage.Blobs;
@@ -23,16 +24,23 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         private const int DefaultConcurrentCount = 3;
         public const int DefaultBlockBufferSize = 8 * 1024 * 1024;
 
-        private Func<Task<BlobClient>> _blobClientFactory;
-        private long _startOffset;
-        private long _position;
-        private ILogger _logger;
-        private RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
-
-        private BlobClient _blobClient;
+        private readonly Func<Task<BlobClient>> _blobClientFactory;
+        private readonly ILogger _logger;
+        private readonly RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
+        private readonly CancellationToken _cancellationToken;
         private readonly Queue<Task<Stream>> _downloadTasks = new Queue<Task<Stream>>();
 
+        private long _startOffset;
+        private long _position;
+        private BlobClient _blobClient;
+        private long? _totalLength;
+
         public AzureBlobSourceStream(Func<Task<BlobClient>> blobClientFactory, long? startOffset, ILogger logger)
+            : this(blobClientFactory, startOffset, logger, CancellationToken.None)
+        {
+        }
+
+        public AzureBlobSourceStream(Func<Task<BlobClient>> blobClientFactory, long? startOffset, ILogger logger, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(blobClientFactory, nameof(blobClientFactory));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -41,6 +49,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _startOffset = startOffset ?? 0;
             _position = _startOffset;
             _logger = logger;
+            _cancellationToken = cancellationToken;
 
             _recyclableMemoryStreamManager = new RecyclableMemoryStreamManager();
         }
@@ -75,8 +84,14 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
+
+            if (_blobClient == null || !_totalLength.HasValue)
+            {
+                InitializeBlobClientAsync(_cancellationToken).GetAwaiter().GetResult();
+            }
+
             int totalBytesRead = 0;
-            InitializeBlobClient();
 
             while (count > 0)
             {
@@ -85,14 +100,12 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 if (_downloadTasks.Count > 0)
                 {
                     Task<Stream> downloadTask = _downloadTasks.Peek();
-                    downloadTask.Wait();
-
-                    Stream contentStream = downloadTask.Result;
+                    Stream contentStream = downloadTask.GetAwaiter().GetResult();
                     int bytesRead = contentStream.Read(buffer, offset, count);
                     if (bytesRead == 0)
                     {
                         contentStream.Dispose();
-                        _downloadTasks.Dequeue().Dispose();
+                        _ = _downloadTasks.Dequeue();
                         continue;
                     }
 
@@ -106,14 +119,63 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 }
             }
 
-            _position += offset;
+            _position += totalBytesRead;
+            return totalBytesRead;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using CancellationTokenSource linkedCts = cancellationToken.CanBeCanceled && _cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken, cancellationToken)
+                : null;
+            CancellationToken effectiveToken = linkedCts?.Token ?? (cancellationToken.CanBeCanceled ? cancellationToken : _cancellationToken);
+            effectiveToken.ThrowIfCancellationRequested();
+
+            if (_blobClient == null || !_totalLength.HasValue)
+            {
+                await InitializeBlobClientAsync(effectiveToken).ConfigureAwait(false);
+            }
+
+            int totalBytesRead = 0;
+
+            while (!buffer.IsEmpty)
+            {
+                TryStartNewDownloadTask();
+
+                if (_downloadTasks.Count > 0)
+                {
+                    Task<Stream> downloadTask = _downloadTasks.Peek();
+                    Stream contentStream = await downloadTask.WaitAsync(effectiveToken).ConfigureAwait(false);
+                    int bytesRead = await contentStream.ReadAsync(buffer, effectiveToken).ConfigureAwait(false);
+                    if (bytesRead == 0)
+                    {
+                        await contentStream.DisposeAsync().ConfigureAwait(false);
+                        _ = _downloadTasks.Dequeue();
+                        continue;
+                    }
+
+                    totalBytesRead += bytesRead;
+                    buffer = buffer.Slice(bytesRead);
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            _position += totalBytesRead;
             return totalBytesRead;
         }
 
         private int TryStartNewDownloadTask()
         {
             int newTasksStarted = 0;
-            while (_downloadTasks.Count < ConcurrentCount)
+            while (_downloadTasks.Count < ConcurrentCount && _startOffset < _totalLength)
             {
                 (long position, long? length) nextRange = NextRange();
 
@@ -140,14 +202,14 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                         {
                             _logger.LogWarning(exception, "Error while download blobs.");
 
-                            await RefreshBlobClientAsync();
+                            await RefreshBlobClientAsync().ConfigureAwait(false);
                         })
-                    .ExecuteAsync(() => DownloadDataFunc(offset, length));
+                    .ExecuteAsync(() => DownloadDataFunc(offset, length)).ConfigureAwait(false);
         }
 
         private (long offset, long? length) NextRange()
         {
-            long totalLength = _blobClient.GetProperties().Value.ContentLength;
+            long totalLength = _totalLength.Value;
             long? length = null;
             long nextPosition = _startOffset;
             if (totalLength > _startOffset)
@@ -159,17 +221,41 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             return (nextPosition, length);
         }
 
-        private void InitializeBlobClient()
+        private async Task InitializeBlobClientAsync(CancellationToken cancellationToken)
         {
             if (_blobClient == null)
             {
-                _blobClient = _blobClientFactory().Result;
+                _blobClient = await _blobClientFactory().ConfigureAwait(false);
             }
+
+            if (!_totalLength.HasValue)
+            {
+                _totalLength = await GetBlobLengthAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<long> GetBlobLengthAsync(CancellationToken cancellationToken)
+        {
+            return await Policy.Handle<RequestFailedException>()
+                    .WaitAndRetryAsync(
+                        retryCount: 3,
+                        sleepDurationProvider: (retryCount) => TimeSpan.FromSeconds(5 * (retryCount - 1)),
+                        onRetryAsync: async (exception, retryCount) =>
+                        {
+                            _logger.LogWarning(exception, "Error while getting blob properties.");
+
+                            await RefreshBlobClientAsync().ConfigureAwait(false);
+                        })
+                    .ExecuteAsync(async () =>
+                    {
+                        Response<BlobProperties> response = await _blobClient.GetPropertiesAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+                        return response.Value.ContentLength;
+                    }).ConfigureAwait(false);
         }
 
         private async Task RefreshBlobClientAsync()
         {
-            _blobClient = await _blobClientFactory();
+            _blobClient = await _blobClientFactory().ConfigureAwait(false);
         }
 
         private async Task<Stream> DownloadDataFunc(long offset, long length)
@@ -178,8 +264,8 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             var stream = new RecyclableMemoryStream(_recyclableMemoryStreamManager, tag: nameof(AzureBlobSourceStream));
             var options = new BlobDownloadOptions { Range = new HttpRange(offset, length) };
 
-            var response = await _blobClient.DownloadStreamingAsync(options);
-            await response.Value.Content.CopyToAsync(stream);
+            var response = await _blobClient.DownloadStreamingAsync(options, _cancellationToken).ConfigureAwait(false);
+            await response.Value.Content.CopyToAsync(stream, _cancellationToken).ConfigureAwait(false);
             response.Value.Dispose();
 
             stream.Position = 0;

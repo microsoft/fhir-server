@@ -52,7 +52,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 return InMemoryTestDataSource.GetStream(startOffset);
             }
 
-            return new AzureBlobSourceStream(async () => await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri), startOffset, _logger);
+            return new AzureBlobSourceStream(async () => await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri), startOffset, _logger, cancellationToken);
         }
 
         public async Task<Uri> PrepareResourceAsync(string containerId, string fileName, CancellationToken cancellationToken)

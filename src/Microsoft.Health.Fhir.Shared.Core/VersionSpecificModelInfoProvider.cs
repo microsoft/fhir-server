@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -26,6 +27,10 @@ namespace Microsoft.Health.Fhir.Core
     /// </summary>
     public partial class VersionSpecificModelInfoProvider : IModelInfoProvider
     {
+        // Cache known resource names once so IsKnownResource is an O(1) allocation-free lookup
+        // instead of invoking Firely's ModelInfo.IsKnownResource (~30 us / ~4 KB per call).
+        private static readonly FrozenSet<string> KnownResourcesIgnoreCase = CreateKnownResourcesIgnoreCase();
+
         public VersionInfo SupportedVersion { get; } = new VersionInfo(ModelInfo.Version);
 
         public IStructureDefinitionSummaryProvider StructureDefinitionSummaryProvider { get; } = new PocoStructureDefinitionSummaryProvider();
@@ -39,7 +44,8 @@ namespace Microsoft.Health.Fhir.Core
         {
             if (ignoreCase)
             {
-                return ModelInfo.IsKnownResource(name);
+                ArgumentNullException.ThrowIfNull(name);
+                return KnownResourcesIgnoreCase.Contains(name);
             }
 
             var classMapping = ModelInfo.ModelInspector.FindClassMapping(name);
@@ -108,6 +114,37 @@ namespace Microsoft.Health.Fhir.Core
 
                 throw new ResourceNotValidException(new List<OperationOutcomeIssue>() { issue });
             }
+        }
+
+        private static FrozenSet<string> CreateKnownResourcesIgnoreCase()
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var mapping in ModelInfo.ModelInspector.ClassMappings)
+            {
+                if (ModelInfo.IsKnownResource(mapping.Name))
+                {
+                    names.Add(mapping.Name);
+                }
+            }
+
+            foreach (string resource in ModelInfo.SupportedResources)
+            {
+                if (ModelInfo.IsKnownResource(resource))
+                {
+                    names.Add(resource);
+                }
+            }
+
+            foreach (string resource in Enum.GetNames<ResourceType>())
+            {
+                if (ModelInfo.IsKnownResource(resource))
+                {
+                    names.Add(resource);
+                }
+            }
+
+            return names.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
         }
     }
 }
