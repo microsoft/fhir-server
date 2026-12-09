@@ -216,22 +216,21 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 
         private IReadOnlyList<Expression> GetFlattenedExpression(string expression)
         {
-            if (expression.Length > MaxCachedExpressionLength)
-            {
-                var uncached = new List<Expression>();
-                Flatten(_compiler.Parse(expression), uncached);
-                return uncached;
-            }
-
-            if (_flattenedExpressions.TryGetValue(expression, out Expression[] cached))
+            if (expression.Length <= MaxCachedExpressionLength &&
+                _flattenedExpressions.TryGetValue(expression, out Expression[] cached))
             {
                 return cached;
             }
 
             var flattened = new List<Expression>();
             Flatten(_compiler.Parse(expression), flattened);
-            Expression[] snapshot = flattened.ToArray();
 
+            if (expression.Length > MaxCachedExpressionLength)
+            {
+                return flattened;
+            }
+
+            Expression[] snapshot = flattened.ToArray();
             if (_flattenedExpressions.Count >= MaxCachedExpressions)
             {
                 _flattenedExpressions.Clear();

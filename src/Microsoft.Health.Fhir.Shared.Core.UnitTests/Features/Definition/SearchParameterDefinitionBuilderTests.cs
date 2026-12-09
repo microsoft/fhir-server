@@ -597,6 +597,146 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             Assert.True(resolved.IsSystemDefined);
         }
 
+        [Fact]
+        public void GivenRepeatedBuildCalls_WhenBuilding_ThenBaseTypeLookupIsCachedPerModelInfoProviderAndInheritanceIsPreserved()
+        {
+            var model = Substitute.For<IModelInfoProvider>();
+            model.Version.Returns(ModelInfoProvider.Instance.Version);
+            model.GetResourceTypeNames().Returns(new[] { "Resource", "DomainResource", "Patient", "Observation" });
+            model.GetTypeForFhirType(Arg.Any<string>()).Returns(call => ModelInfoProvider.Instance.GetTypeForFhirType(call.Arg<string>()));
+            model.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
+
+            var resourceParam = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/resource-tag",
+                Code = "resource-tag",
+                Name = "resource-tag",
+                Type = SearchParamType.Token,
+                Expression = "Resource.meta.tag",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Resource },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
+#endif
+            };
+
+            var patientParam = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/patient-custom",
+                Code = "patient-custom",
+                Name = "patient-custom",
+                Type = SearchParamType.String,
+                Expression = "Patient.name",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+            };
+
+            var observationParam = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/observation-custom",
+                Code = "observation-custom",
+                Name = "observation-custom",
+                Type = SearchParamType.Token,
+                Expression = "Observation.code",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Observation },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Observation },
+#endif
+            };
+
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { resourceParam.ToTypedElement(), patientParam.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                model,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { observationParam.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                model,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            // Base type resolution is cached per IModelInfoProvider across Build calls,
+            // and Resource/DomainResource are only resolved once despite both Patient and Observation inheriting from them.
+            model.Received(1).GetTypeForFhirType("Resource");
+            model.Received(1).GetTypeForFhirType("DomainResource");
+            model.Received(1).GetTypeForFhirType("Patient");
+            model.Received(1).GetTypeForFhirType("Observation");
+
+            Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("resource-tag"));
+            Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("patient-custom"));
+            Assert.True(_resourceTypeDictionary["Observation"].ContainsKey("resource-tag"));
+            Assert.True(_resourceTypeDictionary["Observation"].ContainsKey("observation-custom"));
+        }
+
+        [Fact]
+        public void GivenCollidingResourceLevelSearchParameters_WhenBuildingMultipleDerivedTypes_ThenBaseTypesAreOnlyBuiltOncePerCall()
+        {
+            var model = Substitute.For<IModelInfoProvider>();
+            model.Version.Returns(ModelInfoProvider.Instance.Version);
+            model.GetResourceTypeNames().Returns(new[] { "Patient", "Observation", "Account", "Encounter" });
+            model.GetTypeForFhirType(Arg.Any<string>()).Returns(call => ModelInfoProvider.Instance.GetTypeForFhirType(call.Arg<string>()));
+            model.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
+
+            int compareExpressionCalls = 0;
+            var countingComparer = Substitute.For<ISearchParameterComparer<SearchParameterInfo>>();
+            countingComparer.CompareExpression(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>())
+                .Returns(call =>
+                {
+                    compareExpressionCalls++;
+                    return _searchParameterComparer.CompareExpression(call.ArgAt<string>(0), call.ArgAt<string>(1), call.ArgAt<bool>(2));
+                });
+
+            var resourceParam1 = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/shared-tag-1",
+                Code = "shared-tag",
+                Name = "shared-tag",
+                Type = SearchParamType.Token,
+                Expression = "Resource.meta.tag",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Resource },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
+#endif
+            };
+
+            var resourceParam2 = new SearchParameter
+            {
+                Url = "http://example.org/SearchParameter/shared-tag-2",
+                Code = "shared-tag",
+                Name = "shared-tag",
+                Type = SearchParamType.Token,
+                Expression = "Resource.meta.tag | Resource.meta.security",
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { ResourceType.Resource },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
+#endif
+            };
+
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { resourceParam1.ToTypedElement(), resourceParam2.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                model,
+                countingComparer,
+                NullLogger.Instance);
+
+            // 6 unique types in the inheritance closure (Resource, DomainResource, Patient, Observation, Account, Encounter),
+            // each invoking CompareExpression twice (compatibility check + List.Sort) = 12 total calls.
+            // Without per-Build memoization, Resource and DomainResource would be rebuilt 4 times each (24 total calls).
+            Assert.Equal(12, compareExpressionCalls);
+        }
+
         [Theory]
         [MemberData(nameof(GetSearchParameterConflictsData))]
         public void GivenSearchParametersWithConflicts_WhenBuilt_ThenResourceTypeDictionaryShouldContainSuperSetSearchParameters(

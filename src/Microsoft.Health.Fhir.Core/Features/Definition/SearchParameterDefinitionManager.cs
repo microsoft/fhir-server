@@ -13,7 +13,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
-using Hl7.Fhir.Utility;
 using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -33,7 +32,6 @@ using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Scoping;
-using Microsoft.Health.Fhir.ValueSets;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
@@ -50,7 +48,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         private readonly IScopeProvider<ISearchParameterStatusDataStore> _searchParameterStatusDataStoreFactory;
         private readonly IScopeProvider<IFhirDataStore> _fhirDataStoreFactory;
         private readonly ILogger _logger;
-        private readonly object _writeLock = new();
 
         private bool _initialized = false;
 
@@ -147,8 +144,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 return value.Values
                     .SelectMany(x => x)
-                    .Select(uri => UrlLookup.GetValueOrDefault(uri))
-                    .Where(info => info != null)
+                    .Where(uri => UrlLookup.TryGetValue(uri, out _))
+                    .Select(uri => UrlLookup[uri])
                     .ToList();
             }
 
@@ -254,16 +251,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         public void AddNewSearchParameters(IReadOnlyCollection<ITypedElement> searchParameters, bool calculateHash = true)
         {
-            lock (_writeLock)
-            {
-                SearchParameterDefinitionBuilder.Build(
-                    searchParameters,
-                    UrlLookup,
-                    TypeLookup,
-                    _modelInfoProvider,
-                    _searchParameterComparer,
-                    _logger);
-            }
+            SearchParameterDefinitionBuilder.Build(
+                searchParameters,
+                UrlLookup,
+                TypeLookup,
+                _modelInfoProvider,
+                _searchParameterComparer,
+                _logger);
 
             if (calculateHash)
             {
@@ -295,27 +289,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         public void DeleteSearchParameter(string url, bool calculateHash = true)
         {
-            var updated = false;
-
-            lock (_writeLock)
+            if (!UrlLookup.TryRemove(url, out SearchParameterInfo searchParameterInfo))
             {
-                if (!UrlLookup.TryGetValue(url, out SearchParameterInfo searchParameterInfo))
-                {
-                    throw new ResourceNotFoundException(string.Format(Core.Resources.CustomSearchParameterNotfound, url));
-                }
+                throw new ResourceNotFoundException(string.Format(Core.Resources.CustomSearchParameterNotfound, url));
+            }
 
-                // Retire bucket references before retiring their definition, including inherited buckets.
-                foreach (var lookup in TypeLookup.Values)
+            // find all derived resources from the list of base resources
+            var allResourceTypes = GetDerivedResourceTypes(searchParameterInfo.BaseResourceTypes);
+            var updated = false;
+            foreach (var resourceType in allResourceTypes)
+            {
+                if (TypeLookup.TryGetValue(resourceType, out var lookup) &&
+                    lookup.TryGetValue(searchParameterInfo.Code, out var q) &&
+                    q.Any(x => string.Equals(x, url, StringComparison.Ordinal)))
                 {
-                    if (lookup.TryGetValue(searchParameterInfo.Code, out var q) &&
-                        q.Any(x => string.Equals(x, url, StringComparison.Ordinal)))
+                    var newq = new ConcurrentQueue<string>(q.Where(x => !string.Equals(x, url, StringComparison.Ordinal)));
+                    if (lookup.TryUpdate(searchParameterInfo.Code, newq, q))
                     {
-                        lookup[searchParameterInfo.Code] = new ConcurrentQueue<string>(q.Where(x => !string.Equals(x, url, StringComparison.Ordinal)));
                         updated = true;
                     }
+                    else
+                    {
+                        _logger.LogError("Failed to remove a search parameter from TypeLookup: {Url}, {ResourceType}, {Code}", url, resourceType, searchParameterInfo.Code);
+                    }
                 }
-
-                UrlLookup.TryRemove(url, out _);
             }
 
             if (calculateHash && updated)
@@ -385,157 +382,160 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             using IScoped<IFhirDataStore> fhirDataStore = _fhirDataStoreFactory.Invoke();
 
             string continuationToken = null;
-            var entries = new List<SearchResultEntry>();
-
-            try
-            {
-                do
-                {
-                    var searchOptions = new SearchOptions();
-                    searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
-                    searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
-                    searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
-                    searchOptions.MaxItemCount = 100;
-                    searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
-                    if (continuationToken != null)
-                    {
-                        searchOptions.ContinuationToken = continuationToken;
-                    }
-
-                    var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
-                    continuationToken = result?.ContinuationToken;
-
-                    if (result?.Results != null)
-                    {
-                        entries.AddRange(result.Results);
-                    }
-                }
-                while (continuationToken != null);
-            }
-            catch (Exception ex) when (entries.Count > 0 && ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "LoadSearchParamsFromDataStore aborted after fetching {FetchedCount} search parameters; none were published.", entries.Count);
-                throw;
-            }
-
             int totalLoaded = 0;
 
-            lock (_writeLock)
+            do
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                SearchParameterDefinitionBuildSession session = SearchParameterDefinitionBuilder.CreateSession(
-                    UrlLookup,
-                    TypeLookup,
-                    _modelInfoProvider,
-                    _searchParameterComparer,
-                    _logger);
-
-                // Stage non-composites before composites so composites can resolve custom components regardless of page order.
-                var deferredComposites = new List<(SearchResultEntry Entry, ITypedElement SearchParam)>();
-                var loadedUrls = new HashSet<string>(StringComparer.Ordinal);
-
-                foreach (SearchResultEntry entry in entries)
+                var searchOptions = new SearchOptions();
+                searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
+                searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
+                searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
+                searchOptions.MaxItemCount = 100;
+                searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
+                if (continuationToken != null)
                 {
-                    Load(entry, null);
+                    searchOptions.ContinuationToken = continuationToken;
                 }
 
-                foreach (var (entry, composite) in deferredComposites)
+                var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
+                continuationToken = result?.ContinuationToken;
+
+                if (result?.Results != null)
                 {
-                    Load(entry, composite);
+                    var page = new List<ITypedElement>();
+                    bool hasBaseResourceTypeParam = false;
+
+                    foreach (var entry in result.Results)
+                    {
+                        try
+                        {
+                            ITypedElement searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
+                            if (!hasBaseResourceTypeParam && TargetsBaseResourceType(searchParam))
+                            {
+                                hasBaseResourceTypeParam = true;
+                            }
+
+                            page.Add(searchParam);
+                        }
+                        catch (Exception ex) when (IsRecoverable(ex))
+                        {
+                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {ResourceId} from data store.", entry.Resource?.ResourceId);
+                        }
+                    }
+
+                    if (page.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (hasBaseResourceTypeParam)
+                    {
+                        // Preserve per-parameter precedence when a page contains Resource/DomainResource-level parameters.
+                        foreach (ITypedElement searchParam in page)
+                        {
+                            LoadBatch(new List<ITypedElement> { searchParam });
+                        }
+                    }
+                    else
+                    {
+                        LoadBatch(page);
+                    }
                 }
+            }
+            while (continuationToken != null);
 
-                cancellationToken.ThrowIfCancellationRequested();
-                session.Publish();
-                totalLoaded = loadedUrls.Count;
+            _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
 
-                void Load(SearchResultEntry entry, ITypedElement searchParam)
+            void LoadBatch(IReadOnlyList<ITypedElement> batch)
+            {
+                if (batch.Count == 1)
                 {
+                    ITypedElement searchParam = batch[0];
                     try
                     {
-                        if (searchParam == null)
-                        {
-                            searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
-                            if (IsCompositeSearchParameter(searchParam))
-                            {
-                                deferredComposites.Add((entry, searchParam));
-                                return;
-                            }
-                        }
+                        SearchParameterDefinitionBuilder.Build(
+                            batch,
+                            UrlLookup,
+                            TypeLookup,
+                            _modelInfoProvider,
+                            _searchParameterComparer,
+                            _logger);
 
-                        string url = SearchParameterElementReader.GetStringChild(searchParam, "url");
-                        if (!string.IsNullOrEmpty(url) && loadedUrls.Contains(url))
-                        {
-                            throw new InvalidOperationException($"Duplicate stored SearchParameter URL '{url}'.");
-                        }
-
-                        session.Apply([searchParam]);
-                        loadedUrls.Add(url);
+                        totalLoaded++;
                     }
                     catch (FhirException ex)
                     {
-                        LogLoadSearchParameterFhirException(ex, searchParam, entry.Resource);
+                        var issueDetails = new StringBuilder();
+                        foreach (OperationOutcomeIssue issue in ex.Issues)
+                        {
+                            issueDetails.Append(issue.Diagnostics).Append("; ");
+                        }
+
+                        _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
                     }
-                    catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                    catch (Exception ex) when (IsRecoverable(ex))
                     {
-                        LogLoadSearchParameterException(ex, searchParam, entry.Resource);
+                        _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
                     }
+
+                    return;
                 }
-            }
 
-            _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
-        }
-
-        private void LogLoadSearchParameterFhirException(FhirException ex, ITypedElement searchParam, ResourceWrapper resource)
-        {
-            var issueDetails = new StringBuilder();
-            foreach (OperationOutcomeIssue issue in ex.Issues)
-            {
-                issueDetails.Append(issue.Diagnostics).Append("; ");
-            }
-
-            _logger.LogWarning(
-                ex,
-                "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}",
-                TryGetSearchParameterIdentifier(searchParam, resource),
-                issueDetails.ToString());
-        }
-
-        private void LogLoadSearchParameterException(Exception ex, ITypedElement searchParam, ResourceWrapper resource)
-        {
-            _logger.LogError(
-                ex,
-                "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.",
-                TryGetSearchParameterIdentifier(searchParam, resource));
-        }
-
-        private static bool IsCompositeSearchParameter(ITypedElement searchParam)
-        {
-            return string.Equals(
-                SearchParameterElementReader.GetStringChild(searchParam, "type"),
-                SearchParamType.Composite.GetLiteral(),
-                StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string TryGetSearchParameterIdentifier(ITypedElement searchParam, ResourceWrapper resource)
-        {
-            if (searchParam != null)
-            {
                 try
                 {
-                    string url = searchParam.Children("url").FirstOrDefault()?.Value?.ToString();
-                    if (!string.IsNullOrWhiteSpace(url))
-                    {
-                        return url;
-                    }
+                    SearchParameterDefinitionBuilder.Build(
+                        batch,
+                        UrlLookup,
+                        TypeLookup,
+                        _modelInfoProvider,
+                        _searchParameterComparer,
+                        _logger);
+
+                    totalLoaded += batch.Count;
                 }
-                catch (Exception ex) when (!(ex is OperationCanceledException || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                catch (Exception ex) when (IsRecoverable(ex))
                 {
-                    // Fall back to the stored resource id if reading url from the malformed element fails.
+                    // Bisect failed pages so valid entries still batch while isolating invalid ones.
+                    int mid = batch.Count / 2;
+                    var left = new List<ITypedElement>(mid);
+                    for (int i = 0; i < mid; i++)
+                    {
+                        left.Add(batch[i]);
+                    }
+
+                    var right = new List<ITypedElement>(batch.Count - mid);
+                    for (int i = mid; i < batch.Count; i++)
+                    {
+                        right.Add(batch[i]);
+                    }
+
+                    LoadBatch(left);
+                    LoadBatch(right);
+                }
+            }
+        }
+
+        private static bool IsRecoverable(Exception ex)
+        {
+            return ex is not OutOfMemoryException &&
+                ex is not StackOverflowException &&
+                ex is not ThreadAbortException &&
+                ex is not OperationCanceledException;
+        }
+
+        private static bool TargetsBaseResourceType(ITypedElement searchParam)
+        {
+            foreach (ITypedElement baseElement in searchParam.Children("base"))
+            {
+                if (baseElement.Value is string baseType &&
+                    (string.Equals(baseType, KnownResourceTypes.Resource, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(baseType, KnownResourceTypes.DomainResource, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
                 }
             }
 
-            return resource?.ResourceId;
+            return false;
         }
 
         private bool TryGetFromTypeLookup(string resourceType, string code, out SearchParameterInfo searchParameter)
@@ -548,15 +548,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 return false;
             }
 
-            foreach (string uri in queue)
-            {
-                if (UrlLookup.TryGetValue(uri, out searchParameter))
-                {
-                    return true;
-                }
-            }
+            searchParameter = queue
+                .Where(uri => UrlLookup.ContainsKey(uri))
+                .Select(uri => UrlLookup[uri])
+                .FirstOrDefault();
 
-            return false;
+            return searchParameter != null;
         }
 
         public ICollection<string> GetDerivedResourceTypes(IReadOnlyCollection<string> resourceTypes)

@@ -7,6 +7,7 @@ using System;
 using System.Linq;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
+using Microsoft.Health.Fhir.Core.Features.FhirPath;
 
 namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 {
@@ -18,7 +19,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
         {
             EnsureArg.IsNotNull(entry, nameof(entry));
 
-            _entry = new Lazy<ITypedElement>(() => entry.Children("resource").FirstOrDefault());
+            _entry = new Lazy<ITypedElement>(() => entry.Select("resource").FirstOrDefault());
         }
 
         public ITypedElement Resource
