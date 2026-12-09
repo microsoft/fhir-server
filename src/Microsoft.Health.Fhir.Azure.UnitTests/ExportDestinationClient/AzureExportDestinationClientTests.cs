@@ -143,6 +143,40 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
             Assert.Equal(HttpStatusCode.Forbidden, exception.StatusCode);
         }
 
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        [InlineData(null)]
+        public async Task GivenInvalidContainerName_WhenConnectAsync_ThenBadRequestIsThrownAndContainerIsNotCreated(string containerName)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+
+            var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => _exportDestinationClient.ConnectAsync(CancellationToken.None, containerName));
+
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            blobClient.DidNotReceive().GetBlobContainerClient(Arg.Any<string>());
+        }
+
+        [Theory]
+        [InlineData("export")]
+        [InlineData("export-12")]
+        [InlineData("3f2504e0-4f89-11d3-9a0c-0305e82c3301")]
+        public async Task GivenValidContainerName_WhenConnectAsync_ThenContainerIsCreated(string containerName)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+            blobClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+
+            await _exportDestinationClient.ConnectAsync(CancellationToken.None, containerName);
+
+            blobClient.Received(1).GetBlobContainerClient(containerName);
+            await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+        }
+
         [Fact]
         public void GivenNullFileName_WhenWritingFilePart_ThenThrowsArgumentNullException()
         {

@@ -18,6 +18,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.ExportDestinationClient;
 
 namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
@@ -72,6 +73,12 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
 
         private async Task CreateContainerAsync(BlobServiceClient blobClient, string containerId, CancellationToken cancellationToken)
         {
+            if (!ExportContainerNameValidator.IsValid(containerId))
+            {
+                _logger.LogWarning("Rejected export to an invalid or reserved container name.");
+                throw new DestinationConnectionException(Resources.InvalidExportContainerName, HttpStatusCode.BadRequest);
+            }
+
             _blobContainer = blobClient.GetBlobContainerClient(containerId);
 
             try
