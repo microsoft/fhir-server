@@ -3,7 +3,9 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Globalization;
+using System.Linq;
 using EnsureThat;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Models;
@@ -18,6 +20,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
     /// </summary>
     internal sealed class SmartScopeTokenCodeValidator : DefaultExpressionVisitor<SearchParameterInfo, string>
     {
+        // Windows-1252: ASCII, Latin-1 Supplement (0xA0-0xFF), and the characters it maps into 0x80-0x9F.
+        private static readonly System.Buffers.SearchValues<char> Windows1252Characters = System.Buffers.SearchValues.Create(
+            new string(Enumerable.Range(0, 0x80).Concat(Enumerable.Range(0xA0, 0x60)).Select(i => (char)i).ToArray()) +
+            "\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178");
+
         private static readonly SmartScopeTokenCodeValidator Instance = new SmartScopeTokenCodeValidator();
 
         private SmartScopeTokenCodeValidator()
@@ -26,12 +33,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
         }
 
         /// <summary>
-        /// Throws a <see cref="BadRequestException"/> when <paramref name="scopeExpression"/>, parsed from a SMART
-        /// scope search parameter, compares a token code with a value outside the Windows-1252 character set.
+        /// Validates the token codes in <paramref name="scopeExpression"/>, parsed from a SMART scope search parameter,
+        /// and marks token code equality comparisons as requiring an exact binary match, so linguistic equivalences
+        /// such as 'ß' = 'ss' cannot widen the scope.
         /// </summary>
         /// <param name="scopeExpression">The parsed scope search parameter.</param>
         /// <param name="parameterName">The scope search parameter name, reported when no search parameter encloses the value.</param>
-        public static void EnsureTokenCodesAreSupported(Expression scopeExpression, string parameterName)
+        /// <returns>The scope expression with token code equality comparisons marked as requiring a binary match.</returns>
+        /// <exception cref="BadRequestException">A token code value is outside the Windows-1252 character set.</exception>
+        public static Expression ValidateAndRequireBinaryMatch(Expression scopeExpression, string parameterName)
         {
             EnsureArg.IsNotNull(scopeExpression, nameof(scopeExpression));
 
@@ -43,6 +53,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
                     Core.Resources.SmartScopeTokenCodeCharactersNotSupported,
                     offendingParameter.Length == 0 ? parameterName : offendingParameter));
             }
+
+            return scopeExpression.AcceptVisitor(BinaryMatchRewriter.Instance, null);
         }
 
         public override string VisitSearchParameter(SearchParameterExpression expression, SearchParameterInfo context)
@@ -62,62 +74,29 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
 
         internal static bool IsWindows1252(string value)
         {
-            if (value == null)
-            {
-                return true;
-            }
-
-            foreach (char c in value)
-            {
-                if (!IsWindows1252Character(c))
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return value == null || !value.AsSpan().ContainsAnyExcept(Windows1252Characters);
         }
 
-        private static bool IsWindows1252Character(char c)
+        private sealed class BinaryMatchRewriter : ExpressionRewriter<object>
         {
-            if (c < '\u0080' || (c >= '\u00A0' && c <= '\u00FF'))
-            {
-                return true;
-            }
+            public static readonly BinaryMatchRewriter Instance = new BinaryMatchRewriter();
 
-            // Characters Windows-1252 maps into the 0x80-0x9F range.
-            switch (c)
+            public override Expression VisitString(StringExpression expression, object context)
             {
-                case '\u20AC': // €
-                case '\u201A': // ‚
-                case '\u0192': // ƒ
-                case '\u201E': // „
-                case '\u2026': // …
-                case '\u2020': // †
-                case '\u2021': // ‡
-                case '\u02C6': // ˆ
-                case '\u2030': // ‰
-                case '\u0160': // Š
-                case '\u2039': // ‹
-                case '\u0152': // Œ
-                case '\u017D': // Ž
-                case '\u2018': // ‘
-                case '\u2019': // ’
-                case '\u201C': // “
-                case '\u201D': // ”
-                case '\u2022': // •
-                case '\u2013': // –
-                case '\u2014': // —
-                case '\u02DC': // ˜
-                case '\u2122': // ™
-                case '\u0161': // š
-                case '\u203A': // ›
-                case '\u0153': // œ
-                case '\u017E': // ž
-                case '\u0178': // Ÿ
-                    return true;
-                default:
-                    return false;
+                if (expression.FieldName == FieldName.TokenCode &&
+                    expression.StringOperator == StringOperator.Equals &&
+                    !expression.RequiresBinaryMatch)
+                {
+                    return new StringExpression(
+                        expression.StringOperator,
+                        expression.FieldName,
+                        expression.ComponentIndex,
+                        expression.Value,
+                        expression.IgnoreCase,
+                        requiresBinaryMatch: true);
+                }
+
+                return expression;
             }
         }
     }

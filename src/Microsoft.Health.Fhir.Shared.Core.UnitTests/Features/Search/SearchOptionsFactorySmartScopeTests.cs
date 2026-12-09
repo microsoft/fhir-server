@@ -1266,6 +1266,34 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Contains("'頭暈'", options.Expression.ToString(), StringComparison.Ordinal);
         }
 
+        [Fact]
+        public void GivenAScopeTokenCode_WhenCreated_ThenScopePredicateRequiresBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "ss"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains("(StringEqualsBinary TokenCode 'ss')", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACallerSuppliedTokenCode_WhenCreatedInASmartRequest_ThenPredicateDoesNotRequireBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new List<Tuple<string, string>> { Tuple.Create(TokenParameterCode, "ss") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains("(StringEquals TokenCode 'ss')", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain("Binary", expression, StringComparison.Ordinal);
+        }
+
         private static List<Tuple<string, string>> CreateRangeQuery(params string[] parameterNames)
         {
             var query = new List<Tuple<string, string>> { Tuple.Create(KnownQueryParameterNames.Type, KnownResourceTypes.Observation) };

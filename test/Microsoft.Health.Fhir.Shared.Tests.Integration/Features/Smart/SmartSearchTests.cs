@@ -718,6 +718,68 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             };
         }
 
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenScopeTokenCodes_WhenSearching_ThenOnlyExactWindows1252CodesAuthorizeAccess()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // The default SQL collation treats "ß" and "ss" as equal, so these codes collide for normal search.
+            string prefix = Guid.NewGuid().ToString("N");
+            string sharpSCode = $"{prefix}ß";
+            string doubleSCode = $"{prefix}ss";
+            string sharpSId = Guid.NewGuid().ToString("N");
+            string doubleSId = Guid.NewGuid().ToString("N");
+
+            await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode) });
+            await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode) });
+
+            try
+            {
+                foreach ((string scopeCode, string expectedId) in new[] { (doubleSCode, doubleSId), (sharpSCode, sharpSId) })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", scopeCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
+
+                    SearchResult scopedResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                    Assert.Equal(expectedId, Assert.Single(scopedResults.Results).Resource.ResourceId);
+                }
+
+                // A scope code that the token code column cannot store is rejected rather than matching other codes.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", $"{prefix}日本"))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
+
+                // A caller's own code keeps normal search behavior in a SMART request.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system") },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult callerResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Observation,
+                    new List<Tuple<string, string>> { Tuple.Create("code", doubleSCode) },
+                    CancellationToken.None);
+
+                Assert.Equal(
+                    new[] { sharpSId, doubleSId }.Order(StringComparer.Ordinal),
+                    callerResults.Results.Select(entry => entry.Resource.ResourceId).Order(StringComparer.Ordinal));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { sharpSId, doubleSId });
+            }
+        }
+
         private async Task<(string LocalA, string ExternalA, string OtherServerA, string LocalB)> CreatePatientIdCollisionObservationsAsync(string patientA, string patientB)
         {
             // Three Observations about "Patient A" on different servers, and one about the local Patient B.

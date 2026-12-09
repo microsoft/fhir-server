@@ -510,7 +510,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                                 string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, q.Item1));
                         }
 
-                        SmartScopeTokenCodeValidator.EnsureTokenCodesAreSupported(parsed, q.Item1);
+                        parsed = SmartScopeTokenCodeValidator.ValidateAndRequireBinaryMatch(parsed, q.Item1);
                     }
 
                     if (restrictRelativeReferencesToLocal)
@@ -1516,7 +1516,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     return false;
                 }
 
-                SmartScopeTokenCodeValidator.EnsureTokenCodesAreSupported(parsed, q.Item1);
+                parsed = SmartScopeTokenCodeValidator.ValidateAndRequireBinaryMatch(parsed, q.Item1);
 
                 parsedExpressions.Add(parsed);
             }

@@ -22,6 +22,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
     {
         private const string DefaultCaseInsensitiveCollation = "Latin1_General_100_CI_AI_SC";
         private const string DefaultCaseSensitiveCollation = "Latin1_General_100_CS_AS";
+        private const string BinaryCollation = "Latin1_General_100_BIN2";
 
         private static readonly Regex LikeEscapingRegex = new Regex("[%!\\[\\]_]", RegexOptions.Compiled);
 
@@ -278,6 +279,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             bool needsEscaping = false;
+            object equalsParameter = null;
             switch (expression.StringOperator)
             {
                 case StringOperator.Contains:
@@ -289,7 +291,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"%{value}", true));
                     break;
                 case StringOperator.Equals:
-                    context.StringBuilder.Append(" = ").Append(context.Parameters.AddParameter(column, value, true));
+                    equalsParameter = context.Parameters.AddParameter(column, value, true);
+                    context.StringBuilder.Append(" = ").Append(equalsParameter);
                     break;
                 case StringOperator.NotContains:
                     context.StringBuilder.Append(" NOT ");
@@ -336,6 +339,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 context.StringBuilder.Append(" COLLATE ").Append(expression.IgnoreCase ? DefaultCaseInsensitiveCollation : DefaultCaseSensitiveCollation);
+            }
+
+            if (expression.RequiresBinaryMatch && equalsParameter != null)
+            {
+                // Linguistic collations treat some distinct strings as equal (for example 'ß' and 'ss'). The predicate
+                // above keeps the index seek; this residual keeps only rows whose stored value is an exact match.
+                context.StringBuilder.Append(" AND ");
+                AppendColumnName(context, column, expression);
+                context.StringBuilder.Append(" COLLATE ").Append(BinaryCollation).Append(" = ").Append(equalsParameter);
             }
 
             return context;
