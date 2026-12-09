@@ -599,6 +599,82 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
+        public void GivenInvalidDefinition_WhenBuildThrows_ThenUriAndResourceTypeDictionariesAreNotMutated()
+        {
+            SearchParameter valid = CreateSearchParameter("http://example.org/SearchParameter/atomic-valid", "atomic-valid", SearchParamType.String, "Patient.name", KnownResourceTypes.Patient);
+            SearchParameter invalid = CreateSearchParameter("http://example.org/SearchParameter/atomic-invalid", "atomic-invalid", SearchParamType.String, string.Empty, KnownResourceTypes.Patient);
+
+            Assert.Throws<InvalidDefinitionException>(() =>
+                SearchParameterDefinitionBuilder.Build(
+                    new List<ITypedElement> { valid.ToTypedElement(), invalid.ToTypedElement() },
+                    _uriDictionary,
+                    _resourceTypeDictionary,
+                    ModelInfoProvider.Instance,
+                    _searchParameterComparer,
+                    NullLogger.Instance));
+
+            Assert.Empty(_uriDictionary);
+            Assert.Empty(_resourceTypeDictionary);
+        }
+
+        [Fact]
+        public void GivenPrePopulatedDictionariesAndLateComparerFailure_WhenBuildThrows_ThenExistingDictionariesAreUnchanged()
+        {
+            BuildEmbeddedSpecSearchParameters();
+
+            SearchParameter preExisting = CreateSearchParameter("http://example.org/SearchParameter/atomic-late-existing", "atomic-late-code", SearchParamType.String, "Patient.name", KnownResourceTypes.Patient);
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { preExisting.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            int initialUriCount = _uriDictionary.Count;
+            ConcurrentDictionary<string, ConcurrentQueue<string>> initialPatientDict = _resourceTypeDictionary[KnownResourceTypes.Patient];
+            ConcurrentDictionary<string, ConcurrentQueue<string>> initialObservationDict = _resourceTypeDictionary[KnownResourceTypes.Observation];
+            ConcurrentDictionary<string, ConcurrentQueue<string>> initialResourceDict = _resourceTypeDictionary[KnownResourceTypes.Resource];
+            ConcurrentQueue<string> initialCodeQueue = initialPatientDict["atomic-late-code"];
+
+            const string failingExpression = "Patient.name.given";
+            SearchParameter validNew = CreateSearchParameter("http://example.org/SearchParameter/atomic-late-valid", "atomic-late-valid", SearchParamType.String, "Patient.gender", KnownResourceTypes.Patient);
+            SearchParameter colliding = CreateSearchParameter("http://example.org/SearchParameter/atomic-late-colliding", "atomic-late-code", SearchParamType.String, failingExpression, KnownResourceTypes.Patient);
+
+            var throwingComparer = Substitute.For<ISearchParameterComparer<SearchParameterInfo>>();
+            throwingComparer.CompareExpression(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>())
+                .Returns(call =>
+                {
+                    string left = call.ArgAt<string>(0);
+                    string right = call.ArgAt<string>(1);
+                    if (string.Equals(left, failingExpression, StringComparison.Ordinal) ||
+                        string.Equals(right, failingExpression, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Simulated comparer failure mid-Build");
+                    }
+
+                    return _searchParameterComparer.CompareExpression(left, right, call.ArgAt<bool>(2));
+                });
+
+            Assert.Throws<InvalidOperationException>(() =>
+                SearchParameterDefinitionBuilder.Build(
+                    new List<ITypedElement> { validNew.ToTypedElement(), colliding.ToTypedElement() },
+                    _uriDictionary,
+                    _resourceTypeDictionary,
+                    ModelInfoProvider.Instance,
+                    throwingComparer,
+                    NullLogger.Instance));
+
+            Assert.Equal(initialUriCount, _uriDictionary.Count);
+            Assert.False(_uriDictionary.ContainsKey(validNew.Url));
+            Assert.False(_uriDictionary.ContainsKey(colliding.Url));
+            Assert.Same(initialPatientDict, _resourceTypeDictionary[KnownResourceTypes.Patient]);
+            Assert.Same(initialObservationDict, _resourceTypeDictionary[KnownResourceTypes.Observation]);
+            Assert.Same(initialResourceDict, _resourceTypeDictionary[KnownResourceTypes.Resource]);
+            Assert.Same(initialCodeQueue, _resourceTypeDictionary[KnownResourceTypes.Patient]["atomic-late-code"]);
+        }
+
+        [Fact]
         public void GivenRepeatedBuildCalls_WhenBuilding_ThenBaseTypeLookupIsCachedAndIncrementalDefinitionsArePreserved()
         {
             var model = Substitute.For<IModelInfoProvider>();
