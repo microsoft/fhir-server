@@ -349,6 +349,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
         [InlineData("-abc")]
         [InlineData("abc-")]
         [InlineData("my_container")]
+        [InlineData("export\n")]
         [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
         public async Task GivenAnExportRequest_WhenContainerNameIsInvalid_ThenRequestNotValidExceptionShouldBeThrownAndNoJobIsCreated(string containerName)
         {

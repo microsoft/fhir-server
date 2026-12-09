@@ -148,6 +148,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
         [InlineData("$logs")]
         [InlineData("UPPER")]
         [InlineData("a--b")]
+        [InlineData("export\n")]
         [InlineData(null)]
         public async Task GivenInvalidContainerName_WhenConnectAsync_ThenBadRequestIsThrownAndContainerIsNotCreated(string containerName)
         {

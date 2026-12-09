@@ -16,7 +16,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         // starting and ending with a letter or digit. This also excludes reserved system containers
         // such as $web, $logs and $root.
         private static readonly Regex ValidContainerNameRegex = new Regex(
-            "^(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+            "^(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z",
             RegexOptions.Compiled | RegexOptions.CultureInvariant,
             matchTimeout: System.TimeSpan.FromSeconds(1));
 
