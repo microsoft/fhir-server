@@ -598,51 +598,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
-        public void GivenInvalidDefinition_WhenBuildThrows_ThenUriAndResourceTypeDictionariesAreNotMutated()
-        {
-            var valid = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/atomic-valid",
-                Code = "atomic-valid",
-                Name = "atomic-valid",
-                Type = SearchParamType.String,
-                Expression = "Patient.name",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Patient },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
-#endif
-            };
-
-            var invalid = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/atomic-invalid",
-                Code = "atomic-invalid",
-                Name = "atomic-invalid",
-                Type = SearchParamType.String,
-                Expression = string.Empty,
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Patient },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
-#endif
-            };
-
-            Assert.Throws<InvalidDefinitionException>(() =>
-                SearchParameterDefinitionBuilder.Build(
-                    new List<ITypedElement> { valid.ToTypedElement(), invalid.ToTypedElement() },
-                    _uriDictionary,
-                    _resourceTypeDictionary,
-                    ModelInfoProvider.Instance,
-                    _searchParameterComparer,
-                    NullLogger.Instance));
-
-            Assert.Empty(_uriDictionary);
-            Assert.Empty(_resourceTypeDictionary);
-        }
-
-        [Fact]
-        public void GivenRepeatedBuildCalls_WhenBuilding_ThenBaseTypeLookupIsCachedPerModelInfoProviderAndInheritanceIsPreserved()
+        public void GivenRepeatedBuildCalls_WhenBuilding_ThenBaseTypeLookupIsCachedAndIncrementalDefinitionsArePreserved()
         {
             var model = Substitute.For<IModelInfoProvider>();
             model.Version.Returns(ModelInfoProvider.Instance.Version);
@@ -650,50 +606,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             model.GetTypeForFhirType(Arg.Any<string>()).Returns(call => ModelInfoProvider.Instance.GetTypeForFhirType(call.Arg<string>()));
             model.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
 
-            var resourceParam = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/resource-tag",
-                Code = "resource-tag",
-                Name = "resource-tag",
-                Type = SearchParamType.Token,
-                Expression = "Resource.meta.tag",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Resource },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
-#endif
-            };
-
-            var patientParam = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/patient-custom",
-                Code = "patient-custom",
-                Name = "patient-custom",
-                Type = SearchParamType.String,
-                Expression = "Patient.name",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Patient },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
-#endif
-            };
-
-            var observationParam = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/observation-custom",
-                Code = "observation-custom",
-                Name = "observation-custom",
-                Type = SearchParamType.Token,
-                Expression = "Observation.code",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Observation },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Observation },
-#endif
-            };
+            SearchParameter resourceTag1 = CreateSearchParameter("http://example.org/SearchParameter/resource-tag", "resource-tag", SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter patientCustom = CreateSearchParameter("http://example.org/SearchParameter/patient-custom", "patient-custom", SearchParamType.String, "Patient.name", KnownResourceTypes.Patient);
+            SearchParameter resourceTag2 = CreateSearchParameter("http://example.org/SearchParameter/resource-tag-2", "resource-tag-2", SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter observationCustom = CreateSearchParameter("http://example.org/SearchParameter/observation-custom", "observation-custom", SearchParamType.Token, "Observation.code", KnownResourceTypes.Observation);
 
             SearchParameterDefinitionBuilder.Build(
-                new List<ITypedElement> { resourceParam.ToTypedElement(), patientParam.ToTypedElement() },
+                new List<ITypedElement> { resourceTag1.ToTypedElement(), patientCustom.ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
                 model,
@@ -701,7 +620,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 NullLogger.Instance);
 
             SearchParameterDefinitionBuilder.Build(
-                new List<ITypedElement> { observationParam.ToTypedElement() },
+                new List<ITypedElement> { resourceTag2.ToTypedElement(), observationCustom.ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
                 model,
@@ -709,16 +628,56 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 NullLogger.Instance);
 
             // Base type resolution is cached per IModelInfoProvider across Build calls,
-            // and Resource/DomainResource are only resolved once despite both Patient and Observation inheriting from them.
+            // while definitionsBuiltInThisCall is scoped per Build so the second call's Resource parameter propagates.
             model.Received(1).GetTypeForFhirType("Resource");
             model.Received(1).GetTypeForFhirType("DomainResource");
             model.Received(1).GetTypeForFhirType("Patient");
             model.Received(1).GetTypeForFhirType("Observation");
 
             Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("resource-tag"));
+            Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("resource-tag-2"));
             Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("patient-custom"));
             Assert.True(_resourceTypeDictionary["Observation"].ContainsKey("resource-tag"));
+            Assert.True(_resourceTypeDictionary["Observation"].ContainsKey("resource-tag-2"));
             Assert.True(_resourceTypeDictionary["Observation"].ContainsKey("observation-custom"));
+        }
+
+        [Fact]
+        public void GivenTwoModelInfoProviders_WhenBuilding_ThenBaseTypeLookupIsIsolatedPerProvider()
+        {
+            var standardProvider = Substitute.For<IModelInfoProvider>();
+            standardProvider.Version.Returns(ModelInfoProvider.Instance.Version);
+            standardProvider.GetResourceTypeNames().Returns(new[] { "Resource", "DomainResource", "Patient" });
+            standardProvider.GetTypeForFhirType(Arg.Any<string>()).Returns(call => ModelInfoProvider.Instance.GetTypeForFhirType(call.Arg<string>()));
+            standardProvider.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
+
+            // Second provider resolves Patient directly to Resource (skipping DomainResource) to verify cache isolation.
+            var alternateProvider = Substitute.For<IModelInfoProvider>();
+            alternateProvider.Version.Returns(ModelInfoProvider.Instance.Version);
+            alternateProvider.GetResourceTypeNames().Returns(new[] { "Resource", "DomainResource", "Patient" });
+            alternateProvider.GetTypeForFhirType("Patient").Returns(typeof(Binary));
+            alternateProvider.GetTypeForFhirType("DomainResource").Returns(ModelInfoProvider.Instance.GetTypeForFhirType("DomainResource"));
+            alternateProvider.GetTypeForFhirType("Resource").Returns(ModelInfoProvider.Instance.GetTypeForFhirType("Resource"));
+            alternateProvider.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
+
+            SearchParameter domainParam = CreateSearchParameter("http://example.org/SearchParameter/domain-custom", "domain-custom", SearchParamType.Token, "DomainResource.language", KnownResourceTypes.DomainResource);
+            SearchParameter resourceParam = CreateSearchParameter("http://example.org/SearchParameter/resource-custom", "resource-custom", SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+
+            var inputs = new List<ITypedElement> { domainParam.ToTypedElement(), resourceParam.ToTypedElement() };
+
+            SearchParameterDefinitionBuilder.Build(inputs, _uriDictionary, _resourceTypeDictionary, standardProvider, _searchParameterComparer, NullLogger.Instance);
+
+            var alternateUriDictionary = new ConcurrentDictionary<string, SearchParameterInfo>();
+            var alternateTypeDictionary = new ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>();
+            SearchParameterDefinitionBuilder.Build(inputs, alternateUriDictionary, alternateTypeDictionary, alternateProvider, _searchParameterComparer, NullLogger.Instance);
+
+            standardProvider.Received(1).GetTypeForFhirType("Patient");
+            alternateProvider.Received(1).GetTypeForFhirType("Patient");
+
+            Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("domain-custom"));
+            Assert.True(_resourceTypeDictionary["Patient"].ContainsKey("resource-custom"));
+            Assert.False(alternateTypeDictionary["Patient"].ContainsKey("domain-custom"));
+            Assert.True(alternateTypeDictionary["Patient"].ContainsKey("resource-custom"));
         }
 
         [Fact]
@@ -739,33 +698,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                     return _searchParameterComparer.CompareExpression(call.ArgAt<string>(0), call.ArgAt<string>(1), call.ArgAt<bool>(2));
                 });
 
-            var resourceParam1 = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/shared-tag-1",
-                Code = "shared-tag",
-                Name = "shared-tag",
-                Type = SearchParamType.Token,
-                Expression = "Resource.meta.tag",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Resource },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
-#endif
-            };
-
-            var resourceParam2 = new SearchParameter
-            {
-                Url = "http://example.org/SearchParameter/shared-tag-2",
-                Code = "shared-tag",
-                Name = "shared-tag",
-                Type = SearchParamType.Token,
-                Expression = "Resource.meta.tag | Resource.meta.security",
-#if R4 || R4B || Stu3
-                Base = new List<ResourceType?> { ResourceType.Resource },
-#else
-                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Resource },
-#endif
-            };
+            SearchParameter resourceParam1 = CreateSearchParameter("http://example.org/SearchParameter/shared-tag-1", "shared-tag", SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter resourceParam2 = CreateSearchParameter("http://example.org/SearchParameter/shared-tag-2", "shared-tag", SearchParamType.Token, "Resource.meta.tag | Resource.meta.security", KnownResourceTypes.Resource);
 
             SearchParameterDefinitionBuilder.Build(
                 new List<ITypedElement> { resourceParam1.ToTypedElement(), resourceParam2.ToTypedElement() },
@@ -775,10 +709,20 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 countingComparer,
                 NullLogger.Instance);
 
-            // 6 unique types in the inheritance closure (Resource, DomainResource, Patient, Observation, Account, Encounter),
-            // each invoking CompareExpression twice (compatibility check + List.Sort) = 12 total calls.
-            // Without per-Build memoization, Resource and DomainResource would be rebuilt 4 times each (24 total calls).
-            Assert.Equal(12, compareExpressionCalls);
+            // Unmemoized, Resource and DomainResource are rebuilt once per derived type and this exceeds 12 calls.
+            Assert.InRange(compareExpressionCalls, 1, 12);
+
+            foreach (string derivedType in new[] { "Patient", "Observation", "Account", "Encounter" })
+            {
+                Assert.True(_resourceTypeDictionary[derivedType].TryGetValue("shared-tag", out ConcurrentQueue<string> urls));
+                Assert.Equal(
+                    new[]
+                    {
+                        "http://example.org/SearchParameter/shared-tag-2",
+                        "http://example.org/SearchParameter/shared-tag-1",
+                    },
+                    urls.ToArray());
+            }
         }
 
         [Theory]
@@ -1679,6 +1623,23 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             {
                 yield return d;
             }
+        }
+
+        private static SearchParameter CreateSearchParameter(string url, string code, SearchParamType type, string expression, string baseType)
+        {
+            return new SearchParameter
+            {
+                Url = url,
+                Code = code,
+                Name = code,
+                Type = type,
+                Expression = expression,
+#if R4 || R4B || Stu3
+                Base = new List<ResourceType?> { Enum.Parse<ResourceType>(baseType) },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { Enum.Parse<VersionIndependentResourceTypesAll>(baseType) },
+#endif
+            };
         }
 
 #if Stu3

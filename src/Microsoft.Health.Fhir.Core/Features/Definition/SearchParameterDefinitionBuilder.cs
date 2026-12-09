@@ -30,6 +30,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     internal static class SearchParameterDefinitionBuilder
     {
+        // Keep model-specific inheritance separate per IModelInfoProvider without retaining short-lived providers.
         private static readonly ConditionalWeakTable<IModelInfoProvider, ConcurrentDictionary<string, string>> _baseTypeCache = new();
 
         private static readonly HashSet<Uri> _missingExpressionsInR5 = new HashSet<Uri>
@@ -63,16 +64,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(searchParameterComparer, nameof(searchParameterComparer));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
-            var stagedUriDictionary = new Dictionary<string, SearchParameterInfo>(StringComparer.Ordinal);
-            var existingSystemDefinedUpgrades = new List<SearchParameterInfo>();
-            var existingProfileTypeFixups = new List<SearchParameterInfo>();
-
             ILookup<string, SearchParameterInfo> searchParametersLookup = ValidateAndGetFlattenedList(
                 searchParameters,
                 uriDictionary,
-                stagedUriDictionary,
-                existingSystemDefinedUpgrades,
-                existingProfileTypeFixups,
                 modelInfoProvider,
                 isSystemDefined,
                 enableTemporalClassification,
@@ -80,8 +74,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     entry => entry.ResourceType,
                     entry => entry.SearchParameter);
 
-            var builtResourceTypes = new Dictionary<string, HashSet<SearchParameterInfo>>(StringComparer.Ordinal);
-            var pendingResourceTypeDictionaries = new Dictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>(StringComparer.Ordinal);
+            // Reuse inherited definitions within this Build() call only. Later calls can add custom definitions,
+            // whereas _baseTypeCache stores immutable type-name hierarchy per IModelInfoProvider.
+            var definitionsBuiltInThisCall = new Dictionary<string, HashSet<SearchParameterInfo>>(StringComparer.Ordinal);
 
             // Build the inheritance. For example, the _id search parameter is on Resource
             // and should be available to all resources that inherit Resource.
@@ -95,44 +90,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     resourceType,
                     resourceTypeDictionary,
                     uriDictionary,
-                    stagedUriDictionary,
-                    pendingResourceTypeDictionaries,
                     modelInfoProvider,
                     searchParameterComparer,
                     logger,
-                    builtResourceTypes);
-            }
-
-            // Commit staged URL entries and resource-type maps only after all validation and builds succeed,
-            // so a failing batch never leaks invalid definitions into uriDictionary or leaves partial TypeLookup state.
-            foreach (SearchParameterInfo upgraded in existingSystemDefinedUpgrades)
-            {
-                upgraded.IsSystemDefined = true;
-            }
-
-            foreach (SearchParameterInfo profileParam in existingProfileTypeFixups)
-            {
-                profileParam.Type = SearchParamType.Uri;
-            }
-
-            foreach (KeyValuePair<string, SearchParameterInfo> entry in stagedUriDictionary)
-            {
-                if (ReferenceEquals(entry.Value, SearchParameterInfo.ResourceTypeSearchParameter))
-                {
-                    uriDictionary[entry.Key] = entry.Value;
-                }
-                else
-                {
-                    uriDictionary.TryAdd(entry.Key, entry.Value);
-                }
-            }
-
-            foreach (KeyValuePair<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> entry in pendingResourceTypeDictionaries)
-            {
-                if (!resourceTypeDictionary.TryAdd(entry.Key, entry.Value))
-                {
-                    resourceTypeDictionary[entry.Key] = entry.Value;
-                }
+                    definitionsBuiltInThisCall);
             }
         }
 
@@ -170,51 +131,22 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return new BundleWrapper(modelInfoProvider.ToTypedElement(rawResource));
         }
 
-        private static bool TryGetSearchParameterInfo(
-            string url,
-            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
-            Dictionary<string, SearchParameterInfo> stagedUriDictionary,
-            out SearchParameterInfo searchParameterInfo)
-        {
-            return stagedUriDictionary.TryGetValue(url, out searchParameterInfo) ||
-                   uriDictionary.TryGetValue(url, out searchParameterInfo);
-        }
-
         private static SearchParameterInfo GetOrCreateSearchParameterInfo(
             SearchParameterWrapper searchParameter,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
-            Dictionary<string, SearchParameterInfo> stagedUriDictionary,
             IModelInfoProvider modelInfoProvider,
-            bool classifyTemporalType,
-            out bool isExistingInUriDictionary)
+            bool classifyTemporalType)
         {
-            if (stagedUriDictionary.TryGetValue(searchParameter.Url, out SearchParameterInfo staged))
-            {
-                isExistingInUriDictionary = false;
-                return staged;
-            }
-
-            if (uriDictionary.TryGetValue(searchParameter.Url, out SearchParameterInfo existing))
-            {
-                isExistingInUriDictionary = true;
-                return existing;
-            }
-
-            SearchParameterInfo created = classifyTemporalType
-                ? new SearchParameterInfo(searchParameter, modelInfoProvider)
-                : new SearchParameterInfo(searchParameter);
-
-            stagedUriDictionary[searchParameter.Url] = created;
-            isExistingInUriDictionary = false;
-            return created;
+            return uriDictionary.GetOrAdd(
+                searchParameter.Url,
+                _ => classifyTemporalType
+                    ? new SearchParameterInfo(searchParameter, modelInfoProvider)
+                    : new SearchParameterInfo(searchParameter));
         }
 
         private static List<(string ResourceType, SearchParameterInfo SearchParameter)> ValidateAndGetFlattenedList(
             IReadOnlyCollection<ITypedElement> searchParamCollection,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
-            Dictionary<string, SearchParameterInfo> stagedUriDictionary,
-            List<SearchParameterInfo> existingSystemDefinedUpgrades,
-            List<SearchParameterInfo> existingProfileTypeFixups,
             IModelInfoProvider modelInfoProvider,
             bool isSystemDefined,
             bool enableTemporalClassification,
@@ -247,30 +179,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                 try
                 {
-                    SearchParameterInfo searchParameterInfo = GetOrCreateSearchParameterInfo(
-                        searchParameter,
-                        uriDictionary,
-                        stagedUriDictionary,
-                        modelInfoProvider,
-                        classifyTemporalType,
-                        out bool isExistingInUriDictionary);
+                    SearchParameterInfo searchParameterInfo = GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType);
 
                     // Mark spec-defined search parameters as system-defined.
                     // Once marked, this should remain true across subsequent Build calls.
                     bool wasSystemDefined = searchParameterInfo.IsSystemDefined;
-                    bool willBeSystemDefined = wasSystemDefined || isSystemDefined;
+                    searchParameterInfo.IsSystemDefined |= isSystemDefined;
 
-                    if (!wasSystemDefined && willBeSystemDefined)
+                    if (!wasSystemDefined && searchParameterInfo.IsSystemDefined)
                     {
-                        if (isExistingInUriDictionary)
-                        {
-                            existingSystemDefinedUpgrades.Add(searchParameterInfo);
-                        }
-                        else
-                        {
-                            searchParameterInfo.IsSystemDefined = true;
-                        }
-
                         logger.LogDebug(
                             "SearchParameter IsSystemDefined enabled: Url={Url}, Code={Code}, BuildIsSystemDefined={BuildIsSystemDefined}",
                             searchParameterInfo.Url?.OriginalString,
@@ -289,14 +206,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     if (searchParameterInfo.Code == "_profile" && searchParameterInfo.Type == SearchParamType.Reference)
                     {
                         // _profile can't be handled as a reference since it points to an external permalink
-                        if (isExistingInUriDictionary)
-                        {
-                            existingProfileTypeFixups.Add(searchParameterInfo);
-                        }
-                        else
-                        {
-                            searchParameterInfo.Type = SearchParamType.Uri;
-                        }
+                        searchParameterInfo.Type = SearchParamType.Uri;
                     }
                 }
                 catch (FormatException)
@@ -331,14 +241,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             // of which call site invokes Build().
             SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
 
-            // Unconditionally register the static ResourceTypeSearchParameter in stagedUriDictionary.
+            // Unconditionally register the static ResourceTypeSearchParameter in uriDictionary.
             // The R4B/R5 bundles include a _type entry whose parsed type may differ from the
             // authoritative static definition (Token). Overwriting ensures the Token-typed
             // definition is always the single source of truth.
             string resourceTypeUrl = SearchParameterInfo.ResourceTypeSearchParameter.Url?.OriginalString;
             if (!string.IsNullOrWhiteSpace(resourceTypeUrl))
             {
-                stagedUriDictionary[resourceTypeUrl] = SearchParameterInfo.ResourceTypeSearchParameter;
+                uriDictionary[resourceTypeUrl] = SearchParameterInfo.ResourceTypeSearchParameter;
             }
 
             // Do the second pass to make sure the definition is valid.
@@ -364,13 +274,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         continue;
                     }
 
-                    SearchParameterInfo compositeSearchParameter = GetOrCreateSearchParameterInfo(
-                        searchParameter,
-                        uriDictionary,
-                        stagedUriDictionary,
-                        modelInfoProvider,
-                        classifyTemporalType,
-                        out _);
+                    SearchParameterInfo compositeSearchParameter = GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType);
 
                     for (int componentIndex = 0; componentIndex < composites.Count; componentIndex++)
                     {
@@ -378,7 +282,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         var definitionUrl = GetComponentDefinition(component);
 
                         if (definitionUrl == null ||
-                            !TryGetSearchParameterInfo(definitionUrl, uriDictionary, stagedUriDictionary, out SearchParameterInfo componentSearchParameter))
+                            !uriDictionary.TryGetValue(definitionUrl, out SearchParameterInfo componentSearchParameter))
                         {
                             AddIssue(
                                 Core.Resources.SearchParameterDefinitionInvalidComponentReference,
@@ -439,15 +343,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         }
                     }
 
-                    validatedSearchParameters.Add((
-                        baseResourceType,
-                        GetOrCreateSearchParameterInfo(
-                            searchParameter,
-                            uriDictionary,
-                            stagedUriDictionary,
-                            modelInfoProvider,
-                            classifyTemporalType,
-                            out _)));
+                    validatedSearchParameters.Add((baseResourceType, GetOrCreateSearchParameterInfo(searchParameter, uriDictionary, modelInfoProvider, classifyTemporalType)));
                 }
             }
 
@@ -479,28 +375,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             string resourceType,
             ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> resourceTypeDictionary,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
-            Dictionary<string, SearchParameterInfo> stagedUriDictionary,
-            Dictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> pendingResourceTypeDictionaries,
             IModelInfoProvider modelInfoProvider,
             ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
             ILogger logger,
-            Dictionary<string, HashSet<SearchParameterInfo>> builtResourceTypes)
+            Dictionary<string, HashSet<SearchParameterInfo>> definitionsBuiltInThisCall)
         {
-            if (builtResourceTypes.TryGetValue(resourceType, out HashSet<SearchParameterInfo> alreadyBuilt))
+            if (definitionsBuiltInThisCall.TryGetValue(resourceType, out HashSet<SearchParameterInfo> alreadyBuilt))
             {
                 return alreadyBuilt;
             }
 
-            HashSet<SearchParameterInfo> results = new HashSet<SearchParameterInfo>();
+            HashSet<SearchParameterInfo> results;
             if (resourceTypeDictionary.TryGetValue(resourceType, out ConcurrentDictionary<string, ConcurrentQueue<string>> cachedSearchParameters))
             {
-                foreach (string uri in cachedSearchParameters.Values.SelectMany(x => x))
-                {
-                    if (TryGetSearchParameterInfo(uri, uriDictionary, stagedUriDictionary, out SearchParameterInfo cachedSp))
-                    {
-                        results.Add(cachedSp);
-                    }
-                }
+                results = new HashSet<SearchParameterInfo>(
+                    cachedSearchParameters.Values
+                        .SelectMany(x => x)
+                        .Where(uri => uriDictionary.TryGetValue(uri, out _))
+                        .Select(uri => uriDictionary[uri]));
+            }
+            else
+            {
+                results = new HashSet<SearchParameterInfo>();
             }
 
             string baseType = GetBaseTypeName(modelInfoProvider, resourceType);
@@ -512,12 +408,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     baseType,
                     resourceTypeDictionary,
                     uriDictionary,
-                    stagedUriDictionary,
-                    pendingResourceTypeDictionaries,
                     modelInfoProvider,
                     searchParameterComparer,
                     logger,
-                    builtResourceTypes);
+                    definitionsBuiltInThisCall);
                 results.UnionWith(baseResults);
             }
 
@@ -547,7 +441,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         var isBaseTypeSearchParameter = searchParam.IsBaseTypeSearchParameter();
                         if (existing.TryPeek(out var existingUrl) &&
                             !string.IsNullOrWhiteSpace(existingUrl) &&
-                            TryGetSearchParameterInfo(existingUrl, uriDictionary, stagedUriDictionary, out var sp) &&
+                            uriDictionary.TryGetValue(existingUrl, out var sp) &&
                             sp != null)
                         {
                             if (searchParam.Type != sp.Type)
@@ -575,17 +469,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                             }
                         }
 
-                        var existingUrls = new List<string>();
-                        var list = new List<SearchParameterInfo>();
-                        foreach (string url in existing)
-                        {
-                            if (!string.IsNullOrWhiteSpace(url) &&
-                                TryGetSearchParameterInfo(url, uriDictionary, stagedUriDictionary, out SearchParameterInfo existingSp))
+                        var existingUrls = existing
+                            .Where(url =>
                             {
-                                existingUrls.Add(url);
-                                list.Add(existingSp);
-                            }
-                        }
+                                if (string.IsNullOrWhiteSpace(url))
+                                {
+                                    return false;
+                                }
+
+                                return uriDictionary.TryGetValue(url, out SearchParameterInfo _);
+                            })
+                            .ToList();
+
+                        var list = existingUrls
+                            .Select(url => uriDictionary[url])
+                            .ToList();
 
                         if (!existingUrls.Contains(searchParamUrl, StringComparer.Ordinal))
                         {
@@ -607,9 +505,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     });
             }
 
-            pendingResourceTypeDictionaries[resourceType] = searchParameterDictionary;
+            if (!resourceTypeDictionary.TryAdd(resourceType, searchParameterDictionary))
+            {
+                resourceTypeDictionary[resourceType] = searchParameterDictionary;
+            }
 
-            builtResourceTypes[resourceType] = results;
+            definitionsBuiltInThisCall[resourceType] = results;
 
             return results;
         }

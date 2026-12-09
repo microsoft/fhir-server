@@ -390,7 +390,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
                 searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
                 searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
-                searchOptions.MaxItemCount = 100;
+                searchOptions.MaxItemCount = 10;
                 searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
                 if (continuationToken != null)
                 {
@@ -402,140 +402,40 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                 if (result?.Results != null)
                 {
-                    var page = new List<ITypedElement>();
-                    bool hasBaseResourceTypeParam = false;
-
-                    foreach (var entry in result.Results)
+                    foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
                     {
                         try
                         {
-                            ITypedElement searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
-                            if (!hasBaseResourceTypeParam && TargetsBaseResourceType(searchParam))
+                            SearchParameterDefinitionBuilder.Build(
+                                new List<ITypedElement>() { searchParam },
+                                UrlLookup,
+                                TypeLookup,
+                                _modelInfoProvider,
+                                _searchParameterComparer,
+                                _logger);
+
+                            totalLoaded++;
+                        }
+                        catch (FhirException ex)
+                        {
+                            var issueDetails = new StringBuilder();
+                            foreach (OperationOutcomeIssue issue in ex.Issues)
                             {
-                                hasBaseResourceTypeParam = true;
+                                issueDetails.Append(issue.Diagnostics).Append("; ");
                             }
 
-                            page.Add(searchParam);
+                            _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
                         }
-                        catch (Exception ex) when (IsRecoverable(ex))
+                        catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
                         {
-                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {ResourceId} from data store.", entry.Resource?.ResourceId);
+                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
                         }
-                    }
-
-                    if (page.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    if (hasBaseResourceTypeParam)
-                    {
-                        // Preserve per-parameter precedence when a page contains Resource/DomainResource-level parameters.
-                        foreach (ITypedElement searchParam in page)
-                        {
-                            LoadBatch(new List<ITypedElement> { searchParam });
-                        }
-                    }
-                    else
-                    {
-                        LoadBatch(page);
                     }
                 }
             }
             while (continuationToken != null);
 
             _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
-
-            void LoadBatch(IReadOnlyList<ITypedElement> batch)
-            {
-                if (batch.Count == 1)
-                {
-                    ITypedElement searchParam = batch[0];
-                    try
-                    {
-                        SearchParameterDefinitionBuilder.Build(
-                            batch,
-                            UrlLookup,
-                            TypeLookup,
-                            _modelInfoProvider,
-                            _searchParameterComparer,
-                            _logger);
-
-                        totalLoaded++;
-                    }
-                    catch (FhirException ex)
-                    {
-                        var issueDetails = new StringBuilder();
-                        foreach (OperationOutcomeIssue issue in ex.Issues)
-                        {
-                            issueDetails.Append(issue.Diagnostics).Append("; ");
-                        }
-
-                        _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
-                    }
-                    catch (Exception ex) when (IsRecoverable(ex))
-                    {
-                        _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
-                    }
-
-                    return;
-                }
-
-                try
-                {
-                    SearchParameterDefinitionBuilder.Build(
-                        batch,
-                        UrlLookup,
-                        TypeLookup,
-                        _modelInfoProvider,
-                        _searchParameterComparer,
-                        _logger);
-
-                    totalLoaded += batch.Count;
-                }
-                catch (Exception ex) when (IsRecoverable(ex))
-                {
-                    // Bisect failed pages so valid entries still batch while isolating invalid ones.
-                    int mid = batch.Count / 2;
-                    var left = new List<ITypedElement>(mid);
-                    for (int i = 0; i < mid; i++)
-                    {
-                        left.Add(batch[i]);
-                    }
-
-                    var right = new List<ITypedElement>(batch.Count - mid);
-                    for (int i = mid; i < batch.Count; i++)
-                    {
-                        right.Add(batch[i]);
-                    }
-
-                    LoadBatch(left);
-                    LoadBatch(right);
-                }
-            }
-        }
-
-        private static bool IsRecoverable(Exception ex)
-        {
-            return ex is not OutOfMemoryException &&
-                ex is not StackOverflowException &&
-                ex is not ThreadAbortException &&
-                ex is not OperationCanceledException;
-        }
-
-        private static bool TargetsBaseResourceType(ITypedElement searchParam)
-        {
-            foreach (ITypedElement baseElement in searchParam.Children("base"))
-            {
-                if (baseElement.Value is string baseType &&
-                    (string.Equals(baseType, KnownResourceTypes.Resource, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(baseType, KnownResourceTypes.DomainResource, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private bool TryGetFromTypeLookup(string resourceType, string code, out SearchParameterInfo searchParameter)

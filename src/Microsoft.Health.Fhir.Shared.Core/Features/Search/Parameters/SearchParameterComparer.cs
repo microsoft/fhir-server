@@ -222,6 +222,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
                 return cached;
             }
 
+            // Cache successful parses only so invalid expressions continue to throw and log on every call.
             var flattened = new List<Expression>();
             Flatten(_compiler.Parse(expression), flattened);
 
@@ -231,6 +232,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             }
 
             Expression[] snapshot = flattened.ToArray();
+
+            // Clear-all is an intentional memory bound rather than an LRU. Under concurrency, Count/Clear/TryAdd
+            // is a soft threshold; dropping an entry only costs a reparse and never changes the result.
             if (_flattenedExpressions.Count >= MaxCachedExpressions)
             {
                 _flattenedExpressions.Clear();
