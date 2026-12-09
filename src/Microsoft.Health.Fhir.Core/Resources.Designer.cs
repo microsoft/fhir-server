@@ -1962,7 +1962,7 @@ namespace Microsoft.Health.Fhir.Core {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to The granted SMART scope restricts access using the search parameter &apos;{0}&apos; with a code value that contains characters that are not supported. Token codes in SMART scopes may contain only characters from the Windows-1252 (Latin1) character set..
+        ///   Looks up a localized string similar to The granted SMART scope restricts access using the search parameter &apos;{0}&apos; with a code value that contains characters that are not supported. Token codes in SMART scopes may contain only characters from the Windows-1252 (Latin1) character set, excluding &apos;?&apos;..
         /// </summary>
         internal static string SmartScopeTokenCodeCharactersNotSupported {
             get {

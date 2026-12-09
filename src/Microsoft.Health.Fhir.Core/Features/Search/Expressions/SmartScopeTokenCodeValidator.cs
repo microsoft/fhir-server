@@ -16,13 +16,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
     /// Rejects SMART scope constraints whose token code values contain characters outside the Windows-1252 (Latin1)
     /// character set. Token codes are indexed in that character set, so other characters are stored as '?' or a
     /// best-fit substitute and different codes compare equal. A scope constraint such as <c>code=日本</c> would then
-    /// also grant access to resources with code <c>中国</c>. Ordinary search predicates are not validated here.
+    /// also grant access to resources with code <c>中国</c>. '?' is rejected too, because it is the substitute stored for
+    /// unsupported characters, so a scope code of <c>??</c> would match a resource coded <c>日本</c>. Ordinary search
+    /// predicates are not validated here.
     /// </summary>
     internal sealed class SmartScopeTokenCodeValidator : DefaultExpressionVisitor<SearchParameterInfo, string>
     {
-        // Windows-1252: ASCII, Latin-1 Supplement (0xA0-0xFF), and the characters it maps into 0x80-0x9F.
-        private static readonly System.Buffers.SearchValues<char> Windows1252Characters = System.Buffers.SearchValues.Create(
-            new string(Enumerable.Range(0, 0x80).Concat(Enumerable.Range(0xA0, 0x60)).Select(i => (char)i).ToArray()) +
+        // Windows-1252: ASCII, Latin-1 Supplement (0xA0-0xFF), and the characters it maps into 0x80-0x9F, excluding '?'.
+        private static readonly System.Buffers.SearchValues<char> SupportedCharacters = System.Buffers.SearchValues.Create(
+            new string(Enumerable.Range(0, 0x80).Concat(Enumerable.Range(0xA0, 0x60)).Where(i => i != '?').Select(i => (char)i).ToArray()) +
             "\u20AC\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u017D\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u017E\u0178");
 
         private static readonly SmartScopeTokenCodeValidator Instance = new SmartScopeTokenCodeValidator();
@@ -40,7 +42,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
         /// <param name="scopeExpression">The parsed scope search parameter.</param>
         /// <param name="parameterName">The scope search parameter name, reported when no search parameter encloses the value.</param>
         /// <returns>The scope expression with token code equality comparisons marked as requiring a binary match.</returns>
-        /// <exception cref="BadRequestException">A token code value is outside the Windows-1252 character set.</exception>
+        /// <exception cref="BadRequestException">A token code value is outside the Windows-1252 character set or contains '?'.</exception>
         public static Expression ValidateAndRequireBinaryMatch(Expression scopeExpression, string parameterName)
         {
             EnsureArg.IsNotNull(scopeExpression, nameof(scopeExpression));
@@ -64,7 +66,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
 
         public override string VisitString(StringExpression expression, SearchParameterInfo context)
         {
-            if (expression.FieldName == FieldName.TokenCode && !IsWindows1252(expression.Value))
+            if (expression.FieldName == FieldName.TokenCode && !IsSupported(expression.Value))
             {
                 return context?.Code ?? string.Empty;
             }
@@ -72,9 +74,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
             return null;
         }
 
-        internal static bool IsWindows1252(string value)
+        internal static bool IsSupported(string value)
         {
-            return value == null || !value.AsSpan().ContainsAnyExcept(Windows1252Characters);
+            return value == null || !value.AsSpan().ContainsAnyExcept(SupportedCharacters);
         }
 
         private sealed class BinaryMatchRewriter : ExpressionRewriter<object>

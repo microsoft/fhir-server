@@ -1200,6 +1200,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(KnownResourceTypes.All, "頭暈")]
         [InlineData(KnownResourceTypes.All, "Ω")]
         [InlineData(KnownResourceTypes.All, "😀")]
+        [InlineData(KnownResourceTypes.All, "??")]
+        [InlineData(KnownResourceTypes.Observation, "a?b")]
         public void GivenAScopeTokenCodeOutsideWindows1252_WhenCreated_ThenRequestIsRejected(string scopeResourceType, string code)
         {
             SearchOptionsFactory factory = CreateFactory(
@@ -1240,7 +1242,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(KnownResourceTypes.Observation, "8867-4")]
         [InlineData(KnownResourceTypes.Observation, "café")]
         [InlineData(KnownResourceTypes.All, "€™")]
-        [InlineData(KnownResourceTypes.All, "?")]
         public void GivenAScopeTokenCodeWithinWindows1252_WhenCreated_ThenScopePredicateIsApplied(string scopeResourceType, string code)
         {
             SearchOptionsFactory factory = CreateFactory(

@@ -751,13 +751,16 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                     Assert.Equal(expectedId, Assert.Single(scopedResults.Results).Resource.ResourceId);
                 }
 
-                // A scope code that the token code column cannot store is rejected rather than matching other codes.
-                ConfigureFhirRequestContext(
-                    _contextAccessor,
-                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", $"{prefix}日本"))) },
-                    applyFineGrainedAccessControlWithSearchParameters: true);
+                // Scope codes that the token code column cannot store, or that contain its '?' substitute, are rejected rather than matching other codes.
+                foreach (string unsupportedCode in new[] { $"{prefix}日本", $"{prefix}??" })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", unsupportedCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
 
-                await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
+                    await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
+                }
 
                 // A caller's own code keeps normal search behavior in a SMART request.
                 ConfigureFhirRequestContext(

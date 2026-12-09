@@ -1036,7 +1036,7 @@
     <comment>{0} is the code of the search parameter the SMART clinical scope depends on.</comment>
   </data>
   <data name="SmartScopeTokenCodeCharactersNotSupported" xml:space="preserve">
-    <value>The granted SMART scope restricts access using the search parameter '{0}' with a code value that contains characters that are not supported. Token codes in SMART scopes may contain only characters from the Windows-1252 (Latin1) character set.</value>
+    <value>The granted SMART scope restricts access using the search parameter '{0}' with a code value that contains characters that are not supported. Token codes in SMART scopes may contain only characters from the Windows-1252 (Latin1) character set, excluding '?'.</value>
     <comment>{0} is the code of the search parameter the SMART clinical scope depends on.</comment>
   </data>
   <data name="SmartScopeChainedSearchNotEnforceable" xml:space="preserve">
