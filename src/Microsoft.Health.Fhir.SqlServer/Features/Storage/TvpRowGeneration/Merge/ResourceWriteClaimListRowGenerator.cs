@@ -25,29 +25,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             row => HashCode.Combine(row.ResourceSurrogateId, row.ClaimTypeId, row.ClaimValue));
 
         private readonly ISqlServerFhirModel _model;
-        private readonly SearchParameterToSearchValueTypeMap _searchParameterTypeMap;
 
-        public ResourceWriteClaimListRowGenerator(ISqlServerFhirModel model, SearchParameterToSearchValueTypeMap searchParameterTypeMap)
+        public ResourceWriteClaimListRowGenerator(ISqlServerFhirModel model)
         {
             EnsureArg.IsNotNull(model, nameof(model));
-            EnsureArg.IsNotNull(searchParameterTypeMap, nameof(searchParameterTypeMap));
 
             _model = model;
-            _searchParameterTypeMap = searchParameterTypeMap;
         }
 
         public IEnumerable<ResourceWriteClaimListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> resources)
         {
             foreach (var merge in resources.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
             {
-                var resource = merge.ResourceWrapper;
-
-                var resourceMetadata = new ResourceMetadata(
-                    resource.CompartmentIndices,
-                    resource.SearchIndices?.Where(e => e.SearchParameter.VectorConfig == null).ToLookup(e => _searchParameterTypeMap.GetSearchValueType(e)),
-                    resource.LastModifiedClaims);
-
-                IReadOnlyCollection<KeyValuePair<string, string>> writeClaims = resourceMetadata.WriteClaims;
+                IReadOnlyCollection<KeyValuePair<string, string>> writeClaims = merge.ResourceWrapper.LastModifiedClaims;
                 if (writeClaims == null)
                 {
                     continue;

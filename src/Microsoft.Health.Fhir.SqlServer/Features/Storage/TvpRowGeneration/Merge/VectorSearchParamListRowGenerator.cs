@@ -19,9 +19,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 {
     internal sealed class VectorSearchParamListRowGenerator : ITableValuedParameterRowGenerator<IReadOnlyList<MergeResourceWrapper>, VectorSearchParamListRow>
     {
+        private static readonly RecyclableMemoryStreamManager MemoryStreamManager = new RecyclableMemoryStreamManager(
+            new RecyclableMemoryStreamManager.Options
+            {
+                MaximumSmallPoolFreeBytes = 16 * 1024 * 1024,
+            });
+
         private readonly SqlServerFhirModel _model;
         private readonly ICompressedRawResourceConverter _compressedRawResourceConverter;
-        private readonly RecyclableMemoryStreamManager _memoryStreamManager;
 
         public VectorSearchParamListRowGenerator(
             SqlServerFhirModel model,
@@ -29,7 +34,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
         {
             _model = EnsureArg.IsNotNull(model, nameof(model));
             _compressedRawResourceConverter = EnsureArg.IsNotNull(compressedRawResourceConverter, nameof(compressedRawResourceConverter));
-            _memoryStreamManager = new RecyclableMemoryStreamManager();
         }
 
         public IEnumerable<VectorSearchParamListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> resources)
@@ -53,7 +57,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
                             continue;
                         }
 
-                        using var stream = new RecyclableMemoryStream(_memoryStreamManager, tag: nameof(VectorSearchParamListRowGenerator));
+                        using var stream = MemoryStreamManager.GetStream(tag: nameof(VectorSearchParamListRowGenerator));
                         _compressedRawResourceConverter.WriteCompressedRawResource(stream, chunk.ChunkText);
                         stream.Seek(0, SeekOrigin.Begin);
 
