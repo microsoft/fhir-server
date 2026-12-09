@@ -9,7 +9,6 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.FhirPath;
-using Hl7.Fhir.Serialization;
 using Hl7.FhirPath;
 using Medino;
 using Microsoft.Extensions.DependencyInjection;
@@ -47,17 +46,19 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
         public static FhirPathCompiler Compiler { get; } = new FhirPathCompiler();
 
-        internal static Hl7.Fhir.Model.SearchParameter CreateLegacyVectorParameter() =>
-            new FhirJsonParser().Parse<Hl7.Fhir.Model.SearchParameter>(
-                """
+        internal static RawResource CreateStoredSpecialParameter(string extensionUrl = "http://microsoft.com/fhir/StructureDefinition/vector-search-config") =>
+            new RawResource(
+                $$"""
                 {
                   "resourceType":"SearchParameter","id":"legacy-vector","url":"https://example.org/SearchParameter/legacy-vector",
                   "name":"LegacyVector","code":"legacy-vector","status":"active","description":"Search patient family names",
                   "base":["Patient"],"type":"special","expression":"Patient.name.family",
-                  "extension":[{"url":"http://microsoft.com/fhir/StructureDefinition/vector-search-config",
+                  "extension":[{"url":"{{extensionUrl}}",
                                 "extension":[{"url":"extractionPolicy","valueCode":"concatenate"}]}]
                 }
-                """);
+                """,
+                FhirResourceFormat.Json,
+                isMetaSet: false);
 
         public async Task<SearchParameterDefinitionManager> GetSearchDefinitionManagerAsync()
         {

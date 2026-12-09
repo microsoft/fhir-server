@@ -20,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
@@ -179,8 +180,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [InlineData(false, SearchParameterStatus.Supported)]
         public async Task GivenPersistedVectorParameter_WhenLoadingOrRefreshing_ThenItCannotBeSearchedOrIndexed(bool startup, SearchParameterStatus storedStatus)
         {
-            var vector = SearchParameterFixtureData.CreateLegacyVectorParameter();
-            var result = GetSearchResultFromSearchParam(vector, null);
+            var rawResource = SearchParameterFixtureData.CreateStoredSpecialParameter();
+            var vector = new SearchParameterWrapper(rawResource.ToITypedElement(ModelInfoProvider.Instance));
+            var result = GetSearchResultFromSearchParam(rawResource, null);
             var status = new ResourceSearchParameterStatus { Uri = new Uri(vector.Url), Status = storedStatus, LastUpdated = DateTimeOffset.UtcNow };
             _searchParameterStatusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
                 .Returns(new[] { status, new ResourceSearchParameterStatus { Uri = new Uri(ResourceId), Status = SearchParameterStatus.Enabled } });
@@ -778,6 +780,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                     FhirResourceFormat.Json,
                     false);
 
+            return GetSearchResultFromSearchParam(rawResource, continuationToken);
+        }
+
+        private static SearchResult GetSearchResultFromSearchParam(RawResource rawResource, string continuationToken)
+        {
             var wrapper = new ResourceWrapper(
                 new ResourceElement(
                     rawResource.ToITypedElement(ModelInfoProvider.Instance)),

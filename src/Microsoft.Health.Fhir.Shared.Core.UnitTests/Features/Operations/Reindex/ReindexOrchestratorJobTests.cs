@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
@@ -1260,7 +1261,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
         [Fact]
         public async Task GivenSupportedLegacyVectorParameter_WhenReindexRuns_ThenNoJobsAreCreatedAndItsStoredStatusIsNotChanged()
         {
-            var element = SearchParameterFixtureData.CreateLegacyVectorParameter().ToTypedElement();
+            var element = SearchParameterFixtureData.CreateStoredSpecialParameter().ToITypedElement(ModelInfoProvider.Instance);
             var parameter = new SearchParameterInfo(new SearchParameterWrapper(element));
             var url = parameter.Url.OriginalString;
             _searchParameterStatusManager.GetAllSearchParameterStatuses(_cancellationToken)

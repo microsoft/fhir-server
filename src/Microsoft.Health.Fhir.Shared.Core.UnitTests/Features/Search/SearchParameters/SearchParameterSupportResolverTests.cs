@@ -5,8 +5,9 @@
 
 using System;
 using System.Threading.Tasks;
-using Hl7.Fhir.ElementModel;
+using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -33,13 +34,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [Fact]
         public void GivenSpecialParametersWithStringExpressions_WhenResolvingSupport_ThenOnlyTheLegacyVectorDefinitionIsExcluded()
         {
-            var resource = SearchParameterFixtureData.CreateLegacyVectorParameter();
-            var legacy = new SearchParameterInfo(new SearchParameterWrapper(resource.ToTypedElement()));
-            resource.Extension.Clear();
-            var ordinary = new SearchParameterInfo(new SearchParameterWrapper(resource.ToTypedElement()));
+            var legacy = SearchParameterFixtureData.CreateStoredSpecialParameter();
+            var ordinary = SearchParameterFixtureData.CreateStoredSpecialParameter("https://example.org/unrelated");
 
-            Assert.Equal((false, false), _resolver.IsSearchParameterSupported(legacy));
-            Assert.Equal((true, false), _resolver.IsSearchParameterSupported(ordinary));
+            static SearchParameterInfo ReadDefinition(RawResource resource) =>
+                new SearchParameterInfo(new SearchParameterWrapper(resource.ToITypedElement(ModelInfoProvider.Instance)));
+
+            Assert.Equal((false, false), _resolver.IsSearchParameterSupported(ReadDefinition(legacy)));
+            Assert.Equal((true, false), _resolver.IsSearchParameterSupported(ReadDefinition(ordinary)));
         }
 
         [Fact]
