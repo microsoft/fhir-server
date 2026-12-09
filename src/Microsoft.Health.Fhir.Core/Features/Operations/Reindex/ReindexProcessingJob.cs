@@ -301,6 +301,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
 
             foreach (var resource in resources)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _resourceWrapperFactory.Update(resource);
             }
 
@@ -314,6 +315,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
                     resources[i].UpdateSearchIndices(computedIndices[i]);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 return await store.BulkUpdateSearchParameterIndicesAsync(resources, cancellationToken);
             });
             if (warnings?.Count > 0)

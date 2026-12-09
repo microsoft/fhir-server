@@ -16,6 +16,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 {
     internal class SearchParameterWrapper
     {
+        private const string VectorSearchConfigUrl = "http://microsoft.com/fhir/StructureDefinition/vector-search-config";
+
         private readonly Lazy<string> _url;
         private readonly Lazy<IReadOnlyList<ITypedElement>> _component;
         private readonly Lazy<string> _expression;
@@ -37,6 +39,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
             _url = new Lazy<string>(() => searchParameter.Scalar("url")?.ToString());
             _expression = new Lazy<string>(() => searchParameter.Scalar("expression")?.ToString());
             _type = new Lazy<string>(() => searchParameter.Scalar("type")?.ToString());
+            HasVectorSearchConfig = searchParameter.Children("extension")
+                .Any(extension => string.Equals(extension.GetStringScalar("url"), VectorSearchConfigUrl, StringComparison.Ordinal));
 
             _base = new Lazy<IReadOnlyList<string>>(() => searchParameter.Select("base")?.AsStringValues().ToArray());
             _component = new Lazy<IReadOnlyList<ITypedElement>>(() => searchParameter.Select("component")?.ToArray());
@@ -54,6 +58,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers
 #pragma warning restore CA1056 // URI-like properties should not be strings
 
         public string Type => _type.Value;
+
+        public bool HasVectorSearchConfig { get; }
 
         public string Expression => _expression.Value;
 

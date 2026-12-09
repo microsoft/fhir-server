@@ -2,7 +2,7 @@
 
 **Status**: Proposed
 **Date**: 2026-08-23
-**Revised**: 2026-12-03
+**Revised**: 2026-12-09
 **Feature**: SQL semantic search
 
 ## Context
@@ -99,7 +99,11 @@ feature's own tests.
 ## Consequences
 
 - Semantic search is not available. The vector table, table type and procedure parameters stay
-  installed and unused; resource writes send no vector rows.
+  installed and unused; resource writes send no vector rows. Previously stored `special`
+  SearchParameters with the vector configuration extension remain available for administration,
+  but this server does not search or index them, even if their stored status is `Enabled` or
+  `Supported`. A SMART scope cannot use one as an enforceable constraint. Rollback does not
+  rewrite those stored statuses.
 - The reverted application layer is preserved in history as commit `9f65f21df`; the branch
   `users/jaerwin/semantic-search-mvp-snapshot` marks the last `main` commit that contained it.
   Re-introduce it by reverting the commit that reverted #5803, not by merging the original branch or

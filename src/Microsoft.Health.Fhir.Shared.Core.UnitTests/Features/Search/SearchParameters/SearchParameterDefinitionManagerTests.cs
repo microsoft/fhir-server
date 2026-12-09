@@ -23,8 +23,10 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Features.Search.Expressions.Parsers;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Context;
@@ -151,7 +153,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             var searchParameterDataStoreValidator = Substitute.For<IDataStoreSearchParameterValidator>();
             searchParameterDataStoreValidator.ValidateSearchParameter(Arg.Any<SearchParameterInfo>(), out Arg.Any<string>()).Returns(true, null);
 
-            var searchService = Substitute.For<ISearchService>();
             var fhirDataStore = Substitute.For<IFhirDataStore>();
 
             _searchParameterOperations = new SearchParameterOperations(
@@ -160,7 +161,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 ModelInfoProvider.Instance,
                 _searchParameterSupportResolver,
                 searchParameterDataStoreValidator,
-                searchService.CreateMockScopeProvider(),
+                mockScopeProvider,
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterOperations>.Instance);
         }
@@ -171,6 +172,51 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        [Theory]
+        [InlineData(true, SearchParameterStatus.Enabled)]
+        [InlineData(false, SearchParameterStatus.Enabled)]
+        [InlineData(false, SearchParameterStatus.Supported)]
+        public async Task GivenPersistedVectorParameter_WhenLoadingOrRefreshing_ThenItCannotBeSearchedOrIndexed(bool startup, SearchParameterStatus storedStatus)
+        {
+            var vector = SearchParameterFixtureData.CreateLegacyVectorParameter();
+            var result = GetSearchResultFromSearchParam(vector, null);
+            var status = new ResourceSearchParameterStatus { Uri = new Uri(vector.Url), Status = storedStatus, LastUpdated = DateTimeOffset.UtcNow };
+            _searchParameterStatusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { status, new ResourceSearchParameterStatus { Uri = new Uri(ResourceId), Status = SearchParameterStatus.Enabled } });
+
+            if (startup)
+            {
+                _searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>()).Returns(result);
+                await _searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
+                var newlyLoaded = _searchParameterDefinitionManager.GetSearchParameter(vector.Url);
+                Assert.False(newlyLoaded.IsSearchable);
+                Assert.False(newlyLoaded.IsSupported);
+                await _manager.EnsureInitializedAsync(CancellationToken.None);
+            }
+            else
+            {
+                _searchService.SearchAsync(KnownResourceTypes.SearchParameter, Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>())
+                    .Returns(result);
+                await _searchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+            }
+
+            Assert.Equal(SearchParameterStatus.Unsupported, _searchParameterDefinitionManager.GetSearchParameter(vector.Url).SearchParameterStatus);
+            Assert.Equal(storedStatus, status.Status);
+            var indexed = new SupportedSearchParameterDefinitionManager(_searchParameterDefinitionManager).GetSearchParameters(KnownResourceTypes.Patient);
+            Assert.DoesNotContain(indexed, p => p.Code == vector.Code);
+            Assert.Contains(indexed, p => p.Code == "_id");
+
+            var searchable = new SearchableSearchParameterDefinitionManager(_searchParameterDefinitionManager, _fhirRequestContextAccessor);
+            var parser = new ExpressionParser(() => searchable, new SearchParameterExpressionParser(Substitute.For<IReferenceSearchValueParser>()));
+            string[] types = { KnownResourceTypes.Patient };
+            Assert.NotNull(parser.Parse(types, "_id", "example"));
+            Assert.Throws<SearchParameterNotSupportedException>(() => parser.Parse(types, vector.Code, "example"));
+            _fhirRequestContext.IncludePartiallyIndexedSearchParams = true;
+            Assert.Throws<SearchParameterNotSupportedException>(() => parser.Parse(types, vector.Code + ":missing", "true"));
+            Assert.False(SearchOptionsFactory.TryParseScopeParameter(parser, Tuple.Create(vector.Code, "example"), types[0], new(), out string unenforceable));
+            Assert.Equal(vector.Code, unenforceable);
+        }
 
         [Fact]
         public async Task GivenSupportedParams_WhenGettingSupported_ThenSupportedParamsReturned()

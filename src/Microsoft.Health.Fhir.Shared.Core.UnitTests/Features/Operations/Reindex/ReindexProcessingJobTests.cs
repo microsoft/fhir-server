@@ -395,6 +395,21 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
                 Arg.Any<CancellationToken>());
         }
 
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task GivenCancellationDuringIndexing_WhenReindexing_ThenNoFurtherResourcesAreIndexedOrWritten(int cancelAt)
+        {
+            var resources = new[] { CreateSearchResultEntry("1", "Patient").Resource, CreateSearchResultEntry("2", "Patient").Resource };
+            _resourceWrapperFactory.When(factory => factory.Update(resources[cancelAt])).Do(_ => _cancellationTokenSource.Cancel());
+            var job = _reindexProcessingJobTaskFactory();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken));
+
+            _resourceWrapperFactory.Received(cancelAt + 1).Update(Arg.Any<ResourceWrapper>());
+            await _fhirDataStore.DidNotReceiveWithAnyArgs().BulkUpdateSearchParameterIndicesAsync(default, default);
+        }
+
         [Fact]
         public async Task GivenTheFirstWriteAttemptIsThrottled_WhenExecuted_ThenIndexingIsNotRepeatedAndTheRetryWarningsAreReported()
         {

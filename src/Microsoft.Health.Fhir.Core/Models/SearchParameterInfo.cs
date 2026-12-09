@@ -70,6 +70,14 @@ namespace Microsoft.Health.Fhir.Core.Models
             Code = wrapper.Code;
             Type = searchParamType;
             Url = new Uri(wrapper.Url);
+            IsLegacyVectorParameter = Type == SearchParamType.Special && wrapper.HasVectorSearchConfig;
+            if (IsLegacyVectorParameter)
+            {
+                // A definition can be visible between materialization and applying its persisted status.
+                IsSupported = false;
+                IsSearchable = false;
+            }
+
             Expression = wrapper.Expression;
             Description = wrapper.Description;
             Component = components;
@@ -106,6 +114,8 @@ namespace Microsoft.Health.Fhir.Core.Models
         public Uri Url { get; }
 
         public SearchParamType Type { get; set; }
+
+        internal bool IsLegacyVectorParameter { get; }
 
         /// <summary>
         /// Gets the temporal leaf type derived from the active model during definition loading.
@@ -150,6 +160,11 @@ namespace Microsoft.Health.Fhir.Core.Models
         /// Returns true if this parameter is defined by the FHIR specification (out-of-the-box) and should not be modified or deleted by users
         /// </summary>
         public bool IsSystemDefined { get; set; }
+
+        internal SearchParameterStatus GetEffectiveStatus(SearchParameterStatus storedStatus) =>
+            IsLegacyVectorParameter && storedStatus is SearchParameterStatus.Supported or SearchParameterStatus.Enabled
+                ? SearchParameterStatus.Unsupported
+                : storedStatus;
 
         public bool Equals([AllowNull] SearchParameterInfo other)
         {

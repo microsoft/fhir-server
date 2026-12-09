@@ -67,7 +67,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             {
                 if (parameters.TryGetValue(p.Url?.OriginalString, out ResourceSearchParameterStatus result))
                 {
-                    var tempStatus = EvaluateSearchParamStatus(result);
+                    var tempStatus = EvaluateSearchParamStatus(p, result);
 
                     if (result.Status == SearchParameterStatus.Unsupported)
                     {
@@ -81,13 +81,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
                         p.IsSupported != tempStatus.IsSupported ||
                         p.IsPartiallySupported != tempStatus.IsPartiallySupported ||
                         p.SortStatus != result.SortStatus ||
-                        p.SearchParameterStatus != result.Status)
+                        p.SearchParameterStatus != tempStatus.Status)
                     {
                         p.IsSearchable = tempStatus.IsSearchable;
                         p.IsSupported = tempStatus.IsSupported;
                         p.IsPartiallySupported = tempStatus.IsPartiallySupported;
                         p.SortStatus = result.SortStatus;
-                        p.SearchParameterStatus = result.Status;
+                        p.SearchParameterStatus = tempStatus.Status;
 
                         updated.Add(p);
                     }
@@ -198,13 +198,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             {
                 if (_searchParameterDefinitionManager.TryGetSearchParameter(paramStatus.Uri.OriginalString, out var param))
                 {
-                    var tempStatus = EvaluateSearchParamStatus(paramStatus);
+                    var tempStatus = EvaluateSearchParamStatus(param, paramStatus);
 
                     param.IsSearchable = tempStatus.IsSearchable;
                     param.IsSupported = tempStatus.IsSupported;
                     param.IsPartiallySupported = tempStatus.IsPartiallySupported;
                     param.SortStatus = paramStatus.SortStatus;
-                    param.SearchParameterStatus = paramStatus.Status;
+                    param.SearchParameterStatus = tempStatus.Status;
                     updated.Add(param);
                 }
                 else if (!updatedSearchParameterStatus.Any(p => p.Uri.Equals(paramStatus.Uri) && (p.Status == SearchParameterStatus.Deleted || p.Status == SearchParameterStatus.Disabled)))
@@ -236,12 +236,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             }
         }
 
-        private static TempStatus EvaluateSearchParamStatus(ResourceSearchParameterStatus paramStatus)
+        private static TempStatus EvaluateSearchParamStatus(SearchParameterInfo parameter, ResourceSearchParameterStatus paramStatus)
         {
+            // Keep the stored definition and its lifecycle intact for other versions and administrative deletion.
+            // Only this server's effective search/index state (including the reindex hash) is unsupported.
             TempStatus tempStatus;
-            tempStatus.IsSearchable = paramStatus.Status == SearchParameterStatus.Enabled;
-            tempStatus.IsSupported = paramStatus.Status == SearchParameterStatus.Supported || paramStatus.Status == SearchParameterStatus.Enabled;
-            tempStatus.IsPartiallySupported = paramStatus.IsPartiallySupported;
+            tempStatus.Status = parameter.GetEffectiveStatus(paramStatus.Status);
+            tempStatus.IsSearchable = tempStatus.Status == SearchParameterStatus.Enabled;
+            tempStatus.IsSupported = tempStatus.Status == SearchParameterStatus.Supported || tempStatus.Status == SearchParameterStatus.Enabled;
+            tempStatus.IsPartiallySupported = !parameter.IsLegacyVectorParameter && paramStatus.IsPartiallySupported;
 
             return tempStatus;
         }
@@ -258,6 +261,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
 
         private struct TempStatus
         {
+            public SearchParameterStatus Status;
             public bool IsSearchable;
             public bool IsSupported;
             public bool IsPartiallySupported;
