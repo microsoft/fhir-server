@@ -99,6 +99,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly SearchParameterInfo _fakeLastUpdate = new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated);
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IFhirDataStore _fhirDataStore;
+        private readonly Lazy<byte> _numberOfShards;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
         private readonly IVectorSearchQueryProcessor _vectorSearchQueryProcessor;
         private readonly IApproximateVectorSearchProvider _approximateVectorSearchProvider;
@@ -198,6 +199,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _fhirSqlServerConfiguration = EnsureArg.IsNotNull(fhirSqlServerConfiguration, nameof(fhirSqlServerConfiguration));
             _coreFeatureConfiguration = EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
             _fhirDataStore = fhirDataStore;
+            _numberOfShards = new Lazy<byte>(() => fhirDataStore is SqlServerFhirDataStore store ? store.GetNumberOfShards() : (byte)1);
             _model = model;
             _sqlRootExpressionRewriter = sqlRootExpressionRewriter;
             _instantDateTimeRewriter = instantDateTimeRewriter;
@@ -255,6 +257,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
+            if (_numberOfShards.Value > 1)
+            {
+                ValidateShardedSearch(searchOptions);
+            }
+
             if (_vectorSearchQueryProcessor != null)
             {
                 sqlSearchOptions.PreparedVectorQuery = await _vectorSearchQueryProcessor.PrepareAsync(sqlSearchOptions.Expression, cancellationToken);
@@ -446,7 +453,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             if (sqlSearchOptions.IncludeTotal == TotalType.Accurate && !sqlSearchOptions.CountOnly)
             {
                 // If this is the first page and there aren't any more pages
-                if (isFirstPage && searchResult.ContinuationToken == null)
+                if (_numberOfShards.Value == 1 && isFirstPage && searchResult.ContinuationToken == null)
                 {
                     // Count the match results on the page.
                     searchResult.TotalCount = searchResult.Results.Count(r => r.SearchEntryMode == SearchEntryMode.Match);
@@ -612,13 +619,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 ?.AcceptVisitor(IncludeRewriter.Instance)
                 ?? SqlRootExpression.WithResourceTableExpressions();
             expression = AttachSmartCompartmentMembership(expression, searchExpression, clonedSearchOptions);
+            if (_numberOfShards.Value > 1 && clonedSearchOptions.IsSmartCompartmentSearch)
+            {
+                throw new BadRequestException("SMART compartment searches are not supported across shards.");
+            }
 
             await CreateStats(expression, cancellationToken);
 
             // Reads by resource ids is handled directly via GetAsync().
             // Search result is set only on success, otherwise it is null.
             // SqlServerFhirDataStore uses the same retry class, so it is not needed to call this inside _sqlRetryService.ExecuteSql down below.
-            if (clonedSearchOptions.PreparedVectorQuery == null &&
+            if (_numberOfShards.Value == 1 && clonedSearchOptions.PreparedVectorQuery == null &&
                 await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
             {
                 _logger.LogInformation("Get resources by ids was handled via GetAsync()");
@@ -695,7 +706,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                         try
                         {
-                            SqlSearchQueryResult queryResult = await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
+                            SqlSearchQueryResult queryResult = _numberOfShards.Value > 1
+                                ? await ExecuteShardedSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken)
+                                : await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
                             if (queryResult.TotalCount.HasValue)
                             {
                                 searchResult = new SearchResult(queryResult.TotalCount.Value, clonedSearchOptions.UnsupportedSearchParams);
@@ -826,6 +839,120 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             _logger.LogInformation("Search completed in {ElapsedMilliseconds}ms, query cache enabled: {QueryCacheEnabled}.", stopwatch.ElapsedMilliseconds, reuseQueryPlans);
             return searchResult;
+        }
+
+        internal static void ValidateShardedSearch(SearchOptions searchOptions)
+        {
+            if (!string.IsNullOrEmpty(searchOptions.ContinuationToken) || searchOptions.IsIncludesOperation)
+            {
+                throw new BadRequestException("Continuation tokens and $includes are not supported for sharded searches.");
+            }
+
+            if (searchOptions.Sort.Count > 1 || (searchOptions.Sort.Count == 1 && searchOptions.Sort[0].searchParameterInfo.Name != SearchParameterNames.LastUpdated))
+            {
+                throw new BadRequestException("Only sorting by _lastUpdated is supported for sharded searches.");
+            }
+
+            if (searchOptions.QueryHints != null || searchOptions.IsAsyncOperation ||
+                (searchOptions.Expression?.AcceptVisitor(UnsupportedShardedSearchVisitor.Instance, null) ?? false))
+            {
+                throw new BadRequestException("Query hints, asynchronous searches, includes, chained, SMART compartment and vector searches are not supported across shards.");
+            }
+        }
+
+        private async Task<SqlSearchQueryResult> ExecuteShardedSearchCommandAsync(SqlCommand sqlCommand, SqlSearchOptions searchOptions, bool exportTimeTravel, bool isSortValueNeeded, CancellationToken cancellationToken)
+        {
+            if (_sqlRetryService is not SqlRetryService retryService)
+            {
+                throw new InvalidOperationException("Shard routing requires SqlRetryService.");
+            }
+
+            var tasks = new Task<SqlSearchQueryResult>[_numberOfShards.Value];
+            for (int shardId = 1; shardId < tasks.Length; shardId++)
+            {
+                tasks[shardId] = ExecuteShardAsync(retryService.ForShard(shardId));
+            }
+
+            tasks[0] = ExecuteSearchCommandAsync(sqlCommand, searchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
+            SqlSearchQueryResult[] results = await Task.WhenAll(tasks);
+            return MergeShardQueryResults(searchOptions, results);
+
+            async Task<SqlSearchQueryResult> ExecuteShardAsync(ISqlRetryService shardRetryService)
+            {
+                using var command = CloneSearchCommand(sqlCommand);
+                SqlSearchQueryResult result = null;
+                await shardRetryService.ExecuteSql(
+                    command,
+                    async (cmd, cancel) => result = await ExecuteSearchCommandAsync(cmd, searchOptions, exportTimeTravel, isSortValueNeeded, cancel),
+                    _logger,
+                    null,
+                    cancellationToken,
+                    isReadOnly: true);
+                return result;
+            }
+        }
+
+        internal static SqlCommand CloneSearchCommand(SqlCommand command)
+        {
+            SqlCommand clone = command.Clone();
+            clone.Connection = null;
+            clone.Transaction = null;
+            return clone;
+        }
+
+        internal SqlSearchQueryResult MergeShardQueryResults(SqlSearchOptions searchOptions, IReadOnlyList<SqlSearchQueryResult> shardResults)
+        {
+            if (searchOptions.CountOnly)
+            {
+                if (shardResults.Any(result => !result.TotalCount.HasValue))
+                {
+                    throw new InvalidOperationException("A shard did not return the requested search count.");
+                }
+
+                long count = shardResults.Sum(result => (long)result.TotalCount.Value);
+                if (count > int.MaxValue)
+                {
+                    _logger.LogWarning("Invalid Search Operation (SearchCountResultsExceedLimit)");
+                    throw new InvalidSearchOperationException(string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue));
+                }
+
+                return new SqlSearchQueryResult { TotalCount = (int)count };
+            }
+
+            var comparer = Comparer<(SearchResultEntry Entry, int Shard)>.Create((left, right) =>
+            {
+                foreach (var (parameter, order) in searchOptions.Sort)
+                {
+                    int comparison = parameter.Name switch
+                    {
+                        SearchParameterNames.ResourceType => _model.GetResourceTypeId(left.Entry.Resource.ResourceTypeName).CompareTo(_model.GetResourceTypeId(right.Entry.Resource.ResourceTypeName)),
+                        SearchParameterNames.LastUpdated => left.Entry.Resource.ResourceSurrogateId.CompareTo(right.Entry.Resource.ResourceSurrogateId),
+                        _ => throw new InvalidOperationException("Unsupported sharded search sort."),
+                    };
+                    if (comparison != 0)
+                    {
+                        return order == SortOrder.Ascending ? comparison : -comparison;
+                    }
+                }
+
+                return left.Shard.CompareTo(right.Shard);
+            });
+            var matches = shardResults.SelectMany((result, shard) => result.MatchedResources.Select(entry => (Entry: entry, Shard: shard)))
+                .OrderBy(item => item, comparer)
+                .Take(searchOptions.MaxItemCount)
+                .Select(item => item.Entry)
+                .ToList();
+
+            // Sharded continuation tokens are not supported in this POC. Keep paging state local to each shard.
+            return new SqlSearchQueryResult
+            {
+                MatchedResources = matches,
+                IncludedResources = new List<SearchResultEntry>(),
+                MatchedResourceSurrogateIdStart = matches.Count == 0 ? null : matches[0].Resource.ResourceSurrogateId,
+                ContinuationResourceTypeId = matches.Count == 0 ? null : _model.GetResourceTypeId(matches[^1].Resource.ResourceTypeName),
+                ContinuationResourceSurrogateId = matches.Count == 0 ? null : matches[^1].Resource.ResourceSurrogateId,
+                IsPartial = shardResults.Any(result => result.IsPartial),
+            };
         }
 
         /// <summary>
@@ -3243,7 +3370,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
         }
 
-        private sealed class SqlSearchQueryResult
+        internal sealed class SqlSearchQueryResult
         {
             public int? TotalCount { get; init; }
 
@@ -3262,6 +3389,28 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             public string SortValue { get; init; }
 
             public bool IsPartial { get; init; }
+        }
+
+        private sealed class UnsupportedShardedSearchVisitor : DefaultExpressionVisitor<object, bool>
+        {
+            public static readonly UnsupportedShardedSearchVisitor Instance = new UnsupportedShardedSearchVisitor();
+
+            private UnsupportedShardedSearchVisitor()
+                : base((left, right) => left || right)
+            {
+            }
+
+            public override bool VisitChained(ChainedExpression expression, object context) => true;
+
+            public override bool VisitInclude(IncludeExpression expression, object context) => true;
+
+            public override bool VisitSmartCompartment(SmartCompartmentSearchExpression expression, object context) => true;
+
+            public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
+
+            public override bool VisitNotReferenced(NotReferencedExpression expression, object context) => true;
+
+            public override bool VisitNotReferencing(NotReferencingExpression expression, object context) => true;
         }
 
         private sealed class VectorSearchPresenceVisitor : DefaultExpressionVisitor<object, bool>
