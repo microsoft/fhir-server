@@ -125,6 +125,101 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.DoesNotContain($"{UnavailableParameterCode}=", expression, StringComparison.Ordinal);
         }
 
+        [Theory]
+        [InlineData(AvailableParameterCode + ":not", "loinc-2")]
+        [InlineData(AvailableParameterCode + ":missing", "true")]
+        public void GivenANegatedScopeAndAnotherScopeForTheSameType_WhenCreated_ThenOnlyTheOtherScopeIsApplied(string negatedCode, string negatedValue)
+        {
+            // SQL does not apply a negation inside a scope union leg, so the negated scope is withdrawn.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains($"{AvailableParameterCode}=loinc-1", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain(negatedCode, expression, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(AvailableParameterCode + ":not", "loinc-2")]
+        [InlineData(AvailableParameterCode + ":missing", "true")]
+        public void GivenOnlyANegatedScope_WhenCreated_ThenRequestIsDenied(string negatedCode, string negatedValue)
+        {
+            // Even as the only union leg, SQL would drop the negation and return the resources it should exclude.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(negatedCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(TagParameterCode + ":not", "secret")]
+        [InlineData(TagParameterCode + ":missing", "true")]
+        public void GivenANegatedWildcardScopeAndScopesForEachIncludedType_WhenCreatedWithInclude_ThenTheOtherScopesStillAuthorize(string negatedCode, string negatedValue)
+        {
+            // The withdrawn wildcard scope covered Observation and Patient, and each still has its own scope.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((negatedCode, negatedValue))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"),
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "system"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create("_include", "Observation:subject:Patient") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            Assert.DoesNotContain(negatedCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenANegatedWildcardScopeAndAScopeForOnlyOneIncludedType_WhenCreatedWithInclude_ThenRequestIsDenied()
+        {
+            // Patient was authorized only by the withdrawn wildcard scope.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode + ":not", "secret"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(
+                    KnownResourceTypes.Observation,
+                    new[] { Tuple.Create("_include", "Observation:subject:Patient") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
+        }
+
+        [Theory]
+        [InlineData(AvailableParameterCode + ":not", "loinc-2")]
+        [InlineData(AvailableParameterCode + ":missing", "true")]
+        public void GivenASystemLevelSearchAndATypeWhoseOnlyScopeIsNegated_WhenCreated_ThenRequestIsDenied(string negatedCode, string negatedValue)
+        {
+            // Every type's scope is unioned, so the negated scope is withdrawn and Observation has nothing left.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((negatedCode, negatedValue))),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
+
+            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(resourceType: null, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains(negatedCode, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenSeveralNegatedScopesForTheSameType_WhenCreated_ThenRequestIsDenied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode + ":not", "loinc-2"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((AvailableParameterCode + ":missing", "true"))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+        }
+
         [Fact]
         public void GivenAnUnenforceableScopeOnlyForAnUnrequestedType_WhenCreated_ThenTheRequestIsNotDenied()
         {
@@ -196,6 +291,182 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             UnionExpression smartUnion = Assert.Single(multiary.Expressions.OfType<UnionExpression>());
             Assert.True(smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters);
             Assert.Contains("_tag=allowed", smartUnion.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenSeveralFilteredWildcardScopes_WhenCreated_ThenTheirConstraintsAreUnioned(bool alphaFirst)
+        {
+            // Scopes are alternatives: a resource matching either wildcard scope is granted, regardless of scope order.
+            var alpha = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha")));
+            var beta = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "beta")));
+            SearchOptionsFactory factory = alphaFirst ? CreateFactory(alpha, beta) : CreateFactory(beta, alpha);
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new[] { Tuple.Create(SearchParameterNames.Id, "o1") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            var multiary = Assert.IsType<MultiaryExpression>(options.Expression);
+            UnionExpression smartUnion = Assert.Single(multiary.Expressions.OfType<UnionExpression>());
+            Assert.True(smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters);
+            Assert.Equal(2, smartUnion.Expressions.Count);
+            Assert.Contains(smartUnion.Expressions, leg => leg.ToString().Contains($"{TagParameterCode}=alpha", StringComparison.Ordinal));
+            Assert.Contains(smartUnion.Expressions, leg => leg.ToString().Contains($"{TagParameterCode}=beta", StringComparison.Ordinal));
+            Assert.DoesNotContain(multiary.Expressions.Except(new Expression[] { smartUnion }), e => e.ToString().Contains(TagParameterCode, StringComparison.Ordinal));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenAFilteredAndAnUnfilteredWildcardScope_WhenCreated_ThenNoScopeConstraintIsApplied(bool filteredFirst)
+        {
+            // The unfiltered wildcard scope already grants every resource, regardless of scope order.
+            var filtered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha")));
+            var unfiltered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system");
+            SearchOptionsFactory factory = filteredFirst ? CreateFactory(filtered, unfiltered) : CreateFactory(unfiltered, filtered);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.DoesNotContain(TagParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenIdenticalFilteredWildcardScopes_WhenCreated_ThenTheConstraintIsMergedOnce()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TagParameterCode, "alpha"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((TagParameterCode, "alpha"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Empty(options.Expression is MultiaryExpression multiary ? multiary.Expressions.OfType<UnionExpression>() : Enumerable.Empty<UnionExpression>());
+            Assert.Contains($"{TagParameterCode}=alpha", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenSeveralFilteredWildcardScopesWhereOneIsUnavailable_WhenCreated_ThenOnlyTheUsableScopeApplies(bool unavailableFirst)
+        {
+            // Scopes are alternatives, so a scope that cannot be enforced is withdrawn rather than denying the request.
+            var unavailable = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((UnavailableParameterCode, "patient-B")));
+            var available = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TagParameterCode, "alpha")));
+            SearchOptionsFactory factory = unavailableFirst ? CreateFactory(unavailable, available) : CreateFactory(available, unavailable);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains($"{TagParameterCode}=alpha", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain(UnavailableParameterCode, expression, StringComparison.Ordinal);
+            Assert.Empty(options.Expression is MultiaryExpression multiary ? multiary.Expressions.OfType<UnionExpression>() : Enumerable.Empty<UnionExpression>());
+        }
+
+        [Theory]
+        [InlineData(TagParameterCode + ":not", "beta")]
+        [InlineData(TagParameterCode + ":missing", "true")]
+        public void GivenSeveralFilteredWildcardScopesWhereOneIsNegated_WhenCreated_ThenOnlyTheUsableScopeApplies(string negatedCode, string negatedValue)
+        {
+            // SQL does not apply a negation inside a scope union leg, so that scope is withdrawn.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((negatedCode, negatedValue))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains($"{TagParameterCode}=alpha", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain(negatedCode, expression, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenSeveralFilteredWildcardScopesWhereOneOfThreeIsUnavailable_WhenCreated_ThenTheRemainingScopesAreUnioned()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "beta"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((UnavailableParameterCode, "patient-B"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            UnionExpression smartUnion = Assert.Single(Assert.IsType<MultiaryExpression>(options.Expression).Expressions.OfType<UnionExpression>());
+            Assert.Equal(2, smartUnion.Expressions.Count);
+            Assert.DoesNotContain(UnavailableParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public void GivenAnUnavailableFilteredWildcardScopeAndAnUnrestrictedTypedScope_WhenCreated_ThenTheTypedScopeAuthorizes(int duplicateCount)
+        {
+            // The same unusable wildcard scope, granted once or twice, must not shadow the typed grant.
+            var scopes = Enumerable.Range(0, duplicateCount)
+                .Select(_ => new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((UnavailableParameterCode, "patient-B"))))
+                .Append(new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"))
+                .ToArray();
+            SearchOptionsFactory factory = CreateFactory(scopes);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.DoesNotContain(UnavailableParameterCode, options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenOnlyUnusableFilteredWildcardScopesAndATypedScope_WhenCreated_ThenTheTypedScopeAuthorizes()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((UnavailableParameterCode, "patient-B"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode + ":not", "beta"))),
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "system"));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(UnavailableParameterCode, expression, StringComparison.Ordinal);
+            Assert.DoesNotContain(TagParameterCode, expression, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenOnlyUnusableFilteredWildcardScopes_WhenCreated_ThenRequestIsDenied()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((UnavailableParameterCode, "patient-B"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode + ":not", "beta"))));
+
+            Assert.Throws<InvalidSearchOperationException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenSeveralFilteredWildcardScopesWithMissingFalse_WhenCreated_ThenTheirConstraintsAreUnioned()
+        {
+            // :missing=false only requires the parameter to be present, so it is a positive constraint.
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode, "alpha"))),
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "system", CreateSearchParams((TagParameterCode + ":missing", "false"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            UnionExpression smartUnion = Assert.Single(Assert.IsType<MultiaryExpression>(options.Expression).Expressions.OfType<UnionExpression>());
+            Assert.Equal(2, smartUnion.Expressions.Count);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenAFilteredWildcardScopeAndASemanticWildcardScope_WhenCreated_ThenOnlyTheFilteredConstraintApplies(bool semanticFirst)
+        {
+            var semantic = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
+            var filtered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((TagParameterCode, "alpha")));
+            SearchOptionsFactory factory = semanticFirst ? CreateFactory(semantic, filtered) : CreateFactory(filtered, semantic);
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
+            Assert.Contains($"{TagParameterCode}=alpha", expression, StringComparison.Ordinal);
         }
 
         [Fact]
@@ -1023,6 +1294,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                             Expression.And(
                                 Expression.StringEquals(FieldName.ReferenceResourceType, null, reference[0], false),
                                 Expression.StringEquals(FieldName.ReferenceResourceId, null, reference[1], false)));
+                    }
+
+                    if (code.EndsWith(":not", StringComparison.Ordinal))
+                    {
+                        return Expression.Not(new TestExpression($"{code}={callInfo.ArgAt<string>(2)}"));
+                    }
+
+                    if (code.EndsWith(":missing", StringComparison.Ordinal))
+                    {
+                        return Expression.MissingSearchParameter(
+                            new SearchParameterInfo(code, code, ValueSets.SearchParamType.Token),
+                            bool.Parse(callInfo.ArgAt<string>(2)));
                     }
 
                     return new TestExpression($"{code}={callInfo.ArgAt<string>(2)}");

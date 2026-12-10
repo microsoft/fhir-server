@@ -1515,6 +1515,85 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     }
 
     [Fact]
+    public void GivenSmartScopeUnionAsTheOnlyPredicate_WhenSqlGenerated_ThenEachScopeIsAUnionAllBranch()
+    {
+        // Arrange - a system-level search with no _type and two filtered wildcard scopes: the union is the sole predicate.
+        var tagUrl = new Uri("http://hl7.org/fhir/SearchParameter/Resource-tag");
+        var tag = new SearchParameterInfo("_tag", "_tag", SearchParamType.Token, tagUrl, null, "Resource.meta.tag", ["Resource"]);
+
+        Expression CreateLeg(string value)
+        {
+            var parameterAnd = Expression.And(Expression.SearchParameter(tag, Expression.StringEquals(FieldName.TokenCode, null, value, false)));
+            parameterAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var scopeAnd = Expression.And(parameterAnd);
+            scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            return scopeAnd;
+        }
+
+        var smartUnion = Expression.Union(UnionOperator.All, [CreateLeg("alpha"), CreateLeg("beta")]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(TokenQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal)],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(tagUrl).Returns((short)42);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - each scope is its own CTE, and the CTEs are combined with UNION ALL.
+        string generatedSql = _strBuilder.ToString();
+        Assert.Matches(@"cte2 AS\s*\(\s*SELECT [^)]*FROM cte0\s+UNION ALL\s+SELECT [^)]*FROM cte1", generatedSql);
+    }
+
+    [Theory]
+    [InlineData(SortOrder.Ascending)]
+    [InlineData(SortOrder.Descending)]
+    public void GivenSmartScopeUnionFilteringOnTheSortParameter_WhenSortRewritten_ThenTheUnionIsUnchangedAndMissingValuesAreStillSearched(SortOrder sortOrder)
+    {
+        SearchParamTableExpressionKind expectedAddedKind = sortOrder == SortOrder.Ascending ? SearchParamTableExpressionKind.NotExists : SearchParamTableExpressionKind.Sort;
+
+        // Arrange - Observation?_sort=date with scopes system/*.rs?date=2025 and system/*.rs?date=2026.
+        var dateUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-date");
+        var date = new SearchParameterInfo("date", "date", SearchParamType.Date, dateUrl, null, "Observation.effective", ["Observation"]);
+
+        Expression CreateLeg(int year)
+        {
+            var parameterAnd = Expression.And(Expression.SearchParameter(date, Expression.GreaterThanOrEqual(FieldName.DateTimeStart, null, new DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero))));
+            parameterAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var scopeAnd = Expression.And(parameterAnd);
+            scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            return scopeAnd;
+        }
+
+        var smartUnion = Expression.Union(UnionOperator.All, [CreateLeg(2025), CreateLeg(2026)]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(DateTimeQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal)],
+            []);
+        var searchOptions = new SqlSearchOptions(new SearchOptions
+        {
+            MaxItemCount = 10,
+            Sort = [(date, sortOrder)],
+            SearchParameters = [],
+            UnsupportedSearchParams = [],
+            ResourceVersionTypes = ResourceVersionType.Latest,
+        });
+
+        // Act
+        var rewritten = (SqlRootExpression)new SortRewriter(_queryGeneratorFactory).VisitSqlRoot(sqlExpression, searchOptions);
+
+        // Assert - one scope filtering on the sort parameter does not mean every result has a value for it.
+        Assert.Equal(2, rewritten.SearchParamTableExpressions.Count);
+        Assert.Same(smartUnion, rewritten.SearchParamTableExpressions[0].Predicate);
+        Assert.Equal(expectedAddedKind, rewritten.SearchParamTableExpressions[1].Kind);
+        Assert.False(searchOptions.IsSortWithFilter);
+    }
+
+    [Fact]
     public void GivenSmartScopeUnionFollowedByChain_WhenChainTargetPredicateGenerated_ThenItJoinsOnChainTarget()
     {
         // Arrange - Observation?subject:Patient.gender=male where the Observation scope adds a SMART union.
@@ -1623,6 +1702,51 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             Assert.Equal("T2", m.Groups[2].Value);
             Assert.Equal("Sid2", m.Groups[3].Value);
         });
+    }
+
+    [Fact]
+    public void GivenSmartScopeUnion_WhenDirectNumericPredicateIsSplit_ThenBothBranchesJoinTheSameInput()
+    {
+        // Arrange - RiskAssessment?probability=0.5 after a union of two filtered scopes; the predicate is split into Normal + Concatenation.
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-status");
+        var probabilityUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability");
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "RiskAssessment.status", ["RiskAssessment"]);
+        var probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, probabilityUrl, null, "RiskAssessment.prediction.probability", ["RiskAssessment"]);
+
+        UnionExpression smartUnion = Expression.Union(
+            UnionOperator.All,
+            [
+                CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false))),
+                CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "amended", false))),
+            ]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.Equals(FieldName.Number, null, 0.5m)),
+                    SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.LessThanOrEqual(SqlFieldName.NumberLow, null, 0.5m)),
+                    SearchParamTableExpressionKind.Concatenation),
+            ],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(probabilityUrl).Returns((short)43);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - the range branch must restrict the same input as the single-value branch, not the single-value branch itself.
+        string generatedSql = _strBuilder.ToString();
+        MatchCollection numberJoins = Regex.Matches(generatedSql, @"FROM dbo\.NumberSearchParam\s+WHERE EXISTS \(SELECT \* FROM (cte\d+) WHERE");
+        Assert.Equal(2, numberJoins.Count);
+        Assert.Equal(numberJoins[0].Groups[1].Value, numberJoins[1].Groups[1].Value);
     }
 
     [Fact]
@@ -2101,6 +2225,15 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         Assert.All(membership.ConditionalRules, rule => Assert.Equal("Device", rule.ResourceType));
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference);
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot);
+    }
+
+    private static MultiaryExpression CreateSmartScopeAnd(Expression predicate)
+    {
+        MultiaryExpression individualAnd = Expression.And(predicate);
+        individualAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+        MultiaryExpression scopeAnd = Expression.And(individualAnd);
+        scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+        return scopeAnd;
     }
 
     private void ConfigureResourceTypeIds()

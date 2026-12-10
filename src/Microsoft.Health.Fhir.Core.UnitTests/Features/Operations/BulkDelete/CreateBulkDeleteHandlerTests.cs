@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -216,6 +217,36 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             _contextAccessor.RequestContext.BundleIssues.Clear();
             OperationOutcomeIssue warning = LongReferenceIdIssue.Create("general-practitioner", 64);
             _contextAccessor.RequestContext.BundleIssues.Add(warning);
+            BulkDeleteDefinition enqueued = null;
+            _queueClient.EnqueueAsync((byte)QueueType.BulkDelete, Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>()).Returns(args =>
+            {
+                enqueued = JsonConvert.DeserializeObject<BulkDeleteDefinition>(args.ArgAt<string[]>(1)[0]);
+                return new List<JobInfo>
+                {
+                    new JobInfo() { Id = 1 },
+                };
+            });
+
+            var request = new CreateBulkDeleteRequest(DeleteOperation.HardDelete, KnownResourceTypes.Patient, searchParams, false, null, false);
+
+            var response = await _handler.HandleAsync(request, CancellationToken.None);
+
+            Assert.Equal(1, response.Id);
+            Assert.Equal(new[] { warning.Diagnostics }, enqueued.SearchWarnings);
+        }
+
+        [Fact]
+        public async Task GivenBulkDeleteRequestWithATruncatedSearchValue_WhenJobCreationRequested_ThenJobIsCreated()
+        {
+            var searchParams = new List<Tuple<string, string>>()
+            {
+                new Tuple<string, string>("identifier", "urn:system:" + new string('s', 250) + "|code"),
+            };
+
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(DataActions.HardDelete | DataActions.Delete | DataActions.Read);
+            _contextAccessor.RequestContext.BundleIssues.Clear();
+            TruncatedSearchValueIssue.AddOrMerge(_contextAccessor.RequestContext.BundleIssues, new[] { "identifier" });
+            OperationOutcomeIssue warning = _contextAccessor.RequestContext.BundleIssues.Single();
             BulkDeleteDefinition enqueued = null;
             _queueClient.EnqueueAsync((byte)QueueType.BulkDelete, Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>()).Returns(args =>
             {

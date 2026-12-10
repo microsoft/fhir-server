@@ -37,6 +37,9 @@
     <Compile Include="$(MSBuildThisFileDirectory)Rest\CompartmentTestFixture.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\CompartmentTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\SmartPatientScopeTests.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Rest\SmartPractitionerFallbackTestFixture.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Rest\SmartPractitionerFallbackTests.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Rest\StartupWithSmartPractitionerFallback.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\ConditionalCreateTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\ConditionalUpdateTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\CorsTests.cs" />
@@ -152,6 +155,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\TokenSearchTestFixture.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\TokenSearchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\UriLengthSearchTestFixture.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\TruncatedSearchValueSearchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\UriLengthSearchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\UriSearchTestFixture.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Rest\Search\UriSearchTests.cs" />
