@@ -46,6 +46,20 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
         public static FhirPathCompiler Compiler { get; } = new FhirPathCompiler();
 
+        internal static RawResource CreateStoredSpecialParameter(string extensionUrl = "http://microsoft.com/fhir/StructureDefinition/vector-search-config") =>
+            new RawResource(
+                $$"""
+                {
+                  "resourceType":"SearchParameter","id":"legacy-vector","url":"https://example.org/SearchParameter/legacy-vector",
+                  "name":"LegacyVector","code":"legacy-vector","status":"active","description":"Search patient family names",
+                  "base":["Patient"],"type":"special","expression":"Patient.name.family",
+                  "extension":[{"url":"{{extensionUrl}}",
+                                "extension":[{"url":"extractionPolicy","valueCode":"concatenate"}]}]
+                }
+                """,
+                FhirResourceFormat.Json,
+                isMetaSet: false);
+
         public async Task<SearchParameterDefinitionManager> GetSearchDefinitionManagerAsync()
         {
             return _searchDefinitionManager ??= await CreateSearchParameterDefinitionManagerAsync(new VersionSpecificModelInfoProvider(), _mediator);
