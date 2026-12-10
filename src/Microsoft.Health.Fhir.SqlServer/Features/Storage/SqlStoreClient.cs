@@ -9,7 +9,6 @@ using System.Data;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -41,6 +40,35 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
             _schemaInformation = schemaInformation;
+        }
+
+        private SqlStoreClient(SqlStoreClient source, ISqlRetryService sqlRetryService)
+        {
+            _sqlRetryService = sqlRetryService;
+            _logger = source._logger;
+            _schemaInformation = source._schemaInformation;
+        }
+
+        internal SqlStoreClient WithRetryService(ISqlRetryService sqlRetryService)
+        {
+            return new SqlStoreClient(this, EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService)));
+        }
+
+        /// <summary>
+        /// Maps a resource ID to a stable bucket from 0 through 1023 using a rolling hash over its UTF-16 code units.
+        /// </summary>
+        /// <param name="resourceId">The resource ID to hash.</param>
+        /// <returns>The resource ID's bucket number.</returns>
+        internal static short GetResourceIdHash(string resourceId)
+        {
+            EnsureArg.IsNotNull(resourceId, nameof(resourceId));
+            int hash = 0;
+            foreach (char character in resourceId)
+            {
+                hash = ((hash * 251) + character) & 1023;
+            }
+
+            return (short)hash;
         }
 
         public async Task HardDeleteAsync(short resourceTypeId, string resourceId, bool keepCurrentVersion, bool isResourceChangeCaptureEnabled, CancellationToken cancellationToken)
@@ -215,7 +243,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return (long)transactionIdParam.Value;
         }
 
-        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null)
+        internal async Task<(long TransactionId, int Sequence)> MergeResourcesBeginTransactionAsync(int resourceVersionCount, CancellationToken cancellationToken, DateTime? heartbeatDate = null, bool enableThrottling = true)
         {
             await using var cmd = new SqlCommand() { CommandText = "dbo.MergeResourcesBeginTransaction", CommandType = CommandType.StoredProcedure };
             cmd.Parameters.AddWithValue("@Count", resourceVersionCount);
@@ -223,16 +251,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             cmd.Parameters.Add(transactionIdParam);
             var sequenceParam = new SqlParameter("@SequenceRangeFirstValue", SqlDbType.Int) { Direction = ParameterDirection.Output };
             cmd.Parameters.Add(sequenceParam);
-            SqlParameter enableThrottling = null;
             if (heartbeatDate.HasValue)
             {
                 cmd.Parameters.AddWithValue("@HeartbeatDate", heartbeatDate.Value);
             }
 
-            if (_schemaInformation != null && _schemaInformation.Current.HasValue && _schemaInformation.Current.Value >= SchemaVersionConstants.MergeThrottling)
-            {
-                enableThrottling = cmd.Parameters.AddWithValue("@EnableThrottling", true);
-            }
+            cmd.Parameters.AddWithValue("@EnableThrottling", enableThrottling);
 
             // Code below has retries on execution timeouts.
             // Reason: GP databases are created with single data file. When database is heavily loaded by writes, single data file leads to long (up to several minutes) IO waits.
