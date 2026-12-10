@@ -423,9 +423,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                         foreach (var entry in result.Results)
                         {
                             ITypedElement searchParam;
+                            bool targetsBaseResourceType;
                             try
                             {
                                 searchParam = entry.Resource.RawResource.ToITypedElement(_modelInfoProvider);
+                                targetsBaseResourceType = TargetsBaseResourceType(searchParam);
                             }
                             catch (Exception ex) when (IsRecoverable(ex))
                             {
@@ -434,7 +436,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                                 continue;
                             }
 
-                            if (TargetsBaseResourceType(searchParam))
+                            if (targetsBaseResourceType)
                             {
                                 // Flush preceding non-base parameters as a batch, then load Resource/DomainResource
                                 // parameters individually to preserve exact per-parameter precedence.

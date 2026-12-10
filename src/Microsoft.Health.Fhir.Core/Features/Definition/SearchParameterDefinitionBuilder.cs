@@ -645,10 +645,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                 foreach (KeyValuePair<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> entry in _pendingResourceTypeDictionaries)
                 {
-                    if (!_resourceTypeDictionary.TryAdd(entry.Key, entry.Value))
-                    {
-                        _resourceTypeDictionary[entry.Key] = entry.Value;
-                    }
+                    _resourceTypeDictionary[entry.Key] = entry.Value;
                 }
             }
         }

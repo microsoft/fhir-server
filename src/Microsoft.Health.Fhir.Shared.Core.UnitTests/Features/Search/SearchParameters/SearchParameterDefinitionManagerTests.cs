@@ -1541,6 +1541,60 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.True((long)completionLog.Properties["ElapsedMilliseconds"] >= 0);
         }
 
+        [Fact]
+        public async Task GivenDataStorePageWithStructurallyMalformedBaseJson_WhenInitialized_ThenMalformedEntryIsSkippedAndValidParametersLoad()
+        {
+            var validBefore = CreatePatientSearchParameter("malformed-before", "Patient.name");
+            var validAfter = CreatePatientSearchParameter("malformed-after", "Patient.gender");
+
+            // Syntactically valid JSON whose _base array contains a non-object element,
+            // which only throws when Firely lazily traverses child elements (e.g. Children("base")).
+            const string malformedJson =
+                """{"resourceType":"SearchParameter","id":"malformed-base","url":"http://example.org/fhir/SearchParameter/malformed-base","name":"malformed-base","status":"active","code":"malformed-base","type":"string","expression":"Patient.name","base":["Patient"],"_base":[123]}""";
+
+            var malformedWrapper = new ResourceWrapper(
+                "malformed-base",
+                "1",
+                KnownResourceTypes.SearchParameter,
+                new RawResource(malformedJson, FhirResourceFormat.Json, false),
+                new ResourceRequest("POST"),
+                DateTimeOffset.UtcNow,
+                false,
+                null,
+                null,
+                null);
+
+            var entries = new List<SearchResultEntry>();
+            entries.AddRange(GetSearchResultFromSearchParams(new[] { validBefore }, null).Results);
+            entries.Add(new SearchResultEntry(malformedWrapper));
+            entries.AddRange(GetSearchResultFromSearchParams(new[] { validAfter }, null).Results);
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(entries, null, null, new List<Tuple<string, string>>()));
+
+            var logger = new CapturingLogger<SearchParameterDefinitionManager>();
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                Substitute.For<IMediator>(),
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
+                Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.True(manager.TryGetSearchParameter("Patient", "malformed-before", out _));
+            Assert.True(manager.TryGetSearchParameter("Patient", "malformed-after", out _));
+            Assert.False(manager.TryGetSearchParameter("Patient", "malformed-base", out _));
+
+            var completionLog = Assert.Single(logger.Entries, e => e.Level == LogLevel.Information && e.Message.StartsWith("LoadSearchParamsFromDataStore: Total search parameters loaded = 2", StringComparison.Ordinal));
+            Assert.Equal(2, completionLog.Properties["Loaded"]);
+            Assert.Equal(1, completionLog.Properties["Failed"]);
+        }
+
         private static SearchParameter CreateBaseSearchParameter(string code, string expression, bool isDomainResource, string idSuffix = null)
         {
             string id = string.IsNullOrEmpty(idSuffix) ? code : $"{code}-{idSuffix}";
