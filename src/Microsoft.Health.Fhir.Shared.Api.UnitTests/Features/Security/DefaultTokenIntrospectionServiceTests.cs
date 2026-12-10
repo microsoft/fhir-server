@@ -83,6 +83,40 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
             Assert.Equal(ExpectedClientId, response["client_id"]);
         }
 
+        [Fact]
+        public async Task GivenPatientClaim_WhenIntrospecting_ThenReturnsPatientLaunchContext()
+        {
+            // Arrange
+            const string fhirUser = "https://fhir.example.com/Practitioner/doctor";
+            var service = CreateService(
+                new Claim("sub", UserSubject),
+                new Claim("patient", "selected-patient"),
+                new Claim("fhirUser", fhirUser));
+
+            // Act
+            var response = await service.IntrospectTokenAsync("test-token");
+
+            // Assert
+            Assert.Equal("selected-patient", response["patient"]);
+            Assert.Equal(fhirUser, response["fhirUser"]);
+        }
+
+        [Fact]
+        public async Task GivenNoPatientClaim_WhenIntrospecting_ThenPatientIsOmitted()
+        {
+            // Arrange
+            var service = CreateService(
+                new Claim("sub", UserSubject),
+                new Claim("fhirUser", "https://fhir.example.com/Practitioner/doctor"));
+
+            // Act
+            var response = await service.IntrospectTokenAsync("test-token");
+
+            // Assert
+            Assert.True((bool)response["active"]);
+            Assert.False(response.ContainsKey("patient"));
+        }
+
         private StubTokenIntrospectionService CreateService(params Claim[] claims)
         {
             var httpClientFactory = Substitute.For<IHttpClientFactory>();

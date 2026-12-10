@@ -14,7 +14,7 @@
          these up; close that PR if it does. -->
     <Hl7FhirVersion>5.11.4</Hl7FhirVersion>
     <Hl7FhirLegacyVersion>5.11.0</Hl7FhirLegacyVersion>
-    <OpenIddictPackageVersion>7.9.0</OpenIddictPackageVersion>
+    <OpenIddictPackageVersion>7.10.0</OpenIddictPackageVersion>
     <!-- OpenTelemetry core packages (SDK, API, hosting) must stay on one version. Azure.Monitor.OpenTelemetry.AspNetCore
          only sets a minimum, so these direct pins raise the whole set to what OpenTelemetry.Instrumentation.EventCounters needs. -->
     <OpenTelemetryPackageVersion>1.20.1</OpenTelemetryPackageVersion>
@@ -22,13 +22,15 @@
   </PropertyGroup>
   <!-- SDK Packages -->
   <PropertyGroup>
-    <AspNetPackageVersion>11.0.0</AspNetPackageVersion>
+    <AspNetPackageVersion>11.0.1</AspNetPackageVersion>
     <DotNetSdkPackageVersion>11.0.0</DotNetSdkPackageVersion>
   </PropertyGroup>
   <ItemGroup Label="CVE Mitigation">
     <!--Please include the CGA id if possible-->
     <PackageVersion Include="Medino.Extensions.DependencyInjection" Version="3.0.9" />
     <!-- GHSA-73j8-2gch-69rq, pulled in transitively via OpenIddict.Abstractions -> Microsoft.IdentityModel.Tokens -->
+    <!-- GHSA-jhxf-6qff-p2jg, pulled in transitively via Microsoft.IdentityModel.Tokens. -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Bcl.Memory" Version="11.0.0" />
     <!-- GHSA-g94r-2vxg-569j, pulled in transitively via Azure.Monitor.OpenTelemetry.AspNetCore. Kept on the same
          version as the other OpenTelemetry core packages; see OpenTelemetryPackageVersion. -->

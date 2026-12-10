@@ -924,10 +924,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
         /// <summary>
         /// Applies the resource-type and search-parameter restrictions carried by the caller's SMART clinical
-        /// scopes. When <paramref name="hasIncludeOrRevInclude"/> is <see langword="false"/>, constraints from a
-        /// wildcard (all-resource) scope are merged into <paramref name="searchParams"/> so they are parsed against
-        /// the request's resource types alongside the caller's own query parameters and returned for a post-parse
-        /// enforceability check (see <see cref="EnsureSmartScopeConstraintsAreEnforceable"/>). When
+        /// scopes. When <paramref name="hasIncludeOrRevInclude"/> is <see langword="false"/>, a single enforceable
+        /// filtered wildcard scope is merged into <paramref name="searchParams"/> and checked after parsing
+        /// (see <see cref="EnsureSmartScopeConstraintsAreEnforceable"/>); multiple alternatives form a union. When
         /// <paramref name="hasIncludeOrRevInclude"/> is <see langword="true"/>, wildcard scope constraints are
         /// parsed here—first against <see cref="KnownResourceTypes.DomainResource"/> with a fallback to each
         /// concrete type in <paramref name="requiredResourceTypes"/>—to build a SMART scope union expression that
@@ -954,42 +953,42 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 var finalSmartSearchExpressions = new List<Expression>();
                 bool isFineGrainedAccessControlWithSearchParameters = false;
                 var unenforceableScopeConstraints = new List<(string ResourceType, string Parameter)>();
+                var negatedScopeLegs = new List<(Expression Leg, string ResourceType, ResourceType? ClinicalScopeResource, string Parameter)>();
+                int constrainedAllResourceTypesScopeCount = 0;
+
+                if (!hasIncludeOrRevInclude)
+                {
+                    allowAllResourceTypes = ApplyWildcardScopesToDirectSearch(
+                        searchExpressions,
+                        searchParams,
+                        requiredResourceTypes,
+                        grantedScopes,
+                        injectedScopeParameters,
+                        unenforceableScopeConstraints);
+                }
 
                 foreach (ScopeRestriction restriction in grantedScopes)
                 {
+                    if (allowAllResourceTypes)
+                    {
+                        break;
+                    }
+
                     if (restriction.Resource == KnownResourceTypes.All)
                     {
-                        if (restriction.SearchParameters == null || !restriction.SearchParameters.Parameters.Any())
-                        {
-                            allowAllResourceTypes = true;
-                            break;
-                        }
-
-                        // Throw 400 if chained, include or revinclude in searchParameters
-                        bool containsComplexParam = restriction.SearchParameters.Parameters.Any(param => ExpressionParser.ContainsChainOrReverseParameter(param.Item1));
-                        if (containsComplexParam || restriction.SearchParameters.Include.Any() || restriction.SearchParameters.RevInclude.Any())
-                        {
-                            throw new BadRequestException(string.Format(Core.Resources.IncludeRevIncludeChainedSearchesDoNotSupportFinerGrainedResourceConstraintsUsingSearchParameters));
-                        }
-
                         if (!hasIncludeOrRevInclude)
                         {
+                            // Already resolved by ApplyWildcardScopesToDirectSearch; only withdrawn scopes reach here.
+                            continue;
+                        }
+
+                        if (!HasScopeSearchParameters(restriction))
+                        {
                             allowAllResourceTypes = true;
-
-                            // Check if SMART V2 search parameter constraint exists
-                            // If yes then we can add it to searchParams before breaking
-                            // This should get ANDed with main query and be applied as a common search parameter across all resource types
-                            foreach (var param in restriction.SearchParameters.Parameters)
-                            {
-                                searchParams.Add(param.Item1, param.Item2);
-
-                                // Remember the constraint so that, once the query has been parsed, we can verify the
-                                // predicate actually survived parsing instead of being dropped as "unsupported".
-                                injectedScopeParameters.Add(param);
-                            }
-
                             break;
                         }
+
+                        ThrowIfWildcardScopeHasComplexParameters(restriction);
 
                         // When _include or _revinclude is present, a wildcard scope with search parameters must not be
                         // treated as unconstrained ("all" only grants resources that satisfy the scope's search
@@ -1001,10 +1000,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             KnownResourceTypes.DomainResource,
                             includeResourceTypePredicate: false,
                             out Expression wildcardAndExp,
-                            out string wildcardUnenforceableParameter))
+                            out string wildcardUnenforceableParameter,
+                            out string wildcardNegatedParameter))
                         {
                             finalSmartSearchExpressions.Add(wildcardAndExp);
                             hasConstrainedAllResourceTypesScope = true;
+                            constrainedAllResourceTypesScopeCount++;
+                            if (wildcardNegatedParameter != null)
+                            {
+                                negatedScopeLegs.Add((wildcardAndExp, KnownResourceTypes.All, null, wildcardNegatedParameter));
+                            }
                         }
                         else if (requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*"))
                         {
@@ -1025,10 +1030,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                                     parsedCandidateType.ToString(),
                                     includeResourceTypePredicate: true,
                                     out Expression candidateAndExp,
-                                    out string candidateUnenforceableParameter))
+                                    out string candidateUnenforceableParameter,
+                                    out string candidateNegatedParameter))
                                 {
                                     unenforceableScopeConstraints.Add((candidateResourceType, candidateUnenforceableParameter));
                                     continue;
+                                }
+
+                                if (candidateNegatedParameter != null)
+                                {
+                                    negatedScopeLegs.Add((candidateAndExp, candidateResourceType, parsedCandidateType, candidateNegatedParameter));
                                 }
 
                                 finalSmartSearchExpressions.Add(candidateAndExp);
@@ -1074,7 +1085,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             clinicalScopeResourceType.ToString(),
                             includeResourceTypePredicate: true,
                             out Expression andExp,
-                            out string unenforceableParameter))
+                            out string unenforceableParameter,
+                            out string negatedParameter))
                         {
                             // This predicate is the authorization constraint attached to the scope (for example
                             // patient=<id> on "patient/Observation.rs?patient=<id>"). Dropping only the predicate
@@ -1084,6 +1096,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                             // still apply. Whether anything is left to authorize the type is checked below.
                             unenforceableScopeConstraints.Add((restriction.Resource, unenforceableParameter));
                             continue;
+                        }
+
+                        if (negatedParameter != null)
+                        {
+                            negatedScopeLegs.Add((andExp, restriction.Resource, clinicalScopeResourceType, negatedParameter));
                         }
 
                         finalSmartSearchExpressions.Add(andExp);
@@ -1099,6 +1116,39 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
                 if (!allowAllResourceTypes)
                 {
+                    // The SQL Server scope-union generator does not apply a negation (":not", ":missing=true") inside
+                    // a scope leg, so a negated constraint would match the resources it should exclude, even when it
+                    // is the only leg. A negated scope is withdrawn like an unenforceable scope; the other scopes
+                    // still apply.
+                    bool isSystemLevelSearch = requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*");
+                    foreach ((Expression leg, string resourceType, ResourceType? clinicalScopeResource, string parameter) in negatedScopeLegs)
+                    {
+                        finalSmartSearchExpressions.Remove(leg);
+                        if (clinicalScopeResource.HasValue)
+                        {
+                            unenforceableScopeConstraints.Add((resourceType, parameter));
+
+                            // One entry is added per leg, so this keeps the type authorized while another leg remains.
+                            clinicalScopeResources.Remove(clinicalScopeResource.Value);
+                        }
+                        else
+                        {
+                            // A wildcard scope covers each requested type, so each one must still be authorized by
+                            // another scope.
+                            IEnumerable<string> withdrawnResourceTypes = isSystemLevelSearch
+                                ? new[] { KnownResourceTypes.All }
+                                : requiredResourceTypes.Distinct(StringComparer.Ordinal);
+                            foreach (string withdrawnResourceType in withdrawnResourceTypes)
+                            {
+                                unenforceableScopeConstraints.Add((withdrawnResourceType, parameter));
+                            }
+
+                            constrainedAllResourceTypesScopeCount--;
+                        }
+                    }
+
+                    hasConstrainedAllResourceTypesScope = constrainedAllResourceTypesScopeCount > 0;
+
                     // A requested resource type whose only scopes were withdrawn above has nothing left that
                     // authorizes it. Deny explicitly rather than returning a silently empty or partial result, so
                     // the configuration problem is diagnosable. Not relaxed by "Prefer: handling=lenient".
@@ -1166,6 +1216,158 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         }
 
         /// <summary>
+        /// Applies the wildcard ("*") scopes of a search without _include/_revinclude. Scopes are alternatives, so an
+        /// unfiltered wildcard scope grants every resource, a single filtered wildcard scope is merged into the query,
+        /// and several distinct filtered wildcard scopes are combined as a SMART scope union (a resource matching any
+        /// of them is granted). Wildcard scopes with constraints that cannot be enforced are recorded in
+        /// <paramref name="unenforceableScopeConstraints"/>.
+        /// </summary>
+        /// <returns>True when the wildcard scopes authorize the request, so resource-specific scopes need not be applied.</returns>
+        private bool ApplyWildcardScopesToDirectSearch(
+            List<Expression> searchExpressions,
+            SearchParams searchParams,
+            List<string> requiredResourceTypes,
+            IReadOnlyCollection<ScopeRestriction> grantedScopes,
+            HashSet<Tuple<string, string>> injectedScopeParameters,
+            List<(string ResourceType, string Parameter)> unenforceableScopeConstraints)
+        {
+            var wildcardScopes = grantedScopes.Where(restriction => restriction.Resource == KnownResourceTypes.All).ToList();
+            if (wildcardScopes.Any(restriction => !HasScopeSearchParameters(restriction)))
+            {
+                return true;
+            }
+
+            var enforceableScopes = new List<ScopeRestriction>();
+            var seenConstraints = new HashSet<string>(StringComparer.Ordinal);
+            foreach (ScopeRestriction restriction in wildcardScopes)
+            {
+                ThrowIfWildcardScopeHasComplexParameters(restriction);
+
+                // Identical constraints granted by several scopes are the same alternative.
+                string constraintKey = string.Join(
+                    "&",
+                    restriction.SearchParameters.Parameters
+                        .Select(param => $"{Uri.EscapeDataString(param.Item1)}={Uri.EscapeDataString(param.Item2)}")
+                        .OrderBy(param => param, StringComparer.Ordinal));
+                if (seenConstraints.Add(constraintKey))
+                {
+                    enforceableScopes.Add(restriction);
+                }
+            }
+
+            if (enforceableScopes.Count == 0)
+            {
+                return false;
+            }
+
+            // Each scope becomes one leg of the union; its own parameters remain ANDed within the leg.
+            string[] targetResourceTypes = requiredResourceTypes.Distinct(StringComparer.Ordinal).ToArray();
+            var parsedLegs = new List<(ScopeRestriction Restriction, List<Expression> Parameters)>();
+            foreach (ScopeRestriction restriction in enforceableScopes)
+            {
+                var parsedParameters = new List<Expression>();
+                string withdrawnParameter = null;
+                foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
+                {
+                    // A constraint that does not apply to the requested types cannot be enforced, nor can a negated
+                    // or :missing=true constraint inside a union leg (SQL does not apply a negation there; a single
+                    // scope is merged into the query instead, where negation is supported). Scopes are alternatives,
+                    // so the scope is withdrawn; the request is denied only when no other scope authorizes the
+                    // requested types.
+                    if (!TryParseScopeParameter(_expressionParser, param, targetResourceTypes, parsedParameters, out string unenforceableParameter) ||
+                        (enforceableScopes.Count > 1 && parsedParameters.Any(ContainsNegation)))
+                    {
+                        withdrawnParameter = unenforceableParameter ?? param.Item1;
+                        break;
+                    }
+                }
+
+                if (withdrawnParameter != null)
+                {
+                    foreach (string withdrawnResourceType in GetWithdrawnWildcardResourceTypes(requiredResourceTypes))
+                    {
+                        unenforceableScopeConstraints.Add((withdrawnResourceType, withdrawnParameter));
+                    }
+
+                    continue;
+                }
+
+                parsedLegs.Add((restriction, parsedParameters));
+            }
+
+            if (parsedLegs.Count == 0)
+            {
+                return false;
+            }
+
+            if (parsedLegs.Count == 1)
+            {
+                MergeWildcardScopeIntoQuery(parsedLegs[0].Restriction, searchParams, injectedScopeParameters);
+                return true;
+            }
+
+            var scopeLegs = new List<Expression>();
+            foreach ((ScopeRestriction _, List<Expression> parsedParameters) in parsedLegs)
+            {
+                var andedParameters = parsedParameters.Select(parsed =>
+                {
+                    var parameterExpression = Expression.And(parsed);
+                    parameterExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+                    return (Expression)parameterExpression;
+                }).ToArray();
+
+                var scopeLeg = Expression.And(andedParameters);
+                scopeLeg.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+                scopeLegs.Add(scopeLeg);
+            }
+
+            var unionExpression = Expression.Union(UnionOperator.All, scopeLegs);
+            unionExpression.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            searchExpressions.Add(unionExpression);
+            return true;
+        }
+
+        private static void MergeWildcardScopeIntoQuery(
+            ScopeRestriction restriction,
+            SearchParams searchParams,
+            HashSet<Tuple<string, string>> injectedScopeParameters)
+        {
+            // The constraint is ANDed with the caller's query and applies across all requested resource types.
+            foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
+            {
+                searchParams.Add(param.Item1, param.Item2);
+
+                // Remember the constraint so that, once the query has been parsed, we can verify the predicate
+                // actually survived parsing instead of being dropped as "unsupported".
+                injectedScopeParameters.Add(param);
+            }
+        }
+
+        /// <summary>
+        /// A withdrawn wildcard scope covers every requested type, so each one must still be authorized by another scope.
+        /// </summary>
+        private static IEnumerable<string> GetWithdrawnWildcardResourceTypes(List<string> requiredResourceTypes)
+        {
+            return requiredResourceTypes.Contains(KnownResourceTypes.DomainResource) || requiredResourceTypes.Contains("*")
+                ? new[] { KnownResourceTypes.All }
+                : requiredResourceTypes.Distinct(StringComparer.Ordinal);
+        }
+
+        private static bool ContainsNegation(Expression expression)
+        {
+            return expression.AcceptVisitor(NegationPresenceVisitor.Instance, context: null);
+        }
+
+        private static void ThrowIfWildcardScopeHasComplexParameters(ScopeRestriction restriction)
+        {
+            bool containsComplexParam = restriction.SearchParameters.Parameters.Any(param => ExpressionParser.ContainsChainOrReverseParameter(param.Item1));
+            if (containsComplexParam || restriction.SearchParameters.Include.Any() || restriction.SearchParameters.RevInclude.Any())
+            {
+                throw new BadRequestException(string.Format(Core.Resources.IncludeRevIncludeChainedSearchesDoNotSupportFinerGrainedResourceConstraintsUsingSearchParameters));
+            }
+        }
+
+        /// <summary>
         /// Parses one scope search parameter for <paramref name="targetResourceType"/> and appends the resulting
         /// predicates to <paramref name="parsedExpressions"/>. Returns false, with the offending parameter, when the
         /// parameter is unsupported and so cannot be enforced as a scope constraint.
@@ -1174,6 +1376,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             IExpressionParser expressionParser,
             Tuple<string, string> param,
             string targetResourceType,
+            List<Expression> parsedExpressions,
+            out string unenforceableParameter)
+        {
+            return TryParseScopeParameter(expressionParser, param, new[] { targetResourceType }, parsedExpressions, out unenforceableParameter);
+        }
+
+        private static bool TryParseScopeParameter(
+            IExpressionParser expressionParser,
+            Tuple<string, string> param,
+            string[] targetResourceTypes,
             List<Expression> parsedExpressions,
             out string unenforceableParameter)
         {
@@ -1187,7 +1399,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 try
                 {
                     parsedExpressions.Add(
-                        expressionParser.Parse(new[] { targetResourceType }, q.Item1, q.Item2)
+                        expressionParser.Parse(targetResourceTypes, q.Item1, q.Item2)
                             .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null));
                 }
                 catch (SearchParameterNotSupportedException)
@@ -1210,10 +1422,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             string targetResourceType,
             bool includeResourceTypePredicate,
             out Expression scopeExpression,
-            out string unenforceableParameter)
+            out string unenforceableParameter,
+            out string negatedParameter)
         {
             scopeExpression = null;
             unenforceableParameter = null;
+            negatedParameter = null;
 
             var andedSmartSearchExpressions = new List<Expression>();
             foreach (Tuple<string, string> param in restriction.SearchParameters.Parameters)
@@ -1228,6 +1442,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 if (!TryParseScopeParameter(_expressionParser, param, targetResourceType, fineGrainedSmartSearchExpressions, out unenforceableParameter))
                 {
                     return false;
+                }
+
+                if (negatedParameter == null && fineGrainedSmartSearchExpressions.Any(ContainsNegation))
+                {
+                    negatedParameter = param.Item1;
                 }
 
                 var individualAndExp = Expression.And(fineGrainedSmartSearchExpressions.ToArray());
@@ -1269,6 +1488,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 throw new InvalidSearchOperationException(
                     string.Format(CultureInfo.InvariantCulture, Core.Resources.SmartScopeSearchParameterNotEnforceable, droppedConstraint.Item1));
             }
+        }
+
+        private sealed class NegationPresenceVisitor : DefaultExpressionVisitor<object, bool>
+        {
+            public static readonly NegationPresenceVisitor Instance = new NegationPresenceVisitor();
+
+            private NegationPresenceVisitor()
+                : base((found, current) => found || current)
+            {
+            }
+
+            public override bool VisitNotExpression(NotExpression expression, object context) => true;
+
+            public override bool VisitMissingSearchParameter(MissingSearchParameterExpression expression, object context) => expression.IsMissing;
         }
     }
 }

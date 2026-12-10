@@ -118,6 +118,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <inheritdoc />
+        public bool SuppressMetricsNotification
+        {
+            get; set;
+        }
+
+        /// <inheritdoc />
         public async Task ExecuteAsync(ExportJobRecord exportJobRecord, WeakETag weakETag, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(exportJobRecord, nameof(exportJobRecord));
@@ -379,6 +385,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 endTime,
                 dataSize,
                 isAnonymizedExport);
+
+            if (SuppressMetricsNotification)
+            {
+                return;
+            }
 
             try
             {

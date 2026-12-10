@@ -999,6 +999,15 @@ namespace Microsoft.Health.Fhir.Core {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Truncated search value for parameter &apos;{0}&apos;: a system, quantity code, or reference base URI is at or beyond the length the data store indexes. Evaluation is limited to the indexed prefix, which may return broader or incomplete search results..
+        /// </summary>
+        internal static string TruncatedSearchValue {
+            get {
+                return ResourceManager.GetString("TruncatedSearchValue", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to URI parameter &apos;{0}&apos; exceeds {1} characters. Evaluation is limited to the first {1} characters, which may return broader search results..
         /// </summary>
         internal static string LongUriSearchValue {
