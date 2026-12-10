@@ -26,6 +26,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         private Func<Task<BlobClient>> _blobClientFactory;
         private long _startOffset;
         private long _position;
+        private long? _totalLength;
         private ILogger _logger;
         private RecyclableMemoryStreamManager _recyclableMemoryStreamManager;
 
@@ -106,7 +107,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 }
             }
 
-            _position += offset;
+            _position += totalBytesRead;
             return totalBytesRead;
         }
 
@@ -147,7 +148,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         private (long offset, long? length) NextRange()
         {
-            long totalLength = _blobClient.GetProperties().Value.ContentLength;
+            long totalLength = _totalLength ??= _blobClient.GetProperties().Value.ContentLength;
             long? length = null;
             long nextPosition = _startOffset;
             if (totalLength > _startOffset)
