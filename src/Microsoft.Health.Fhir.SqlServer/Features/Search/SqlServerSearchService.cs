@@ -695,269 +695,105 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                         try
                         {
-                            using (var reader = await sqlCommand.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken))
+                            SqlSearchQueryResult queryResult = await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
+                            if (queryResult.TotalCount.HasValue)
                             {
-                                if (clonedSearchOptions.CountOnly)
-                                {
-                                    await reader.ReadAsync(cancellationToken);
-                                    long count = reader.GetInt64(0);
-                                    if (count > int.MaxValue)
-                                    {
-                                        _requestContextAccessor.RequestContext.BundleIssues.Add(
-                                            new OperationOutcomeIssue(
-                                                OperationOutcomeConstants.IssueSeverity.Error,
-                                                OperationOutcomeConstants.IssueType.NotSupported,
-                                                string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue)));
-
-                                        _logger.LogWarning("Invalid Search Operation (SearchCountResultsExceedLimit)");
-                                        throw new InvalidSearchOperationException(string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue));
-                                    }
-
-                                    searchResult = new SearchResult((int)count, clonedSearchOptions.UnsupportedSearchParams);
-
-                                    // call NextResultAsync to get the info messages
-                                    await reader.NextResultAsync(cancellationToken);
-
-                                    return;
-                                }
-
-                                var matchedResources = new List<SearchResultEntry>(sqlSearchOptions.MaxItemCount);
-                                var includedResources = new List<SearchResultEntry>(sqlSearchOptions.IncludeCount);
-                                short? newContinuationType = null;
-                                long? newContinuationId = null;
-                                bool moreResults = false;
-                                int matchCount = 0;
-                                long? matchedResourceSurrogateIdStart = null;
-
-                                string sortValue = null;
-                                var isResultPartial = false;
-
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    ReadWrapper(
-                                        reader,
-                                        exportTimeTravel,
-                                        sqlSearchOptions.PreparedVectorQuery != null,
-                                        out short resourceTypeId,
-                                        out string resourceId,
-                                        out int version,
-                                        out bool isDeleted,
-                                        out long resourceSurrogateId,
-                                        out string requestMethod,
-                                        out bool isMatch,
-                                        out bool isPartialEntry,
-                                        out bool isRawResourceMetaSet,
-                                        out string searchParameterHash,
-                                        out byte[] rawResourceBytes,
-                                        out bool isInvisible,
-                                        out bool isHistory,
-                                        out double? semanticDistance);
-
-                                    if (isInvisible)
-                                    {
-                                        continue;
-                                    }
-
-                                    // If we get to this point, we know there are more results so we need a continuation token
-                                    // Additionally, this resource shouldn't be included in the results
-                                    if (matchCount >= clonedSearchOptions.MaxItemCount && isMatch)
-                                    {
-                                        moreResults = true;
-
-                                        continue;
-                                    }
-
-                                    Lazy<string> rawResource = new Lazy<string>(() => string.Empty);
-
-                                    if (!clonedSearchOptions.OnlyIds)
-                                    {
-                                        rawResource = new Lazy<string>(() =>
-                                        {
-                                            using var rawResourceStream = new MemoryStream(rawResourceBytes);
-                                            var decompressedResource = _compressedRawResourceConverter.ReadCompressedRawResource(rawResourceStream);
-
-                                            _logger.LogDebug("{NameOfResourceSurrogateId}: {ResourceSurrogateId}; {NameOfResourceTypeId}: {ResourceTypeId}; Decompressed length: {RawResourceLength}", nameof(resourceSurrogateId), resourceSurrogateId, nameof(resourceTypeId), resourceTypeId, decompressedResource.Length);
-
-                                            if (string.IsNullOrEmpty(decompressedResource))
-                                            {
-                                                decompressedResource = MissingResourceFactory.CreateJson(resourceId, _model.GetResourceTypeName(resourceTypeId), "warning", "incomplete");
-                                                _requestContextAccessor.SetMissingResourceCode(System.Net.HttpStatusCode.PartialContent);
-                                            }
-
-                                            return decompressedResource;
-                                        });
-                                    }
-
-                                    // See if this resource is a continuation token candidate and increase the count
-                                    if (isMatch)
-                                    {
-                                        newContinuationType = resourceTypeId;
-                                        newContinuationId = resourceSurrogateId;
-                                        if (!matchedResourceSurrogateIdStart.HasValue)
-                                        {
-                                            matchedResourceSurrogateIdStart = resourceSurrogateId;
-                                        }
-
-                                        // If sort value needed, that means we have an extra column tracking sort value.
-                                        // Keep track of sort value if this is the last row.
-                                        if (matchCount == clonedSearchOptions.MaxItemCount - 1 && IsScoreSort(clonedSearchOptions) && semanticDistance.HasValue)
-                                        {
-                                            sortValue = semanticDistance.Value.ToString("R", CultureInfo.InvariantCulture);
-                                        }
-                                        else if (matchCount == clonedSearchOptions.MaxItemCount - 1 && isSortValueNeeded)
-                                        {
-                                            var tempSortValue = reader.GetValue(SortValueColumnName);
-                                            sortValue = (tempSortValue as DateTime?) != null ? (tempSortValue as DateTime?).Value.ToString("o") : tempSortValue.ToString();
-                                        }
-
-                                        matchCount++;
-                                        var resourceWrapper = new ResourceWrapper(
-                                                resourceId,
-                                                version.ToString(CultureInfo.InvariantCulture),
-                                                _model.GetResourceTypeName(resourceTypeId),
-                                                clonedSearchOptions.OnlyIds ? null : new RawResource(rawResource, FhirResourceFormat.Json, isMetaSet: isRawResourceMetaSet),
-                                                new ResourceRequest(requestMethod),
-                                                resourceSurrogateId.ToLastUpdated(),
-                                                isDeleted,
-                                                null,
-                                                null,
-                                                null,
-                                                searchParameterHash,
-                                                resourceSurrogateId)
-                                            {
-                                                IsHistory = isHistory,
-                                            };
-
-                                        decimal? semanticScore = null;
-                                        if (semanticDistance.HasValue)
-                                        {
-                                            semanticScore = NormalizeCosineDistance(semanticDistance.Value);
-                                        }
-
-                                        matchedResources.Add(new SearchResultEntry(
-                                            resourceWrapper,
-                                            SearchEntryMode.Match,
-                                            semanticScore));
-                                    }
-                                    else
-                                    {
-                                        includedResources.Add(new SearchResultEntry(
-                                            new ResourceWrapper(
-                                                resourceId,
-                                                version.ToString(CultureInfo.InvariantCulture),
-                                                _model.GetResourceTypeName(resourceTypeId),
-                                                clonedSearchOptions.OnlyIds ? null : new RawResource(rawResource, FhirResourceFormat.Json, isMetaSet: isRawResourceMetaSet),
-                                                new ResourceRequest(requestMethod),
-                                                resourceSurrogateId.ToLastUpdated(),
-                                                isDeleted,
-                                                null,
-                                                null,
-                                                null,
-                                                searchParameterHash,
-                                                resourceSurrogateId),
-                                            SearchEntryMode.Include));
-                                    }
-
-                                    // as long as at least one entry was marked as partial, this resultset
-                                    // should be marked as partial
-                                    isResultPartial = isResultPartial || isPartialEntry;
-                                }
-
-                                if (!clonedSearchOptions.IncludesOperationSupported && includedResources.Count > clonedSearchOptions.IncludeCount)
-                                {
-                                    includedResources.RemoveRange(
-                                        clonedSearchOptions.IncludeCount,
-                                        includedResources.Count - clonedSearchOptions.IncludeCount);
-                                    isResultPartial = true;
-                                }
-
-                                // call NextResultAsync to get the info messages
-                                await reader.NextResultAsync(cancellationToken);
-
-                                ContinuationToken continuationToken = moreResults
-                                        ? new ContinuationToken(
-                                            clonedSearchOptions.Sort.Select(s =>
-                                                s.searchParameterInfo.Name switch
-                                                {
-                                                    SearchParameterNames.ResourceType => (object)newContinuationType,
-                                                    SearchParameterNames.LastUpdated => newContinuationId,
-                                                    _ => sortValue,
-                                                }).ToArray())
-                                        : null;
-                                string includesContinuationTokenString = null;
-                                if (clonedSearchOptions.IncludesOperationSupported
-                                    && clonedSearchOptions.Expression is MultiaryExpression
-                                    && ((MultiaryExpression)clonedSearchOptions.Expression).Expressions.Any(x => x is IncludeExpression)
-                                    && newContinuationType.HasValue
-                                    && newContinuationId.HasValue
-                                    && matchedResourceSurrogateIdStart.HasValue
-                                    && (isResultPartial || includedResources.Count > clonedSearchOptions.IncludeCount)
-                                    && !clonedSearchOptions.ContainsIterativeInclude)
-                                {
-                                    object[] includeTokens =
-                                    {
-                                        newContinuationType.Value,
-                                        matchedResourceSurrogateIdStart.Value,
-                                        newContinuationId.Value,
-                                        null,
-                                        null,
-                                        sqlSearchOptions.SortQuerySecondPhase,
-                                    };
-                                    if (clonedSearchOptions.Sort.Any(s => s.searchParameterInfo.Name is not (SearchParameterNames.ResourceType or SearchParameterNames.LastUpdated)))
-                                    {
-                                        // Custom sort order is unrelated to surrogate IDs. Replay the exact
-                                        // match page (and phase), not an interval between its endpoint IDs.
-                                        Array.Resize(ref includeTokens, 9);
-                                        includeTokens[7] = matchContinuationToken;
-                                        includeTokens[8] = matchCount;
-                                    }
-
-                                    clonedSearchOptions.IncludesContinuationToken = new IncludesContinuationToken(includeTokens).ToJson();
-
-                                    var includesSearchResult = await SearchIncludeImpl(clonedSearchOptions, cancellationToken);
-                                    includedResources.Clear();
-                                    includedResources.AddRange(includesSearchResult.Results);
-                                    includesContinuationTokenString = includesSearchResult.IncludesContinuationToken;
-                                    isResultPartial = !string.IsNullOrEmpty(includesSearchResult.IncludesContinuationToken);
-                                }
-
-                                if (isResultPartial)
-                                {
-                                    _logger.LogWarning("Bundle Partial Result (TruncatedIncludeMessage)");
-                                    _requestContextAccessor.RequestContext.BundleIssues.Add(
-                                        new OperationOutcomeIssue(
-                                            OperationOutcomeConstants.IssueSeverity.Warning,
-                                            OperationOutcomeConstants.IssueType.Incomplete,
-                                            clonedSearchOptions.IncludesOperationSupported ? (clonedSearchOptions.ContainsIterativeInclude ? Core.Resources.TruncatedIncludeMessageForIterativeInclude : Core.Resources.TruncatedIncludeMessageForIncludes) : Core.Resources.TruncatedIncludeMessage));
-                                }
-
-                                // If this is a sort query, lets keep track of whether we actually searched for sort values.
-                                if (clonedSearchOptions.Sort != null &&
-                                    clonedSearchOptions.Sort.Count > 0 &&
-                                    clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated &&
-                                    !IsScoreSort(clonedSearchOptions))
-                                {
-                                    // If there is an extra column for sort value, we know we have searched for sort values. If no results were returned, we don't know if we have searched for sort values so we need to assume we did so we run the second phase.
-                                    sqlSearchOptions.DidWeSearchForSortValue = isSortValueNeeded;
-                                }
-
-                                // This value is set inside the SortRewriter. If it is set, we need to pass
-                                // this value back to the caller.
-                                if (clonedSearchOptions.IsSortWithFilter)
-                                {
-                                    sqlSearchOptions.IsSortWithFilter = true;
-                                }
-
-                                if (clonedSearchOptions.SortHasMissingModifier)
-                                {
-                                    sqlSearchOptions.SortHasMissingModifier = true;
-                                }
-
-                                _logger.LogInformation("Continuation token is {ContinuationTokenPresent}returned. {MaxSurrogateId}", continuationToken != null ? string.Empty : "not ", newContinuationId);
-                                _logger.LogInformation("Includes continuation token is {ContinuationTokenPresent}returned", includesContinuationTokenString != null ? string.Empty : "not ");
-
-                                searchResult = new SearchResult(matchedResources.Concat(includedResources).ToList(), continuationToken?.ToJson(), originalSort, clonedSearchOptions.UnsupportedSearchParams, null, includesContinuationTokenString);
+                                searchResult = new SearchResult(queryResult.TotalCount.Value, clonedSearchOptions.UnsupportedSearchParams);
+                                return;
                             }
+
+                            var matchedResources = queryResult.MatchedResources;
+                            var includedResources = queryResult.IncludedResources;
+                            var newContinuationType = queryResult.ContinuationResourceTypeId;
+                            var newContinuationId = queryResult.ContinuationResourceSurrogateId;
+                            var matchedResourceSurrogateIdStart = queryResult.MatchedResourceSurrogateIdStart;
+                            var matchCount = matchedResources.Count;
+                            var sortValue = queryResult.SortValue;
+                            var isResultPartial = queryResult.IsPartial;
+
+                            ContinuationToken continuationToken = queryResult.MoreResults
+                                    ? new ContinuationToken(
+                                        clonedSearchOptions.Sort.Select(s =>
+                                            s.searchParameterInfo.Name switch
+                                            {
+                                                SearchParameterNames.ResourceType => (object)newContinuationType,
+                                                SearchParameterNames.LastUpdated => newContinuationId,
+                                                _ => sortValue,
+                                            }).ToArray())
+                                    : null;
+                            string includesContinuationTokenString = null;
+                            if (clonedSearchOptions.IncludesOperationSupported
+                                && clonedSearchOptions.Expression is MultiaryExpression
+                                && ((MultiaryExpression)clonedSearchOptions.Expression).Expressions.Any(x => x is IncludeExpression)
+                                && newContinuationType.HasValue
+                                && newContinuationId.HasValue
+                                && matchedResourceSurrogateIdStart.HasValue
+                                && (isResultPartial || includedResources.Count > clonedSearchOptions.IncludeCount)
+                                && !clonedSearchOptions.ContainsIterativeInclude)
+                            {
+                                object[] includeTokens =
+                                {
+                                    newContinuationType.Value,
+                                    matchedResourceSurrogateIdStart.Value,
+                                    newContinuationId.Value,
+                                    null,
+                                    null,
+                                    sqlSearchOptions.SortQuerySecondPhase,
+                                };
+                                if (clonedSearchOptions.Sort.Any(s => s.searchParameterInfo.Name is not (SearchParameterNames.ResourceType or SearchParameterNames.LastUpdated)))
+                                {
+                                    // Custom sort order is unrelated to surrogate IDs. Replay the exact
+                                    // match page (and phase), not an interval between its endpoint IDs.
+                                    Array.Resize(ref includeTokens, 9);
+                                    includeTokens[7] = matchContinuationToken;
+                                    includeTokens[8] = matchCount;
+                                }
+
+                                clonedSearchOptions.IncludesContinuationToken = new IncludesContinuationToken(includeTokens).ToJson();
+
+                                var includesSearchResult = await SearchIncludeImpl(clonedSearchOptions, cancellationToken);
+                                includedResources.Clear();
+                                includedResources.AddRange(includesSearchResult.Results);
+                                includesContinuationTokenString = includesSearchResult.IncludesContinuationToken;
+                                isResultPartial = !string.IsNullOrEmpty(includesSearchResult.IncludesContinuationToken);
+                            }
+
+                            if (isResultPartial)
+                            {
+                                _logger.LogWarning("Bundle Partial Result (TruncatedIncludeMessage)");
+                                _requestContextAccessor.RequestContext.BundleIssues.Add(
+                                    new OperationOutcomeIssue(
+                                        OperationOutcomeConstants.IssueSeverity.Warning,
+                                        OperationOutcomeConstants.IssueType.Incomplete,
+                                        clonedSearchOptions.IncludesOperationSupported ? (clonedSearchOptions.ContainsIterativeInclude ? Core.Resources.TruncatedIncludeMessageForIterativeInclude : Core.Resources.TruncatedIncludeMessageForIncludes) : Core.Resources.TruncatedIncludeMessage));
+                            }
+
+                            // If this is a sort query, lets keep track of whether we actually searched for sort values.
+                            if (clonedSearchOptions.Sort != null &&
+                                clonedSearchOptions.Sort.Count > 0 &&
+                                clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated &&
+                                !IsScoreSort(clonedSearchOptions))
+                            {
+                                // If there is an extra column for sort value, we know we have searched for sort values. If no results were returned, we don't know if we have searched for sort values so we need to assume we did so we run the second phase.
+                                sqlSearchOptions.DidWeSearchForSortValue = isSortValueNeeded;
+                            }
+
+                            // This value is set inside the SortRewriter. If it is set, we need to pass
+                            // this value back to the caller.
+                            if (clonedSearchOptions.IsSortWithFilter)
+                            {
+                                sqlSearchOptions.IsSortWithFilter = true;
+                            }
+
+                            if (clonedSearchOptions.SortHasMissingModifier)
+                            {
+                                sqlSearchOptions.SortHasMissingModifier = true;
+                            }
+
+                            _logger.LogInformation("Continuation token is {ContinuationTokenPresent}returned. {MaxSurrogateId}", continuationToken != null ? string.Empty : "not ", newContinuationId);
+                            _logger.LogInformation("Includes continuation token is {ContinuationTokenPresent}returned", includesContinuationTokenString != null ? string.Empty : "not ");
+
+                            searchResult = new SearchResult(matchedResources.Concat(includedResources).ToList(), continuationToken?.ToJson(), originalSort, clonedSearchOptions.UnsupportedSearchParams, null, includesContinuationTokenString);
                         }
                         catch (SqlException e)
                         {
@@ -990,6 +826,184 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             _logger.LogInformation("Search completed in {ElapsedMilliseconds}ms, query cache enabled: {QueryCacheEnabled}.", stopwatch.ElapsedMilliseconds, reuseQueryPlans);
             return searchResult;
+        }
+
+        /// <summary>
+        /// Executes a prepared search command and consumes its reader, returning records and paging data without constructing a search result.
+        /// </summary>
+        private async Task<SqlSearchQueryResult> ExecuteSearchCommandAsync(SqlCommand sqlCommand, SqlSearchOptions searchOptions, bool exportTimeTravel, bool isSortValueNeeded, CancellationToken cancellationToken)
+        {
+            using var reader = await sqlCommand.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
+            if (searchOptions.CountOnly)
+            {
+                await reader.ReadAsync(cancellationToken);
+                long count = reader.GetInt64(0);
+                if (count > int.MaxValue)
+                {
+                    _requestContextAccessor.RequestContext.BundleIssues.Add(
+                        new OperationOutcomeIssue(
+                            OperationOutcomeConstants.IssueSeverity.Error,
+                            OperationOutcomeConstants.IssueType.NotSupported,
+                            string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue)));
+
+                    _logger.LogWarning("Invalid Search Operation (SearchCountResultsExceedLimit)");
+                    throw new InvalidSearchOperationException(string.Format(Core.Resources.SearchCountResultsExceedLimit, count, int.MaxValue));
+                }
+
+                await reader.NextResultAsync(cancellationToken);
+                return new SqlSearchQueryResult { TotalCount = (int)count };
+            }
+
+            var matchedResources = new List<SearchResultEntry>(searchOptions.MaxItemCount);
+            var includedResources = new List<SearchResultEntry>(searchOptions.IncludeCount);
+            short? newContinuationType = null;
+            long? newContinuationId = null;
+            bool moreResults = false;
+            int matchCount = 0;
+            long? matchedResourceSurrogateIdStart = null;
+            string sortValue = null;
+            var isResultPartial = false;
+
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                ReadWrapper(
+                    reader,
+                    exportTimeTravel,
+                    searchOptions.PreparedVectorQuery != null,
+                    out short resourceTypeId,
+                    out string resourceId,
+                    out int version,
+                    out bool isDeleted,
+                    out long resourceSurrogateId,
+                    out string requestMethod,
+                    out bool isMatch,
+                    out bool isPartialEntry,
+                    out bool isRawResourceMetaSet,
+                    out string searchParameterHash,
+                    out byte[] rawResourceBytes,
+                    out bool isInvisible,
+                    out bool isHistory,
+                    out double? semanticDistance);
+
+                if (isInvisible)
+                {
+                    continue;
+                }
+
+                // The extra match signals that another page exists but is not returned.
+                if (matchCount >= searchOptions.MaxItemCount && isMatch)
+                {
+                    moreResults = true;
+                    continue;
+                }
+
+                Lazy<string> rawResource = new Lazy<string>(() => string.Empty);
+                if (!searchOptions.OnlyIds)
+                {
+                    rawResource = new Lazy<string>(() =>
+                    {
+                        using var rawResourceStream = new MemoryStream(rawResourceBytes);
+                        var decompressedResource = _compressedRawResourceConverter.ReadCompressedRawResource(rawResourceStream);
+
+                        _logger.LogDebug("{NameOfResourceSurrogateId}: {ResourceSurrogateId}; {NameOfResourceTypeId}: {ResourceTypeId}; Decompressed length: {RawResourceLength}", nameof(resourceSurrogateId), resourceSurrogateId, nameof(resourceTypeId), resourceTypeId, decompressedResource.Length);
+
+                        if (string.IsNullOrEmpty(decompressedResource))
+                        {
+                            decompressedResource = MissingResourceFactory.CreateJson(resourceId, _model.GetResourceTypeName(resourceTypeId), "warning", "incomplete");
+                            _requestContextAccessor.SetMissingResourceCode(System.Net.HttpStatusCode.PartialContent);
+                        }
+
+                        return decompressedResource;
+                    });
+                }
+
+                if (isMatch)
+                {
+                    newContinuationType = resourceTypeId;
+                    newContinuationId = resourceSurrogateId;
+                    if (!matchedResourceSurrogateIdStart.HasValue)
+                    {
+                        matchedResourceSurrogateIdStart = resourceSurrogateId;
+                    }
+
+                    if (matchCount == searchOptions.MaxItemCount - 1 && IsScoreSort(searchOptions) && semanticDistance.HasValue)
+                    {
+                        sortValue = semanticDistance.Value.ToString("R", CultureInfo.InvariantCulture);
+                    }
+                    else if (matchCount == searchOptions.MaxItemCount - 1 && isSortValueNeeded)
+                    {
+                        var tempSortValue = reader.GetValue(SortValueColumnName);
+                        sortValue = (tempSortValue as DateTime?) != null ? (tempSortValue as DateTime?).Value.ToString("o") : tempSortValue.ToString();
+                    }
+
+                    matchCount++;
+                    var resourceWrapper = new ResourceWrapper(
+                        resourceId,
+                        version.ToString(CultureInfo.InvariantCulture),
+                        _model.GetResourceTypeName(resourceTypeId),
+                        searchOptions.OnlyIds ? null : new RawResource(rawResource, FhirResourceFormat.Json, isMetaSet: isRawResourceMetaSet),
+                        new ResourceRequest(requestMethod),
+                        resourceSurrogateId.ToLastUpdated(),
+                        isDeleted,
+                        null,
+                        null,
+                        null,
+                        searchParameterHash,
+                        resourceSurrogateId)
+                    {
+                        IsHistory = isHistory,
+                    };
+
+                    decimal? semanticScore = null;
+                    if (semanticDistance.HasValue)
+                    {
+                        semanticScore = NormalizeCosineDistance(semanticDistance.Value);
+                    }
+
+                    matchedResources.Add(new SearchResultEntry(resourceWrapper, SearchEntryMode.Match, semanticScore));
+                }
+                else
+                {
+                    includedResources.Add(new SearchResultEntry(
+                        new ResourceWrapper(
+                            resourceId,
+                            version.ToString(CultureInfo.InvariantCulture),
+                            _model.GetResourceTypeName(resourceTypeId),
+                            searchOptions.OnlyIds ? null : new RawResource(rawResource, FhirResourceFormat.Json, isMetaSet: isRawResourceMetaSet),
+                            new ResourceRequest(requestMethod),
+                            resourceSurrogateId.ToLastUpdated(),
+                            isDeleted,
+                            null,
+                            null,
+                            null,
+                            searchParameterHash,
+                            resourceSurrogateId),
+                        SearchEntryMode.Include));
+                }
+
+                isResultPartial = isResultPartial || isPartialEntry;
+            }
+
+            if (!searchOptions.IncludesOperationSupported && includedResources.Count > searchOptions.IncludeCount)
+            {
+                includedResources.RemoveRange(searchOptions.IncludeCount, includedResources.Count - searchOptions.IncludeCount);
+                isResultPartial = true;
+            }
+
+            // Advance to receive SQL info messages before disposing the reader.
+            await reader.NextResultAsync(cancellationToken);
+
+            return new SqlSearchQueryResult
+            {
+                MatchedResources = matchedResources,
+                IncludedResources = includedResources,
+                ContinuationResourceTypeId = newContinuationType,
+                ContinuationResourceSurrogateId = newContinuationId,
+                MatchedResourceSurrogateIdStart = matchedResourceSurrogateIdStart,
+                MoreResults = moreResults,
+                SortValue = sortValue,
+                IsPartial = isResultPartial,
+            };
         }
 
         private static bool ContainsStartSurrogateId(SqlSearchOptions options)
@@ -3227,6 +3241,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     logger.LogWarning(ex, "ResourceSearchParamStats.Init: Exception={Exception}", ex.Message);
                 }
             }
+        }
+
+        private sealed class SqlSearchQueryResult
+        {
+            public int? TotalCount { get; init; }
+
+            public List<SearchResultEntry> MatchedResources { get; init; }
+
+            public List<SearchResultEntry> IncludedResources { get; init; }
+
+            public short? ContinuationResourceTypeId { get; init; }
+
+            public long? ContinuationResourceSurrogateId { get; init; }
+
+            public long? MatchedResourceSurrogateIdStart { get; init; }
+
+            public bool MoreResults { get; init; }
+
+            public string SortValue { get; init; }
+
+            public bool IsPartial { get; init; }
         }
 
         private sealed class VectorSearchPresenceVisitor : DefaultExpressionVisitor<object, bool>
