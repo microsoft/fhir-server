@@ -21,6 +21,7 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
+using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -628,7 +629,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 NullLogger.Instance);
 
             // Base type resolution is cached per IModelInfoProvider across Build calls,
-            // while definitionsBuiltInThisCall is scoped per Build so the second call's Resource parameter propagates.
+            // while incremental definitions from later Build calls still propagate to derived types.
             model.Received(1).GetTypeForFhirType("Resource");
             model.Received(1).GetTypeForFhirType("DomainResource");
             model.Received(1).GetTypeForFhirType("Patient");
@@ -681,48 +682,219 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
-        public void GivenCollidingResourceLevelSearchParameters_WhenBuildingMultipleDerivedTypes_ThenBaseTypesAreOnlyBuiltOncePerCall()
+        public void GivenCollidingResourceLevelSearchParameters_WhenBuiltInBatch_ThenDerivedTypeQueuesAndHashesPreserveSupersetAndSubsets()
         {
-            var model = Substitute.For<IModelInfoProvider>();
-            model.Version.Returns(ModelInfoProvider.Instance.Version);
-            model.GetResourceTypeNames().Returns(new[] { "Patient", "Observation", "Account", "Encounter" });
-            model.GetTypeForFhirType(Arg.Any<string>()).Returns(call => ModelInfoProvider.Instance.GetTypeForFhirType(call.Arg<string>()));
-            model.GetFhirTypeNameForType(Arg.Any<Type>()).Returns(call => ModelInfoProvider.Instance.GetFhirTypeNameForType(call.Arg<Type>()));
+            BuildEmbeddedSpecSearchParameters();
 
-            int compareExpressionCalls = 0;
-            var countingComparer = Substitute.For<ISearchParameterComparer<SearchParameterInfo>>();
-            countingComparer.CompareExpression(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>())
-                .Returns(call =>
-                {
-                    compareExpressionCalls++;
-                    return _searchParameterComparer.CompareExpression(call.ArgAt<string>(0), call.ArgAt<string>(1), call.ArgAt<bool>(2));
-                });
+            const string code = "shared-tag";
+            const string urlA = "http://example.org/SearchParameter/shared-tag-a";
+            const string urlB = "http://example.org/SearchParameter/shared-tag-b";
+            const string urlS = "http://example.org/SearchParameter/shared-tag-s";
 
-            SearchParameter resourceParam1 = CreateSearchParameter("http://example.org/SearchParameter/shared-tag-1", "shared-tag", SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
-            SearchParameter resourceParam2 = CreateSearchParameter("http://example.org/SearchParameter/shared-tag-2", "shared-tag", SearchParamType.Token, "Resource.meta.tag | Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter paramA = CreateSearchParameter(urlA, code, SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter paramB = CreateSearchParameter(urlB, code, SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter paramS = CreateSearchParameter(urlS, code, SearchParamType.Token, "Resource.meta.tag | Resource.meta.security", KnownResourceTypes.Resource);
 
             SearchParameterDefinitionBuilder.Build(
-                new List<ITypedElement> { resourceParam1.ToTypedElement(), resourceParam2.ToTypedElement() },
+                new List<ITypedElement> { paramA.ToTypedElement(), paramB.ToTypedElement(), paramS.ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
-                model,
-                countingComparer,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
                 NullLogger.Instance);
 
-            // Unmemoized, Resource and DomainResource are rebuilt once per derived type and this exceeds 12 calls.
-            Assert.InRange(compareExpressionCalls, 1, 12);
+            string firstDerivedType = ModelInfoProvider.Instance.GetResourceTypeNames().First();
+            Assert.Equal(new[] { urlS, urlA }, _resourceTypeDictionary[firstDerivedType][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.Resource][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.DomainResource][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.Patient][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.Binary][code].ToArray());
 
-            foreach (string derivedType in new[] { "Patient", "Observation", "Account", "Encounter" })
+            _uriDictionary[urlA].SearchParameterStatus = SearchParameterStatus.Enabled;
+            _uriDictionary[urlB].SearchParameterStatus = SearchParameterStatus.Enabled;
+            _uriDictionary[urlS].SearchParameterStatus = SearchParameterStatus.Enabled;
+
+            List<SearchParameterInfo> baselineEnabled = _resourceTypeDictionary[KnownResourceTypes.Patient].Values
+                .SelectMany(q => q)
+                .Where(u => !string.Equals(u, urlA, StringComparison.Ordinal)
+                            && !string.Equals(u, urlB, StringComparison.Ordinal)
+                            && !string.Equals(u, urlS, StringComparison.Ordinal))
+                .Select(u => _uriDictionary[u])
+                .Where(info => info.SearchParameterStatus is SearchParameterStatus.Enabled or SearchParameterStatus.Supported)
+                .ToList();
+
+            string expectedHashWithSA = baselineEnabled.Concat(new[] { _uriDictionary[urlS], _uriDictionary[urlA] }).CalculateSearchParameterHash();
+            string expectedHashWithSAB = baselineEnabled.Concat(new[] { _uriDictionary[urlS], _uriDictionary[urlA], _uriDictionary[urlB] }).CalculateSearchParameterHash();
+            Assert.NotEqual(expectedHashWithSA, expectedHashWithSAB);
+
+            string firstTypeHashBeforeFollowUp = ComputeSearchParameterHash(firstDerivedType);
+            string patientHashBeforeFollowUp = ComputeSearchParameterHash(KnownResourceTypes.Patient);
+            Assert.Equal(expectedHashWithSA, firstTypeHashBeforeFollowUp);
+            Assert.Equal(expectedHashWithSAB, patientHashBeforeFollowUp);
+
+            // A subsequent unrelated Build repairs the first derived type so it also includes B.
+            SearchParameter unrelated = CreateSearchParameter("http://example.org/SearchParameter/patient-unrelated", "patient-unrelated", SearchParamType.String, "Patient.name", KnownResourceTypes.Patient);
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { unrelated.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[firstDerivedType][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.Patient][code].ToArray());
+
+            string firstTypeHashAfterFollowUp = ComputeSearchParameterHash(firstDerivedType);
+            Assert.Equal(expectedHashWithSAB, firstTypeHashAfterFollowUp);
+        }
+
+        [Fact]
+        public void GivenCollidingDomainAndBaseResourceSearchParameters_WhenBuiltOneAtATime_ThenDerivedTypeQueuesPreserveSupersetAndSubsets()
+        {
+            BuildEmbeddedSpecSearchParameters();
+
+            const string code = "shared-tag";
+            const string urlA = "http://example.org/SearchParameter/shared-tag-a";
+            const string urlB = "http://example.org/SearchParameter/shared-tag-b";
+            const string urlS = "http://example.org/SearchParameter/shared-tag-s";
+
+            SearchParameter paramA = CreateSearchParameter(urlA, code, SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.DomainResource);
+            SearchParameter paramB = CreateSearchParameter(urlB, code, SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter paramS = CreateSearchParameter(urlS, code, SearchParamType.Token, "Resource.meta.tag | Resource.meta.security", KnownResourceTypes.Resource);
+
+            foreach (SearchParameter sp in new[] { paramA, paramB, paramS })
             {
-                Assert.True(_resourceTypeDictionary[derivedType].TryGetValue("shared-tag", out ConcurrentQueue<string> urls));
-                Assert.Equal(
-                    new[]
-                    {
-                        "http://example.org/SearchParameter/shared-tag-2",
-                        "http://example.org/SearchParameter/shared-tag-1",
-                    },
-                    urls.ToArray());
+                SearchParameterDefinitionBuilder.Build(
+                    new List<ITypedElement> { sp.ToTypedElement() },
+                    _uriDictionary,
+                    _resourceTypeDictionary,
+                    ModelInfoProvider.Instance,
+                    _searchParameterComparer,
+                    NullLogger.Instance);
             }
+
+            string firstDerivedType = ModelInfoProvider.Instance.GetResourceTypeNames().First();
+            Assert.Equal(new[] { urlS, urlB }, _resourceTypeDictionary[KnownResourceTypes.Resource][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.DomainResource][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA }, _resourceTypeDictionary[firstDerivedType][code].ToArray());
+            Assert.Equal(new[] { urlS, urlA, urlB }, _resourceTypeDictionary[KnownResourceTypes.Patient][code].ToArray());
+            Assert.Equal(new[] { urlS, urlB }, _resourceTypeDictionary[KnownResourceTypes.Binary][code].ToArray());
+        }
+
+        [Fact]
+        public void GivenFourCollidingResourceLevelSearchParameters_WhenBuiltInBatch_ThenSupersetLeadsAndAllSubsetsAreRetained()
+        {
+            BuildEmbeddedSpecSearchParameters();
+
+            const string code = "shared-tag";
+            const string urlA = "http://example.org/SearchParameter/shared-tag-a";
+            const string urlB = "http://example.org/SearchParameter/shared-tag-b";
+            const string urlC = "http://example.org/SearchParameter/shared-tag-c";
+            const string urlS3 = "http://example.org/SearchParameter/shared-tag-s3";
+
+            SearchParameter paramA = CreateSearchParameter(urlA, code, SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter paramB = CreateSearchParameter(urlB, code, SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter paramC = CreateSearchParameter(urlC, code, SearchParamType.Token, "Resource.meta.profile", KnownResourceTypes.Resource);
+            SearchParameter paramS3 = CreateSearchParameter(urlS3, code, SearchParamType.Token, "Resource.meta.tag | Resource.meta.security | Resource.meta.profile", KnownResourceTypes.Resource);
+
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { paramA.ToTypedElement(), paramB.ToTypedElement(), paramC.ToTypedElement(), paramS3.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            string firstDerivedType = ModelInfoProvider.Instance.GetResourceTypeNames().First();
+            Assert.Equal(new[] { urlS3, urlA }, _resourceTypeDictionary[firstDerivedType][code].ToArray());
+
+            var expectedSet = new HashSet<string>(StringComparer.Ordinal) { urlS3, urlA, urlB, urlC };
+            foreach (string type in new[] { KnownResourceTypes.Resource, KnownResourceTypes.DomainResource, KnownResourceTypes.Patient, KnownResourceTypes.Binary })
+            {
+                string[] queue = _resourceTypeDictionary[type][code].ToArray();
+                Assert.Equal(urlS3, queue[0]);
+                Assert.Equal(expectedSet.Count, queue.Length);
+                Assert.Equal(expectedSet, new HashSet<string>(queue, StringComparer.Ordinal));
+            }
+        }
+
+        [Fact]
+        public void GivenIncompatibleOrSupersetFirstResourceSearchParameters_WhenBuilt_ThenQueuesMatchExpectedPrecedence()
+        {
+            BuildEmbeddedSpecSearchParameters();
+
+            const string disjointCode = "shared-disjoint";
+            const string disjointA = "http://example.org/SearchParameter/shared-disjoint-a";
+            const string disjointB = "http://example.org/SearchParameter/shared-disjoint-b";
+
+            SearchParameter paramA = CreateSearchParameter(disjointA, disjointCode, SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter paramB = CreateSearchParameter(disjointB, disjointCode, SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+
+            SearchParameterDefinitionBuilder.Build(
+                new List<ITypedElement> { paramA.ToTypedElement(), paramB.ToTypedElement() },
+                _uriDictionary,
+                _resourceTypeDictionary,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
+                NullLogger.Instance);
+
+            string firstDerivedType = ModelInfoProvider.Instance.GetResourceTypeNames().First();
+            foreach (string type in new[] { KnownResourceTypes.Resource, KnownResourceTypes.DomainResource, firstDerivedType, KnownResourceTypes.Patient, KnownResourceTypes.Binary })
+            {
+                Assert.Equal(new[] { disjointA }, _resourceTypeDictionary[type][disjointCode].ToArray());
+            }
+
+            const string supersetFirstCode = "shared-superset-first";
+            const string urlS = "http://example.org/SearchParameter/shared-sf-s";
+            const string urlSubA = "http://example.org/SearchParameter/shared-sf-a";
+            const string urlSubB = "http://example.org/SearchParameter/shared-sf-b";
+
+            SearchParameter superset = CreateSearchParameter(urlS, supersetFirstCode, SearchParamType.Token, "Resource.meta.tag | Resource.meta.security", KnownResourceTypes.Resource);
+            SearchParameter subsetA = CreateSearchParameter(urlSubA, supersetFirstCode, SearchParamType.Token, "Resource.meta.tag", KnownResourceTypes.Resource);
+            SearchParameter subsetB = CreateSearchParameter(urlSubB, supersetFirstCode, SearchParamType.Token, "Resource.meta.security", KnownResourceTypes.Resource);
+
+            foreach (SearchParameter sp in new[] { superset, subsetA, subsetB })
+            {
+                SearchParameterDefinitionBuilder.Build(
+                    new List<ITypedElement> { sp.ToTypedElement() },
+                    _uriDictionary,
+                    _resourceTypeDictionary,
+                    ModelInfoProvider.Instance,
+                    _searchParameterComparer,
+                    NullLogger.Instance);
+            }
+
+            foreach (string type in new[] { KnownResourceTypes.Resource, KnownResourceTypes.DomainResource, firstDerivedType, KnownResourceTypes.Patient, KnownResourceTypes.Binary })
+            {
+                Assert.Equal(new[] { urlS, urlSubA, urlSubB }, _resourceTypeDictionary[type][supersetFirstCode].ToArray());
+            }
+        }
+
+        private void BuildEmbeddedSpecSearchParameters()
+        {
+            var bundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters(
+                _validEntriesFile,
+                ModelInfoProvider.Instance,
+                $"{typeof(Definitions).Namespace}.DefinitionFiles",
+                typeof(EmbeddedResourceManager).Assembly);
+
+            SearchParameterDefinitionBuilder.Build(
+                bundle.Entries.Select(e => e.Resource).ToList(),
+                _uriDictionary,
+                _resourceTypeDictionary,
+                ModelInfoProvider.Instance,
+                _searchParameterComparer,
+                NullLogger.Instance);
+        }
+
+        private string ComputeSearchParameterHash(string resourceType)
+        {
+            return _resourceTypeDictionary[resourceType].Values
+                .SelectMany(q => q)
+                .Where(uri => _uriDictionary.ContainsKey(uri))
+                .Select(uri => _uriDictionary[uri])
+                .CalculateSearchParameterHash();
         }
 
         [Theory]

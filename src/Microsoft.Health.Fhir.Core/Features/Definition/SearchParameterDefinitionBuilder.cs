@@ -74,10 +74,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     entry => entry.ResourceType,
                     entry => entry.SearchParameter);
 
-            // Reuse inherited definitions within this Build() call only. Later calls can add custom definitions,
-            // whereas _baseTypeCache stores immutable type-name hierarchy per IModelInfoProvider.
-            var definitionsBuiltInThisCall = new Dictionary<string, HashSet<SearchParameterInfo>>(StringComparer.Ordinal);
-
             // Build the inheritance. For example, the _id search parameter is on Resource
             // and should be available to all resources that inherit Resource.
             foreach (string resourceType in modelInfoProvider.GetResourceTypeNames())
@@ -92,8 +88,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     uriDictionary,
                     modelInfoProvider,
                     searchParameterComparer,
-                    logger,
-                    definitionsBuiltInThisCall);
+                    logger);
             }
         }
 
@@ -377,14 +372,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
             IModelInfoProvider modelInfoProvider,
             ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
-            ILogger logger,
-            Dictionary<string, HashSet<SearchParameterInfo>> definitionsBuiltInThisCall)
+            ILogger logger)
         {
-            if (definitionsBuiltInThisCall.TryGetValue(resourceType, out HashSet<SearchParameterInfo> alreadyBuilt))
-            {
-                return alreadyBuilt;
-            }
-
             HashSet<SearchParameterInfo> results;
             if (resourceTypeDictionary.TryGetValue(resourceType, out ConcurrentDictionary<string, ConcurrentQueue<string>> cachedSearchParameters))
             {
@@ -410,8 +399,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     uriDictionary,
                     modelInfoProvider,
                     searchParameterComparer,
-                    logger,
-                    definitionsBuiltInThisCall);
+                    logger);
                 results.UnionWith(baseResults);
             }
 
@@ -509,8 +497,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 resourceTypeDictionary[resourceType] = searchParameterDictionary;
             }
-
-            definitionsBuiltInThisCall[resourceType] = results;
 
             return results;
         }
