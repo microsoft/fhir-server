@@ -18,7 +18,7 @@
     <!-- OpenTelemetry core packages (SDK, API, hosting) must stay on one version. Azure.Monitor.OpenTelemetry.AspNetCore
          only sets a minimum, so these direct pins raise the whole set to what OpenTelemetry.Instrumentation.EventCounters needs. -->
     <OpenTelemetryPackageVersion>1.20.1</OpenTelemetryPackageVersion>
-    <IgnixaPackageVersion>0.6.82</IgnixaPackageVersion>
+    <IgnixaPackageVersion>0.6.108</IgnixaPackageVersion>
   </PropertyGroup>
   <!-- SDK Packages -->
   <PropertyGroup>
