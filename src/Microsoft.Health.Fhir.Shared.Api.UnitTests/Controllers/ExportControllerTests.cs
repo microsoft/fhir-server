@@ -52,7 +52,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
         private static FeatureConfiguration _anonymizationEnabledFeatureConfiguration = new FeatureConfiguration() { SupportsAnonymizedExport = true };
         private static ExportJobConfiguration _exportEnabledJobConfiguration = new ExportJobConfiguration() { Enabled = true };
 
-        private const string _testContainer = "testContainer";
+        private const string _testContainer = "testcontainer";
         private const string _testConfig = "testConfig";
         private const string _testAnonymizationConfigCollectionReference = "testAnonymizationConfigCollectionReference";
         private const string _testAnonymizationConfigEtag = "testAnonymizationConfigEtag";
@@ -337,6 +337,33 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
                 anonymizationConfigFileETag: null));
 
             Assert.Null(exception);
+        }
+
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("%24web")]
+        [InlineData("ab")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        [InlineData("-abc")]
+        [InlineData("abc-")]
+        [InlineData("my_container")]
+        [InlineData("export\n")]
+        [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+        public async Task GivenAnExportRequest_WhenContainerNameIsInvalid_ThenRequestNotValidExceptionShouldBeThrownAndNoJobIsCreated(string containerName)
+        {
+            var exportController = GetController(_exportEnabledJobConfiguration, _featureConfiguration, _artifactStoreConfig);
+            ConfigureControllerForSuccessfulExport(exportController);
+
+            await Assert.ThrowsAsync<RequestNotValidException>(() => exportController.Export(
+                since: null, till: null, resourceType: null, containerName: containerName, typeFilter: null, formatName: null));
+            await Assert.ThrowsAsync<RequestNotValidException>(() => exportController.ExportResourceType(
+                typeParameter: ResourceType.Patient.ToString(), since: null, till: null, resourceType: null, containerName: containerName, typeFilter: null, formatName: null));
+            await Assert.ThrowsAsync<RequestNotValidException>(() => exportController.ExportResourceTypeById(
+                typeParameter: ResourceType.Group.ToString(), idParameter: "group1", since: null, till: null, resourceType: null, containerName: containerName, typeFilter: null, formatName: null));
+
+            await _mediator.DidNotReceive().SendAsync(Arg.Any<CreateExportRequest>(), Arg.Any<CancellationToken>());
         }
 
         [Fact]
