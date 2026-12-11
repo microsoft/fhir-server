@@ -168,6 +168,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 searchParameterDataStoreValidator,
                 mockScopeProvider,
                 fhirDataStore.CreateMockScopeProvider(),
+                Options.Create(new OperationsConfiguration()),
                 NullLogger<SearchParameterOperations>.Instance);
         }
 
