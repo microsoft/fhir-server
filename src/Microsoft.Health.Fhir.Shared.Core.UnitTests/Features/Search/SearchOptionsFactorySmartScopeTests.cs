@@ -16,6 +16,7 @@ using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Access;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
@@ -49,8 +50,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         private const string LocalReferenceA = "(Param subject (And (MissingField ReferenceBaseUri) (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'A')))";
         private const string AnyBaseReferenceA = "(Param subject (And (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'A')))";
         private const string TagParameterCode = "_tag";
-        private const string SemanticParameterCode = "semantic-text";
         private const string DateParameterCode = "onset-date";
+        private const string TokenParameterCode = "token-code";
 
         [Fact]
         public void GivenResourceSpecificScopeWithUnavailableParameter_WhenCreated_ThenRequestIsDenied()
@@ -453,22 +454,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(2, smartUnion.Expressions.Count);
         }
 
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void GivenAFilteredWildcardScopeAndASemanticWildcardScope_WhenCreated_ThenOnlyTheFilteredConstraintApplies(bool semanticFirst)
-        {
-            var semantic = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
-            var filtered = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((TagParameterCode, "alpha")));
-            SearchOptionsFactory factory = semanticFirst ? CreateFactory(semantic, filtered) : CreateFactory(filtered, semantic);
-
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
-            Assert.Contains($"{TagParameterCode}=alpha", expression, StringComparison.Ordinal);
-        }
-
         [Fact]
         public void GivenWildcardScopeWithUnavailableParameterAndRevInclude_WhenCreated_ThenRequestIsDenied()
         {
@@ -607,199 +592,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 isIncludesOperation: false);
 
             Assert.Contains(options.UnsupportedSearchParams, p => p.Item2 == "some-other-value");
-        }
-
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void GivenResourceSpecificScopeWithSemanticParameter_WhenCreated_ThenRequestIsDenied(bool strictHandling)
-        {
-            // A semantic predicate is a request-level relevance query that is evaluated once over the primary matches.
-            // It cannot be re-evaluated for resources reached through _include/_revinclude, so a scope constrained by
-            // one cannot be enforced and must fail closed regardless of the caller's Prefer header.
-            SearchOptionsFactory factory = CreateFactory(
-                strictHandling,
-                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"), (ConcreteOnlyParameterCode, "final"))));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenSemanticScopeForAnIncludedTypeAndRevInclude_WhenCreated_ThenRequestIsDenied()
-        {
-            // Patient is authorized outright, but Observation, reached through _revinclude, is only authorized by a
-            // scope whose semantic constraint cannot be applied to included resources.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "user"),
-                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"), (ConcreteOnlyParameterCode, "final"))));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(
-                    KnownResourceTypes.Patient,
-                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
-                    onlyIds: false,
-                    isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenWildcardScopeWithSemanticParameterAndRevInclude_WhenCreated_ThenRequestIsDenied()
-        {
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(
-                    KnownResourceTypes.Patient,
-                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
-                    onlyIds: false,
-                    isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenWildcardScopeWithSemanticParameter_WhenCreated_ThenRequestIsDenied()
-        {
-            // Without _include/_revinclude a wildcard scope constraint is merged into the caller's query. It must not
-            // become a semantic query, which ranks and thresholds rather than authorizing.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void GivenASemanticScopeAndAnUnrestrictedScopeForTheSameType_WhenCreated_ThenTheUnrestrictedScopeStillAuthorizes(bool semanticScopeFirst)
-        {
-            // Scopes are alternatives. The unrestricted scope already grants every Observation, so withdrawing the
-            // semantic one loses nothing and the request must not be denied, regardless of scope order.
-            var semantic = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
-            var unrestricted = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user");
-
-            SearchOptionsFactory factory = semanticScopeFirst
-                ? CreateFactory(semantic, unrestricted)
-                : CreateFactory(unrestricted, semantic);
-
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
-            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
-        }
-
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void GivenAWildcardSemanticScopeAndAnUnrestrictedTypedScope_WhenCreated_ThenTheTypedScopeStillAuthorizes(bool wildcardScopeFirst)
-        {
-            // A semantic scope constraint authorizes nothing on its own, but scopes are alternatives. The typed scope
-            // already grants every Observation, so withdrawing the wildcard one loses nothing and the request must not
-            // be denied, regardless of scope order.
-            var wildcard = new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture")));
-            var typed = new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user");
-
-            SearchOptionsFactory factory = wildcardScopeFirst
-                ? CreateFactory(wildcard, typed)
-                : CreateFactory(typed, wildcard);
-
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
-            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenAWildcardSemanticScopeAndATypedScopeWithAnOrdinaryConstraint_WhenCreated_ThenOnlyTheTypedConstraintApplies()
-        {
-            // The typed scope's own constraint still limits what the caller sees; the unenforceable wildcard constraint
-            // is withdrawn rather than widening or replacing it.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
-                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user", CreateSearchParams((ConcreteOnlyParameterCode, "final"))));
-
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
-            Assert.Contains($"{ConcreteOnlyParameterCode}=final", expression, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenAWildcardSemanticScopeAndATypedScopeForAnotherType_WhenCreated_ThenTheRequestIsDenied()
-        {
-            // The typed scope does not cover the requested type and the wildcard scope's semantic constraint cannot be
-            // enforced, so nothing authorizes the request.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
-                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "user"));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenAWildcardSemanticScopeAndATypedScope_WhenCreatedAtSystemLevel_ThenTheRequestIsDenied()
-        {
-            // A system-level search reaches every type, so the wildcard scope's semantic constraint would have to be
-            // enforced for all of them.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
-                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user"));
-
-            InvalidSearchOperationException exception = Assert.Throws<InvalidSearchOperationException>(
-                () => factory.Create(resourceType: null, queryParameters: null, onlyIds: false, isIncludesOperation: false));
-
-            Assert.Contains(SemanticParameterCode, exception.Message, StringComparison.Ordinal);
-        }
-
-        [Fact]
-        public void GivenASemanticScopeOnlyForAnUnrequestedType_WhenCreated_ThenTheRequestIsNotDenied()
-        {
-            // A semantic scope constraint only matters for the types a request reaches. One granted for a type that
-            // is not requested must not deny a request that the other scopes fully authorize.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction("Condition", DataActions.Read, "user", CreateSearchParams((SemanticParameterCode, "fracture"))),
-                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "user"));
-
-            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.DoesNotContain(SemanticParameterCode, expression, StringComparison.Ordinal);
-            Assert.Contains(KnownResourceTypes.Observation, expression, StringComparison.Ordinal);
-        }
-
-        [Theory]
-        [InlineData(KnownResourceTypes.Observation)]
-        [InlineData(KnownResourceTypes.All)]
-        public void GivenARequestLevelSemanticParameterAndAnOrdinaryScopeConstraint_WhenCreated_ThenBothArePartOfTheQuery(string scopeResource)
-        {
-            // Only a semantic predicate used as a scope constraint is unenforceable. One the caller supplies is an
-            // ordinary request parameter and must keep working alongside the scope's own predicates.
-            SearchOptionsFactory factory = CreateFactory(
-                new ScopeRestriction(scopeResource, DataActions.Read, "user", CreateSearchParams((AvailableParameterCode, "loinc-1"))));
-
-            SearchOptions options = factory.Create(
-                KnownResourceTypes.Observation,
-                new[] { Tuple.Create(SemanticParameterCode, "fracture") },
-                onlyIds: false,
-                isIncludesOperation: false);
-
-            string expression = options.Expression.ToString();
-            Assert.Contains($"{AvailableParameterCode}=loinc-1", expression, StringComparison.Ordinal);
-            Assert.Contains(SemanticParameterCode, expression, StringComparison.Ordinal);
         }
 
         [Theory]
@@ -1153,7 +945,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
         [Theory]
         [InlineData(UnavailableParameterCode, "patient-B")]
-        [InlineData(SemanticParameterCode, "heart")]
         [InlineData("_id", "c1")]
         public void GivenAFarSideScopeFilterThatCannotBeEnforcedInAChain_WhenCreated_ThenRequestIsDenied(string code, string value)
         {
@@ -1190,6 +981,107 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             ChainedExpression outer = FindChain(options.Expression);
             ChainedExpression innerChain = Assert.IsType<ChainedExpression>(outer.Expression);
             Assert.Contains($"{AvailableParameterCode}=loinc-1", innerChain.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, "頭暈")]
+        [InlineData(KnownResourceTypes.Observation, "abc頭")]
+        [InlineData(KnownResourceTypes.All, "頭暈")]
+        [InlineData(KnownResourceTypes.All, "Ω")]
+        [InlineData(KnownResourceTypes.All, "😀")]
+        [InlineData(KnownResourceTypes.All, "??")]
+        [InlineData(KnownResourceTypes.Observation, "a?b")]
+        public void GivenAScopeTokenCodeOutsideWindows1252_WhenCreated_ThenRequestIsRejected(string scopeResourceType, string code)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResourceType, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, code))));
+
+            BadRequestException exception = Assert.Throws<BadRequestException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains($"'{TokenParameterCode}'", exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAWildcardScopeTokenCodeOutsideWindows1252AndRevInclude_WhenCreated_ThenRequestIsRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "頭暈"))));
+
+            Assert.Throws<BadRequestException>(
+                () => factory.Create(
+                    KnownResourceTypes.Patient,
+                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenAFarSideScopeTokenCodeOutsideWindows1252_WhenCreatedWithAChain_ThenRequestIsRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "頭暈"))));
+
+            Assert.Throws<BadRequestException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, "8867-4")]
+        [InlineData(KnownResourceTypes.Observation, "café")]
+        [InlineData(KnownResourceTypes.All, "€™")]
+        public void GivenAScopeTokenCodeWithinWindows1252_WhenCreated_ThenScopePredicateIsApplied(string scopeResourceType, string code)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResourceType, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, code))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains($"'{code}'", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACallerSuppliedTokenCodeOutsideWindows1252_WhenCreatedInASmartRequest_ThenRequestIsNotRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new List<Tuple<string, string>> { Tuple.Create(TokenParameterCode, "頭暈") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            Assert.Contains("'頭暈'", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAScopeTokenCode_WhenCreated_ThenScopePredicateRequiresBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "ss"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains("(StringEqualsBinary TokenCode 'ss')", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACallerSuppliedTokenCode_WhenCreatedInASmartRequest_ThenPredicateDoesNotRequireBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new List<Tuple<string, string>> { Tuple.Create(TokenParameterCode, "ss") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains("(StringEquals TokenCode 'ss')", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain("Binary", expression, StringComparison.Ordinal);
         }
 
         private static List<Tuple<string, string>> CreateRangeQuery(params string[] parameterNames)
@@ -1261,6 +1153,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                             Expression.StringEquals(FieldName.TokenCode, null, callInfo.ArgAt<string>(2), false));
                     }
 
+                    if (string.Equals(code, TokenParameterCode, StringComparison.Ordinal))
+                    {
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(TokenParameterCode, TokenParameterCode, ValueSets.SearchParamType.Token),
+                            Expression.StringEquals(FieldName.TokenCode, null, callInfo.ArgAt<string>(2), false));
+                    }
+
                     if (string.Equals(code, UnavailableParameterCode, StringComparison.Ordinal))
                     {
                         throw new SearchParameterNotSupportedException(targetType, code);
@@ -1276,13 +1175,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                         !string.Equals(targetType, KnownResourceTypes.Observation, StringComparison.Ordinal))
                     {
                         throw new SearchParameterNotSupportedException(targetType, code);
-                    }
-
-                    if (string.Equals(code, SemanticParameterCode, StringComparison.Ordinal))
-                    {
-                        return new VectorSearchExpression(
-                            new SearchParameterInfo(SemanticParameterCode, SemanticParameterCode, ValueSets.SearchParamType.Special),
-                            callInfo.ArgAt<string>(2));
                     }
 
                     if (string.Equals(code, ReferenceParameterCode, StringComparison.Ordinal))

@@ -8,5 +8,9 @@
     <PackageReference Include="Hl7.Fhir.R4B" />
     <PackageReference Include="Microsoft.Health.Client" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Transitive Dependency of Microsoft.IdentityModel.Tokens. Fixing version to mitigate CVE -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+  </ItemGroup>
   <Import Project="..\Microsoft.Health.Fhir.Shared.Client\Microsoft.Health.Fhir.Shared.Client.projitems" Label="Shared" />
 </Project>

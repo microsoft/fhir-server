@@ -158,4 +158,10 @@
   <data name="StorageAccountNotFound" xml:space="preserve">
     <value>The storage account not found.</value>
   </data>
+  <data name="InvalidExportContainerName" xml:space="preserve">
+    <value>The export container name is not valid.</value>
+  </data>
+  <data name="ExportContainerAllowsPublicAccess" xml:space="preserve">
+    <value>The export container allows public access. Use a container with public access disabled.</value>
+  </data>
 </root>

@@ -143,6 +143,76 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
             Assert.Equal(HttpStatusCode.Forbidden, exception.StatusCode);
         }
 
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        [InlineData("export\n")]
+        [InlineData(null)]
+        public async Task GivenInvalidContainerName_WhenConnectAsync_ThenBadRequestIsThrownAndContainerIsNotCreated(string containerName)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+
+            var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => _exportDestinationClient.ConnectAsync(CancellationToken.None, containerName));
+
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            blobClient.DidNotReceive().GetBlobContainerClient(Arg.Any<string>());
+        }
+
+        [Theory]
+        [InlineData("export")]
+        [InlineData("export-12")]
+        [InlineData("3f2504e0-4f89-11d3-9a0c-0305e82c3301")]
+        public async Task GivenValidContainerName_WhenConnectAsync_ThenContainerIsCreated(string containerName)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+            blobClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+
+            await _exportDestinationClient.ConnectAsync(CancellationToken.None, containerName);
+
+            blobClient.Received(1).GetBlobContainerClient(containerName);
+            await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+            await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
+        [InlineData(PublicAccessType.Blob)]
+        [InlineData(PublicAccessType.BlobContainer)]
+        public async Task GivenExistingContainerWithPublicAccess_WhenConnectAsync_ThenBadRequestIsThrown(PublicAccessType publicAccess)
+        {
+            SetupExistingContainer(publicAccess);
+
+            var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => _exportDestinationClient.ConnectAsync(CancellationToken.None, "export"));
+
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+        }
+
+        [Fact]
+        public async Task GivenExistingPrivateContainer_WhenConnectAsync_ThenConnectionSucceeds()
+        {
+            BlobContainerClient container = SetupExistingContainer(PublicAccessType.None);
+
+            await _exportDestinationClient.ConnectAsync(CancellationToken.None, "export");
+
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        private BlobContainerClient SetupExistingContainer(PublicAccessType publicAccess)
+        {
+            var blobClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            _exportClientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobClient);
+            blobClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Task.FromResult<Response<BlobContainerInfo>>(null));
+            BlobContainerProperties properties = BlobsModelFactory.BlobContainerProperties(lastModified: DateTimeOffset.UtcNow, eTag: new ETag("etag"), publicAccess: publicAccess);
+            container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(Response.FromValue(properties, Substitute.For<Response>()));
+            return container;
+        }
+
         [Fact]
         public void GivenNullFileName_WhenWritingFilePart_ThenThrowsArgumentNullException()
         {
