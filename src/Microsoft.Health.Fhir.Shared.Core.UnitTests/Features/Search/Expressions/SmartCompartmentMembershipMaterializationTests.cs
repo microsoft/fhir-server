@@ -142,6 +142,39 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.Expressions
             Assert.DoesNotContain(entries, e => e.SearchParameter.Url == devicePatient.Url);
         }
 
+        // A populated Device.patient that can't be indexed as a reference must not look unassigned, or the Device is shown to every patient.
+        [Theory]
+        [InlineData(FirelyProvider, "identifier")]
+        [InlineData(FirelyProvider, "contained")]
+        [InlineData(FirelyProvider, "urn")]
+        [InlineData(FirelyProvider, "display")]
+        [InlineData(IgnixaProvider, "identifier")]
+        [InlineData(IgnixaProvider, "contained")]
+        [InlineData(IgnixaProvider, "urn")]
+        [InlineData(IgnixaProvider, "display")]
+        public async System.Threading.Tasks.Task GivenADeviceWithAnUnindexablePatientReference_WhenIndexed_ThenDevicePatientIndexesAnEntryThatMatchesNoPatient(string providerName, string form)
+        {
+            SearchParameterDefinitionManager definitionManager = await new SearchParameterFixtureData().GetSearchDefinitionManagerAsync();
+            SearchParameterInfo devicePatient = definitionManager.GetSearchParameter(KnownResourceTypes.Device, DevicePatientCode);
+            ResourceReference patient = form switch
+            {
+                "identifier" => new ResourceReference { Identifier = new Identifier("http://example.org", "p-b") },
+                "contained" => new ResourceReference("#p1"),
+                "urn" => new ResourceReference("urn:uuid:2b5b1e66-0b4c-4b8e-9a5c-3b2d6c0d6a11"),
+                "display" => new ResourceReference { Display = "Patient B" },
+                _ => throw new ArgumentOutOfRangeException(nameof(form), form, "Unknown form."),
+            };
+            var device = new Device { Id = "dev3", Patient = patient };
+
+            IReadOnlyCollection<SearchIndexEntry> entries = await IndexAsync(definitionManager, device, CreateProvider(providerName));
+
+            SearchIndexEntry entry = Assert.Single(entries, e => e.SearchParameter.Url == devicePatient.Url);
+            ReferenceSearchValue reference = Assert.IsType<ReferenceSearchValue>(entry.Value);
+            Assert.Null(reference.BaseUri);
+            Assert.Null(reference.ResourceType);
+            Assert.Equal("urn:unindexable-device-patient", reference.ResourceId);
+        }
+
         private static IFhirPathProvider CreateProvider(string providerName) => providerName switch
         {
             FirelyProvider => new FirelyFhirPathProvider(),
