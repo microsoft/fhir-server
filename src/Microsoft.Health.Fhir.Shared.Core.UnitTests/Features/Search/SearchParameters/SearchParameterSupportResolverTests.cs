@@ -5,6 +5,9 @@
 
 using System;
 using System.Threading.Tasks;
+using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -29,6 +32,19 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
         [Fact]
+        public void GivenSpecialParametersWithStringExpressions_WhenResolvingSupport_ThenOnlyTheLegacyVectorDefinitionIsExcluded()
+        {
+            var legacy = SearchParameterFixtureData.CreateStoredSpecialParameter();
+            var ordinary = SearchParameterFixtureData.CreateStoredSpecialParameter("https://example.org/unrelated");
+
+            static SearchParameterInfo ReadDefinition(RawResource resource) =>
+                new SearchParameterInfo(new SearchParameterWrapper(resource.ToITypedElement(ModelInfoProvider.Instance)));
+
+            Assert.Equal((false, false), _resolver.IsSearchParameterSupported(ReadDefinition(legacy)));
+            Assert.Equal((true, false), _resolver.IsSearchParameterSupported(ReadDefinition(ordinary)));
+        }
+
+        [Fact]
         public void GivenASupportedSearchParameter_WhenResolvingSupport_ThenTrueIsReturned()
         {
             var sp = new SearchParameterInfo(
@@ -46,16 +62,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
-        public void GivenAVectorSearchParameterUsingToString_WhenResolvingSupport_ThenTrueIsReturned()
+        public void GivenASearchParameterUsingToString_WhenResolvingSupport_ThenTrueIsReturned()
         {
             var searchParameter = new SearchParameterInfo(
-                "DocumentReferenceSemanticText",
-                "semantic-text",
-                SearchParamType.Special,
-                new Uri("https://example.org/fhir/SearchParameter/document-reference-semantic-text"),
+                "DocumentReferenceAttachmentUrlText",
+                "attachment-url-text",
+                SearchParamType.String,
+                new Uri("https://example.org/fhir/SearchParameter/document-reference-attachment-url-text"),
                 expression: "DocumentReference.content.attachment.url.toString()",
-                baseResourceTypes: new[] { "DocumentReference" },
-                vectorConfig: new VectorSearchParameterConfig());
+                baseResourceTypes: new[] { "DocumentReference" });
 
             var supported = _resolver.IsSearchParameterSupported(searchParameter);
 

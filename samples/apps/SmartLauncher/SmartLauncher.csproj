@@ -10,4 +10,9 @@
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Transitive Dependency of Microsoft.IdentityModel.Tokens. Fixing version to mitigate CVE -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+  </ItemGroup>
+
 </Project>

@@ -915,6 +915,81 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
         }
 
         [Theory]
+        [InlineData("patient/Observation.read", "fhirUser", "Practitioner/doctor")]
+        [InlineData("patient/Observation.rs", "extension_fhirUser", "https://fhirServer/Practitioner/doctor")]
+        public async Task GivenPatientScopeAndPractitionerFhirUser_WhenPractitionerFallbackIsEnabled_ThenPractitionerCompartmentAndScopeRestrictionsAreUsed(string scope, string fhirUserClaim, string fhirUser)
+        {
+            var claims = new[]
+            {
+                new Claim("scope", scope),
+                new Claim(fhirUserClaim, fhirUser),
+            };
+            var httpContext = new DefaultHttpContext();
+
+            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, enablePractitionerFallback: true);
+
+            Assert.True(nextCalled);
+            Assert.Equal((int)HttpStatusCode.OK, httpContext.Response.StatusCode);
+            Assert.Equal("Practitioner", accessControlContext.CompartmentResourceType);
+            Assert.Equal("doctor", accessControlContext.CompartmentId);
+            Assert.True(accessControlContext.ApplyFineGrainedAccessControl);
+            ScopeRestriction restriction = Assert.Single(accessControlContext.AllowedResourceActions);
+            Assert.Equal("Observation", restriction.Resource);
+            Assert.False(restriction.AllowsAny(DataActions.Write | DataActions.Create | DataActions.Update | DataActions.Delete));
+        }
+
+        [Theory]
+        [InlineData(null, null)]
+        [InlineData(null, "Organization/organization")]
+        [InlineData("Patient/selected-patient", "Practitioner/doctor")]
+        public async Task GivenPatientScopeWithoutUsableContext_WhenPractitionerFallbackIsEnabled_ThenRequestIsRejected(string patient, string fhirUser)
+        {
+            foreach (bool errorOnMissingFhirUserClaim in new[] { true, false })
+            {
+                var claims = new List<Claim>
+                {
+                    new Claim("scope", "patient/*.rs"),
+                };
+                if (patient != null)
+                {
+                    claims.Add(new Claim("patient", patient));
+                }
+
+                if (fhirUser != null)
+                {
+                    claims.Add(new Claim("fhirUser", fhirUser));
+                }
+
+                var httpContext = new DefaultHttpContext();
+                using var stream = new MemoryStream();
+                httpContext.Response.Body = stream;
+
+                var (_, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, errorOnMissingFhirUserClaim, enablePractitionerFallback: true);
+
+                Assert.False(nextCalled);
+                ValidateErrorResponse(httpContext);
+            }
+        }
+
+        [Fact]
+        public async Task GivenPatientClaimAndPractitionerFhirUser_WhenPractitionerFallbackIsEnabled_ThenSelectedPatientCompartmentIsUsed()
+        {
+            var claims = new[]
+            {
+                new Claim("scope", "patient/*.rs"),
+                new Claim("patient", "selected-patient"),
+                new Claim("fhirUser", "Practitioner/doctor"),
+            };
+            var httpContext = new DefaultHttpContext();
+
+            var (accessControlContext, nextCalled) = await InvokeWithSmartClaimsAsync(httpContext, claims, enablePractitionerFallback: true);
+
+            Assert.True(nextCalled);
+            Assert.Equal("Patient", accessControlContext.CompartmentResourceType);
+            Assert.Equal("selected-patient", accessControlContext.CompartmentId);
+        }
+
+        [Theory]
         [InlineData("user/Patient.read", "Practitioner", "doctor")]
         [InlineData("system/Patient.read", null, null)]
         public async Task GivenNonPatientScopeWithPatientClaim_WhenInvoked_ThenExistingCompartmentBehaviorIsPreserved(string scope, string expectedType, string expectedId)
@@ -1641,9 +1716,11 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             HttpContext httpContext,
             IEnumerable<Claim> claims,
             bool errorOnMissingFhirUserClaim = true,
-            bool useLongResourceIds = false)
+            bool useLongResourceIds = false,
+            bool enablePractitionerFallback = false)
         {
             var securityConfiguration = new SecurityConfiguration { Enabled = true };
+            var coreFeatureConfiguration = new CoreFeatureConfiguration { EnableSmartPatientScopePractitionerFallback = enablePractitionerFallback };
             var authorizationConfiguration = securityConfiguration.Authorization;
             authorizationConfiguration.Enabled = true;
             authorizationConfiguration.ErrorOnMissingFhirUserClaim = errorOnMissingFhirUserClaim;
@@ -1664,6 +1741,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             using var services = new ServiceCollection()
                 .AddSingleton(_logger)
                 .AddSingleton(ResourceIdPolicy.From(useLongResourceIds))
+                .AddSingleton(Options.Create(coreFeatureConfiguration))
                 .BuildServiceProvider();
             var middleware = ActivatorUtilities.CreateInstance<SmartClinicalScopesMiddleware>(services, next);
             var authorizationService = new RoleBasedFhirAuthorizationService(authorizationConfiguration, accessor);
