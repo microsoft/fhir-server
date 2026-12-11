@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Rest;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
@@ -46,7 +47,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return false;
             }
 
-            query = new PatientCityConditionQuery(city.Parameter, cityValue.Value, chain.ReferenceSearchParameter, code.Parameter, codeValue.Value);
+            bool conditionFirst = ReferenceEquals(root.Expressions.First(expression => ReferenceEquals(expression, chain) || ReferenceEquals(expression, city)), chain);
+            query = new PatientCityConditionQuery(city.Parameter, cityValue.Value, chain.ReferenceSearchParameter, code.Parameter, codeValue.Value, conditionFirst);
             return true;
         }
 
@@ -63,7 +65,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             short referenceParameter = _model.GetSearchParamId(query.ReferenceParameter.Url);
             short codeParameter = _model.GetSearchParamId(query.CodeParameter.Url);
 
-            string citySql = $@"
+            string cityFirstSql = $@"
 SELECT A.ResourceTypeId, B.ResourceId, A.ResourceSurrogateId
   FROM dbo.StringSearchParam A
        JOIN dbo.Resource B ON B.ResourceTypeId = {patientType} AND B.ResourceSurrogateId = A.ResourceSurrogateId
@@ -73,7 +75,7 @@ SELECT A.ResourceTypeId, B.ResourceId, A.ResourceSurrogateId
     AND B.IsHistory = 0 
     AND B.IsDeleted = 0
             ";
-            string codeSql = $@"
+            string conditionSecondSql = $@"
 SELECT DISTINCT TOP (@top) P.ResourceTypeId, P.ResourceSurrogateId, P.ResourceId
   FROM @ResourceIds P
        JOIN dbo.ReferenceSearchParam R ON R.ReferenceResourceTypeId = P.ResourceTypeId AND R.ReferenceResourceId = P.ResourceId
@@ -82,6 +84,23 @@ SELECT DISTINCT TOP (@top) P.ResourceTypeId, P.ResourceSurrogateId, P.ResourceId
     AND R.ReferenceResourceTypeId = {patientType} AND P.ResourceTypeId = {patientType}
     AND T.SearchParamId = {codeParameter} AND T.Code = @code
   ORDER BY P.ResourceTypeId, P.ResourceSurrogateId, P.ResourceId
+            ";
+            string conditionFirstSql = $@"
+SELECT DISTINCT R.ReferenceResourceTypeId, R.ReferenceResourceId
+  FROM dbo.TokenSearchParam T
+       JOIN dbo.ReferenceSearchParam R ON R.ResourceTypeId = T.ResourceTypeId AND R.ResourceSurrogateId = T.ResourceSurrogateId
+  WHERE T.ResourceTypeId = {conditionType} AND T.SearchParamId = {codeParameter} AND T.Code = @code
+    AND R.SearchParamId = {referenceParameter} AND R.ReferenceResourceTypeId = {patientType}
+            ";
+            string citySecondSql = $@"
+SELECT DISTINCT TOP (@top) B.ResourceTypeId, B.ResourceSurrogateId, B.ResourceId
+  FROM @ResourceIds P
+       JOIN dbo.Resource B ON B.ResourceTypeId = P.ResourceTypeId AND B.ResourceId = P.ResourceId
+       JOIN dbo.StringSearchParam A ON A.ResourceTypeId = B.ResourceTypeId AND A.ResourceSurrogateId = B.ResourceSurrogateId
+  WHERE B.ResourceTypeId = {patientType} AND B.IsHistory = 0 AND B.IsDeleted = 0
+    AND A.SearchParamId = {cityParameter}
+    AND A.Text = @city AND A.Text = @city COLLATE Latin1_General_100_CS_AS
+  ORDER BY B.ResourceTypeId, B.ResourceSurrogateId, B.ResourceId
             ";
             string fetchSql = $@"
 SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurrogateId, R.RequestMethod, CAST(1 AS bit) AS IsMatch, CAST(0 AS bit) AS IsPartial, R.IsRawResourceMetaSet, R.SearchParamHash, R.RawResource
@@ -121,35 +140,80 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
                 return rows;
             }
 
-            var candidates = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+            ResourceDateKeyListRow[] matches;
+            if (query.ConditionFirst)
             {
-                command.Parameters.Clear();
+                _logger.LogInformation("Sharded Patient city and Condition search: first filter is {FirstFilter}", "Condition code");
+                var referencedPatients = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                {
+                    command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
-                command.CommandText = citySql;
+                    command.CommandText = conditionFirstSql;
 #pragma warning restore CA2100
-                command.Parameters.Add("@city", SqlDbType.NVarChar, 256).Value = query.City;
-                return await ReadKeysAsync(command, true, token);
-            })))).SelectMany(rows => rows).DistinctBy(row => (row.ResourceTypeId, row.ResourceId, row.ResourceSurrogateId)).ToArray();
+                    command.Parameters.Add("@code", SqlDbType.VarChar, 256).Value = query.Code;
+                    var rows = new List<ResourceKeyListRow>();
+                    using var reader = await command.ExecuteReaderAsync(token);
+                    while (await reader.ReadAsync(token))
+                    {
+                        rows.Add(new ResourceKeyListRow(reader.GetInt16(0), reader.GetString(1), null));
+                    }
 
-            if (candidates.Length == 0)
-            {
-                return options.CountOnly ? new SqlSearchQueryResult { TotalCount = 0 } : new SqlSearchQueryResult { MatchedResources = new(), IncludedResources = new() };
+                    return rows;
+                })))).SelectMany(rows => rows).DistinctBy(row => (row.ResourceTypeId, row.ResourceId)).ToArray();
+
+                if (referencedPatients.Length == 0)
+                {
+                    return options.CountOnly ? new SqlSearchQueryResult { TotalCount = 0 } : new SqlSearchQueryResult { MatchedResources = new(), IncludedResources = new() };
+                }
+
+                matches = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                {
+                    command.Parameters.Clear();
+#pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
+                    command.CommandText = citySecondSql;
+#pragma warning restore CA2100
+                    command.Parameters.Add("@top", SqlDbType.Int).Value = options.CountOnly ? int.MaxValue : options.MaxItemCount;
+                    command.Parameters.Add("@city", SqlDbType.NVarChar, 256).Value = query.City;
+                    new ResourceKeyListTableValuedParameterDefinition("@ResourceIds").AddParameter(command.Parameters, referencedPatients);
+                    return await ReadKeysAsync(command, false, token);
+                })))).SelectMany(rows => rows)
+                    .DistinctBy(row => (row.ResourceTypeId, row.ResourceId, row.ResourceSurrogateId))
+                    .OrderBy(row => row.ResourceTypeId).ThenBy(row => row.ResourceSurrogateId)
+                    .ToArray();
             }
-
-            var matches = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+            else
             {
-                command.Parameters.Clear();
+                _logger.LogInformation("Sharded Patient city and Condition search: first filter is {FirstFilter}", "Patient city");
+                var candidates = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                {
+                    command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
-                command.CommandText = codeSql;
+                    command.CommandText = cityFirstSql;
 #pragma warning restore CA2100
-                command.Parameters.Add("@top", SqlDbType.Int).Value = options.CountOnly ? int.MaxValue : options.MaxItemCount;
-                command.Parameters.Add("@code", SqlDbType.VarChar, 256).Value = query.Code;
-                new ResourceDateKeyListTableValuedParameterDefinition("@ResourceIds").AddParameter(command.Parameters, candidates);
-                return await ReadKeysAsync(command, false, token);
-            })))).SelectMany(rows => rows)
-                .DistinctBy(row => (row.ResourceTypeId, row.ResourceId, row.ResourceSurrogateId))
-                .OrderBy(row => row.ResourceTypeId).ThenBy(row => row.ResourceSurrogateId)
-                .ToArray();
+                    command.Parameters.Add("@city", SqlDbType.NVarChar, 256).Value = query.City;
+                    return await ReadKeysAsync(command, true, token);
+                })))).SelectMany(rows => rows).DistinctBy(row => (row.ResourceTypeId, row.ResourceId, row.ResourceSurrogateId)).ToArray();
+
+                if (candidates.Length == 0)
+                {
+                    return options.CountOnly ? new SqlSearchQueryResult { TotalCount = 0 } : new SqlSearchQueryResult { MatchedResources = new(), IncludedResources = new() };
+                }
+
+                matches = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                {
+                    command.Parameters.Clear();
+#pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
+                    command.CommandText = conditionSecondSql;
+#pragma warning restore CA2100
+                    command.Parameters.Add("@top", SqlDbType.Int).Value = options.CountOnly ? int.MaxValue : options.MaxItemCount;
+                    command.Parameters.Add("@code", SqlDbType.VarChar, 256).Value = query.Code;
+                    new ResourceDateKeyListTableValuedParameterDefinition("@ResourceIds").AddParameter(command.Parameters, candidates);
+                    return await ReadKeysAsync(command, false, token);
+                })))).SelectMany(rows => rows)
+                    .DistinctBy(row => (row.ResourceTypeId, row.ResourceId, row.ResourceSurrogateId))
+                    .OrderBy(row => row.ResourceTypeId).ThenBy(row => row.ResourceSurrogateId)
+                    .ToArray();
+            }
 
             if (options.CountOnly)
             {

@@ -14,6 +14,7 @@ using Medino;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Abstractions.Features.Transactions;
@@ -115,6 +116,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         }
 
         public string TestConnectionString { get; private set; }
+
+        internal ILogger<SqlServerSearchService> SearchLogger { get; set; } = NullLogger<SqlServerSearchService>.Instance;
 
         internal SqlServerFhirOperationDataStore SqlServerOperationDataStore => _sqlServerFhirOperationDataStore;
 
@@ -338,7 +341,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 SqlQueryHashCalculator,
                 queryPlanReuseChecker,
                 _options,
-                NullLogger<SqlServerSearchService>.Instance);
+                SearchLogger);
 
             ISearchParameterSupportResolver searchParameterSupportResolver = Substitute.For<ISearchParameterSupportResolver>();
             searchParameterSupportResolver.IsSearchParameterSupported(Arg.Any<SearchParameterInfo>()).Returns((true, false));

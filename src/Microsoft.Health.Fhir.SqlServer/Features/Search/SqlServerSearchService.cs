@@ -3395,7 +3395,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             public bool IsPartial { get; init; }
         }
 
-        private sealed record PatientCityConditionQuery(SearchParameterInfo CityParameter, string City, SearchParameterInfo ReferenceParameter, SearchParameterInfo CodeParameter, string Code);
+        private sealed record PatientCityConditionQuery(SearchParameterInfo CityParameter, string City, SearchParameterInfo ReferenceParameter, SearchParameterInfo CodeParameter, string Code, bool ConditionFirst);
 
         private sealed class UnsupportedShardedSearchVisitor : DefaultExpressionVisitor<object, bool>
         {

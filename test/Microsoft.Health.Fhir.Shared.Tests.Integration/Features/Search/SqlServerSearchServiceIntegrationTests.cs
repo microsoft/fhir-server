@@ -4,13 +4,17 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Microsoft.Health.Abstractions.Exceptions;
+using Microsoft.Health.Fhir.Api.Extensions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
@@ -147,7 +151,8 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
         {
             // Arrange
             string databaseName = SqlServerFhirStorageTestsFixture.GetDatabaseName("ShardedHas");
-            var centralSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName, numberOfShards: 2);
+            var searchLogger = new SearchStageLogger();
+            var centralSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName, numberOfShards: 2) { SearchLogger = searchLogger };
             var shardSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName + "_001");
             var central = new FhirStorageTestsFixture(centralSql);
             var shard = new FhirStorageTestsFixture(shardSql);
@@ -187,20 +192,42 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
 
                 // Act
                 var parameters = new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "1"), Tuple.Create("_total", "accurate") };
+                searchLogger.FirstFilters.Clear();
                 var result = await central.SearchService.SearchAsync("Patient", parameters, CancellationToken.None);
+                var cityFirstStages = searchLogger.FirstFilters.ToArray();
+                searchLogger.FirstFilters.Clear();
+                var request = new DefaultHttpContext().Request;
+                request.QueryString = new QueryString("?_has:Condition:patient:code=match&address-city:exact=Seattle&_count=1&_total=accurate");
+                var reversed = await central.SearchService.SearchAsync("Patient", request.GetQueriesForSearch(), CancellationToken.None);
+                var conditionFirstStages = searchLogger.FirstFilters.ToArray();
                 var all = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "10") }, CancellationToken.None);
+                var reversedAll = await central.SearchService.SearchAsync("Patient", [Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_count", "10")], CancellationToken.None);
                 var differentCase = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "seattle"), Tuple.Create("_has:Condition:patient:code", "match") }, CancellationToken.None);
                 var noCode = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "missing") }, CancellationToken.None);
+                var reversedNoCode = await central.SearchService.SearchAsync("Patient", [Tuple.Create("_has:Condition:patient:code", "missing"), Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_total", "accurate")], CancellationToken.None);
+                var reversedDifferentCase = await central.SearchService.SearchAsync("Patient", [Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("address-city:exact", "seattle"), Tuple.Create("_total", "accurate")], CancellationToken.None);
                 var count = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_summary", "count") }, CancellationToken.None);
+                var reversedCount = await central.SearchService.SearchAsync("Patient", [Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_summary", "count")], CancellationToken.None);
 
                 // Assert
+                Assert.Equal(new[] { "Patient city", "Patient city" }, cityFirstStages);
+                Assert.Equal(new[] { "Condition code", "Condition code" }, conditionFirstStages);
                 Assert.Equal(shardId, Assert.Single(result.Results).Resource.ResourceId);
                 Assert.Equal(2, result.TotalCount);
+                Assert.Equal(shardId, Assert.Single(reversed.Results).Resource.ResourceId);
+                Assert.Equal(2, reversed.TotalCount);
                 Assert.Equal(new[] { shardId, centralId }, all.Results.Select(entry => entry.Resource.ResourceId));
+                Assert.Equal(new[] { shardId, centralId }, reversedAll.Results.Select(entry => entry.Resource.ResourceId));
                 Assert.Empty(differentCase.Results);
                 Assert.Empty(noCode.Results);
+                Assert.Empty(reversedNoCode.Results);
+                Assert.Equal(0, reversedNoCode.TotalCount);
+                Assert.Empty(reversedDifferentCase.Results);
+                Assert.Equal(0, reversedDifferentCase.TotalCount);
                 Assert.Equal(2, count.TotalCount);
                 Assert.Empty(count.Results);
+                Assert.Equal(2, reversedCount.TotalCount);
+                Assert.Empty(reversedCount.Results);
                 await Assert.ThrowsAsync<BadRequestException>(() => central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "test|match")], CancellationToken.None));
                 await Assert.ThrowsAsync<BadRequestException>(() => central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_sort", "-_lastUpdated")], CancellationToken.None));
 
@@ -220,9 +247,11 @@ UPDATE dbo.Resource SET ResourceSurrogateId = @newSid WHERE ResourceTypeId = @ty
 
                 var tiedPage = await central.SearchService.SearchAsync("Patient", parameters, CancellationToken.None);
                 var tiedAll = await central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "2")], CancellationToken.None);
+                var reversedTiedAll = await central.SearchService.SearchAsync("Patient", [Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_count", "2")], CancellationToken.None);
                 Assert.Contains(Assert.Single(tiedPage.Results).Resource.ResourceId, new[] { centralId, shardId });
                 Assert.Equal(2, tiedPage.TotalCount);
                 Assert.Equal(new[] { centralId, shardId }.OrderBy(id => id), tiedAll.Results.Select(entry => entry.Resource.ResourceId).OrderBy(id => id));
+                Assert.Equal(new[] { centralId, shardId }.OrderBy(id => id), reversedTiedAll.Results.Select(entry => entry.Resource.ResourceId).OrderBy(id => id));
 
                 async Task SeedIndexesAsync(SqlServerFhirStorageTestsFixture sql, string patientId, params (string ConditionId, string PatientId)[] conditions)
                 {
@@ -1232,6 +1261,29 @@ SELECT ResourceTypeId, ResourceSurrogateId, @codeParam, 'match' FROM dbo.Resourc
                 : ObservationStatus.Final;
 
             return observation.ToResourceElement();
+        }
+
+        private sealed class SearchStageLogger : ILogger<SqlServerSearchService>
+        {
+            public ConcurrentQueue<string> FirstFilters { get; } = new();
+
+            public IDisposable BeginScope<TState>(TState state) => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+            {
+                if (state is IReadOnlyList<KeyValuePair<string, object>> values)
+                {
+                    foreach (var value in values)
+                    {
+                        if (value.Key == "FirstFilter")
+                        {
+                            FirstFilters.Enqueue(value.Value.ToString());
+                        }
+                    }
+                }
+            }
         }
     }
 }
