@@ -9,6 +9,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
+using Microsoft.Data.SqlClient;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
@@ -17,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Messages.Delete;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Common.FixtureParameters;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
@@ -119,6 +122,139 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 Assert.Null(result.ContinuationToken);
                 Assert.Null(descending.ContinuationToken);
                 Assert.Null(first.ContinuationToken);
+            }
+            finally
+            {
+                try
+                {
+                    if (((IServiceProvider)shardSql).GetService(typeof(IFhirStorageTestHelper)) != null)
+                    {
+                        await shard.DisposeAsync();
+                    }
+                }
+                finally
+                {
+                    if (((IServiceProvider)centralSql).GetService(typeof(IFhirStorageTestHelper)) != null)
+                    {
+                        await central.DisposeAsync();
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task GivenCityAndReverseConditionAcrossTwoShards_WhenSearching_ThenMatchesAreMerged()
+        {
+            // Arrange
+            string databaseName = SqlServerFhirStorageTestsFixture.GetDatabaseName("ShardedHas");
+            var centralSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName, numberOfShards: 2);
+            var shardSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName + "_001");
+            var central = new FhirStorageTestsFixture(centralSql);
+            var shard = new FhirStorageTestsFixture(shardSql);
+            string centralId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetResourceIdHash(id) % 2 == 0);
+            string shardId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetResourceIdHash(id) % 2 == 1);
+
+            try
+            {
+                await shard.InitializeAsync();
+                await central.InitializeAsync();
+                var savedShardPatient = await shard.Mediator.UpsertResourceAsync(new Patient { Id = shardId, Address = [new Address { City = "Seattle" }] }.ToResourceElement());
+                var savedCentralPatient = await central.Mediator.UpsertResourceAsync(new Patient { Id = centralId, Address = [new Address { City = "Seattle" }] }.ToResourceElement());
+                Assert.Equal(shardId, savedShardPatient.RawResourceElement.Id);
+                Assert.Equal(centralId, savedCentralPatient.RawResourceElement.Id);
+                var shardCondition = await shard.Mediator.UpsertResourceAsync(new Condition { Subject = new ResourceReference($"Patient/{centralId}"), Code = new CodeableConcept("test", "match") }.ToResourceElement());
+                var centralCondition = await central.Mediator.UpsertResourceAsync(new Condition { Subject = new ResourceReference($"Patient/{shardId}"), Code = new CodeableConcept("test", "match") }.ToResourceElement());
+                var duplicateCondition = await central.Mediator.UpsertResourceAsync(new Condition { Subject = new ResourceReference($"Patient/{shardId}"), Code = new CodeableConcept("test", "match") }.ToResourceElement());
+                var crossShardDuplicate = await central.Mediator.UpsertResourceAsync(new Condition { Subject = new ResourceReference($"Patient/{centralId}"), Code = new CodeableConcept("test", "match") }.ToResourceElement());
+                foreach (var (resourceType, parameter) in new[] { ("Patient", "address-city"), ("Condition", "patient"), ("Condition", "code") })
+                {
+                    var url = central.SearchParameterDefinitionManager.GetSearchParameter(resourceType, parameter).Url;
+                    Assert.Equal(centralSql.SqlServerFhirModel.GetSearchParamId(url), shardSql.SqlServerFhirModel.GetSearchParamId(url));
+                }
+
+                short patientType = centralSql.SqlServerFhirModel.GetResourceTypeId("Patient");
+                short conditionType = centralSql.SqlServerFhirModel.GetResourceTypeId("Condition");
+                short cityParam = centralSql.SqlServerFhirModel.GetSearchParamId(central.SearchParameterDefinitionManager.GetSearchParameter("Patient", "address-city").Url);
+                short referenceParam = centralSql.SqlServerFhirModel.GetSearchParamId(central.SearchParameterDefinitionManager.GetSearchParameter("Condition", "patient").Url);
+                short codeParam = centralSql.SqlServerFhirModel.GetSearchParamId(central.SearchParameterDefinitionManager.GetSearchParameter("Condition", "code").Url);
+                Assert.Equal(patientType, shardSql.SqlServerFhirModel.GetResourceTypeId("Patient"));
+                Assert.Equal(conditionType, shardSql.SqlServerFhirModel.GetResourceTypeId("Condition"));
+                await SeedIndexesAsync(shardSql, shardId, (shardCondition.RawResourceElement.Id, centralId));
+                await SeedIndexesAsync(centralSql, centralId, (centralCondition.RawResourceElement.Id, shardId), (duplicateCondition.RawResourceElement.Id, shardId), (crossShardDuplicate.RawResourceElement.Id, centralId));
+
+                var cityOnly = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle") }, CancellationToken.None);
+                Assert.Equal(2, cityOnly.Results.Count());
+
+                // Act
+                var parameters = new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "1"), Tuple.Create("_total", "accurate") };
+                var result = await central.SearchService.SearchAsync("Patient", parameters, CancellationToken.None);
+                var all = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "10") }, CancellationToken.None);
+                var differentCase = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "seattle"), Tuple.Create("_has:Condition:patient:code", "match") }, CancellationToken.None);
+                var noCode = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "missing") }, CancellationToken.None);
+                var count = await central.SearchService.SearchAsync("Patient", new List<Tuple<string, string>> { Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_summary", "count") }, CancellationToken.None);
+
+                // Assert
+                Assert.Equal(shardId, Assert.Single(result.Results).Resource.ResourceId);
+                Assert.Equal(2, result.TotalCount);
+                Assert.Equal(new[] { shardId, centralId }, all.Results.Select(entry => entry.Resource.ResourceId));
+                Assert.Empty(differentCase.Results);
+                Assert.Empty(noCode.Results);
+                Assert.Equal(2, count.TotalCount);
+                Assert.Empty(count.Results);
+                await Assert.ThrowsAsync<BadRequestException>(() => central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "test|match")], CancellationToken.None));
+                await Assert.ThrowsAsync<BadRequestException>(() => central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_sort", "-_lastUpdated")], CancellationToken.None));
+
+                var shardPatient = await shard.DataStore.GetAsync(new ResourceKey("Patient", shardId), CancellationToken.None);
+                await using (var connection = new SqlConnection(centralSql.TestConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = @"DECLARE @oldSid bigint = (SELECT ResourceSurrogateId FROM dbo.Resource WHERE ResourceTypeId = @type AND ResourceId = @id AND IsHistory = 0);
+UPDATE dbo.StringSearchParam SET ResourceSurrogateId = @newSid WHERE ResourceTypeId = @type AND ResourceSurrogateId = @oldSid;
+UPDATE dbo.Resource SET ResourceSurrogateId = @newSid WHERE ResourceTypeId = @type AND ResourceSurrogateId = @oldSid;";
+                    command.Parameters.AddWithValue("@type", patientType);
+                    command.Parameters.AddWithValue("@id", centralId);
+                    command.Parameters.AddWithValue("@newSid", shardPatient.ResourceSurrogateId);
+                    await command.ExecuteNonQueryAsync();
+                }
+
+                var tiedPage = await central.SearchService.SearchAsync("Patient", parameters, CancellationToken.None);
+                var tiedAll = await central.SearchService.SearchAsync("Patient", [Tuple.Create("address-city:exact", "Seattle"), Tuple.Create("_has:Condition:patient:code", "match"), Tuple.Create("_count", "2")], CancellationToken.None);
+                Assert.Contains(Assert.Single(tiedPage.Results).Resource.ResourceId, new[] { centralId, shardId });
+                Assert.Equal(2, tiedPage.TotalCount);
+                Assert.Equal(new[] { centralId, shardId }.OrderBy(id => id), tiedAll.Results.Select(entry => entry.Resource.ResourceId).OrderBy(id => id));
+
+                async Task SeedIndexesAsync(SqlServerFhirStorageTestsFixture sql, string patientId, params (string ConditionId, string PatientId)[] conditions)
+                {
+                    await using var connection = new SqlConnection(sql.TestConnectionString);
+                    await connection.OpenAsync();
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = @"INSERT INTO dbo.StringSearchParam (ResourceTypeId, ResourceSurrogateId, SearchParamId, Text)
+SELECT ResourceTypeId, ResourceSurrogateId, @cityParam, N'Seattle' FROM dbo.Resource WHERE ResourceTypeId = @patientType AND ResourceId = @patientId AND IsHistory = 0;
+INSERT INTO dbo.ReferenceSearchParam (ResourceTypeId, ResourceSurrogateId, SearchParamId, ReferenceResourceTypeId, ReferenceResourceId)
+SELECT ResourceTypeId, ResourceSurrogateId, @referenceParam, @patientType, @referencedPatientId FROM dbo.Resource WHERE ResourceTypeId = @conditionType AND ResourceId = @conditionId AND IsHistory = 0;
+INSERT INTO dbo.TokenSearchParam (ResourceTypeId, ResourceSurrogateId, SearchParamId, Code)
+SELECT ResourceTypeId, ResourceSurrogateId, @codeParam, 'match' FROM dbo.Resource WHERE ResourceTypeId = @conditionType AND ResourceId = @conditionId AND IsHistory = 0;";
+                    command.Parameters.AddWithValue("@cityParam", cityParam);
+                    command.Parameters.AddWithValue("@patientType", patientType);
+                    command.Parameters.AddWithValue("@patientId", patientId);
+                    command.Parameters.AddWithValue("@referenceParam", referenceParam);
+                    var referenceParameter = command.Parameters.AddWithValue("@referencedPatientId", conditions[0].PatientId);
+                    command.Parameters.AddWithValue("@conditionType", conditionType);
+                    command.Parameters.AddWithValue("@codeParam", codeParam);
+                    var conditionParameter = command.Parameters.AddWithValue("@conditionId", conditions[0].ConditionId);
+                    await command.ExecuteNonQueryAsync();
+                    command.CommandText = @"INSERT INTO dbo.ReferenceSearchParam (ResourceTypeId, ResourceSurrogateId, SearchParamId, ReferenceResourceTypeId, ReferenceResourceId)
+SELECT ResourceTypeId, ResourceSurrogateId, @referenceParam, @patientType, @referencedPatientId FROM dbo.Resource WHERE ResourceTypeId = @conditionType AND ResourceId = @conditionId AND IsHistory = 0;
+INSERT INTO dbo.TokenSearchParam (ResourceTypeId, ResourceSurrogateId, SearchParamId, Code)
+SELECT ResourceTypeId, ResourceSurrogateId, @codeParam, 'match' FROM dbo.Resource WHERE ResourceTypeId = @conditionType AND ResourceId = @conditionId AND IsHistory = 0;";
+                    foreach (var condition in conditions.Skip(1))
+                    {
+                        conditionParameter.Value = condition.ConditionId;
+                        referenceParameter.Value = condition.PatientId;
+                        await command.ExecuteNonQueryAsync();
+                    }
+                }
             }
             finally
             {

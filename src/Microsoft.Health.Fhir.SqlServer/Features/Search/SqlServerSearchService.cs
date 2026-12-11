@@ -58,7 +58,8 @@ using SortOrder = Microsoft.Health.Fhir.Core.Features.Search.SortOrder;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
-    internal class SqlServerSearchService : SearchService
+    /// <summary>Executes FHIR searches against SQL Server.</summary>
+    internal partial class SqlServerSearchService : SearchService
     {
         internal const string ReuseQueryPlansParameterId = "Search.ReuseQueryPlans.IsEnabled";
         internal const string LongRunningQueryDetailsParameterId = "Search.LongRunningQueryDetails.IsEnabled";
@@ -706,9 +707,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                         try
                         {
-                            SqlSearchQueryResult queryResult = _numberOfShards.Value > 1
-                                ? await ExecuteShardedSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken)
-                                : await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
+                            SqlSearchQueryResult queryResult = _numberOfShards.Value > 1 && TryGetPatientCityConditionQuery(sqlSearchOptions, out var patientQuery)
+                                ? await ExecutePatientCityConditionQueryAsync(sqlCommand.Connection, clonedSearchOptions, patientQuery, cancellationToken)
+                                : _numberOfShards.Value > 1
+                                    ? await ExecuteShardedSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken)
+                                    : await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
                             if (queryResult.TotalCount.HasValue)
                             {
                                 searchResult = new SearchResult(queryResult.TotalCount.Value, clonedSearchOptions.UnsupportedSearchParams);
@@ -854,7 +857,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
 
             if (searchOptions.QueryHints != null || searchOptions.IsAsyncOperation ||
-                (searchOptions.Expression?.AcceptVisitor(UnsupportedShardedSearchVisitor.Instance, null) ?? false))
+                ((searchOptions.Expression?.AcceptVisitor(UnsupportedShardedSearchVisitor.Instance, null) ?? false) &&
+                 !TryGetPatientCityConditionQuery(searchOptions, out _)))
             {
                 throw new BadRequestException("Query hints, asynchronous searches, includes, chained, SMART compartment and vector searches are not supported across shards.");
             }
@@ -3390,6 +3394,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             public bool IsPartial { get; init; }
         }
+
+        private sealed record PatientCityConditionQuery(SearchParameterInfo CityParameter, string City, SearchParameterInfo ReferenceParameter, SearchParameterInfo CodeParameter, string Code);
 
         private sealed class UnsupportedShardedSearchVisitor : DefaultExpressionVisitor<object, bool>
         {
