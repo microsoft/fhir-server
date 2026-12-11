@@ -760,8 +760,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             // If this is a sort query, lets keep track of whether we actually searched for sort values.
                             if (clonedSearchOptions.Sort != null &&
                                 clonedSearchOptions.Sort.Count > 0 &&
-                                clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated &&
-                                !IsScoreSort(clonedSearchOptions))
+                                clonedSearchOptions.Sort[0].searchParameterInfo.Code != KnownQueryParameterNames.LastUpdated)
                             {
                                 // If there is an extra column for sort value, we know we have searched for sort values. If no results were returned, we don't know if we have searched for sort values so we need to assume we did so we run the second phase.
                                 sqlSearchOptions.DidWeSearchForSortValue = isSortValueNeeded;
@@ -968,24 +967,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             string sortValue = null;
             var isResultPartial = false;
 
-                                while (await reader.ReadAsync(cancellationToken))
-                                {
-                                    ReadWrapper(
-                                        reader,
-                                        exportTimeTravel,
-                                        out short resourceTypeId,
-                                        out string resourceId,
-                                        out int version,
-                                        out bool isDeleted,
-                                        out long resourceSurrogateId,
-                                        out string requestMethod,
-                                        out bool isMatch,
-                                        out bool isPartialEntry,
-                                        out bool isRawResourceMetaSet,
-                                        out string searchParameterHash,
-                                        out byte[] rawResourceBytes,
-                                        out bool isInvisible,
-                                        out bool isHistory);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                ReadWrapper(
+                    reader,
+                    exportTimeTravel,
+                    out short resourceTypeId,
+                    out string resourceId,
+                    out int version,
+                    out bool isDeleted,
+                    out long resourceSurrogateId,
+                    out string requestMethod,
+                    out bool isMatch,
+                    out bool isPartialEntry,
+                    out bool isRawResourceMetaSet,
+                    out string searchParameterHash,
+                    out byte[] rawResourceBytes,
+                    out bool isInvisible,
+                    out bool isHistory);
 
                 if (isInvisible)
                 {
@@ -3321,23 +3320,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             public override bool VisitSmartCompartment(SmartCompartmentSearchExpression expression, object context) => true;
 
-            public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
-
             public override bool VisitNotReferenced(NotReferencedExpression expression, object context) => true;
 
             public override bool VisitNotReferencing(NotReferencingExpression expression, object context) => true;
-        }
-
-        private sealed class VectorSearchPresenceVisitor : DefaultExpressionVisitor<object, bool>
-        {
-            public static readonly VectorSearchPresenceVisitor Instance = new VectorSearchPresenceVisitor();
-
-            private VectorSearchPresenceVisitor()
-                : base((left, right) => left || right)
-            {
-            }
-
-            public override bool VisitVectorSearch(VectorSearchExpression expression, object context) => true;
         }
 
         private class Token

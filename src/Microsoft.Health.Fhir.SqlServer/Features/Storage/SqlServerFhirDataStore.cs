@@ -158,7 +158,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _schemaInformation = source._schemaInformation;
             _modelInfoProvider = source._modelInfoProvider;
             _importErrorSerializer = source._importErrorSerializer;
-            _resourceWrapperFactory = source._resourceWrapperFactory;
         }
 
         internal SqlStoreClient StoreClient => _sqlStoreClient;
@@ -324,7 +323,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             // Assume that most likely case is that all resources should be updated.
             (var transactionId, var minSequenceId) = await ExecTime(() => StoreClient.MergeResourcesBeginTransactionAsync(resources.Count, cancellationToken, enableThrottling: enableThrottling), addDatabaseMilliseconds);
-            
+
             var index = 0;
             var mergeWrappersWithVersions = new List<(MergeResourceWrapper Wrapper, bool KeepVersion, int ResourceVersion, int? ExistingVersion)>();
             ResourceKey prevResourceKey = null;
@@ -497,7 +496,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
 
                 long surrId;
-                if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
+                if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_centralSqlRetryService))
                 {
                     surrId = transactionId + index;
                     resource.LastModified = surrId.ToLastUpdated();
@@ -510,20 +509,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     SyncVersionIdInMeta(resource);
                     singleTransaction = true; // There is no way to rollback until TransactionId is added to Resource table
                 }
-                    long surrId;
-                    if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_centralSqlRetryService))
-                    {
-                        surrId = transactionId + index;
-                        resource.LastModified = surrId.ToLastUpdated();
-                        SyncVersionIdAndLastUpdatedInMeta(resource);
-                    }
-                    else
-                    {
-                        var surrIdBase = resource.LastModified.ToSurrogateId();
-                        surrId = surrIdBase + minSequenceId + index;
-                        SyncVersionIdInMeta(resource);
-                        singleTransaction = true; // There is no way to rollback until TransactionId is added to Resource table
-                    }
 
                 resource.ResourceSurrogateId = surrId;
                 if (resource.Version != InitialVersion) // Do not begin transaction if all creates
