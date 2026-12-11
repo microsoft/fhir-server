@@ -11,6 +11,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Utility;
@@ -29,6 +30,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     internal static class SearchParameterDefinitionBuilder
     {
+        // Keep model-specific inheritance separate per IModelInfoProvider without retaining short-lived providers.
+        private static readonly ConditionalWeakTable<IModelInfoProvider, ConcurrentDictionary<string, string>> _baseTypeCache = new();
+
         private static readonly HashSet<Uri> _missingExpressionsInR5 = new HashSet<Uri>
         {
             new("http://hl7.org/fhir/SearchParameter/EvidenceVariable-topic"),
@@ -77,7 +81,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 // Recursively build the search parameter definitions. For example,
                 // Appointment inherits from DomainResource, which inherits from Resource
                 // and therefore Appointment should include all search parameters DomainResource and Resource supports.
-                BuildSearchParameterDefinition(searchParametersLookup, resourceType, resourceTypeDictionary, uriDictionary, modelInfoProvider, searchParameterComparer, logger);
+                BuildSearchParameterDefinition(
+                    searchParametersLookup,
+                    resourceType,
+                    resourceTypeDictionary,
+                    uriDictionary,
+                    modelInfoProvider,
+                    searchParameterComparer,
+                    logger);
             }
         }
 
@@ -377,15 +388,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 results = new HashSet<SearchParameterInfo>();
             }
 
-            Type type = modelInfoProvider.GetTypeForFhirType(resourceType);
-
-            Debug.Assert(type != null, $"The type for {resourceType} should not be null.");
-
-            string baseType = modelInfoProvider.GetFhirTypeNameForType(type.BaseType);
+            string baseType = GetBaseTypeName(modelInfoProvider, resourceType);
 
             if (baseType != null && !string.Equals(KnownResourceTypes.Base, baseType, StringComparison.OrdinalIgnoreCase))
             {
-                HashSet<SearchParameterInfo> baseResults = BuildSearchParameterDefinition(searchParametersLookup, baseType, resourceTypeDictionary, uriDictionary, modelInfoProvider, searchParameterComparer, logger);
+                HashSet<SearchParameterInfo> baseResults = BuildSearchParameterDefinition(
+                    searchParametersLookup,
+                    baseType,
+                    resourceTypeDictionary,
+                    uriDictionary,
+                    modelInfoProvider,
+                    searchParameterComparer,
+                    logger);
                 results.UnionWith(baseResults);
             }
 
@@ -485,6 +499,22 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             return results;
+        }
+
+        private static string GetBaseTypeName(IModelInfoProvider modelInfoProvider, string resourceType)
+        {
+            ConcurrentDictionary<string, string> cache = _baseTypeCache.GetOrCreateValue(modelInfoProvider);
+            return cache.GetOrAdd(
+                resourceType,
+                static (rt, provider) =>
+                {
+                    Type type = provider.GetTypeForFhirType(rt);
+
+                    Debug.Assert(type != null, $"The type for {rt} should not be null.");
+
+                    return provider.GetFhirTypeNameForType(type.BaseType);
+                },
+                modelInfoProvider);
         }
 
         private static string GetComponentDefinition(ITypedElement component)
