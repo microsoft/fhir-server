@@ -2495,8 +2495,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 else
                 {
                     model.TryGetSearchParamId(spe.Parameter.Url, out searchParamId); // search param
+
+                    // dbo.GetResourcesByTokens compares codes using the column collation only, so it cannot enforce a binary match.
                     if (spe.Expression is StringExpression strExp && strExp.FieldName == FieldName.TokenCode) // single token without system
                     {
+                        if (strExp.RequiresBinaryMatch)
+                        {
+                            return false;
+                        }
+
                         tokens.Add(new Token(strExp.Value, null, null));
                     }
                     else if (spe.Expression is MultiaryExpression multOr && multOr.MultiaryOperation == MultiaryOperator.Or) // multiple tokens
@@ -2505,6 +2512,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         {
                             if (exp is StringExpression tokenCodeExp && tokenCodeExp.FieldName == FieldName.TokenCode) // token without system
                             {
+                                if (tokenCodeExp.RequiresBinaryMatch)
+                                {
+                                    return false;
+                                }
+
                                 tokens.Add(new Token(tokenCodeExp.Value, null, null));
                             }
                             else if (exp is MultiaryExpression mexp && mexp.MultiaryOperation == MultiaryOperator.And) // token with system
@@ -2551,6 +2563,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 }
                 else if (str.FieldName == FieldName.TokenCode)
                 {
+                    if (str.RequiresBinaryMatch)
+                    {
+                        return false;
+                    }
+
                     tokenCode = str.Value;
                 }
             }

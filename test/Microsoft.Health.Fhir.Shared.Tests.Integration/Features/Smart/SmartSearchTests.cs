@@ -718,6 +718,117 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             };
         }
 
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenScopeTokenCodes_WhenSearching_ThenOnlyExactWindows1252CodesAuthorizeAccess()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // The default SQL collation treats "ß" and "ss" as equal, so these codes collide for normal search.
+            string prefix = Guid.NewGuid().ToString("N");
+            string sharpSCode = $"{prefix}ß";
+            string doubleSCode = $"{prefix}ss";
+            string sharpSId = Guid.NewGuid().ToString("N");
+            string doubleSId = Guid.NewGuid().ToString("N");
+            string trailingSpaceId = Guid.NewGuid().ToString("N");
+            string[] patientIds = { Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N") };
+
+            foreach (string patientId in patientIds)
+            {
+                await _smartFixture.UpsertResource(new Patient { Id = patientId });
+            }
+
+            await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode), Subject = new ResourceReference($"Patient/{patientIds[0]}") });
+            await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode), Subject = new ResourceReference($"Patient/{patientIds[1]}") });
+
+            // SQL pads trailing spaces when comparing, so this code would otherwise match the "ss" scope code.
+            await _smartFixture.UpsertResource(new Observation { Id = trailingSpaceId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode + " "), Subject = new ResourceReference($"Patient/{patientIds[2]}") });
+
+            try
+            {
+                foreach ((string scopeCode, string expectedId) in new[] { (doubleSCode, doubleSId), (sharpSCode, sharpSId) })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", scopeCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
+
+                    SearchResult scopedResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                    Assert.Equal(expectedId, Assert.Single(scopedResults.Results).Resource.ResourceId);
+                }
+
+                // Scope codes that the token code column cannot store, or that contain its '?' substitute, are rejected rather than matching other codes.
+                foreach (string unsupportedCode in new[] { $"{prefix}日本", $"{prefix}??" })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", unsupportedCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
+
+                    await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
+                }
+
+                // A filtered wildcard scope on a direct search is a single token filter, which would otherwise use dbo.GetResourcesByTokens.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult wildcardResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                Assert.Equal(doubleSId, Assert.Single(wildcardResults.Results).Resource.ResourceId);
+
+                // A scope on the _has target applies the same exact match.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[]
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Patient, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system"),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult hasResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Patient,
+                    new List<Tuple<string, string>>
+                    {
+                        Tuple.Create("_id", string.Join(",", patientIds)),
+                        Tuple.Create("_has:Observation:subject:status", "final"),
+                    },
+                    CancellationToken.None);
+
+                Assert.Equal(patientIds[1], Assert.Single(hasResults.Results).Resource.ResourceId);
+
+                // A caller's own code keeps normal search behavior in a SMART request.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system") },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult callerResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Observation,
+                    new List<Tuple<string, string>> { Tuple.Create("code", doubleSCode) },
+                    CancellationToken.None);
+
+                Assert.Equal(
+                    new[] { sharpSId, doubleSId, trailingSpaceId }.Order(StringComparer.Ordinal),
+                    callerResults.Results.Select(entry => entry.Resource.ResourceId).Order(StringComparer.Ordinal));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { sharpSId, doubleSId, trailingSpaceId });
+
+                foreach (string patientId in patientIds)
+                {
+                    await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Patient, patientId), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+                }
+            }
+        }
+
         private async Task<(string LocalA, string ExternalA, string OtherServerA, string LocalB)> CreatePatientIdCollisionObservationsAsync(string patientA, string patientB)
         {
             // Three Observations about "Patient A" on different servers, and one about the local Patient B.

@@ -16,6 +16,7 @@ using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Access;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
@@ -50,6 +51,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         private const string AnyBaseReferenceA = "(Param subject (And (StringEquals ReferenceResourceType 'Patient') (StringEquals ReferenceResourceId 'A')))";
         private const string TagParameterCode = "_tag";
         private const string DateParameterCode = "onset-date";
+        private const string TokenParameterCode = "token-code";
 
         [Fact]
         public void GivenResourceSpecificScopeWithUnavailableParameter_WhenCreated_ThenRequestIsDenied()
@@ -981,6 +983,107 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Contains($"{AvailableParameterCode}=loinc-1", innerChain.Expression.ToString(), StringComparison.Ordinal);
         }
 
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, "頭暈")]
+        [InlineData(KnownResourceTypes.Observation, "abc頭")]
+        [InlineData(KnownResourceTypes.All, "頭暈")]
+        [InlineData(KnownResourceTypes.All, "Ω")]
+        [InlineData(KnownResourceTypes.All, "😀")]
+        [InlineData(KnownResourceTypes.All, "??")]
+        [InlineData(KnownResourceTypes.Observation, "a?b")]
+        public void GivenAScopeTokenCodeOutsideWindows1252_WhenCreated_ThenRequestIsRejected(string scopeResourceType, string code)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResourceType, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, code))));
+
+            BadRequestException exception = Assert.Throws<BadRequestException>(
+                () => factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false));
+
+            Assert.Contains($"'{TokenParameterCode}'", exception.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAWildcardScopeTokenCodeOutsideWindows1252AndRevInclude_WhenCreated_ThenRequestIsRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.All, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "頭暈"))));
+
+            Assert.Throws<BadRequestException>(
+                () => factory.Create(
+                    KnownResourceTypes.Patient,
+                    new[] { Tuple.Create("_revinclude", "Observation:subject") },
+                    onlyIds: false,
+                    isIncludesOperation: false));
+        }
+
+        [Fact]
+        public void GivenAFarSideScopeTokenCodeOutsideWindows1252_WhenCreatedWithAChain_ThenRequestIsRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Patient, DataActions.Read, "patient"),
+                new ScopeRestriction("Condition", DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "頭暈"))));
+
+            Assert.Throws<BadRequestException>(
+                () => factory.Create(KnownResourceTypes.Patient, new List<Tuple<string, string>> { Tuple.Create("_has:Condition:subject:code", "x") }, onlyIds: false, isIncludesOperation: false));
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Observation, "8867-4")]
+        [InlineData(KnownResourceTypes.Observation, "café")]
+        [InlineData(KnownResourceTypes.All, "€™")]
+        public void GivenAScopeTokenCodeWithinWindows1252_WhenCreated_ThenScopePredicateIsApplied(string scopeResourceType, string code)
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(scopeResourceType, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, code))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains($"'{code}'", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACallerSuppliedTokenCodeOutsideWindows1252_WhenCreatedInASmartRequest_ThenRequestIsNotRejected()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new List<Tuple<string, string>> { Tuple.Create(TokenParameterCode, "頭暈") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            Assert.Contains("'頭暈'", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenAScopeTokenCode_WhenCreated_ThenScopePredicateRequiresBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient", CreateSearchParams((TokenParameterCode, "ss"))));
+
+            SearchOptions options = factory.Create(KnownResourceTypes.Observation, queryParameters: null, onlyIds: false, isIncludesOperation: false);
+
+            Assert.Contains("(StringEqualsBinary TokenCode 'ss')", options.Expression.ToString(), StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenACallerSuppliedTokenCode_WhenCreatedInASmartRequest_ThenPredicateDoesNotRequireBinaryMatch()
+        {
+            SearchOptionsFactory factory = CreateFactory(
+                new ScopeRestriction(KnownResourceTypes.Observation, DataActions.Read, "patient"));
+
+            SearchOptions options = factory.Create(
+                KnownResourceTypes.Observation,
+                new List<Tuple<string, string>> { Tuple.Create(TokenParameterCode, "ss") },
+                onlyIds: false,
+                isIncludesOperation: false);
+
+            string expression = options.Expression.ToString();
+            Assert.Contains("(StringEquals TokenCode 'ss')", expression, StringComparison.Ordinal);
+            Assert.DoesNotContain("Binary", expression, StringComparison.Ordinal);
+        }
+
         private static List<Tuple<string, string>> CreateRangeQuery(params string[] parameterNames)
         {
             var query = new List<Tuple<string, string>> { Tuple.Create(KnownQueryParameterNames.Type, KnownResourceTypes.Observation) };
@@ -1047,6 +1150,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                     {
                         return Expression.SearchParameter(
                             new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id, ValueSets.SearchParamType.Token),
+                            Expression.StringEquals(FieldName.TokenCode, null, callInfo.ArgAt<string>(2), false));
+                    }
+
+                    if (string.Equals(code, TokenParameterCode, StringComparison.Ordinal))
+                    {
+                        return Expression.SearchParameter(
+                            new SearchParameterInfo(TokenParameterCode, TokenParameterCode, ValueSets.SearchParamType.Token),
                             Expression.StringEquals(FieldName.TokenCode, null, callInfo.ArgAt<string>(2), false));
                     }
 
