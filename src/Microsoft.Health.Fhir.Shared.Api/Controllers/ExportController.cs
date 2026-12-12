@@ -375,7 +375,7 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                 return;
             }
 
-            if (!ExportContainerNameValidator.IsValid(containerName))
+            if (!BlobContainerNameValidator.IsValid(containerName))
             {
                 throw new RequestNotValidException(Resources.InvalidExportContainerName);
             }

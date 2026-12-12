@@ -2635,5 +2635,14 @@ namespace Microsoft.Health.Fhir.Core {
                 return ResourceManager.GetString("FhirPackageManifestInvalid", resourceCulture);
             }
         }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The import error container name is not valid..
+        /// </summary>
+        internal static string InvalidImportErrorContainerName {
+            get {
+                return ResourceManager.GetString("InvalidImportErrorContainerName", resourceCulture);
+            }
+        }
     }
 }

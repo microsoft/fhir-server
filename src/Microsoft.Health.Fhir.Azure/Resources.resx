@@ -164,4 +164,10 @@
   <data name="ExportContainerAllowsPublicAccess" xml:space="preserve">
     <value>The export container allows public access. Use a container with public access disabled.</value>
   </data>
+  <data name="InvalidImportErrorContainerName" xml:space="preserve">
+    <value>The import error container name is not valid.</value>
+  </data>
+  <data name="ImportErrorContainerAllowsPublicAccess" xml:space="preserve">
+    <value>The import error container allows public access. Use a container with public access disabled.</value>
+  </data>
 </root>

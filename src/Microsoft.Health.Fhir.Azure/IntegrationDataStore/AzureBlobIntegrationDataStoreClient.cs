@@ -60,6 +60,11 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             EnsureArg.IsNotNullOrEmpty(containerId, nameof(containerId));
             EnsureArg.IsNotNullOrEmpty(fileName, nameof(fileName));
 
+            if (!BlobContainerNameValidator.IsValid(containerId))
+            {
+                throw new IntegrationDataStoreException(Resources.InvalidImportErrorContainerName, HttpStatusCode.BadRequest);
+            }
+
             try
             {
                 return await _integrationStoreRetryExceptionPolicyFactory
@@ -71,7 +76,18 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     try
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
-                                        await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+                                        Response<BlobContainerInfo> created = await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+
+                                        // A null response means the container already existed; never write import diagnostics to a publicly readable container.
+                                        if (created == null)
+                                        {
+                                            BlobContainerProperties properties = await blobContainer.GetPropertiesAsync(cancellationToken: cancellationToken);
+                                            if (properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer)
+                                            {
+                                                _logger.LogWarning("Import error container {ContainerName} allows public access ({PublicAccess}); refusing to write import errors.", containerId, properties.PublicAccess);
+                                                throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
+                                            }
+                                        }
 
                                         BlobClient blob = blobContainer.GetBlobClient(fileName);
                                         return blob.Uri;

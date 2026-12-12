@@ -229,6 +229,12 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                 throw new RequestNotValidException(Resources.ImportStorageAccountNotConfigured);
             }
 
+            // Error logs contain content from private input blobs; reject reserved or malformed container names such as $web.
+            if (!string.IsNullOrEmpty(importData.ErrorContainerName) && !BlobContainerNameValidator.IsValid(importData.ErrorContainerName))
+            {
+                throw new RequestNotValidException(Resources.InvalidImportErrorContainerName);
+            }
+
             var duplicateInputUrls = input.GroupBy(item => item.Url).Where(group => group.Count() > 1).Select(group => group.Key);
 
             if (duplicateInputUrls.Any())

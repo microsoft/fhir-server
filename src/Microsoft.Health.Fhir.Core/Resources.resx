@@ -1059,4 +1059,7 @@
     <value>Resource type '{0}': {1} resource(s) affected.</value>
     <comment>{0} is a resource type. {1} is the number of resources with a reference id longer than the maximum resource id length.</comment>
   </data>
+  <data name="InvalidImportErrorContainerName" xml:space="preserve">
+    <value>The import error container name is not valid.</value>
+  </data>
 </root>
