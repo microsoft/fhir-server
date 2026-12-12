@@ -587,13 +587,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 {
                     databaseMilliseconds = null; // do not report a partial/inflated duration on exception
                     var sqlEx = (e is SqlException ? e : e.InnerException) as SqlException;
-                    if (sqlEx != null && sqlEx.Number == FhirSqlErrorCodes.MergeResourcesConcurrentCallsIsAboveOptimal)
-                    {
-                        var delayMs = RandomNumberGenerator.GetInt32(1000, 5000);
-                        _logger.LogWarning(e, $"Throttling detected on {nameof(ImportResourcesInternalAsync)}, backing off for {{DelayMs}}ms resources={{Resources}}", delayMs, resources.Count);
-                        await Task.Delay(delayMs, cancellationToken);
-                        continue;
-                    }
 
                     if (sqlEx != null && (sqlEx.Number == SqlErrorCodes.Conflict || sqlEx.Number == FhirSqlErrorCodes.SurrogateIdCollision) && retries++ < maxRetries)
                     {
