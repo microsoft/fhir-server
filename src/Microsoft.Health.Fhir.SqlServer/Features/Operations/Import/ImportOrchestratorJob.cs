@@ -293,9 +293,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 });
             }
 
-            var jobIds = await EnqueueProcessingJobsAsync(inputs, coord.GroupId, coordDefinition, cancellationToken);
-
-            result.CreatedJobs = jobIds.Count;
+            result.CreatedJobs = await EnqueueProcessingJobsAsync(inputs, coord.GroupId, coordDefinition, cancellationToken);
         }
 
         private static void AddNewInput(List<InputResource> inputs, InputResource input, long offset, int bytesToRead)
@@ -319,7 +317,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private async Task<IList<long>> EnqueueProcessingJobsAsync(IReadOnlyCollection<InputResource> inputs, long groupId, ImportOrchestratorJobDefinition coordDefinition, CancellationToken cancellationToken)
+        private async Task<int> EnqueueProcessingJobsAsync(IReadOnlyCollection<InputResource> inputs, long groupId, ImportOrchestratorJobDefinition coordDefinition, CancellationToken cancellationToken)
         {
             var definitions = new List<ImportProcessingJobDefinition>();
             foreach (var input in inputs.OrderBy(_ => RandomNumberGenerator.GetInt32((int)1e9)))
@@ -346,8 +344,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             var orchestratorInfo = new JobInfo() { GroupId = groupId, Id = groupId };
             try
             {
-                var jobIds = await _timeoutRetries.ExecuteAsync(async () => (await _queueClient.EnqueueAsync(QueueType.Import, cancellationToken, groupId: groupId, definitions: definitions.ToArray())).Select(x => x.Id).OrderBy(x => x).ToList());
-                return jobIds;
+                var jobs = 0;
+                for (var shardId = 0; shardId < _queueClient.ShardCount; shardId++)
+                {
+                    jobs = (await _timeoutRetries.ExecuteAsync(async () => (await _queueClient.ForShard(shardId).EnqueueAsync(QueueType.Import, cancellationToken, groupId: groupId, definitions: definitions.ToArray())).Select(_ => _.Id).OrderBy(_ => _).ToList())).Count;
+                }
+
+                return jobs;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

@@ -75,7 +75,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputLastUpdated;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputVersion;
         private static CachedParameter<SqlServerFhirDataStore> _rawResourceDeduping;
-        private readonly CachedParameter<SqlServerFhirDataStore> _numberOfShards;
+        private static CachedParameter<SqlServerFhirDataStore> _numberOfShards;
         private static readonly object _flagLocker = new object();
 
         public SqlServerFhirDataStore(
@@ -136,7 +136,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
             }
 
-            _numberOfShards = new CachedParameter<SqlServerFhirDataStore>("NumberOfShards", 1, _logger);
+            if (_numberOfShards == null)
+            {
+                lock (_flagLocker)
+                {
+                    _numberOfShards ??= new CachedParameter<SqlServerFhirDataStore>("NumberOfShards", 1, _logger);
+                }
+            }
         }
 
         private SqlServerFhirDataStore(SqlServerFhirDataStore source, ISqlRetryService shardRetryService)
@@ -149,7 +155,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _coreFeatures = source._coreFeatures;
             _sqlRetryService = shardRetryService;
             _centralSqlRetryService = source._centralSqlRetryService;
-            _numberOfShards = source._numberOfShards;
             _sqlStoreClient = source._sqlStoreClient.WithRetryService(shardRetryService);
             _sqlConnectionWrapperFactory = source._sqlConnectionWrapperFactory;
             _sqlTransactionHandler = source._sqlTransactionHandler;

@@ -65,9 +65,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             _auditLogger = EnsureArg.IsNotNull(auditLogger, nameof(auditLogger));
         }
 
-        public async Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
+        public Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
+        {
+            throw new InvalidOperationException("Import processing jobs must be executed with the shard-specific queue client.");
+        }
+
+        public async Task<string> ExecuteAsync(JobInfo jobInfo, IQueueClient queueClient, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(jobInfo, nameof(jobInfo));
+            EnsureArg.IsNotNull(queueClient, nameof(queueClient));
 
             var definition = jobInfo.DeserializeDefinition<ImportProcessingJobDefinition>();
             var result = new ImportProcessingJobResult();
@@ -97,7 +103,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.
                 IImportErrorStore importErrorStore;
-                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id);
+                var shardId = await queueClient.GetCurrentShardIdAsync(cancellationToken);
+                var isSharded = queueClient.IsShardedQueue(jobInfo.QueueType) && queueClient.ShardCount > 1;
+                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id, shardId, isSharded);
 
                 if (string.IsNullOrEmpty(definition.ErrorContainerName))
                 {
@@ -118,7 +126,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken);
 
                 // Import to data store
-                var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, cancellationToken);
+                var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, shardId, cancellationToken);
 
                 result.SucceededResources = importProgress.SucceededResources;
                 result.FailedResources = importProgress.FailedResources;
@@ -253,9 +261,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private static string GetErrorFileName(string resourceType, long groupId, long jobId)
+        private static string GetErrorFileName(string resourceType, long groupId, long jobId, int shardId, bool isSharded)
         {
-            return $"{resourceType}{groupId}_{jobId}.ndjson"; // jobId instead of surrogate id
+            string shardSuffix = isSharded ? $"_{shardId:D3}" : string.Empty;
+            return $"{resourceType}{groupId}_{jobId}{shardSuffix}.ndjson"; // jobId instead of surrogate id
         }
     }
 }

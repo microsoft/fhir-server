@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -20,11 +21,14 @@ using Microsoft.Health.SqlServer.Features.Client;
 using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.SqlServer.Features.Storage;
 using JobStatus = Microsoft.Health.JobManagement.JobStatus;
+using QueueType = Microsoft.Health.Fhir.Core.Features.Operations.QueueType;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
     public class SqlQueueClient : IQueueClient
     {
+        private static CachedParameter<SqlQueueClient> _shardCountParameter;
+        private static readonly object _shardCountLocker = new object();
         private readonly SchemaInformation _schemaInformation;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
@@ -40,6 +44,83 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         {
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+        }
+
+        public byte ShardCount
+        {
+            get
+            {
+                if (_shardCountParameter == null)
+                {
+                    lock (_shardCountLocker)
+                    {
+                        _shardCountParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger);
+                    }
+                }
+
+                double count = _shardCountParameter.GetValue(_sqlRetryService);
+                if (!double.IsFinite(count) || count < 1 || count > byte.MaxValue || count != Math.Truncate(count))
+                {
+                    throw new InvalidOperationException("NumberOfShards must be an integer between 1 and 255.");
+                }
+
+                return (byte)count;
+            }
+        }
+
+        public bool IsShardedQueue(byte queueType) => queueType == (byte)QueueType.Import;
+
+        public IQueueClient ForShard(int shardId)
+        {
+            if (shardId < 0 || shardId >= ShardCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(shardId));
+            }
+
+            if (shardId == 0)
+            {
+                return this;
+            }
+
+            if (_sqlRetryService is not SqlRetryService retryService)
+            {
+                throw new InvalidOperationException("Shard routing requires SqlRetryService.");
+            }
+
+            return _schemaInformation == null
+                ? new SqlQueueClient(retryService.ForShard(shardId), _logger)
+                : new SqlQueueClient(_schemaInformation, retryService.ForShard(shardId), _logger);
+        }
+
+        public async Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken)
+        {
+            string databaseName = null;
+            using var command = new SqlCommand("SELECT DB_NAME()");
+            await _sqlRetryService.ExecuteSql(
+                command,
+                async (cmd, token) => databaseName = (string)await cmd.ExecuteScalarAsync(token),
+                _logger,
+                "Failed to get current queue database name.",
+                cancellationToken,
+                isReadOnly: true);
+
+            if (databaseName == null)
+            {
+                throw new InvalidOperationException("The queue database name could not be determined.");
+            }
+
+            if (databaseName.Length >= 4 && databaseName[^4] == '_' &&
+                int.TryParse(databaseName.AsSpan(databaseName.Length - 3), NumberStyles.None, CultureInfo.InvariantCulture, out int shardId))
+            {
+                if (shardId >= ShardCount)
+                {
+                    throw new InvalidOperationException($"Database {databaseName} identifies shard {shardId}, outside configured shard count {ShardCount}.");
+                }
+
+                return shardId;
+            }
+
+            return 0;
         }
 
         public async Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)

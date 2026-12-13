@@ -59,7 +59,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// </summary>
         /// <param name="resourceId">The resource ID to hash.</param>
         /// <returns>The resource ID's bucket number.</returns>
-        internal static short GetResourceIdHash(string resourceId)
+        internal static short GetShardletId(string resourceId)
         {
             EnsureArg.IsNotNull(resourceId, nameof(resourceId));
             int hash = 0;

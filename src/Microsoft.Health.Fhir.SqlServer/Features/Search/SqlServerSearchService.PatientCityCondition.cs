@@ -221,7 +221,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
             }
 
             var selected = matches.Take(options.MaxItemCount).ToArray();
-            var groups = selected.GroupBy(row => SqlStoreClient.GetResourceIdHash(row.ResourceId) % _numberOfShards.Value);
+            var groups = selected.GroupBy(row => SqlStoreClient.GetShardletId(row.ResourceId) % _numberOfShards.Value);
             var results = await Task.WhenAll(groups.Select(group => OnShardAsync(group.Key, async (command, token) =>
             {
                 command.Parameters.Clear();

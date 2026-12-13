@@ -48,10 +48,57 @@ namespace Microsoft.Health.JobManagement
 
         public ConcurrentDictionary<byte, int> RunningJobsTarget { get; private set; }
 
-        public async Task ExecuteAsync(byte queueType, short runningJobCount, string workerName, CancellationTokenSource cancellationTokenSource)
+        public Task ExecuteAsync(byte queueType, short runningJobCount, string workerName, CancellationTokenSource cancellationTokenSource)
         {
-            _logger.LogInformation("Queue={QueueType}: job hosting is starting...", queueType);
-            SetRunningJobsTarget(queueType, runningJobCount); // this happens only once according to our current logic
+            return ExecuteShardedAsync(queueType, runningJobCount, workerName, cancellationTokenSource, _queueClient);
+        }
+
+        private async Task ExecuteShardedAsync(byte queueType, short runningJobCount, string workerName, CancellationTokenSource cancellationTokenSource, IQueueClient shardedQueueClient)
+        {
+            int shardCount = shardedQueueClient.IsShardedQueue(queueType) ? shardedQueueClient.ShardCount : 1;
+            int startingShard = RandomNumberGenerator.GetInt32(shardCount);
+            var workersPerShard = new int[shardCount];
+            for (int worker = 0; worker < runningJobCount; worker++)
+            {
+                workersPerShard[(startingShard + worker) % shardCount]++;
+            }
+
+            var shardWorkers = new List<Task>();
+            for (int shardId = 0; shardId < shardCount; shardId++)
+            {
+                if (workersPerShard[shardId] == 0)
+                {
+                    continue;
+                }
+
+                var shardQueue = shardedQueueClient.ForShard(shardId);
+                int databaseShardId = await shardQueue.GetCurrentShardIdAsync(cancellationTokenSource.Token);
+                if (databaseShardId != shardId)
+                {
+                    throw new InvalidOperationException($"Queue client for shard {shardId} connected to shard {databaseShardId}.");
+                }
+
+                shardWorkers.Add(ExecuteQueueAsync(
+                    queueType,
+                    (short)workersPerShard[shardId],
+                    $"{workerName}-{shardId}",
+                    cancellationTokenSource,
+                    shardQueue,
+                    databaseShardId,
+                    fixedWorkerTarget: shardCount > 1));
+            }
+
+            await Task.WhenAll(shardWorkers);
+        }
+
+        private async Task ExecuteQueueAsync(byte queueType, short runningJobCount, string workerName, CancellationTokenSource cancellationTokenSource, IQueueClient queueClient, int? shardId, bool fixedWorkerTarget = false)
+        {
+            _logger.LogInformation("Queue={QueueType}, Shard={ShardId}: job hosting is starting...", queueType, shardId);
+            if (!fixedWorkerTarget)
+            {
+                SetRunningJobsTarget(queueType, runningJobCount);
+            }
+
             _lastHeartbeatLog = DateTime.UtcNow;
             var workers = new List<Task<JobInfo>>();
             var dequeueDelay = true;
@@ -59,61 +106,63 @@ namespace Microsoft.Health.JobManagement
             var dequeueTimeoutJobsCounter = 0;
             while (!cancellationTokenSource.Token.IsCancellationRequested)
             {
-                RunningJobsTarget.TryGetValue(queueType, out var runningJobsTarget);
+                int runningJobsTarget = runningJobCount;
+                if (!fixedWorkerTarget)
+                {
+                    RunningJobsTarget.TryGetValue(queueType, out runningJobsTarget);
+                }
+
                 while (workers.Count < runningJobsTarget && !cancellationTokenSource.Token.IsCancellationRequested)
                 {
                     workers.Add(Task.Run(async () =>
                     {
-                        //// wait
                         if (dequeueDelay)
                         {
-                            var delay = TimeSpan.FromSeconds(((RandomNumberGenerator.GetInt32(20) / 100.0) + 0.9) * PollingFrequencyInSeconds); // random delay to avoid convoys
-                            _logger.LogDebug("Queue={QueueType}: delaying job execution for {DequeueDelay}.", queueType, delay);
+                            var delay = TimeSpan.FromSeconds(((RandomNumberGenerator.GetInt32(20) / 100.0) + 0.9) * PollingFrequencyInSeconds);
+                            _logger.LogDebug("Queue={QueueType}, Shard={ShardId}: delaying job execution for {DequeueDelay}.", queueType, shardId, delay);
                             await Task.Delay(delay);
                         }
 
                         JobInfo job = null;
-                        //// dequeue
-                        if (_queueClient.IsInitialized())
+                        if (queueClient.IsInitialized())
                         {
                             try
                             {
-                                _logger.LogDebug("Queue={QueueType}: dequeuing next job...", queueType);
+                                _logger.LogDebug("Queue={QueueType}, Shard={ShardId}: dequeuing next job...", queueType, shardId);
 
                                 if (Interlocked.Decrement(ref dequeueTimeoutJobsCounter) >= 0)
                                 {
-                                    job = await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token, null, true);
+                                    job = await queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token, null, true);
                                 }
 
-                                job ??= await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token);
+                                job ??= await queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token);
                             }
                             catch (Exception ex)
                             {
-                                _logger.LogError(ex, "Queue={QueueType}: failed to dequeue new job.", queueType);
+                                _logger.LogError(ex, "Queue={QueueType}, Shard={ShardId}: failed to dequeue new job.", queueType, shardId);
                             }
                         }
 
-                        //// execute
                         if (job != null)
                         {
-                            await ExecuteJobWithActivityAsync(job);
+                            await ExecuteJobWithQueueClientActivityAsync(job, queueClient);
                         }
 
                         return job;
                     }));
 
-                    _logger.LogDebug("Queue={QueueType}: total workers = {Workers}.", queueType, workers.Count);
+                    _logger.LogDebug("Queue={QueueType}, Shard={ShardId}: total workers = {Workers}.", queueType, shardId, workers.Count);
                 }
 
                 try
                 {
                     var completed = await Task.WhenAny(workers);
                     workers.Remove(completed);
-                    dequeueDelay = await completed == null; // no job info == queue was empty
+                    dequeueDelay = await completed == null;
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Queue={QueueType}: job hosting task failed.", queueType);
+                    _logger.LogError(ex, "Queue={QueueType}, Shard={ShardId}: job hosting task failed.", queueType, shardId);
                     await cancellationTokenSource.CancelAsync();
                 }
 
@@ -126,7 +175,7 @@ namespace Microsoft.Health.JobManagement
                 if (DateTime.UtcNow - _lastHeartbeatLog > TimeSpan.FromHours(1))
                 {
                     _lastHeartbeatLog = DateTime.UtcNow;
-                    _logger.LogInformation("Queue={QueueType}: job hosting is running, total workers = {Workers}.", queueType, workers.Count);
+                    _logger.LogInformation("Queue={QueueType}, Shard={ShardId}: job hosting is running, total workers = {Workers}.", queueType, shardId, workers.Count);
                 }
             }
 
@@ -136,7 +185,7 @@ namespace Microsoft.Health.JobManagement
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Queue={QueueType}: job hosting task failed.", queueType);
+                _logger.LogError(ex, "Queue={QueueType}, Shard={ShardId}: job hosting task failed.", queueType, shardId);
             }
         }
 
@@ -154,7 +203,12 @@ namespace Microsoft.Health.JobManagement
             _logger.LogInformation("Queue={QueueType}: running jobs target is set to {RunningJobsTarget}.", queueType, target);
         }
 
-        private async Task ExecuteJobWithActivityAsync(JobInfo nextJob)
+        private Task ExecuteJobWithActivityAsync(JobInfo nextJob)
+        {
+            return ExecuteJobWithQueueClientActivityAsync(nextJob, _queueClient);
+        }
+
+        private async Task ExecuteJobWithQueueClientActivityAsync(JobInfo nextJob, IQueueClient queueClient)
         {
             using (Activity activity = _jobHostingActivitySource.StartActivity(_jobHostingActivitySource.Name, ActivityKind.Server))
             {
@@ -170,7 +224,7 @@ namespace Microsoft.Health.JobManagement
                 activity?.SetTag("Version", nextJob.Version);
 
                 _logger.LogJobInformation(nextJob, "Job dequeued.");
-                await ExecuteJobAsync(nextJob);
+                await ExecuteJobWithQueueClientAsync(nextJob, queueClient);
 
                 switch (nextJob.Status)
                 {
@@ -186,7 +240,12 @@ namespace Microsoft.Health.JobManagement
             }
         }
 
-        private async Task ExecuteJobAsync(JobInfo jobInfo)
+        private Task ExecuteJobAsync(JobInfo jobInfo)
+        {
+            return ExecuteJobWithQueueClientAsync(jobInfo, _queueClient);
+        }
+
+        private async Task ExecuteJobWithQueueClientAsync(JobInfo jobInfo, IQueueClient queueClient)
         {
             EnsureArg.IsNotNull(jobInfo, nameof(jobInfo));
             using var jobCancellationToken = new CancellationTokenSource();
@@ -214,11 +273,11 @@ namespace Microsoft.Health.JobManagement
                 }
 
                 Task<string> runningJob = ExecuteJobWithHeartbeatsAsync(
-                                    _queueClient,
+                                    queueClient,
                                     jobInfo.QueueType,
                                     jobInfo.Id,
                                     jobInfo.Version,
-                                    cancellationSource => job.Value.ExecuteAsync(jobInfo, cancellationSource.Token),
+                                    cancellationSource => job.Value.ExecuteAsync(jobInfo, queueClient, cancellationSource.Token),
                                     TimeSpan.FromSeconds(JobHeartbeatIntervalInSeconds),
                                     jobCancellationToken);
 
@@ -241,7 +300,7 @@ namespace Microsoft.Health.JobManagement
 
                 try
                 {
-                    await _queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
+                    await queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
                 }
                 catch (Exception completeEx)
                 {
@@ -267,7 +326,7 @@ namespace Microsoft.Health.JobManagement
 
                 try
                 {
-                    await _queueClient.CompleteJobAsync(jobInfo, false, CancellationToken.None);
+                    await queueClient.CompleteJobAsync(jobInfo, false, CancellationToken.None);
                 }
                 catch (Exception completeEx)
                 {
@@ -283,7 +342,7 @@ namespace Microsoft.Health.JobManagement
 
                 try
                 {
-                    await _queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
+                    await queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
                 }
                 catch (Exception completeEx)
                 {
@@ -303,7 +362,7 @@ namespace Microsoft.Health.JobManagement
 
                 try
                 {
-                    await _queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
+                    await queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
                 }
                 catch (Exception completeEx)
                 {
@@ -316,7 +375,7 @@ namespace Microsoft.Health.JobManagement
             try
             {
                 jobInfo.Status = JobStatus.Completed;
-                await _queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
+                await queueClient.CompleteJobAsync(jobInfo, true, CancellationToken.None);
                 _logger.LogJobInformation(jobInfo, "Job completed.", jobInfo.Id, jobInfo.GroupId, jobInfo.QueueType);
                 jobMetric?.EmitSuccess();
             }

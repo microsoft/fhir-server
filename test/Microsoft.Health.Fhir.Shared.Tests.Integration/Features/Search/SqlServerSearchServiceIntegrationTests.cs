@@ -156,8 +156,8 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             var shardSql = new SqlServerFhirStorageTestsFixture(SchemaVersionConstants.Max, databaseName + "_001");
             var central = new FhirStorageTestsFixture(centralSql);
             var shard = new FhirStorageTestsFixture(shardSql);
-            string centralId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetResourceIdHash(id) % 2 == 0);
-            string shardId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetResourceIdHash(id) % 2 == 1);
+            string centralId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetShardletId(id) % 2 == 0);
+            string shardId = Enumerable.Range(0, 100).Select(i => $"patient-{i}").First(id => SqlStoreClient.GetShardletId(id) % 2 == 1);
 
             try
             {
