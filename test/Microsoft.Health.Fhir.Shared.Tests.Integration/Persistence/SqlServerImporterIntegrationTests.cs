@@ -9,8 +9,10 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -64,6 +66,45 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             Assert.Equal(0, result.FailedResources);
             Assert.Equal(1, result.CurrentIndex); // Index is 0-based input + 1
             Assert.Equal(resourceLength, result.ProcessedBytes);
+        }
+
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public async Task GivenMergeThrottling_WhenImporting_ThenImportSucceedsAndNormalMergeIsThrottled(ImportMode importMode)
+        {
+            await using var connection = new SqlConnection(_fixture.TestConnectionString);
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO dbo.Parameters (Id, Number) VALUES ('MergeResources.OptimalConcurrentCalls', -1)";
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+
+            try
+            {
+                var store = _fixture.SqlServerFhirDataStore;
+                var normalResource = CreateTestPatient(Guid.NewGuid().ToString("N"));
+                var operation = new ResourceWrapperOperation(normalResource, true, true, null, false, false, null);
+                await Assert.ThrowsAsync<RequestRateExceededException>(() => store.MergeAsync([operation], CancellationToken.None));
+
+                var importer = CreateSqlImporter();
+                var channel = Channel.CreateUnbounded<ImportResource>();
+                var importedResource = CreateTestPatient(Guid.NewGuid().ToString("N"));
+                await channel.Writer.WriteAsync(new ImportResource(0, 0, importedResource.RawResource.Data.Length, true, false, false, importedResource));
+                channel.Writer.Complete();
+
+                var result = await importer.Import(channel, CreateSuccessfulErrorStore(), importMode, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+
+                Assert.Equal(1, result.SucceededResources);
+                Assert.Equal(0, result.FailedResources);
+                var storedResource = await store.GetAsync(new ResourceKey("Patient", importedResource.ResourceId), CancellationToken.None);
+                Assert.NotNull(storedResource);
+                Assert.Equal(importedResource.ResourceId, storedResource.ResourceId);
+            }
+            finally
+            {
+                command.CommandText = "DELETE FROM dbo.Parameters WHERE Id = 'MergeResources.OptimalConcurrentCalls'";
+                await command.ExecuteNonQueryAsync();
+            }
         }
 
         [Fact]

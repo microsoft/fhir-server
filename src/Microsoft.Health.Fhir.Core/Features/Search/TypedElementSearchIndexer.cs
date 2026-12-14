@@ -28,6 +28,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
     /// </summary>
     public class TypedElementSearchIndexer : ISearchIndexer
     {
+        private static readonly Uri DevicePatientSearchParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Device-patient");
+
+        // Not a valid FHIR id and has no resource type or base URI, so it never matches a real patient reference.
+        private static readonly ReferenceSearchValue UnindexableDevicePatientSearchValue = new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, null, "urn:unindexable-device-patient");
+
         private readonly ISupportedSearchParameterDefinitionManager _searchParameterDefinitionManager;
         private readonly ITypedElementToSearchValueConverterManager _fhirElementTypeConverterManager;
         private readonly IReferenceToElementResolver _referenceToElementResolver;
@@ -235,6 +240,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             Debug.Assert(searchParameter.Type != SearchParamType.Composite, "The search parameter must be non-composite.");
 
             SearchParameterInfo searchParameterInfo = searchParameter;
+            bool hasSearchValues = false;
 
             foreach (ISearchValue searchValue in ExtractSearchValues(
                 searchParameter.Url.ToString(),
@@ -247,6 +253,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             {
                 if (searchValue != null)
                 {
+                    hasSearchValues = true;
                     yield return new SearchIndexEntry(searchParameterInfo, searchValue);
                 }
                 else
@@ -260,6 +267,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                     // </remarks>
                     throw new BadRequestException(string.Format(Core.Resources.ValueCannotBeNull, searchParameter.Expression));
                 }
+            }
+
+            if (!hasSearchValues
+                && searchParameter.Url.Equals(DevicePatientSearchParameterUrl)
+                && EvaluateFhirPath(searchParameter.Url.ToString(), searchParameter.Url, resource, searchParameter.Expression, context).Length > 0)
+            {
+                // Device.patient is populated but can't be indexed (identifier-only, contained, urn: or display-only reference).
+                // Without an entry the Device looks unassigned to the SMART compartment filter, which makes it visible to every patient.
+                yield return new SearchIndexEntry(searchParameterInfo, UnindexableDevicePatientSearchValue);
             }
         }
 

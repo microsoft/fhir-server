@@ -499,6 +499,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 {
                     var parsed = _expressionParser.Parse(resourceTypesString, q.Item1, q.Item2);
 
+                    if (smartScopeInjectedParameters.Contains(q))
+                    {
+                        parsed = SmartScopeTokenCodeValidator.ValidateAndRequireBinaryMatch(parsed, q.Item1);
+                    }
+
                     if (restrictRelativeReferencesToLocal)
                     {
                         parsed = parsed.AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null);
@@ -1371,6 +1376,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// Parses one scope search parameter for <paramref name="targetResourceType"/> and appends the resulting
         /// predicates to <paramref name="parsedExpressions"/>. Returns false, with the offending parameter, when the
         /// parameter is unsupported and so cannot be enforced as a scope constraint.
+        /// Throws a <see cref="BadRequestException"/> when the parameter compares a token code with unsupported characters.
         /// </summary>
         internal static bool TryParseScopeParameter(
             IExpressionParser expressionParser,
@@ -1398,9 +1404,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             {
                 try
                 {
-                    parsedExpressions.Add(
+                    parsedExpressions.Add(SmartScopeTokenCodeValidator.ValidateAndRequireBinaryMatch(
                         expressionParser.Parse(targetResourceTypes, q.Item1, q.Item2)
-                            .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null));
+                            .AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null),
+                        q.Item1));
                 }
                 catch (SearchParameterNotSupportedException)
                 {
