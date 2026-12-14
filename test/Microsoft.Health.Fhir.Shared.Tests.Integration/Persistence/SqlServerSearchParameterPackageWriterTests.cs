@@ -23,6 +23,7 @@ using Microsoft.Health.Fhir.Core.Features.Compartment;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
+using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Reindex.Models;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -330,6 +331,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 dataStoreValidator,
                 new ModelAttributeValidator(),
                 CreateWriter(operations),
+                new FirelyFhirPathProvider(),
                 NullLogger<SearchParameterPackageHandler>.Instance);
             var installer = new FhirPackageInstaller(new[] { handler }, NullLogger<FhirPackageInstaller>.Instance);
             var verifier = new SearchParameterPackageInstallVerifier(

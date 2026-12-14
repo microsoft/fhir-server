@@ -144,7 +144,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
 
                 if (_searchParameterOperations.SearchParamLastUpdated < status.LastUpdated ||
                     !_definitionManager.TryGetSearchParameter(candidate.Key, out SearchParameterInfo info) ||
-                    !MatchesCachedDefinition(candidate.Value.Entry, candidate.Value.Resource, info) ||
+                    !MatchesCachedDefinition(candidate.Value.Resource, info) ||
                     info.SearchParameterStatus != SearchParameterStatus.Enabled ||
                     !info.IsSearchable ||
                     info.IsPartiallySupported)
@@ -163,7 +163,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             return new FhirPackageInstallInspection(candidates.Keys.ToArray(), missing, lastUpdated);
         }
 
-        private bool MatchesCachedDefinition(FhirPackageEntry entry, SearchParameter expected, SearchParameterInfo actual)
+        private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual)
         {
             if (actual == null)
             {
@@ -174,9 +174,6 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                 .Select(component => (GetComponentDefinition(component), component.Expression));
             var actualComponents = actual.Component
                 .Select(component => (component.DefinitionUrl?.OriginalString, component.Expression));
-            var expectedElement = new RawResource(entry.Json, FhirResourceFormat.Json, true)
-                .ToITypedElement(_modelInfoProvider);
-            VectorSearchParameterConfig expectedVectorConfig = expectedElement.Select("extension").ParseVectorConfig();
 
             return string.Equals(expected.Name, actual.Name, StringComparison.Ordinal) &&
                 string.Equals(expected.Code, actual.Code, StringComparison.Ordinal) &&
@@ -184,8 +181,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                 string.Equals(expected.Expression, actual.Expression, StringComparison.Ordinal) &&
                 expected.Base.Select(value => value?.ToString()).SequenceEqual(actual.BaseResourceTypes, StringComparer.Ordinal) &&
                 expected.Target.Select(value => value?.ToString()).SequenceEqual(actual.TargetResourceTypes, StringComparer.Ordinal) &&
-                expectedComponents.SequenceEqual(actualComponents) &&
-                VectorConfigsMatch(expectedVectorConfig, actual.VectorConfig);
+                expectedComponents.SequenceEqual(actualComponents);
         }
 
         private static string GetComponentDefinition(SearchParameter.ComponentComponent component)
@@ -196,17 +192,6 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             return component.Definition;
 #endif
         }
-
-        private static bool VectorConfigsMatch(VectorSearchParameterConfig expected, VectorSearchParameterConfig actual) =>
-            expected == null
-                ? actual == null
-                : actual != null &&
-                    expected.ExtractionPolicy == actual.ExtractionPolicy &&
-                    expected.MaxInputTokens == actual.MaxInputTokens &&
-                    expected.MinimumScore == actual.MinimumScore &&
-                    expected.ChunkSizeTokens == actual.ChunkSizeTokens &&
-                    expected.ChunkOverlapTokens == actual.ChunkOverlapTokens &&
-                    string.Equals(expected.DistanceMetric, actual.DistanceMetric, StringComparison.Ordinal);
 
         private static SearchParameter ParseEntry(FhirPackageEntry entry)
         {

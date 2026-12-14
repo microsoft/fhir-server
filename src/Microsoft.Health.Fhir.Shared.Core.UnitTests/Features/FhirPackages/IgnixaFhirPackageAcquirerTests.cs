@@ -263,7 +263,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             // Arrange
             byte[] tarball = EmbeddedResourceManager.GetBytesContent("TestFiles", "FhirPackage-SearchParameters", "tgz");
             string integrity = Integrity(tarball);
-            await using var server = new SyntheticHttpsServer(path =>
+            SyntheticHttpsServer server = null;
+            await using var serverLifetime = server = new SyntheticHttpsServer(path =>
             {
                 if (path == $"/npm/{PackageId}/{PackageVersion}")
                 {
@@ -302,7 +303,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             byte[] tamperedTarball = tarball.ToArray();
             tamperedTarball[tamperedTarball.Length / 2] ^= 0x01;
             string integrity = Integrity(tarball);
-            await using var server = new SyntheticHttpsServer(path =>
+            SyntheticHttpsServer server = null;
+            await using var serverLifetime = server = new SyntheticHttpsServer(path =>
             {
                 if (path == $"/npm/{PackageId}/{PackageVersion}")
                 {
@@ -335,7 +337,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             // Arrange
             byte[] tarball = EmbeddedResourceManager.GetBytesContent("TestFiles", "FhirPackage-SearchParameters", "tgz");
             string integrity = Integrity(tarball);
-            await using var server = new SyntheticHttpsServer(path =>
+            SyntheticHttpsServer server = null;
+            await using var serverLifetime = server = new SyntheticHttpsServer(path =>
             {
                 if (path == $"/npm/{PackageId}/{PackageVersion}")
                 {
@@ -370,7 +373,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             Assert.Equal(2, credential.Calls);
             Assert.Contains(server.Requests, request =>
                 request.Path == "/npm/artifact/redirect.tgz" && request.Authorization == credential.AuthorizationHeader);
-            Assert.Null(Assert.Single(server.Requests.Where(request => request.Path == "/packages/package.tgz")).Authorization);
+            Assert.Null(Assert.Single(server.Requests, request => request.Path == "/packages/package.tgz").Authorization);
         }
 
         private static FhirPackageAcquisitionOptions OptionsFor(string registry, string artifactPrefix, string tokenScope)

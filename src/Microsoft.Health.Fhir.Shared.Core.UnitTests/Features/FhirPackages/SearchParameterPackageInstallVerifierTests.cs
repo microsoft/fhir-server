@@ -289,8 +289,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                     expression,
                     parameter.Target.Select(value => value?.ToString()).ToArray(),
                     parameter.Base.Select(value => value?.ToString()).ToArray(),
-                    parameter.Description,
-                    definitionStatus: parameter.Status?.ToString())
+                    parameter.Description)
                 {
                     SearchParameterStatus = SearchParameterStatus.Enabled,
                     IsSearchable = true,
