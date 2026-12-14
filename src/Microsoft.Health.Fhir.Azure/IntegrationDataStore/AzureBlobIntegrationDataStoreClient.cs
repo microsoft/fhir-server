@@ -63,6 +63,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
             if (!ExportContainerNameValidator.IsValid(containerId))
             {
+                _logger.LogWarning("Rejected import errors to an invalid or reserved container name.");
                 throw new IntegrationDataStoreException(Resources.InvalidImportErrorContainerName, HttpStatusCode.BadRequest);
             }
 
