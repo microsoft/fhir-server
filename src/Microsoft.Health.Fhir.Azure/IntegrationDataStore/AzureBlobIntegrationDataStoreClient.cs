@@ -77,17 +77,13 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     try
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
-                                        Response<BlobContainerInfo> created = await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
 
-                                        // A null response means the container already existed; never write import diagnostics to a publicly readable container.
-                                        if (created == null)
+                                        // Never write import diagnostics to a publicly readable container.
+                                        PublicAccessType publicAccess = await BlobContainerPublicAccess.CreateIfNotExistsAndGetPublicAccessAsync(blobContainer, cancellationToken);
+                                        if (BlobContainerPublicAccess.AllowsAnonymousRead(publicAccess))
                                         {
-                                            BlobContainerProperties properties = await blobContainer.GetPropertiesAsync(cancellationToken: cancellationToken);
-                                            if (properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer)
-                                            {
-                                                _logger.LogWarning("Import error container {ContainerName} allows public access ({PublicAccess}); refusing to write import errors.", containerId, properties.PublicAccess);
-                                                throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
-                                            }
+                                            _logger.LogWarning("Import error container {ContainerName} allows public access ({PublicAccess}); refusing to write import errors.", containerId, publicAccess);
+                                            throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
                                         }
 
                                         BlobClient blob = blobContainer.GetBlobClient(fileName);
