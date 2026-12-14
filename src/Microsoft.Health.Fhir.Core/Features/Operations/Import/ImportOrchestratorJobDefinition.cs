@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import.Models;
 using Microsoft.Health.JobManagement;
+using Newtonsoft.Json;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 {
@@ -70,6 +71,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// Custom container name for error logs. If not specified, the default container will be used.
         /// </summary>
         public string ErrorContainerName { get; set; }
+
+        /// <summary>
+        /// Partition-specific artifact namespace captured at creation; null for legacy jobs.
+        /// </summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string ArtifactPartitionKey { get; set; }
 
         /// <summary>
         /// If not speficied it is 10 million bytes. In case of very large resources (binary data),

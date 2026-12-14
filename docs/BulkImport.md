@@ -13,6 +13,12 @@ By default, this feature is disabled. To enable and use Bulk import, refer to th
 
 To achieve high throughput, bulk import runs on distributed computing infrastructure. It splits input files in data units and processes these units in parallel and independent of each other.
 
+### Partitioned deployments: upgrade requirement
+
+Before deploying the partition-aware artifact naming change, stop accepting new partitioned import and export requests, pause their workers, and wait for in-flight work to stop. Resume them only after all request-serving instances and workers have been upgraded. Before rolling back, stop accepting new partitioned requests and allow all jobs created with the new version to finish, then pause workers until all instances have been rolled back. Older workers do not understand the persisted naming choice and can otherwise write to different artifacts on retry.
+
+Existing jobs retain their legacy error-file names when resumed. Those legacy names can already collide across partitions sharing a storage account; quiescing an upgrade does not repair or isolate existing artifacts. New partitioned imports use partition-specific error-file paths, including in a customer-supplied error container. Unpartitioned names are unchanged.
+
 ## Prerequisites
 
 * NDJSON FHIR data to be imported.

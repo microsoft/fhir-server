@@ -43,7 +43,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         [Theory]
         [InlineData("enqueue")]
         [InlineData("enqueueWithStatus")]
-        [InlineData("dequeue")]
         [InlineData("get")]
         [InlineData("group")]
         [InlineData("ids")]
@@ -76,9 +75,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 case "enqueueWithStatus":
                     await client.EnqueueWithStatusAsync(0, null, "{}", JobStatus.Created, null, null, CancellationToken.None);
                     break;
-                case "dequeue":
-                    await client.DequeueAsync(0, "test", 60, CancellationToken.None);
-                    break;
                 case "get":
                     await client.GetJobByIdAsync(0, 1, true, CancellationToken.None);
                     break;
@@ -95,6 +91,83 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 
             // Assert
             Assert.Equal("a", info.PartitionId);
+        }
+
+        [Fact]
+        public async Task GivenDequeue_WhenNoJobIsReturned_ThenPollingDisablesRetries()
+        {
+            var client = new SqlQueueClient(_schemaInformation, _sqlRetryService, _logger);
+            using var cancellation = new CancellationTokenSource();
+
+            JobInfo job = await client.DequeueAsync(0, "test", 60, cancellation.Token);
+
+            Assert.Null(job);
+            await _sqlRetryService.Received(1).ExecuteSql(
+                Arg.Is<SqlCommand>(cmd => cmd.CommandText == "dbo.DequeueJob" && cmd.CommandTimeout == 10),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                _logger,
+                Arg.Any<string>(),
+                cancellation.Token,
+                false,
+                true);
+        }
+
+        [Fact]
+        public async Task GivenDequeueFailure_WhenPolling_ThenTheFailureIsPropagated()
+        {
+            var client = new SqlQueueClient(_schemaInformation, _sqlRetryService, _logger);
+            var failure = new InvalidOperationException("dequeue failed");
+            _sqlRetryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                false,
+                true)
+                .Returns(_ => Task.FromException(failure));
+
+            var actual = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => client.DequeueAsync(0, "test", 60, CancellationToken.None));
+
+            Assert.Same(failure, actual);
+        }
+
+        [Fact]
+        public async Task GivenSpecificJobId_WhenDequeuing_ThenExistingRetryBehaviorIsRetained()
+        {
+            var client = new SqlQueueClient(_schemaInformation, _sqlRetryService, _logger);
+
+            await client.DequeueAsync(0, "test", 60, CancellationToken.None, 123);
+
+            await _sqlRetryService.Received(1).ExecuteSql(
+                Arg.Is<SqlCommand>(cmd => cmd.CommandTimeout == 30 && (long)cmd.Parameters["@InputJobId"].Value == 123),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                _logger,
+                Arg.Any<string>(),
+                CancellationToken.None,
+                false,
+                false);
+        }
+
+        [Fact]
+        public async Task GivenCancelledDequeue_WhenPolling_ThenCancellationIsPropagated()
+        {
+            var client = new SqlQueueClient(_schemaInformation, _sqlRetryService, _logger);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            _sqlRetryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                cancellation.Token,
+                false,
+                true)
+                .Returns(_ => Task.FromCanceled(cancellation.Token));
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => client.DequeueAsync(0, "test", 60, cancellation.Token));
         }
 
         [Theory]

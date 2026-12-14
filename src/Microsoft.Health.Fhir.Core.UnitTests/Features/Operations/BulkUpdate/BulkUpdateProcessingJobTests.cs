@@ -17,6 +17,7 @@ using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate;
 using Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate.Messages;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Validation;
 using Microsoft.Health.Fhir.Core.Models;
@@ -48,6 +49,44 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
             _supportedProfilesStore = Substitute.For<ISupportedProfilesStore>();
             _mediator = Substitute.For<IMediator>();
             _processingJob = new BulkUpdateProcessingJob(_queueClient, _updater.CreateMockScopeFactory(), Substitute.For<RequestContextAccessor<IFhirRequestContext>>(), _supportedProfilesStore, _mediator, Substitute.For<ILogger<BulkUpdateProcessingJob>>());
+        }
+
+        [Fact]
+        public async Task GivenPartitionedProcessingJob_WhenUpdatingResources_ThenThePartitionIsPreserved()
+        {
+            // Arrange
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("alpha");
+            var original = Substitute.For<IFhirRequestContext>();
+            original.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = original };
+            string observedPartition = null;
+            _updater.UpdateMultipleAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<uint>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                    Arg.Any<BundleResourceContext>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>())
+                .Returns(_ =>
+                {
+                    observedPartition = accessor.RequestContext.Partition?.Id;
+                    return new BulkUpdateResult();
+                });
+            var job = new BulkUpdateProcessingJob(_queueClient, _updater.CreateMockScopeFactory(), accessor, _supportedProfilesStore, _mediator, Substitute.For<ILogger<BulkUpdateProcessingJob>>());
+            var definition = new BulkUpdateDefinition(JobType.BulkUpdateProcessing, "Patient", null, "test", "test", "test", null, readNextPage: true);
+            var jobInfo = new JobInfo { Id = 1, PartitionId = "alpha", Definition = JsonConvert.SerializeObject(definition) };
+
+            // Act
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+
+            // Assert
+            Assert.Equal("alpha", observedPartition);
+            Assert.Same(original, accessor.RequestContext);
         }
 
         [Fact]

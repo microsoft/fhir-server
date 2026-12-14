@@ -24,6 +24,12 @@ The other option would be to use the `FhirServer:Operations:Export:StorageAccoun
 
 Currently, we only support Azure Blob storage as the destination.
 
+### Partitioned deployments: upgrade requirement
+
+Before deploying the partition-aware artifact naming change, stop accepting new partitioned import and export requests, pause their workers, and wait for in-flight work to stop. Resume them only after all request-serving instances and workers have been upgraded. Before rolling back, stop accepting new partitioned requests and allow all jobs created with the new version to finish, then pause workers until all instances have been rolled back. Older workers do not understand the persisted naming choice and can otherwise write to different artifacts on retry.
+
+Existing jobs retain their legacy artifact names when resumed. Those legacy names can already collide across partitions sharing a storage account; quiescing an upgrade does not repair or isolate existing artifacts. New partitioned exports use partition-specific default containers, or partition-specific blob paths when a container is supplied. Unpartitioned names are unchanged.
+
 We recommend to use connection string with SAS token so that the token can expire after certain period of time.
 
 Examples of connection string that is expected when using `FhirServer:Operations:Export:StorageAccountConnection`:

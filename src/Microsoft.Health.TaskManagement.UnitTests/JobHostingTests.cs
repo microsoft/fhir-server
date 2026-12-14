@@ -24,10 +24,228 @@ namespace Microsoft.Health.JobManagement.UnitTests
     public class JobHostingTests
     {
         private ILogger<JobHosting> _logger;
+        private readonly IJobPartitionProvider _unpartitioned = new TestJobPartitionProvider(new string[] { null });
 
         public JobHostingTests()
         {
             _logger = Substitute.For<ILogger<JobHosting>>();
+        }
+
+        [Fact]
+        public void GivenNoPartitionProvider_WhenConstructingHost_ThenItIsRejected()
+        {
+            Assert.Throws<ArgumentNullException>(() => new JobHosting(
+                Substitute.For<IQueueClient>(),
+                new TestJobFactory(_ => new TestJob(_ => Task.FromResult("done"))),
+                new TestJobMetricFactory(),
+                _logger,
+                null));
+        }
+
+        [Fact]
+        public async Task GivenAStuckPartition_WhenDequeueTimesOut_ThenItIsCancelledBeforePollingAnotherPartition()
+        {
+            var partitions = new TestJobPartitionProvider("a", "b");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool stoppedBeforeNextPartition = false;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(async call =>
+                {
+                    if (partitions.Current == "a")
+                    {
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, call.Arg<CancellationToken>());
+                        }
+                        finally
+                        {
+                            stopped.TrySetResult();
+                        }
+                    }
+
+                    stoppedBeforeNextPartition = stopped.Task.IsCompleted;
+                    return new JobInfo();
+                });
+            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            {
+                cancellation.Cancel();
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+                DequeueTimeout = TimeSpan.FromMilliseconds(100),
+            };
+
+            await host.ExecuteAsync(0, 1, "test", cancellation);
+
+            Assert.True(stoppedBeforeNextPartition);
+            Assert.True(stopped.Task.IsCompleted);
+        }
+
+        [Fact]
+        public async Task GivenAFailedPartition_WhenOtherPartitionsAreBusy_ThenTheFailedPartitionIsBackedOff()
+        {
+            var partitions = new TestJobPartitionProvider("a", "b");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            int failedAttempts = 0;
+            int completedJobs = 0;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ =>
+                {
+                    if (partitions.Current == "a")
+                    {
+                        Interlocked.Increment(ref failedAttempts);
+                        throw new InvalidOperationException("Partition unavailable.");
+                    }
+
+                    return Task.FromResult(new JobInfo());
+                });
+            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            {
+                if (Interlocked.Increment(ref completedJobs) == 4)
+                {
+                    cancellation.Cancel();
+                }
+
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+            };
+
+            await host.ExecuteAsync(0, 1, "test", cancellation);
+
+            Assert.Equal(4, completedJobs);
+            Assert.Equal(1, failedAttempts);
+        }
+
+        [Fact]
+        public async Task GivenBusyPartitions_WhenRecoveryIsDue_ThenEachPartitionChecksTimedOutJobs()
+        {
+            var partitions = new TestJobPartitionProvider("a", "b");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var recoveryChecks = new ConcurrentQueue<string>();
+            int firstPoll = 0;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, true)
+                .Returns(_ =>
+                {
+                    recoveryChecks.Enqueue(partitions.Current);
+                    return Task.FromResult<JobInfo>(null);
+                });
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(async _ =>
+                {
+                    if (Interlocked.Increment(ref firstPoll) == 1)
+                    {
+                        await Task.Delay(150, cancellation.Token);
+                    }
+
+                    return new JobInfo();
+                });
+            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            {
+                if (recoveryChecks.Contains("a") && recoveryChecks.Contains("b"))
+                {
+                    cancellation.Cancel();
+                }
+
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+                TimeoutJobRecoveryInterval = TimeSpan.FromMilliseconds(50),
+            };
+
+            await host.ExecuteAsync(0, 1, "test", cancellation);
+
+            Assert.Contains("a", recoveryChecks);
+            Assert.Contains("b", recoveryChecks);
+        }
+
+        [Fact]
+        public async Task GivenConcurrentSlots_WhenRecoveryIsDue_ThenEachPartitionSharesItsOwnRecoveryBudget()
+        {
+            var partitions = new TestJobPartitionProvider("a", "b");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var initialPollsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseInitialPolls = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int initialPolls = 0;
+            int aChecks = 0;
+            int bChecks = 0;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, true)
+                .Returns(_ =>
+                {
+                    if (partitions.Current == "a")
+                    {
+                        Interlocked.Increment(ref aChecks);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref bChecks);
+                    }
+
+                    return Task.FromResult<JobInfo>(null);
+                });
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(async call =>
+                {
+                    int poll = Interlocked.Increment(ref initialPolls);
+                    if (poll <= 2)
+                    {
+                        if (poll == 2)
+                        {
+                            initialPollsStarted.TrySetResult();
+                        }
+
+                        await releaseInitialPolls.Task.WaitAsync(call.Arg<CancellationToken>());
+                    }
+
+                    return new JobInfo();
+                });
+            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            {
+                if (Volatile.Read(ref aChecks) >= 2 && Volatile.Read(ref bChecks) >= 2)
+                {
+                    cancellation.Cancel();
+                }
+
+                return Task.FromResult("done");
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+                TimeoutJobRecoveryInterval = TimeSpan.FromSeconds(1),
+            };
+
+            Task running = host.ExecuteAsync(0, 2, "test", cancellation);
+            try
+            {
+                await initialPollsStarted.Task.WaitAsync(cancellation.Token);
+                await Task.Delay(TimeSpan.FromMilliseconds(1100), cancellation.Token);
+                releaseInitialPolls.TrySetResult();
+                await running;
+            }
+            finally
+            {
+                cancellation.Cancel();
+                releaseInitialPolls.TrySetResult();
+                await running;
+            }
+
+            Assert.Equal(2, aChecks);
+            Assert.Equal(2, bChecks);
         }
 
         [Theory]
@@ -38,6 +256,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             // Arrange
             var partitions = new TestJobPartitionProvider("a", "empty", "b");
             var executed = new List<string>();
+            var executionPartitions = new List<(string Expected, string Actual)>();
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var queue = Substitute.For<IQueueClient>();
             queue.IsInitialized().Returns(true);
@@ -58,7 +277,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                 });
             var factory = new TestJobFactory(info => new TestJob(_ =>
             {
-                Assert.Equal(partitions.Current, info.PartitionId);
+                executionPartitions.Add((info.PartitionId, partitions.Current));
                 executed.Add(info.PartitionId);
                 if (executed.Count == 6)
                 {
@@ -77,6 +296,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             // Assert
             Assert.Equal(new[] { "a", "b", "a", "b", "a", "b" }, executed);
+            Assert.All(executionPartitions, item => Assert.Equal(item.Expected, item.Actual));
             Assert.Null(partitions.Current);
         }
 
@@ -95,6 +315,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             var releaseC = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var heartbeatA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var heartbeatB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executionPartitions = new ConcurrentQueue<(string Expected, string Actual)>();
             var completionPartitions = new ConcurrentQueue<(string Expected, string Actual)>();
             var heartbeatPartitions = new ConcurrentQueue<(string Expected, string Actual)>();
             int bCount = 0;
@@ -156,7 +377,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                         break;
                 }
 
-                Assert.Equal(info.PartitionId, partitions.Current);
+                executionPartitions.Enqueue((info.PartitionId, partitions.Current));
                 return "done";
             }));
 
@@ -187,6 +408,8 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             // Assert
             Assert.Equal(2, bCount);
+            Assert.NotEmpty(executionPartitions);
+            Assert.All(executionPartitions, item => Assert.Equal(item.Expected, item.Actual));
             Assert.NotEmpty(completionPartitions);
             Assert.All(completionPartitions, item => Assert.Equal(item.Expected, item.Actual));
             Assert.NotEmpty(heartbeatPartitions);
@@ -250,7 +473,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             IJobMetricFactory metricFactory = new TestJobMetricFactory();
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
 
             CancellationTokenSource tokenSource = new CancellationTokenSource();
@@ -316,7 +539,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             IJobMetricFactory metricFactory = new TestJobMetricFactory();
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
 
             CancellationTokenSource tokenSource = new CancellationTokenSource();
@@ -359,7 +582,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             job1.Status = JobStatus.Running;
             job1.HeartbeatDateTime = DateTime.Now.AddSeconds(-3);
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 1;
 
@@ -395,7 +618,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             TestQueueClient queueClient = new TestQueueClient();
             JobInfo job1 = (await queueClient.EnqueueAsync(0, new string[] { "job1" }, null, false, CancellationToken.None)).First();
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 1;
 
@@ -436,7 +659,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             TestQueueClient queueClient = new TestQueueClient();
             JobInfo job1 = (await queueClient.EnqueueAsync(0, new string[] { "task1" }, null, false, CancellationToken.None)).First();
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 1;
 
@@ -475,7 +698,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             TestQueueClient queueClient = new TestQueueClient();
             JobInfo job1 = (await queueClient.EnqueueAsync(0, ["task1"], null, false, CancellationToken.None)).First();
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 15;
 
@@ -512,7 +735,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             TestQueueClient queueClient = new TestQueueClient();
             JobInfo job1 = (await queueClient.EnqueueAsync(0, new string[] { "task1" }, null, false, CancellationToken.None)).First();
 
-            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatIntervalInSeconds = 1;
 
@@ -593,7 +816,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             Assert.Equal(numberOfJobs, jobs.Count);
             Assert.True(jobs.All(t => t.Status == JobStatus.Created));
 
-            var jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger);
+            var jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatIntervalInSeconds = 0.001;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 1;

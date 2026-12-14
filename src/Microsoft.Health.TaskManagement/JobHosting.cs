@@ -27,12 +27,13 @@ namespace Microsoft.Health.JobManagement
         private readonly IJobPartitionProvider _partitionProvider;
         private DateTime _lastHeartbeatLog;
 
-        public JobHosting(IQueueClient queueClient, IJobFactory jobFactory, IJobMetricFactory jobMetricFactory, ILogger<JobHosting> logger, IJobPartitionProvider partitionProvider = null)
+        public JobHosting(IQueueClient queueClient, IJobFactory jobFactory, IJobMetricFactory jobMetricFactory, ILogger<JobHosting> logger, IJobPartitionProvider partitionProvider)
         {
             EnsureArg.IsNotNull(queueClient, nameof(queueClient));
             EnsureArg.IsNotNull(jobFactory, nameof(jobFactory));
             EnsureArg.IsNotNull(jobMetricFactory, nameof(jobMetricFactory));
             EnsureArg.IsNotNull(logger, nameof(logger));
+            EnsureArg.IsNotNull(partitionProvider, nameof(partitionProvider));
 
             _queueClient = queueClient;
             _jobFactory = jobFactory;
@@ -48,6 +49,12 @@ namespace Microsoft.Health.JobManagement
 
         public double JobHeartbeatIntervalInSeconds { get; set; } = Constants.DefaultJobHeartbeatIntervalInSeconds;
 
+        /// <summary>Cancellation timeout for a partition's dequeue attempt.</summary>
+        public TimeSpan DequeueTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>Interval between prioritizing timed-out jobs in each partition.</summary>
+        public TimeSpan TimeoutJobRecoveryInterval { get; set; } = TimeSpan.FromMinutes(10);
+
         public ConcurrentDictionary<byte, int> RunningJobsTarget { get; private set; }
 
         /// <summary>Hosts one queue type with a shared job limit across its configured partitions.</summary>
@@ -60,7 +67,7 @@ namespace Microsoft.Health.JobManagement
             _logger.LogInformation("Queue={QueueType}: job hosting is starting...", queueType);
             SetRunningJobsTarget(queueType, runningJobCount); // this happens only once according to our current logic
             _lastHeartbeatLog = DateTime.UtcNow;
-            IReadOnlyList<string> partitions = _partitionProvider?.PartitionIds ?? new string[] { null };
+            IReadOnlyList<string> partitions = _partitionProvider.PartitionIds;
             if (partitions.Count == 0)
             {
                 throw new InvalidOperationException("Job hosting requires at least one partition.");
@@ -69,8 +76,12 @@ namespace Microsoft.Health.JobManagement
             var workers = new List<Task<(JobInfo Job, int NextPartition)>>();
             var nextPartition = 0;
             var dequeueDelay = true;
-            var dequeueTimeoutJobsStopwatch = Stopwatch.StartNew();
-            var dequeueTimeoutJobsCounter = 0;
+            var pollingStopwatch = Stopwatch.StartNew();
+            var partitionStateLock = new object();
+            var recoveryDue = new TimeSpan[partitions.Count];
+            var recoveryRemaining = new int[partitions.Count];
+            var retryAfter = new TimeSpan[partitions.Count];
+            Array.Fill(recoveryDue, TimeoutJobRecoveryInterval);
             while (!cancellationTokenSource.Token.IsCancellationRequested)
             {
                 RunningJobsTarget.TryGetValue(queueType, out var runningJobsTarget);
@@ -93,20 +104,49 @@ namespace Microsoft.Health.JobManagement
                         {
                             int partitionIndex = (startingPartition + offset) % partitions.Count;
                             string partitionId = partitions[partitionIndex];
-                            using IDisposable partitionScope = _partitionProvider?.BeginScope(partitionId);
+                            bool checkTimeoutJobs;
+                            TimeSpan recoveryCycle;
+                            lock (partitionStateLock)
+                            {
+                                TimeSpan now = pollingStopwatch.Elapsed;
+                                if (now < retryAfter[partitionIndex])
+                                {
+                                    continue;
+                                }
+
+                                if (now >= recoveryDue[partitionIndex])
+                                {
+                                    recoveryRemaining[partitionIndex] = runningJobsTarget;
+                                    recoveryDue[partitionIndex] = now + TimeoutJobRecoveryInterval;
+                                }
+
+                                checkTimeoutJobs = recoveryRemaining[partitionIndex] > 0;
+                                if (checkTimeoutJobs)
+                                {
+                                    recoveryRemaining[partitionIndex]--;
+                                }
+
+                                recoveryCycle = recoveryDue[partitionIndex];
+                            }
+
+                            using IDisposable partitionScope = _partitionProvider.BeginScope(partitionId);
                             JobInfo job = null;
+                            bool recoveryCheckPending = checkTimeoutJobs;
                             try
                             {
                                 if (_queueClient.IsInitialized())
                                 {
                                     _logger.LogDebug("Queue={QueueType}, Partition={PartitionId}: dequeuing next job...", queueType, partitionId);
 
-                                    if (Interlocked.Decrement(ref dequeueTimeoutJobsCounter) >= 0)
+                                    using var dequeueCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationTokenSource.Token);
+                                    dequeueCancellation.CancelAfter(DequeueTimeout);
+                                    if (checkTimeoutJobs)
                                     {
-                                        job = await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token, null, true);
+                                        job = await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, dequeueCancellation.Token, null, true);
+                                        recoveryCheckPending = false;
                                     }
 
-                                    job ??= await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, cancellationTokenSource.Token);
+                                    job ??= await _queueClient.DequeueAsync(queueType, workerName, JobHeartbeatTimeoutThresholdInSeconds, dequeueCancellation.Token);
                                 }
                             }
                             catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
@@ -116,6 +156,26 @@ namespace Microsoft.Health.JobManagement
                             catch (Exception ex)
                             {
                                 _logger.LogError(ex, "Queue={QueueType}, Partition={PartitionId}: failed to dequeue new job.", queueType, partitionId);
+                                if (partitions.Count > 1)
+                                {
+                                    lock (partitionStateLock)
+                                    {
+                                        retryAfter[partitionIndex] = pollingStopwatch.Elapsed + TimeSpan.FromSeconds(10);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (recoveryCheckPending)
+                                {
+                                    lock (partitionStateLock)
+                                    {
+                                        if (recoveryDue[partitionIndex] == recoveryCycle)
+                                        {
+                                            recoveryRemaining[partitionIndex]++;
+                                        }
+                                    }
+                                }
                             }
 
                             if (job != null)
@@ -126,7 +186,8 @@ namespace Microsoft.Health.JobManagement
                             }
                         }
 
-                        return ((JobInfo)null, startingPartition);
+                        JobInfo noJob = null;
+                        return (noJob, startingPartition);
                     }));
 
                     _logger.LogDebug("Queue={QueueType}: total workers = {Workers}.", queueType, workers.Count);
@@ -142,17 +203,12 @@ namespace Microsoft.Health.JobManagement
                 }
                 catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
                 {
+                    _logger.LogDebug("Queue={QueueType}: job hosting task canceled during shutdown.", queueType);
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Queue={QueueType}: job hosting task failed.", queueType);
                     await cancellationTokenSource.CancelAsync();
-                }
-
-                if (dequeueTimeoutJobsStopwatch.Elapsed.TotalSeconds > 600)
-                {
-                    dequeueTimeoutJobsCounter = runningJobsTarget;
-                    dequeueTimeoutJobsStopwatch.Restart();
                 }
 
                 if (DateTime.UtcNow - _lastHeartbeatLog > TimeSpan.FromHours(1))
@@ -168,6 +224,7 @@ namespace Microsoft.Health.JobManagement
             }
             catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
             {
+                _logger.LogDebug("Queue={QueueType}: job hosting workers canceled during shutdown.", queueType);
             }
             catch (Exception ex)
             {

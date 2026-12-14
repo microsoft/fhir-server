@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
 using Microsoft.Health.Fhir.Core.Features.Operations.Security;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
@@ -27,6 +28,7 @@ using Microsoft.Health.Fhir.Core.Messages.Export;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
+using Newtonsoft.Json;
 using NSubstitute;
 using Xunit;
 
@@ -108,6 +110,42 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(
                 new[] { KnownResourceTypes.Observation, KnownResourceTypes.Patient }.OrderBy(type => type, StringComparer.Ordinal),
                 persistedJob.AuthorizedIncludeResourceTypes.OrderBy(type => type, StringComparer.Ordinal));
+        }
+
+        [Fact]
+        public async Task GivenDifferentPartitions_WhenCreatingExport_ThenStableArtifactKeysArePersisted()
+        {
+            // Arrange
+            var handler = CreateHandler(smartRequest: false);
+            var request = new CreateExportRequest(
+                new Uri("https://localhost/$export"),
+                ExportJobType.All,
+                resourceType: KnownResourceTypes.Observation);
+            var records = new List<ExportJobRecord>();
+            _dataStore.CreateExportJobAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    var record = call.Arg<ExportJobRecord>();
+                    records.Add(JsonConvert.DeserializeObject<ExportJobRecord>(JsonConvert.SerializeObject(record)));
+                    return new ExportJobOutcome(record, WeakETag.FromVersionId("1"));
+                });
+            var partition = Substitute.For<IPartitionInfo>();
+            _contextAccessor.RequestContext.Partition = partition;
+
+            // Act
+            partition.Id.Returns("A/--" + new string('x', 200));
+            await handler.HandleAsync(request, CancellationToken.None);
+            await handler.HandleAsync(request, CancellationToken.None);
+            partition.Id.Returns("a/--" + new string('x', 200));
+            await handler.HandleAsync(request, CancellationToken.None);
+            _contextAccessor.RequestContext.Partition = null;
+            await handler.HandleAsync(request, CancellationToken.None);
+
+            // Assert
+            Assert.Matches("^[0-9a-f]{32}$", records[0].ArtifactPartitionKey);
+            Assert.Equal(records[0].ArtifactPartitionKey, records[1].ArtifactPartitionKey);
+            Assert.NotEqual(records[0].ArtifactPartitionKey, records[2].ArtifactPartitionKey);
+            Assert.Null(records[3].ArtifactPartitionKey);
         }
 
         private CreateExportRequestHandler CreateHandler(bool smartRequest)

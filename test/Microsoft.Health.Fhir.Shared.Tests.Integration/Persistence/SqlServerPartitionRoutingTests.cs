@@ -10,7 +10,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -23,9 +25,11 @@ using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Common.FixtureParameters;
+using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
@@ -82,6 +86,76 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 _application.DisposeAsync().AsTask(),
                 _secondPartition.DisposeAsync().AsTask(),
                 _firstPartition.DisposeAsync().AsTask());
+        }
+
+        /// <summary>
+        /// Exercises the queue lifecycle across two physical partition databases.
+        /// </summary>
+        [Fact]
+        public async Task GivenPartitionedQueues_WhenJobsAreProcessed_ThenEachDatabaseKeepsItsOwnJob()
+        {
+            // Arrange
+            var applicationConnection = new SqlConnection(_application.TestConnectionString);
+            await using (applicationConnection)
+            {
+                await applicationConnection.OpenAsync();
+                await using var probe = applicationConnection.CreateCommand();
+                string database = new SqlConnectionStringBuilder(_firstPartition.TestConnectionString).InitialCatalog.Replace("]", "]]", StringComparison.Ordinal);
+                probe.CommandText = $"SELECT TOP (0) name FROM [{database}].sys.objects";
+                try
+                {
+                    await probe.ExecuteNonQueryAsync();
+                }
+                catch (SqlException ex) when (ex.Number == 40515)
+                {
+                    Assert.Skip("Cross-database queries are unavailable on this SQL server.");
+                }
+            }
+
+            var queue = new SqlQueueClient(_application.SchemaInformation, _application.SqlRetryService, NullLogger<SqlQueueClient>.Instance, _application.FhirRequestContextAccessor);
+            const byte queueType = 97;
+            var alpha = Assert.Single(await RunInPartitionAsync("alpha", () => queue.EnqueueAsync(queueType, new[] { "alpha-job" }, null, false, CancellationToken.None)));
+            var beta = Assert.Single(await RunInPartitionAsync("beta", () => queue.EnqueueAsync(queueType, new[] { "beta-job" }, null, false, CancellationToken.None)));
+            Assert.Equal(alpha.Id, beta.Id);
+
+            // Act
+            var alphaRunning = await RunInPartitionAsync("alpha", () => queue.DequeueAsync(queueType, "worker", 60, CancellationToken.None));
+            var betaRunning = await RunInPartitionAsync("beta", () => queue.DequeueAsync(queueType, "worker", 60, CancellationToken.None));
+            Assert.Equal("alpha-job", alphaRunning.Definition);
+            Assert.Equal("beta-job", betaRunning.Definition);
+            Assert.Equal("alpha", alphaRunning.PartitionId);
+            Assert.Equal("beta", betaRunning.PartitionId);
+            await RunInPartitionAsync("alpha", async () =>
+            {
+                await queue.CancelJobByIdAsync(queueType, alpha.Id, CancellationToken.None);
+                return true;
+            });
+            Assert.True(await RunInPartitionAsync("alpha", () => queue.PutJobHeartbeatAsync(alphaRunning, CancellationToken.None)));
+            Assert.False(await RunInPartitionAsync("beta", () => queue.PutJobHeartbeatAsync(betaRunning, CancellationToken.None)));
+
+            alphaRunning.Status = JobStatus.Failed;
+            alphaRunning.Result = "alpha-result";
+            betaRunning.Status = JobStatus.Completed;
+            betaRunning.Result = "beta-result";
+            await RunInPartitionAsync("alpha", async () =>
+            {
+                await queue.CompleteJobAsync(alphaRunning, false, CancellationToken.None);
+                return true;
+            });
+            await RunInPartitionAsync("beta", async () =>
+            {
+                await queue.CompleteJobAsync(betaRunning, false, CancellationToken.None);
+                return true;
+            });
+
+            // Assert against each database directly, independent of partition routing.
+            var alphaStored = await _firstPartition.GetRequiredService<IQueueClient>().GetJobByIdAsync(queueType, alpha.Id, true, CancellationToken.None);
+            var betaStored = await _secondPartition.GetRequiredService<IQueueClient>().GetJobByIdAsync(queueType, beta.Id, true, CancellationToken.None);
+            Assert.Equal(JobStatus.Failed, alphaStored.Status);
+            Assert.Equal("alpha-result", alphaStored.Result);
+            Assert.Equal(JobStatus.Completed, betaStored.Status);
+            Assert.Equal("beta-result", betaStored.Result);
+            Assert.Null(await queue.GetJobByIdAsync(queueType, alpha.Id, true, CancellationToken.None));
         }
 
         /// <summary>

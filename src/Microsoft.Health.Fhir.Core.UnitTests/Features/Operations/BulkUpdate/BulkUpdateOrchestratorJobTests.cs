@@ -17,6 +17,7 @@ using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Messages.Delete;
@@ -45,6 +46,42 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
             _queueClient = Substitute.For<IQueueClient>();
             _searchService = Substitute.For<ISearchService>();
             _orchestratorJob = new BulkUpdateOrchestratorJob(_queueClient, Substitute.For<RequestContextAccessor<IFhirRequestContext>>(), _searchService.CreateMockScopeFactory(), Substitute.For<ILogger<BulkUpdateOrchestratorJob>>());
+        }
+
+        [Theory]
+        [InlineData("alpha")]
+        [InlineData("beta")]
+        public async Task GivenPartitionedOrchestrator_WhenEnqueuingChild_ThenThePartitionIsPreserved(string partitionId)
+        {
+            // Arrange
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns(partitionId);
+            var original = Substitute.For<IFhirRequestContext>();
+            original.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = original };
+            var observedPartitions = new List<string>();
+            var definition = new BulkUpdateDefinition(JobType.BulkUpdateOrchestrator, "Patient", null, "test", "test", "test", null, isParallel: false);
+            var jobInfo = new JobInfo { Id = 1, GroupId = 1, CreateDate = DateTime.UtcNow, PartitionId = partitionId, Definition = JsonConvert.SerializeObject(definition) };
+            _queueClient.GetJobByGroupIdAsync(Arg.Any<byte>(), Arg.Any<long>(), true, Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observedPartitions.Add(accessor.RequestContext.Partition?.Id);
+                    return new[] { jobInfo };
+                });
+            _queueClient.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observedPartitions.Add(accessor.RequestContext.Partition?.Id);
+                    return new[] { new JobInfo() };
+                });
+            var job = new BulkUpdateOrchestratorJob(_queueClient, accessor, _searchService.CreateMockScopeFactory(), Substitute.For<ILogger<BulkUpdateOrchestratorJob>>());
+
+            // Act
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new[] { partitionId, partitionId }, observedPartitions);
+            Assert.Same(original, accessor.RequestContext);
         }
 
         [Theory]

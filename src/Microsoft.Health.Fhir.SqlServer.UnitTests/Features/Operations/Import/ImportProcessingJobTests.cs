@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -17,12 +18,14 @@ using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Audit;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.SqlServer.Features.Operations.Import;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NSubstitute;
 using Xunit;
 
@@ -32,6 +35,82 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
     [Trait(Traits.Category, Categories.Import)]
     public class ImportProcessingJobTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSameImportIdsAcrossPartitions_WhenProcessingOrResuming_ThenErrorFilesAreIsolated(bool customContainer)
+        {
+            // Arrange
+            var names = new List<string>();
+            var observedPartitions = new List<IPartitionInfo>();
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("partition-a");
+            var initialContext = Substitute.For<IFhirRequestContext>();
+            initialContext.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = initialContext };
+            var loader = Substitute.For<IImportResourceLoader>();
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+                .Returns(_ => (Channel.CreateUnbounded<ImportResource>(), Task.CompletedTask));
+            var importer = Substitute.For<IImporter>();
+            importer.Import(Arg.Any<Channel<ImportResource>>(), Arg.Any<IImportErrorStore>(), Arg.Any<ImportMode>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns(new ImportProcessingProgress());
+            var store = Substitute.For<IImportErrorStore>();
+            store.ErrorFileLocation.Returns("error-location");
+            var factory = Substitute.For<IImportErrorStoreFactory>();
+            factory.InitializeAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    observedPartitions.Add(accessor.RequestContext?.Partition);
+                    names.Add(call.ArgAt<string>(0));
+                    return store;
+                });
+            factory.InitializeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    observedPartitions.Add(accessor.RequestContext?.Partition);
+                    Assert.Equal("customer-container", call.ArgAt<string>(0));
+                    names.Add(call.ArgAt<string>(1));
+                    return store;
+                });
+            var job = new ImportProcessingJob(
+                Substitute.For<IMediator>(),
+                Substitute.For<IQueueClient>(),
+                loader,
+                importer,
+                factory,
+                accessor,
+                NullLoggerFactory.Instance,
+                Substitute.For<IAuditLogger>());
+            var definition = GetInputData();
+            definition.ErrorContainerName = customContainer ? "customer-container" : null;
+            var jobInfo = GetJobInfo(definition, null);
+            jobInfo.GroupId = 42;
+            jobInfo.Id = 43;
+            const string partitionA = "0123456789abcdef0123456789abcdef";
+            const string partitionB = "fedcba9876543210fedcba9876543210";
+
+            // Act
+            definition.ArtifactPartitionKey = partitionA;
+            jobInfo.Definition = JsonConvert.SerializeObject(definition);
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+            definition.ArtifactPartitionKey = partitionB;
+            jobInfo.Definition = JsonConvert.SerializeObject(definition);
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+            var legacyDefinition = JObject.FromObject(definition);
+            legacyDefinition.Remove(nameof(ImportProcessingJobDefinition.ArtifactPartitionKey));
+            jobInfo.Definition = legacyDefinition.ToString();
+            await job.ExecuteAsync(jobInfo, CancellationToken.None);
+
+            // Assert
+            Assert.Equal($"partition-{partitionA}/42_43.ndjson", names[0]);
+            Assert.Equal(names[0], names[1]);
+            Assert.NotEqual(names[0], names[2]);
+            Assert.Equal("Patient42_43.ndjson", names[3]);
+            Assert.Equal(4, observedPartitions.Count);
+            Assert.All(observedPartitions, observed => Assert.Same(partition, observed));
+        }
+
         [Fact]
         public void GivenTextWithDifferentEndOfLines_WhenAccessingByOffsets_AllLinesAreRead()
         {

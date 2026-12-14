@@ -121,7 +121,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task<JobInfo> DequeueAsync(byte queueType, string worker, int heartbeatTimeoutSec, CancellationToken cancellationToken, long? jobId = null, bool checkTimeoutJobsOnly = false)
         {
-            using var sqlCommand = new SqlCommand() { CommandText = "dbo.DequeueJob", CommandType = CommandType.StoredProcedure };
+            using var sqlCommand = new SqlCommand() { CommandText = "dbo.DequeueJob", CommandType = CommandType.StoredProcedure, CommandTimeout = jobId.HasValue ? 30 : 10 };
             sqlCommand.Parameters.AddWithValue("@QueueType", queueType);
             sqlCommand.Parameters.AddWithValue("@Worker", worker);
             sqlCommand.Parameters.AddWithValue("@HeartbeatTimeoutSec", heartbeatTimeoutSec);
@@ -131,26 +131,32 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 sqlCommand.Parameters.AddWithValue("@InputJobId", jobId.Value);
             }
 
-            // Return object
             JobInfo jobInfo = null;
-
-            try
-            {
-                _logger.LogDebug("Dequeuing next job.");
-                var jobInfos = await ReadJobsAsync(sqlCommand, cancellationToken);
-                jobInfo = jobInfos.Count == 0 ? null : jobInfos[0];
-                if (jobInfo != null)
+            _logger.LogDebug("Dequeuing next job.");
+            await _sqlRetryService.ExecuteSql(
+                sqlCommand,
+                async (cmd, cancel) =>
                 {
-                    jobInfo.QueueType = queueType;
-                }
-            }
-            catch (Exception ex) when (ex.IsExecutionTimeout())
+                    JobInfo dequeued = null;
+                    using SqlDataReader reader = await cmd.ExecuteReaderAsync(cancel);
+                    while (await reader.ReadAsync(cancel))
+                    {
+                        JobInfo result = JobInfoExtensions.LoadJobInfo(reader);
+                        dequeued ??= result;
+                    }
+
+                    await reader.NextResultAsync(cancel);
+                    jobInfo = dequeued;
+                },
+                _logger,
+                null,
+                cancellationToken,
+                disableRetries: !jobId.HasValue);
+
+            if (jobInfo != null)
             {
-                _logger.LogWarning(ex, "SQL timeout when dequeuing new job.");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to dequeue new job.");
+                jobInfo.QueueType = queueType;
+                jobInfo.PartitionId = _contextAccessor?.RequestContext?.Partition?.Id;
             }
 
             return jobInfo;

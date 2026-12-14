@@ -13,9 +13,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Operations.Export;
@@ -40,6 +42,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Export
         public SqlExportOrchestratorJobTests()
         {
             _mockSearchService.IsValidResourceType(Arg.Any<string>()).Returns(true);
+        }
+
+        [Fact]
+        public async Task GivenPartitionedExport_WhenOrchestrating_ThenQueueSeesThePartition()
+        {
+            // Arrange
+            const long groupId = 10000;
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("partition-a");
+            var context = Substitute.For<IFhirRequestContext>();
+            context.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = context };
+            var observed = new List<IPartitionInfo>();
+            var coordinator = GetJobInfoArray(0, groupId, false, groupId, isParallel: false).First();
+            _mockQueueClient.GetJobByGroupIdAsync(Arg.Any<byte>(), groupId, Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observed.Add(accessor.RequestContext?.Partition);
+                    return new[] { coordinator };
+                });
+            _mockQueueClient.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), groupId, false, Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observed.Add(accessor.RequestContext?.Partition);
+                    return Array.Empty<JobInfo>();
+                });
+            var job = new SqlExportOrchestratorJob(_mockQueueClient, _mockSearchService, _exportJobConfiguration, _logger);
+
+            // Act
+            await job.ExecuteAsync(coordinator, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(2, observed.Count);
+            Assert.All(observed, value => Assert.Same(partition, value));
         }
 
         [Theory]
