@@ -104,7 +104,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.
                 IImportErrorStore importErrorStore;
                 var shardId = await queueClient.GetCurrentShardIdAsync(cancellationToken);
-                var isSharded = queueClient.IsShardedQueue(jobInfo.QueueType) && queueClient.ShardCount > 1;
+                int numberOfShards = queueClient.ShardCount;
+                var isSharded = queueClient.IsShardedQueue(jobInfo.QueueType) && numberOfShards > 1;
                 string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id, shardId, isSharded);
 
                 if (string.IsNullOrEmpty(definition.ErrorContainerName))
@@ -123,7 +124,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // This design was driven from assumption that worker/processing job deals with entire large file.
                 // This is not true anymore, as worker deals with just small portion of file accessing it by offset.
                 // We should just open reader and walk through all needed records in a single thread.
-                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken);
+                Func<string, string> selectResourceId = isSharded ? json => SelectResourceId(json, shardId, numberOfShards) : null;
+                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken, selectResourceId);
 
                 // Import to data store
                 var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, shardId, cancellationToken);
@@ -259,6 +261,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 var error = new ImportJobErrorResult() { ErrorMessage = ex.Message, ErrorDetails = ex.ToString(), HttpStatusCode = ex.GetJobFailureStatusCode() };
                 throw new JobExecutionException(ex.Message, error, ex, isCustomerCaused);
             }
+        }
+
+        internal static string SelectResourceId(string json, int shardId, int numberOfShards)
+        {
+            const string idPrefix = "\"id\":\"";
+            int start = json.IndexOf(idPrefix, StringComparison.OrdinalIgnoreCase);
+            int end = start < 0 ? -1 : json.IndexOf('"', start + idPrefix.Length, StringComparison.Ordinal);
+            if (start < 0 || end <= start + idPrefix.Length)
+            {
+                if (shardId == 0)
+                {
+                    throw new ArgumentException("Cannot parse resource id with string parser.");
+                }
+
+                return null;
+            }
+
+            string id = json.Substring(start + idPrefix.Length, end - start - idPrefix.Length);
+            return SqlStoreClient.GetShardletId(id) % numberOfShards == shardId ? id : null;
         }
 
         private static string GetErrorFileName(string resourceType, long groupId, long jobId, int shardId, bool isSharded)

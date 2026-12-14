@@ -50,7 +50,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
                 await _model.EnsureInitialized();
                 cancellationToken.ThrowIfCancellationRequested();
-                byte numberOfShards = _store.GetNumberOfShards();
 
                 long succeededCount = 0;
                 long processedBytes = 0;
@@ -71,13 +70,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                         continue;
                     }
 
-                    var resultInt = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, numberOfShards, shardId, cancellationToken);
+                    var resultInt = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, shardId, cancellationToken);
                     succeededCount += resultInt.LoadedCount;
                     processedBytes += resultInt.ProcessedBytes;
                     databaseMilliseconds += resultInt.DatabaseMilliseconds;
                 }
 
-                var result = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, numberOfShards, shardId, cancellationToken);
+                var result = await ImportResourcesInBuffer(resourceBatch, errors, overlongReferenceIds, importMode, allowNegativeVersions, eventualConsistency, shardId, cancellationToken);
                 succeededCount += result.LoadedCount;
                 processedBytes += result.ProcessedBytes;
                 databaseMilliseconds += result.DatabaseMilliseconds;
@@ -92,16 +91,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private async Task<(long LoadedCount, long ProcessedBytes, long? DatabaseMilliseconds)> ImportResourcesInBuffer(List<ImportResource> resources, List<string> errors, List<OverlongReferenceIdCount> overlongReferenceIds, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, byte numberOfShards, int shardId, CancellationToken cancellationToken)
+        private async Task<(long LoadedCount, long ProcessedBytes, long? DatabaseMilliseconds)> ImportResourcesInBuffer(List<ImportResource> resources, List<string> errors, List<OverlongReferenceIdCount> overlongReferenceIds, ImportMode importMode, bool allowNegativeVersions, bool eventualConsistency, int shardId, CancellationToken cancellationToken)
         {
-            if (shardId == 0)
-            {
-                errors.AddRange(resources.Where(r => !string.IsNullOrEmpty(r.ImportError)).Select(r => r.ImportError));
-            }
+            errors.AddRange(resources.Where(r => !string.IsNullOrEmpty(r.ImportError)).Select(r => r.ImportError));
 
             var shardResources = resources
                 .Where(r => string.IsNullOrEmpty(r.ImportError))
-                .Where(r => SqlStoreClient.GetShardletId(r.ResourceWrapper.ResourceId) % numberOfShards == shardId)
                 .ToList();
 
             long loadedCount = 0;

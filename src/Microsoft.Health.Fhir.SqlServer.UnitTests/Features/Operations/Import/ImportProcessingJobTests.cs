@@ -37,6 +37,29 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
     public class ImportProcessingJobTests
     {
         [Fact]
+        public void GivenCompactResource_WhenSelectingShard_ThenOnlyOwnerReceivesItsId()
+        {
+            const string id = "patient-123";
+            const string json = "{\"resourceType\":\"Patient\",\"id\":\"patient-123\"}";
+            const int count = 32;
+            int owner = SqlStoreClient.GetShardletId(id) % count;
+
+            for (int shard = 0; shard < count; shard++)
+            {
+                Assert.Equal(shard == owner ? id : null, ImportProcessingJob.SelectResourceId(json, shard, count));
+            }
+        }
+
+        [Fact]
+        public void GivenMissingCompactId_WhenSelectingShard_ThenOnlyCentralReportsError()
+        {
+            const string json = "{\"resourceType\":\"Patient\"}";
+
+            Assert.Throws<ArgumentException>(() => ImportProcessingJob.SelectResourceId(json, 0, 32));
+            Assert.Null(ImportProcessingJob.SelectResourceId(json, 1, 32));
+        }
+
+        [Fact]
         public void GivenTextWithDifferentEndOfLines_WhenAccessingByOffsets_AllLinesAreRead()
         {
             var input = $"A123456789{"\n"}B123456789{"\r\n"}C123456789{"\n"}D123456789{"\r\n"}E123456789{"\n"}F123456789{"\r\n"}";
