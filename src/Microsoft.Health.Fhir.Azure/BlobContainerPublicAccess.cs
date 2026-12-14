@@ -15,13 +15,13 @@ namespace Microsoft.Health.Fhir.Azure
     internal static class BlobContainerPublicAccess
     {
         /// <summary>
-        /// Creates the container if it does not exist and returns its public access level.
-        /// A newly created container is always private, so <see cref="PublicAccessType.None"/> is returned for it.
+        /// Creates the container if it does not exist and returns whether it allows anonymous read.
+        /// A newly created container is always private.
         /// </summary>
         /// <param name="container">The blob container client.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
-        /// <returns>The public access level of the container.</returns>
-        public static async Task<PublicAccessType> CreateIfNotExistsAndGetPublicAccessAsync(BlobContainerClient container, CancellationToken cancellationToken)
+        /// <returns>True if the container allows anonymous read.</returns>
+        public static async Task<bool> CreateIfNotExistsAndCheckPublicAccessAsync(BlobContainerClient container, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(container, nameof(container));
 
@@ -29,19 +29,11 @@ namespace Microsoft.Health.Fhir.Azure
             Response<BlobContainerInfo> created = await container.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
             if (created != null)
             {
-                return PublicAccessType.None;
+                return false;
             }
 
             BlobContainerProperties properties = (await container.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
-            return properties.PublicAccess ?? PublicAccessType.None;
+            return properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer;
         }
-
-        /// <summary>
-        /// Returns true when the access level allows anonymous read.
-        /// </summary>
-        /// <param name="publicAccess">The container public access level.</param>
-        /// <returns>True if anonymous read is allowed.</returns>
-        public static bool AllowsAnonymousRead(PublicAccessType publicAccess) =>
-            publicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer;
     }
 }

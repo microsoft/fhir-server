@@ -79,10 +79,9 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
 
                                         // Never write import diagnostics to a publicly readable container.
-                                        PublicAccessType publicAccess = await BlobContainerPublicAccess.CreateIfNotExistsAndGetPublicAccessAsync(blobContainer, cancellationToken);
-                                        if (BlobContainerPublicAccess.AllowsAnonymousRead(publicAccess))
+                                        if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken))
                                         {
-                                            _logger.LogWarning("Import error container {ContainerName} allows public access ({PublicAccess}); refusing to write import errors.", containerId, publicAccess);
+                                            _logger.LogWarning("Rejected import errors to a container that allows public access.");
                                             throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
                                         }
 
