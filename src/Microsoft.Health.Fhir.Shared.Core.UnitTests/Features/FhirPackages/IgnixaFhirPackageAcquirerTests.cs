@@ -513,7 +513,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             {
                 using RSA key = RSA.Create(2048);
                 var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+                using X509Certificate2 certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+
+                // Reimport the private key so Windows Schannel can use it for server authentication.
+                return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), password: null);
             }
 
             private async Task RunAsync()
