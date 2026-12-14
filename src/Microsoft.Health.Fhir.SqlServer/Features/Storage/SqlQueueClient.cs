@@ -31,19 +31,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private static readonly object _shardCountLocker = new object();
         private readonly SchemaInformation _schemaInformation;
         private readonly ISqlRetryService _sqlRetryService;
+        private readonly ISqlRetryService _centralSqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
 
         public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
             _schemaInformation = EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _centralSqlRetryService = _sqlRetryService;
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
         public SqlQueueClient(ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _centralSqlRetryService = _sqlRetryService;
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+        }
+
+        private SqlQueueClient(SqlQueueClient source, ISqlRetryService sqlRetryService)
+        {
+            _schemaInformation = source._schemaInformation;
+            _sqlRetryService = sqlRetryService;
+            _centralSqlRetryService = source._centralSqlRetryService;
+            _logger = source._logger;
         }
 
         public byte ShardCount
@@ -58,7 +69,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     }
                 }
 
-                double count = _shardCountParameter.GetValue(_sqlRetryService);
+                double count = _shardCountParameter.GetValue(_centralSqlRetryService);
                 if (!double.IsFinite(count) || count < 1 || count > byte.MaxValue || count != Math.Truncate(count))
                 {
                     throw new InvalidOperationException("NumberOfShards must be an integer between 1 and 255.");
@@ -79,17 +90,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             if (shardId == 0)
             {
-                return this;
+                return _sqlRetryService == _centralSqlRetryService ? this : new SqlQueueClient(this, _centralSqlRetryService);
             }
 
-            if (_sqlRetryService is not SqlRetryService retryService)
+            if (_centralSqlRetryService is not SqlRetryService retryService)
             {
                 throw new InvalidOperationException("Shard routing requires SqlRetryService.");
             }
 
-            return _schemaInformation == null
-                ? new SqlQueueClient(retryService.ForShard(shardId), _logger)
-                : new SqlQueueClient(_schemaInformation, retryService.ForShard(shardId), _logger);
+            return new SqlQueueClient(this, retryService.ForShard(shardId));
         }
 
         public async Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken)
