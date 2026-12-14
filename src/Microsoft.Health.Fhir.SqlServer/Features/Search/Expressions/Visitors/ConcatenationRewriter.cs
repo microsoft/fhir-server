@@ -30,6 +30,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             _rewritingScout = scout;
         }
 
+        /// <summary>
+        /// Gets a value indicating whether the rewritten predicate matches every row the original predicate matches.
+        /// When true, a table expression containing a SMART v2 scope union is replaced by its rewritten form instead of
+        /// being split into an original and a concatenation table expression.
+        /// </summary>
+        protected virtual bool RewrittenPredicateSubsumesOriginal => false;
+
         public override Expression VisitSqlRoot(SqlRootExpression expression, object context)
         {
             if (expression.SearchParamTableExpressions.Count == 0)
@@ -75,8 +82,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 {
                     EnsureAllocatedAndPopulated(ref newTableExpressions, expression.SearchParamTableExpressions, i);
 
-                    newTableExpressions.Add(searchParamTableExpression);
-                    newTableExpressions.Add((SearchParamTableExpression)searchParamTableExpression.AcceptVisitor(this, context));
+                    var rewritten = (SearchParamTableExpression)searchParamTableExpression.AcceptVisitor(this, context);
+
+                    if (RewrittenPredicateSubsumesOriginal && searchParamTableExpression.HasSmartV2UnionExpression())
+                    {
+                        // A SMART scope union is emitted as its own set of CTEs rather than as a concatenation,
+                        // so keeping both copies would generate a set of CTEs that is never referenced.
+                        newTableExpressions.Add(new SearchParamTableExpression(rewritten.QueryGenerator, rewritten.Predicate, searchParamTableExpression.Kind, searchParamTableExpression.ChainLevel));
+                    }
+                    else
+                    {
+                        newTableExpressions.Add(searchParamTableExpression);
+                        newTableExpressions.Add(rewritten);
+                    }
                 }
                 else
                 {

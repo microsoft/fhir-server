@@ -22,6 +22,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         {
         }
 
+        /// <summary>
+        /// Single-value rows are stored with Low = High = SingleValue, so the range predicate also matches them.
+        /// </summary>
+        protected override bool RewrittenPredicateSubsumesOriginal => true;
+
         public override Expression VisitBinary(BinaryExpression expression, object context)
         {
             FieldName highField;

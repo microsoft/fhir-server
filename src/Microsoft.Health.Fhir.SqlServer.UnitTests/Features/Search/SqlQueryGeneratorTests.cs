@@ -20,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
@@ -1217,6 +1218,48 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             Assert.Equal("T2", m.Groups[2].Value);
             Assert.Equal("Sid2", m.Groups[3].Value);
         });
+    }
+
+    [Fact]
+    public void GivenSmartScopeUnionWithQuantityFilter_WhenNumericRangeRewrittenAndSqlGenerated_ThenScopeUnionIsGeneratedOnceUsingRangeFields()
+    {
+        // Arrange - patient/Observation.rs?value-quantity=5.4 and patient/Observation.rs?status=final.
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-status");
+        var valueQuantityUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-value-quantity");
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "Observation.status", ["Observation"]);
+        var valueQuantity = new SearchParameterInfo("value-quantity", "value-quantity", SearchParamType.Quantity, valueQuantityUrl, null, "Observation.value", ["Observation"]);
+
+        UnionExpression smartUnion = Expression.Union(
+            UnionOperator.All,
+            [
+                CreateSmartScopeAnd(Expression.SearchParameter(
+                    valueQuantity,
+                    Expression.And(
+                        Expression.GreaterThanOrEqual(FieldName.Quantity, null, 5.35m),
+                        Expression.LessThanOrEqual(FieldName.Quantity, null, 5.45m)))),
+                CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false))),
+            ]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal)],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(valueQuantityUrl).Returns((short)44);
+
+        // Act
+        var rewritten = (SqlRootExpression)sqlExpression.AcceptVisitor(NumericRangeRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - one set of scope CTEs, matching on the range columns so single-value and range rows are both found.
+        string generatedSql = _strBuilder.ToString();
+        Assert.Single(Regex.Matches(generatedSql, @"FROM dbo\.QuantitySearchParam"));
+        Assert.Single(Regex.Matches(generatedSql, @"FROM dbo\.TokenSearchParam"));
+        Assert.Contains(VLatest.QuantitySearchParam.HighValue.Metadata.Name + " >= ", generatedSql);
+        Assert.Contains(VLatest.QuantitySearchParam.LowValue.Metadata.Name + " <= ", generatedSql);
+        Assert.DoesNotContain(VLatest.QuantitySearchParam.SingleValue.Metadata.Name, generatedSql);
     }
 
     [Fact]
