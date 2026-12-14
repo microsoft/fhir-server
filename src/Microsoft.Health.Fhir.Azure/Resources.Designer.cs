@@ -196,7 +196,7 @@ namespace Microsoft.Health.Fhir.Azure {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to The import error container name is not valid..
+        ///   Looks up a localized string similar to The import error container name is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number..
         /// </summary>
         internal static string InvalidImportErrorContainerName {
             get {
