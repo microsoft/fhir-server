@@ -106,12 +106,14 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
                     return Task.FromResult(new JobInfo());
                 });
-            var factory = new TestJobFactory(_ => new TestJob(_ =>
+            var factory = new TestJobFactory(info => new TestJob(_ =>
             {
                 if (Interlocked.Increment(ref completedJobs) == 4)
                 {
                     cancellation.Cancel();
                 }
+
+                Assert.Equal("b", info.PartitionId);
 
                 return Task.FromResult("done");
             }));
@@ -134,6 +136,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             var recoveryChecks = new ConcurrentQueue<string>();
             int firstPoll = 0;
             var queue = Substitute.For<IQueueClient>();
+
             queue.IsInitialized().Returns(true);
             queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, true)
                 .Returns(_ =>
@@ -183,6 +186,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             int aChecks = 0;
             int bChecks = 0;
             var queue = Substitute.For<IQueueClient>();
+
             queue.IsInitialized().Returns(true);
             queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, true)
                 .Returns(_ =>

@@ -219,7 +219,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
         {
             return artifactPartitionKey == null
                 ? $"{resourceType}{groupId}_{jobId}.ndjson"
-                : $"partition-{artifactPartitionKey}/{groupId}_{jobId}.ndjson";
+                : $"partition-{artifactPartitionKey}/{resourceType}{groupId}_{jobId}.ndjson";
         }
     }
 }

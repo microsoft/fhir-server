@@ -253,7 +253,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export.Models
         /// <summary>
         /// Partition-specific artifact namespace captured at creation; null for legacy jobs.
         /// </summary>
-        [JsonProperty("artifactPartitionKey", NullValueHandling = NullValueHandling.Ignore)]
+        [JsonProperty(JobRecordProperties.ArtifactPartitionKey, NullValueHandling = NullValueHandling.Ignore)]
         public string ArtifactPartitionKey { get; private set; }
 
         internal ExportJobRecord Clone()
