@@ -102,11 +102,6 @@ namespace Microsoft.Health.Fhir.Core.Configs
         }
 
         /// <summary>
-        /// Gets the vector search configuration.
-        /// </summary>
-        public VectorSearchConfiguration VectorSearch { get; } = new VectorSearchConfiguration();
-
-        /// <summary>
         /// Gets or sets a value indicating whether the server supports the $status operation for SearchParameters.
         /// </summary>
         public bool SupportsSelectableSearchParameters { get; set; }
@@ -217,6 +212,17 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// Gets or sets a value indicating whether SMART system scope authorization is enforced for Bulk Export.
         /// </summary>
         public bool EnableSmartExportScopeAuthorization { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether a patient-level SMART scope presented with a
+        /// Practitioner fhirUser and no patient claim is authorized with user-level semantics.
+        /// When false (the default), such a request is rejected, because the server cannot bind the
+        /// scope to a single patient. When true, the request is limited to the practitioner's
+        /// compartment and to the resource types, permissions and search restrictions of the scopes,
+        /// which grants more than the single patient the scope describes. Enable it only when the
+        /// identity provider cannot supply the patient launch context in the access token.
+        /// </summary>
+        public bool EnableSmartPatientScopePractitionerFallback { get; set; } = false;
 
         /// <summary>
         /// Gets or sets a value indicating the runtime state of the FHIR server.

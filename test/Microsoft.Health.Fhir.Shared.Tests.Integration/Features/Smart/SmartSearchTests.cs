@@ -1,10 +1,11 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Security.Claims;
@@ -398,6 +399,436 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData(null, 10)]
+        [InlineData("_lastUpdated", 10)]
+        [InlineData("-_lastUpdated", 10)]
+        [InlineData("date", 10)]
+        [InlineData("-date", 10)]
+        [InlineData("date", 1)]
+        [InlineData("-date", 1)]
+        public async Task GivenMultipleFilteredWildcardScopes_WhenSearching_ThenEachMatchingResourceIsReturnedOnceAndOthersAreExcluded(string sort, int pageSize)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Two filtered wildcard scopes must combine as a union: a resource matching either scope is returned exactly once,
+            // and a resource matching neither is excluded. The alpha scope also filters on date while the beta scope admits a
+            // resource without a date, so a date sort cannot assume every result has a date and must still return the
+            // undated resource in the right position across pages.
+            string tagSystem = $"http://example.org/smart-wildcard-union/{Guid.NewGuid():N}";
+            string alphaId = CreateSmartV2TestResourceId("wildcard-alpha");
+            string betaId = CreateSmartV2TestResourceId("wildcard-beta");
+            string bothId = CreateSmartV2TestResourceId("wildcard-both");
+            string alphaLateId = CreateSmartV2TestResourceId("wildcard-alpha-late");
+            string neitherId = CreateSmartV2TestResourceId("wildcard-neither");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, "2024-01-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, "2024-02-01", new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaLateId, "2024-04-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, "2024-02-01", new Coding(tagSystem, "gamma")));
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|alpha"), ("date", "lt2024-02-15"))),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                var returnedIds = new List<string>();
+                string continuationToken = null;
+                int pages = 0;
+
+                do
+                {
+                    var query = new List<Tuple<string, string>>
+                    {
+                        Tuple.Create("_id", string.Join(",", alphaId, betaId, bothId, alphaLateId, neitherId)),
+                        Tuple.Create(KnownQueryParameterNames.Count, pageSize.ToString(CultureInfo.InvariantCulture)),
+                    };
+
+                    if (sort != null)
+                    {
+                        query.Add(Tuple.Create(KnownQueryParameterNames.Sort, sort));
+                    }
+
+                    if (continuationToken != null)
+                    {
+                        query.Add(Tuple.Create(KnownQueryParameterNames.ContinuationToken, ContinuationTokenEncoder.Encode(continuationToken)));
+                    }
+
+                    SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                    Assert.True(results.Results.Count() <= pageSize);
+                    returnedIds.AddRange(results.Results.Select(r => r.Resource.ResourceId));
+                    continuationToken = results.ContinuationToken;
+                    Assert.True(++pages <= 10, "Paging did not terminate.");
+                }
+                while (continuationToken != null);
+
+                // Missing sort values sort lowest: first ascending, last descending.
+                string[] expectedOrder = sort switch
+                {
+                    "_lastUpdated" => new[] { alphaId, betaId, bothId },
+                    "-_lastUpdated" => new[] { bothId, betaId, alphaId },
+                    "date" => new[] { betaId, alphaId, bothId },
+                    "-date" => new[] { bothId, alphaId, betaId },
+                    _ => null,
+                };
+
+                if (expectedOrder != null)
+                {
+                    Assert.Equal(expectedOrder, returnedIds);
+                }
+                else
+                {
+                    Assert.Equal(new[] { alphaId, betaId, bothId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+                }
+
+                Assert.DoesNotContain(alphaLateId, returnedIds);
+                Assert.DoesNotContain(neitherId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { alphaId, betaId, bothId, alphaLateId, neitherId });
+            }
+        }
+
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenMultipleFilteredWildcardScopesAndNoOtherPredicate_WhenSearchingAtSystemLevel_ThenEachMatchingResourceIsReturnedOnceAndOthersAreExcluded()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: the scope union is the only predicate of the query; the unique tag system isolates this run's resources.
+            string tagSystem = $"http://example.org/smart-wildcard-union-system/{Guid.NewGuid():N}";
+            string alphaId = CreateSmartV2TestResourceId("system-union-alpha");
+            string betaId = CreateSmartV2TestResourceId("system-union-beta");
+            string bothId = CreateSmartV2TestResourceId("system-union-both");
+            string neitherId = CreateSmartV2TestResourceId("system-union-neither");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(alphaId, effectiveDate: null, new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(betaId, effectiveDate: null, new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(bothId, effectiveDate: null, new Coding(tagSystem, "alpha"), new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(neitherId, effectiveDate: null, new Coding(tagSystem, "gamma")));
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|alpha"))),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(null, null, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Null(results.ContinuationToken);
+                Assert.Equal(new[] { alphaId, betaId, bothId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+                Assert.DoesNotContain(neitherId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { alphaId, betaId, bothId, neitherId });
+            }
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData("_tag:not", "alpha")]
+        [InlineData("date:missing", "true")]
+        public async Task GivenOnlyANegatedScopeForTheRequestedType_WhenSearching_ThenTheSearchIsDenied(string parameter, string value)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange
+            string tagSystem = $"http://example.org/smart-negated-scope/{Guid.NewGuid():N}";
+            string scopeValue = parameter.StartsWith("_tag", StringComparison.Ordinal) ? $"{tagSystem}|{value}" : value;
+            ConfigureFhirRequestContext(
+                _contextAccessor,
+                new List<ScopeRestriction>
+                {
+                    new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams((parameter, scopeValue))),
+                },
+                applyFineGrainedAccessControlWithSearchParameters: true);
+
+            // Act
+            InvalidSearchOperationException exception = await Assert.ThrowsAsync<InvalidSearchOperationException>(
+                () => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, null, CancellationToken.None));
+
+            // Assert
+            Assert.Contains(parameter, exception.Message, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData("_tag:not", "alpha")]
+        [InlineData("date:missing", "true")]
+        public async Task GivenANegatedScopeAlongsideAPositiveScope_WhenSearching_ThenOnlyThePositiveScopeResourcesAreReturned(string parameter, string value)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: "excluded" is the resource the negated scope must exclude (tagged alpha, and dated). "negationOnly"
+            // matches only the negated scope, which cannot be enforced inside the union and is withdrawn (fail-closed).
+            string tagSystem = $"http://example.org/smart-negated-scope/{Guid.NewGuid():N}";
+            string positiveId = CreateSmartV2TestResourceId("negated-positive");
+            string excludedId = CreateSmartV2TestResourceId("negated-excluded");
+            string negationOnlyId = CreateSmartV2TestResourceId("negated-only");
+
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(positiveId, "2024-01-01", new Coding(tagSystem, "beta")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(excludedId, "2024-01-01", new Coding(tagSystem, "alpha")));
+            await _smartFixture.UpsertResource(CreateWildcardUnionObservation(negationOnlyId, effectiveDate: null, new Coding(tagSystem, "gamma")));
+
+            string scopeValue = parameter.StartsWith("_tag", StringComparison.Ordinal) ? $"{tagSystem}|{value}" : value;
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams((parameter, scopeValue))),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("_tag", $"{tagSystem}|beta"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                var query = new List<Tuple<string, string>> { Tuple.Create("_id", string.Join(",", positiveId, excludedId, negationOnlyId)) };
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(new[] { positiveId }, returnedIds);
+                Assert.DoesNotContain(excludedId, returnedIds);
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { positiveId, excludedId, negationOnlyId });
+            }
+        }
+
+        [Theory]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenMultipleFilteredWildcardScopesAndAQuantitySearch_WhenSearching_ThenEveryScopeFilterIsEnforced(bool codeInScope)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: each union leg combines several scope parameters with a quantity search parameter; every scope
+            // parameter of a leg must still restrict that leg.
+            string labFinalId = CreateSmartV2TestResourceId("quantity-lab-final");
+            string vitalId = CreateSmartV2TestResourceId("quantity-vital");
+            string labOtherStatusId = CreateSmartV2TestResourceId("quantity-lab-other-status");
+            string otherCategoryId = CreateSmartV2TestResourceId("quantity-other-category");
+            string[] ids = { labFinalId, vitalId, labOtherStatusId, otherCategoryId };
+
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labFinalId, "laboratory", ObservationStatus.Final));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(vitalId, "vital-signs", ObservationStatus.Final));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labOtherStatusId, "laboratory", ObservationStatus.EnteredInError));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(otherCategoryId, "therapy", ObservationStatus.Final));
+
+            var firstScopeParameters = new List<(string, string)> { ("category", "laboratory"), ("status", "final") };
+            var query = new List<Tuple<string, string>>
+            {
+                Tuple.Create("_id", string.Join(",", ids)),
+                Tuple.Create("value-quantity", "gt0"),
+            };
+
+            if (codeInScope)
+            {
+                firstScopeParameters.Add(("code", "1234-5"));
+            }
+            else
+            {
+                query.Add(Tuple.Create("code", "1234-5"));
+            }
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(firstScopeParameters.ToArray())),
+                        new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("category", "vital-signs"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(new[] { labFinalId, vitalId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(ids);
+            }
+        }
+
+        private static Observation CreateQuantityObservation(string id, string category, ObservationStatus status)
+        {
+            return new Observation
+            {
+                Id = id,
+                Status = status,
+                Category = new List<CodeableConcept> { new CodeableConcept("http://terminology.hl7.org/CodeSystem/observation-category", category) },
+                Code = new CodeableConcept("http://loinc.org", "1234-5"),
+                Value = new Quantity(5, "mg"),
+            };
+        }
+
+        private static Observation CreateWildcardUnionObservation(string id, string effectiveDate, params Coding[] tags)
+        {
+            return new Observation
+            {
+                Id = id,
+                Status = ObservationStatus.Final,
+                Code = new CodeableConcept("http://loinc.org", "8867-4"),
+                Effective = effectiveDate == null ? null : new FhirDateTime(effectiveDate),
+                Meta = new Meta { Tag = tags.ToList() },
+            };
+        }
+
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenScopeTokenCodes_WhenSearching_ThenOnlyExactWindows1252CodesAuthorizeAccess()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // The default SQL collation treats "ß" and "ss" as equal, so these codes collide for normal search.
+            string prefix = Guid.NewGuid().ToString("N");
+            string sharpSCode = $"{prefix}ß";
+            string doubleSCode = $"{prefix}ss";
+            string sharpSId = Guid.NewGuid().ToString("N");
+            string doubleSId = Guid.NewGuid().ToString("N");
+            string trailingSpaceId = Guid.NewGuid().ToString("N");
+            string[] patientIds = { Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N") };
+
+            foreach (string patientId in patientIds)
+            {
+                await _smartFixture.UpsertResource(new Patient { Id = patientId });
+            }
+
+            await _smartFixture.UpsertResource(new Observation { Id = sharpSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", sharpSCode), Subject = new ResourceReference($"Patient/{patientIds[0]}") });
+            await _smartFixture.UpsertResource(new Observation { Id = doubleSId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode), Subject = new ResourceReference($"Patient/{patientIds[1]}") });
+
+            // SQL pads trailing spaces when comparing, so this code would otherwise match the "ss" scope code.
+            await _smartFixture.UpsertResource(new Observation { Id = trailingSpaceId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://example.org/codes", doubleSCode + " "), Subject = new ResourceReference($"Patient/{patientIds[2]}") });
+
+            try
+            {
+                foreach ((string scopeCode, string expectedId) in new[] { (doubleSCode, doubleSId), (sharpSCode, sharpSId) })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", scopeCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
+
+                    SearchResult scopedResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                    Assert.Equal(expectedId, Assert.Single(scopedResults.Results).Resource.ResourceId);
+                }
+
+                // Scope codes that the token code column cannot store, or that contain its '?' substitute, are rejected rather than matching other codes.
+                foreach (string unsupportedCode in new[] { $"{prefix}日本", $"{prefix}??" })
+                {
+                    ConfigureFhirRequestContext(
+                        _contextAccessor,
+                        new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", unsupportedCode))) },
+                        applyFineGrainedAccessControlWithSearchParameters: true);
+
+                    await Assert.ThrowsAsync<BadRequestException>(() => _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None));
+                }
+
+                // A filtered wildcard scope on a direct search is a single token filter, which would otherwise use dbo.GetResourcesByTokens.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.All, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult wildcardResults = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, new List<Tuple<string, string>>(), CancellationToken.None);
+
+                Assert.Equal(doubleSId, Assert.Single(wildcardResults.Results).Resource.ResourceId);
+
+                // A scope on the _has target applies the same exact match.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[]
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Patient, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system"),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("code", doubleSCode))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult hasResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Patient,
+                    new List<Tuple<string, string>>
+                    {
+                        Tuple.Create("_id", string.Join(",", patientIds)),
+                        Tuple.Create("_has:Observation:subject:status", "final"),
+                    },
+                    CancellationToken.None);
+
+                Assert.Equal(patientIds[1], Assert.Single(hasResults.Results).Resource.ResourceId);
+
+                // A caller's own code keeps normal search behavior in a SMART request.
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system") },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                SearchResult callerResults = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Observation,
+                    new List<Tuple<string, string>> { Tuple.Create("code", doubleSCode) },
+                    CancellationToken.None);
+
+                Assert.Equal(
+                    new[] { sharpSId, doubleSId, trailingSpaceId }.Order(StringComparer.Ordinal),
+                    callerResults.Results.Select(entry => entry.Resource.ResourceId).Order(StringComparer.Ordinal));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(new[] { sharpSId, doubleSId, trailingSpaceId });
+
+                foreach (string patientId in patientIds)
+                {
+                    await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Patient, patientId), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+                }
+            }
+        }
+
         private async Task<(string LocalA, string ExternalA, string OtherServerA, string LocalB)> CreatePatientIdCollisionObservationsAsync(string patientA, string patientB)
         {
             // Three Observations about "Patient A" on different servers, and one about the local Patient B.
@@ -425,6 +856,62 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 #endif
+
+        [Theory]
+        [InlineData(254, false)]
+        [InlineData(255, true)]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenAnIdentifierScopeWithASystemOfAGivenLength_WhenSearching_ThenMatchesAreUnchangedAndAWarningIsReturnedExactlyAtTheIndexedLength(int systemLength, bool expectWarning)
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            const string prefix = "urn:truncated-scope:";
+            const string code = "TRUNCATED-SCOPE-CODE";
+            string system = prefix + new string('s', systemLength - prefix.Length);
+            string allowedId = Guid.NewGuid().ToString("N");
+            string otherId = Guid.NewGuid().ToString("N");
+
+            await _smartFixture.UpsertResource(new Observation { Id = allowedId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://loinc.org", "1234-5"), Identifier = new List<Identifier> { new Identifier(system, code) } });
+            await _smartFixture.UpsertResource(new Observation { Id = otherId, Status = ObservationStatus.Final, Code = new CodeableConcept("http://loinc.org", "1234-5"), Identifier = new List<Identifier> { new Identifier(prefix + "unrelated", code) } });
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new[] { new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Read | Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("identifier", $"{system}|{code}"))) },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+                var bundleIssues = new List<OperationOutcomeIssue>();
+                _contextAccessor.RequestContext.BundleIssues.Returns(bundleIssues);
+
+                SearchResult results = await _searchService.Value.SearchAsync(
+                    KnownResourceTypes.Observation,
+                    new List<Tuple<string, string>> { Tuple.Create("_count", "1000") },
+                    CancellationToken.None);
+
+                Assert.Equal(allowedId, Assert.Single(results.Results).Resource.ResourceId);
+                if (expectWarning)
+                {
+                    OperationOutcomeIssue issue = Assert.Single(bundleIssues);
+                    Assert.Equal(OperationOutcomeConstants.IssueSeverity.Warning, issue.Severity);
+                    Assert.StartsWith("Truncated search value for parameter 'identifier'", issue.Diagnostics, StringComparison.Ordinal);
+                    Assert.DoesNotContain(system, issue.Diagnostics, StringComparison.Ordinal);
+                }
+                else
+                {
+                    Assert.Empty(bundleIssues);
+                }
+            }
+            finally
+            {
+                foreach (string id in new[] { allowedId, otherId })
+                {
+                    await _fixture.DataStore.HardDeleteAsync(new ResourceKey(KnownResourceTypes.Observation, id), keepCurrentVersion: false, allowPartialSuccess: false, CancellationToken.None);
+                }
+            }
+        }
 
         [Fact]
         public async Task GivenScopesWithReadForAllResources_WhenRevIncludeObservations_PatientAndObservationReturned()

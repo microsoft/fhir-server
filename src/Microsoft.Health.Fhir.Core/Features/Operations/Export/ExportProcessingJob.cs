@@ -11,6 +11,7 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
+using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
@@ -31,6 +32,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         private readonly Func<IExportJobTask> _exportJobTaskFactory;
         private readonly IScopeProvider<ISearchService> _searchServiceFactory;
         private readonly IQueueClient _queueClient;
+        private readonly IMediator _mediator;
         private readonly ILogger<ExportProcessingJob> _logger;
 
         private const int OomReductionFactor = 10;
@@ -47,11 +49,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             Func<IExportJobTask> exportJobTaskFactory,
             IScopeProvider<ISearchService> searchServiceFactory,
             IQueueClient queueClient,
+            IMediator mediator,
             ILogger<ExportProcessingJob> logger)
         {
             _exportJobTaskFactory = EnsureArg.IsNotNull(exportJobTaskFactory, nameof(exportJobTaskFactory));
             _searchServiceFactory = EnsureArg.IsNotNull(searchServiceFactory, nameof(searchServiceFactory));
             _queueClient = EnsureArg.IsNotNull(queueClient, nameof(queueClient));
+            _mediator = EnsureArg.IsNotNull(mediator, nameof(mediator));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -87,8 +91,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             long initialStartId = long.Parse(record.StartSurrogateId);
             long initialEndId = long.Parse(record.EndSurrogateId);
 
-            var rangeQueue = new Queue<(long StartId, long EndId, int OomReductionCount)>();
-            rangeQueue.Enqueue((initialStartId, initialEndId, 0));
+            var rangeQueue = new Queue<(long StartId, long EndId, int OomReductionCount, int BatchSize)>();
+            rangeQueue.Enqueue((initialStartId, initialEndId, 0, _effectiveBatchSize));
 
             _logger.LogJobInformation(
                 jobInfo,
@@ -97,14 +101,34 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 initialEndId,
                 _effectiveBatchSize);
 
+            // Every sub-range reuses the same record, so each sub-range's notification would report the cumulative output.
+            // After a split, the tasks don't publish; this job publishes one notification for the whole record instead,
+            // the same as a processing job that never split.
+            bool rangeWasSplit = false;
+
             while (rangeQueue.Count > 0 && !cancellationToken.IsCancellationRequested)
             {
                 var workItem = rangeQueue.Dequeue();
+
+                // Each range holds at most as many rows as the batch size it was created with. The ranged query ignores
+                // continuation tokens, so querying a range with a smaller count would read the same page again.
+                // Use the range's own batch size, not one lowered by a later OOM in another range.
+                _effectiveBatchSize = workItem.BatchSize;
 
                 // Update record with the current sub-range so ExportJobTask queries the right window
                 record.StartSurrogateId = workItem.StartId.ToString();
                 record.EndSurrogateId = workItem.EndId.ToString();
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
+
+                // Sub-ranges created by an OOM split must start clean. Progress left by another range (for example,
+                // the patient that was in progress when the OOM occurred) would make this range skip resources,
+                // because the ranged search does not guarantee result order.
+                if (workItem.OomReductionCount > 0)
+                {
+                    record.Progress = null;
+                }
+
+                string outputBeforeAttempt = JsonConvert.SerializeObject(record.Output);
 
                 // Declared outside try so we can null it before GC on OOM, ensuring the
                 // failed task's internal state (partial SearchResult, blob streams, etc.) is reclaimable.
@@ -113,13 +137,42 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     exportJobTask = _exportJobTaskFactory();
                     exportJobTask.UpdateExportJob = CreateUpdateExportJobCallback(jobInfo);
+                    exportJobTask.SuppressMetricsNotification = rangeWasSplit;
                     await exportJobTask.ExecuteAsync(record, WeakETag.FromVersionId("0"), cancellationToken);
                 }
                 catch (OutOfMemoryException oomEx)
                 {
                     exportJobTask = null;
-                    await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
+
+                    // The sub-ranges export this range again from the start, so drop the files written by the failed attempt.
+                    // Otherwise the manifest would list those resources twice.
+                    RestoreOutput(record, outputBeforeAttempt);
+
+                    try
+                    {
+                        await SplitAndQueueSubRangesAsync(workItem, rangeQueue, jobInfo, record, oomEx, cancellationToken);
+                    }
+                    catch (Exception ex) when (rangeWasSplit && (ex is JobExecutionException || (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)))
+                    {
+                        // Earlier sub-ranges ran without publishing, so report the job once before it ends.
+                        if (ex is OperationCanceledException)
+                        {
+                            record.Status = OperationStatus.Canceled;
+                        }
+
+                        await PublishMetricsNotificationAsync(jobInfo, record, throwOnFailure: false);
+                        throw;
+                    }
+
+                    rangeWasSplit = true;
                     continue;
+                }
+
+                // A failed or canceled range ends the job, as it does for a job that never split.
+                // A later range would otherwise overwrite the status and report success with this range's data missing.
+                if (record.Status != OperationStatus.Completed)
+                {
+                    break;
                 }
 
                 _logger.LogJobInformation(
@@ -132,6 +185,57 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     jobInfo.Data = record.Output.Values.Sum(infos => infos.Sum(info => info.Count));
                 }
+            }
+
+            if (rangeQueue.Count > 0 && cancellationToken.IsCancellationRequested && record.Status != OperationStatus.Failed)
+            {
+                _logger.LogJobInformation(jobInfo, "Export canceled with {RemainingRanges} sub-ranges not processed.", rangeQueue.Count);
+                record.Status = OperationStatus.Canceled;
+            }
+
+            if (rangeWasSplit)
+            {
+                await PublishMetricsNotificationAsync(jobInfo, record);
+            }
+        }
+
+        private async Task PublishMetricsNotificationAsync(JobInfo jobInfo, ExportJobRecord record, bool throwOnFailure = true)
+        {
+            try
+            {
+                // The job's own token may already be canceled; the notification still needs to go out.
+                await _mediator.PublishAsync(new ExportTaskMetricsNotification(record), CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogJobError(ex, jobInfo, "Unable to publish {Notification}.", nameof(ExportTaskMetricsNotification));
+
+                // When the job is already ending with an exception, keep that exception as the job's outcome.
+                if (throwOnFailure)
+                {
+                    throw;
+                }
+            }
+        }
+
+        private static void RestoreOutput(ExportJobRecord record, string serializedOutput)
+        {
+            if (record.Output == null)
+            {
+                return;
+            }
+
+            var output = JsonConvert.DeserializeObject<Dictionary<string, List<ExportFileInfo>>>(serializedOutput);
+
+            record.Output.Clear();
+            if (output == null)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<string, List<ExportFileInfo>> files in output)
+            {
+                record.Output.Add(files.Key, files.Value);
             }
         }
 
@@ -167,7 +271,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                             _effectiveBatchSize);
 
                         record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                        ThrowOomJobFailure(record, oomEx);
+                        throw CreateOomJobFailure(record, oomEx);
                     }
 
                     record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
@@ -184,8 +288,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         private async Task SplitAndQueueSubRangesAsync(
-            (long StartId, long EndId, int OomReductionCount) failedRange,
-            Queue<(long StartId, long EndId, int OomReductionCount)> rangeQueue,
+            (long StartId, long EndId, int OomReductionCount, int BatchSize) failedRange,
+            Queue<(long StartId, long EndId, int OomReductionCount, int BatchSize)> rangeQueue,
             JobInfo jobInfo,
             ExportJobRecord record,
             OutOfMemoryException oomEx,
@@ -204,7 +308,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     failedRange.EndId);
 
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             int previousBatchSize = _effectiveBatchSize;
@@ -221,7 +325,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     failedRange.EndId);
 
                 record.MaximumNumberOfResourcesPerQuery = (uint)_effectiveBatchSize;
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             int rangeSize = _effectiveBatchSize;
@@ -254,12 +358,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     record.ExportType,
                     failedRange.StartId,
                     failedRange.EndId);
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
             IReadOnlyList<(long StartId, long EndId, int Count)> subRanges;
             using (IScoped<ISearchService> searchService = _searchServiceFactory.Invoke())
             {
+                // Count all rows, not only active ones, the same as the orchestrator. The ranged export query also returns
+                // versions that became history or were deleted after the export started. If those rows weren't counted,
+                // a sub-range could hold more rows than the batch size. The search would then return a continuation token
+                // that the ranged query ignores, and the export would read the same page again.
                 subRanges = await searchService.Value.GetSurrogateIdRanges(
                     resourceType,
                     failedRange.StartId,
@@ -268,7 +376,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     numberOfRanges,
                     true,
                     cancellationToken,
-                    true);
+                    activeOnly: false);
             }
 
             if (subRanges == null || subRanges.Count == 0)
@@ -278,23 +386,31 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     "Failed to split surrogate range after OOM. No sub-ranges returned for StartId={StartId}, EndId={EndId}.",
                     failedRange.StartId,
                     failedRange.EndId);
-                ThrowOomJobFailure(record, oomEx);
+                throw CreateOomJobFailure(record, oomEx);
             }
 
-            foreach (var range in subRanges)
+            // Together the sub-ranges must cover the whole failed range with no gaps, so stretch each one up to the next.
+            List<(long StartId, long EndId, int Count)> orderedRanges = subRanges.OrderBy(range => range.StartId).ToList();
+            long nextStartId = failedRange.StartId;
+            for (int i = 0; i < orderedRanges.Count && nextStartId <= failedRange.EndId; i++)
             {
-                rangeQueue.Enqueue((range.StartId, range.EndId, reductionCount));
+                long endId = i == orderedRanges.Count - 1
+                    ? failedRange.EndId
+                    : Math.Min(Math.Max(orderedRanges[i].EndId, nextStartId), failedRange.EndId);
+
+                rangeQueue.Enqueue((nextStartId, endId, reductionCount, rangeSize));
+                nextStartId = endId + 1;
             }
         }
 
-        private static void ThrowOomJobFailure(ExportJobRecord record, OutOfMemoryException oomEx)
+        private static JobExecutionException CreateOomJobFailure(ExportJobRecord record, OutOfMemoryException oomEx)
         {
             record.FailureDetails = new JobFailureDetails(
                 string.Format(Core.Resources.ExportOutOfMemoryException, record.MaximumNumberOfResourcesPerQuery),
                 HttpStatusCode.RequestEntityTooLarge,
                 string.Concat(oomEx.Message + "\n\r" + oomEx.StackTrace));
             record.Status = OperationStatus.Failed;
-            throw new JobExecutionException(record.FailureDetails.FailureReason, record, false);
+            return new JobExecutionException(record.FailureDetails.FailureReason, record, false);
         }
 
         private bool TryReduceEffectiveBatchSize()

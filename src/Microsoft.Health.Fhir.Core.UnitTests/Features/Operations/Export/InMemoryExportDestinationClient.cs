@@ -16,8 +16,23 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 {
     public class InMemoryExportDestinationClient : IExportDestinationClient
     {
-        private Dictionary<string, StringBuilder> _exportedData = new Dictionary<string, StringBuilder>();
+        private readonly Dictionary<string, StringBuilder> _exportedData;
         private Dictionary<string, StringBuilder> _dataBuffers = new Dictionary<string, StringBuilder>();
+
+        public InMemoryExportDestinationClient()
+            : this(new Dictionary<string, StringBuilder>())
+        {
+        }
+
+        /// <summary>
+        /// Creates a client that commits to <paramref name="committedFiles"/>, so several clients can share one storage container.
+        /// Uncommitted data stays in each client, like the blob writers of a real destination client.
+        /// </summary>
+        /// <param name="committedFiles">The committed files, keyed by file name.</param>
+        public InMemoryExportDestinationClient(Dictionary<string, StringBuilder> committedFiles)
+        {
+            _exportedData = EnsureArg.IsNotNull(committedFiles, nameof(committedFiles));
+        }
 
         public int ExportedDataFileCount => _exportedData.Keys.Count;
 

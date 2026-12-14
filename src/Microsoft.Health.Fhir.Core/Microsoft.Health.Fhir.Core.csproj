@@ -56,8 +56,6 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Http" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
-    <PackageReference Include="Microsoft.ML.Tokenizers" />
-    <PackageReference Include="Microsoft.ML.Tokenizers.Data.Cl100kBase" />
     <PackageReference Include="Microsoft.Health.Abstractions" />
     <PackageReference Include="Microsoft.Health.Core" />
     <PackageReference Include="Microsoft.Health.Extensions.DependencyInjection" />
@@ -75,6 +73,8 @@
     <!-- Transitive Dependency of Microsoft.Health.SqlServer. Fixing version to mitigate CVE -->
     <PackageReference Include="Azure.Storage.Blobs" />
     <PackageReference Include="System.Drawing.Common" />
+    <!-- Transitive Dependency of Microsoft.IdentityModel.Tokens. Fixing version to mitigate CVE -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Microsoft.Health.TaskManagement\Microsoft.Health.TaskManagement.csproj" />
