@@ -162,7 +162,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             // Arrange
             SearchParameter parameter = Parameter(UrlA, "a");
             SetupDefinition(parameter);
-            SetupStatuses(Status(UrlA), Status(UrlA));
+            SetupStatuses(Status(UrlA));
             SetupResults(Result(null), Result(null, parameter));
 
             // Act
@@ -171,6 +171,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             // Assert
             Assert.Empty(inspection.MissingEntries);
             Assert.Equal(LastUpdated, inspection.LastUpdated);
+            await _statuses.Received(2).GetAllSearchParameterStatuses(CancellationToken.None);
         }
 
         [Fact]
