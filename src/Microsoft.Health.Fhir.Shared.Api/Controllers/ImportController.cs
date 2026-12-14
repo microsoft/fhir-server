@@ -30,6 +30,7 @@ using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import.Models;
 using Microsoft.Health.Fhir.Core.Features.Routing;
@@ -230,7 +231,7 @@ namespace Microsoft.Health.Fhir.Api.Controllers
             }
 
             // Error logs contain content from private input blobs; reject reserved or malformed container names such as $web.
-            if (!string.IsNullOrEmpty(importData.ErrorContainerName) && !BlobContainerNameValidator.IsValid(importData.ErrorContainerName))
+            if (!string.IsNullOrEmpty(importData.ErrorContainerName) && !ExportContainerNameValidator.IsValid(importData.ErrorContainerName))
             {
                 throw new RequestNotValidException(Resources.InvalidImportErrorContainerName);
             }

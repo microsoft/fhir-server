@@ -74,7 +74,7 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
 
         private async Task CreateContainerAsync(BlobServiceClient blobClient, string containerId, CancellationToken cancellationToken)
         {
-            if (!BlobContainerNameValidator.IsValid(containerId))
+            if (!ExportContainerNameValidator.IsValid(containerId))
             {
                 _logger.LogWarning("Rejected export to an invalid or reserved container name.");
                 throw new DestinationConnectionException(Resources.InvalidExportContainerName, HttpStatusCode.BadRequest);

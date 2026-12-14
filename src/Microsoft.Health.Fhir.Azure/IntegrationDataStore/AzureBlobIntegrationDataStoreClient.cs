@@ -20,6 +20,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 
 namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 {
@@ -60,7 +61,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             EnsureArg.IsNotNullOrEmpty(containerId, nameof(containerId));
             EnsureArg.IsNotNullOrEmpty(fileName, nameof(fileName));
 
-            if (!BlobContainerNameValidator.IsValid(containerId))
+            if (!ExportContainerNameValidator.IsValid(containerId))
             {
                 throw new IntegrationDataStoreException(Resources.InvalidImportErrorContainerName, HttpStatusCode.BadRequest);
             }

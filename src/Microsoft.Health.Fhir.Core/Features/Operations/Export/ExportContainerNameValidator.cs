@@ -6,12 +6,12 @@
 using System;
 using System.Text.RegularExpressions;
 
-namespace Microsoft.Health.Fhir.Core.Features.Operations
+namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 {
     /// <summary>
-    /// Validates customer-supplied Azure Blob container names used by bulk operations (export destination, import error logs).
+    /// Validates export destination container names.
     /// </summary>
-    public static class BlobContainerNameValidator
+    public static class ExportContainerNameValidator
     {
         // Azure Blob container naming rules: 3-63 chars, lowercase letters, digits and single hyphens,
         // starting and ending with a letter or digit. This also excludes reserved system containers
