@@ -15,6 +15,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
@@ -51,6 +52,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             });
             _coreFeatureConfiguration = Options.Create(new CoreFeatureConfiguration());
             _fhirRequestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            _fhirRequestContextAccessor.RequestContext.Returns(new FhirRequestContext("default", "default", "default", "default", new Dictionary<string, StringValues>(), new Dictionary<string, StringValues>()));
         }
 
         [Theory]

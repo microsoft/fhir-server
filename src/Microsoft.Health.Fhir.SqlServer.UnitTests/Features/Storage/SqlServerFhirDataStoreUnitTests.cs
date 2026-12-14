@@ -16,6 +16,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
@@ -803,7 +804,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 
             var sqlConnectionWrapperFactory = new SqlConnectionWrapperFactory(sqlTransactionHandler, sqlConnectionBuilder, sqlRetryLogicBaseProvider, Options.Create(sqlServerDataStoreConfiguration));
 
-            requestContextAccessor ??= Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            var defaultContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            defaultContextAccessor.RequestContext.Returns(new FhirRequestContext("default", "default", "default", "default", new Dictionary<string, StringValues>(), new Dictionary<string, StringValues>()));
+
+            requestContextAccessor ??= defaultContextAccessor;
+
             var dataStore = new SqlServerFhirDataStore(
                 model,
                 new SearchParameterToSearchValueTypeMap(),

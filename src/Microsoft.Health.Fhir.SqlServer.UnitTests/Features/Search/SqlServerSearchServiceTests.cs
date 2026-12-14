@@ -571,6 +571,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var fhirRequestContext = Substitute.For<IFhirRequestContext>();
             fhirRequestContext.Properties.Returns(new Dictionary<string, object>());
             fhirRequestContext.AccessControlContext.Returns(new AccessControlContext { CompartmentResourceType = compartmentResourceType });
+            fhirRequestContext.Partition.Returns((IPartitionInfo)null);
             _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
 
             var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
