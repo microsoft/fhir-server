@@ -11,7 +11,6 @@ using System.Reflection;
 using EnsureThat;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -126,9 +125,9 @@ namespace Microsoft.Extensions.DependencyInjection
             if (string.Equals(configurationRoot?["ASPNETCORE_FORWARDEDHEADERS_ENABLED"], "true", StringComparison.OrdinalIgnoreCase))
             {
                 // Parsed eagerly so that invalid entries fail at startup.
-                var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ParseProxy).ToList();
-                var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ParseNetwork).ToList();
-                var allowedHosts = fhirServerConfiguration.ForwardedHeaders.AllowedHosts.Select(ParseAllowedHost).ToList();
+                var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ForwardedHeadersConfigurationParser.ParseProxy).ToList();
+                var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ForwardedHeadersConfigurationParser.ParseNetwork).ToList();
+                var allowedHosts = fhirServerConfiguration.ForwardedHeaders.AllowedHosts.Select(ForwardedHeadersConfigurationParser.ParseAllowedHost).ToList();
 
                 services.Configure<ForwardedHeadersOptions>(options =>
                 {
@@ -216,81 +215,6 @@ namespace Microsoft.Extensions.DependencyInjection
             fhirServerBuilder.Services.AddSingleton<IBundleOrchestrator, BundleOrchestrator>();
 
             return fhirServerBuilder;
-        }
-
-        private static IPAddress ParseProxy(string value)
-        {
-            if (!IPAddress.TryParse(value, out IPAddress address))
-            {
-                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownProxies entry '{value}'. Expected an IP address.");
-            }
-
-            return address;
-        }
-
-        private static string ParseAllowedHost(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                throw new InvalidOperationException("Invalid FhirServer:ForwardedHeaders:AllowedHosts entry. Entries must not be blank.");
-            }
-
-            string trimmed = value.Trim();
-            HostString parsedHost;
-            string hostName;
-            try
-            {
-                parsedHost = new HostString(trimmed);
-                hostName = parsedHost.Host;
-            }
-            catch (ArgumentException ex)
-            {
-                throw new InvalidOperationException(
-                    $"Invalid FhirServer:ForwardedHeaders:AllowedHosts entry '{value}'. Expected a valid host name.",
-                    ex);
-            }
-
-            if (string.IsNullOrWhiteSpace(hostName))
-            {
-                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:AllowedHosts entry '{value}'. Expected a host name.");
-            }
-
-            if (HasPortDelimiter(parsedHost, trimmed))
-            {
-                throw new InvalidOperationException(
-                    $"Invalid FhirServer:ForwardedHeaders:AllowedHosts entry '{value}'. Entries must not include a port. Specify only the host name.");
-            }
-
-            // ForwardedHeadersOptions.AllowedHosts expects entries without ports.
-            return hostName;
-        }
-
-        // HostString.Port is null for non-numeric or empty ports, so detect the delimiter as well.
-        private static bool HasPortDelimiter(HostString host, string value)
-        {
-            if (host.Port.HasValue)
-            {
-                return true;
-            }
-
-            int closingBracket = value.IndexOf(']', StringComparison.Ordinal);
-            if (closingBracket >= 0)
-            {
-                return closingBracket < value.Length - 1;
-            }
-
-            // Two or more colons without brackets is a bare IPv6 address, not a port.
-            return value.Count(c => c == ':') == 1;
-        }
-
-        private static System.Net.IPNetwork ParseNetwork(string value)
-        {
-            if (!System.Net.IPNetwork.TryParse(value, out System.Net.IPNetwork network))
-            {
-                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownNetworks entry '{value}'. Expected CIDR notation, e.g. 10.0.0.0/8.");
-            }
-
-            return network;
         }
 
         /// <summary>

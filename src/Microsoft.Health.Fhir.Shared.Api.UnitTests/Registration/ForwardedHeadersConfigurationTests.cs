@@ -171,16 +171,22 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
         }
 
         [Theory]
-        [InlineData("example.com:443")]
-        [InlineData("*.example.com:8080")]
-        [InlineData("[::1]:443")]
-        [InlineData("localhost:5000")]
-        [InlineData("example.com:https")]
-        [InlineData("example.com:")]
-        [InlineData("*.example.com:443x")]
-        [InlineData("[::1]:x")]
-        [InlineData(":8080")]
-        public void GivenAllowedHostWithPort_WhenBuildingTheServerGraph_ThenStartupFails(string value)
+        [InlineData("example.com:443", "must not include a port")]
+        [InlineData("*.example.com:8080", "must not include a port")]
+        [InlineData("[::1]:443", "must not include a port")]
+        [InlineData("localhost:5000", "must not include a port")]
+        [InlineData("example.com:https", "must not include a port")]
+        [InlineData("example.com:", "must not include a port")]
+        [InlineData("*.example.com:443x", "must not include a port")]
+        [InlineData("[::1]:x", "must not include a port")]
+        [InlineData("example.com/path", "must not include a scheme or path")]
+        [InlineData("example.com/", "must not include a scheme or path")]
+        [InlineData("https://example.com", "must not include a scheme or path")]
+        [InlineData("https://example.com:443", "must not include a scheme or path")]
+        [InlineData("//example.com", "must not include a scheme or path")]
+        [InlineData("/", "must not include a scheme or path")]
+        [InlineData(":8080", "Expected a host name")]
+        public void GivenInvalidAllowedHost_WhenBuildingTheServerGraph_ThenStartupFails(string value, string expectedError)
         {
             InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => BuildProvider(new Dictionary<string, string>
             {
@@ -188,6 +194,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
                 ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = value,
             }));
             Assert.Contains("AllowedHosts", ex.Message);
+            Assert.Contains(expectedError, ex.Message);
         }
 
         [Theory]
@@ -196,6 +203,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
         [InlineData("*.example.com", "*.example.com")]
         [InlineData("*", "*")]
         [InlineData("[::1]", "[::1]")]
+        [InlineData("::1", "[::1]")]
+        [InlineData("10.0.0.4", "10.0.0.4")]
         public void GivenValidAllowedHost_WhenResolvingOptions_ThenHostIsLoadedWithoutPort(string value, string expected)
         {
             using ServiceProvider provider = BuildProvider(new Dictionary<string, string>
