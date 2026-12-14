@@ -588,11 +588,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                 var requestContextAccessor = new FhirRequestContextAccessor();
 
                 var parameters = new ScopedCache<DatabaseParameters>(
-                    Substitute.For<DatabaseParameterCache>(),
+                    new DatabaseParameterCache(Substitute.For<ISqlConnectionBuilder>(), NullLogger<DatabaseParameterCache>.Instance),
                     requestContextAccessor);
 
                 var queries = new ScopedCache<CustomQueryProcedures>(
-                    Substitute.For<CustomQueryCache>(),
+                    new CustomQueryCache(Substitute.For<ISqlConnectionBuilder>(), NullLogger<CustomQueryCache>.Instance),
                     requestContextAccessor);
 
                 var service = new SqlServerSearchService(
