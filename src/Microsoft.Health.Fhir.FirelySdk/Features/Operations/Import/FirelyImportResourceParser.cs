@@ -43,7 +43,7 @@ namespace Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import
         }
 
         /// <inheritdoc />
-        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode)
+        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode, Func<string, string, bool> shouldImport = null)
         {
             var resource = _parser.Parse<Resource>(rawResource);
             ImportResourceIdValidator.Validate(resource?.Id, _resourceIdPolicy);
@@ -76,6 +76,11 @@ namespace Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import
             if (isDeleted)
             {
                 resource.Meta.RemoveExtension(KnownFhirPaths.AzureSoftDeletedExtensionUrl);
+            }
+
+            if (shouldImport != null && !shouldImport(resource.Id, resourceElement.InstanceType))
+            {
+                return new ImportResource(index, offset, length, !lastUpdatedIsNull, keepVersion, isDeleted, null) { IsSkipped = true };
             }
 
             var resourceWapper = _resourceFactory.Create(resourceElement, isDeleted, true, keepVersion);

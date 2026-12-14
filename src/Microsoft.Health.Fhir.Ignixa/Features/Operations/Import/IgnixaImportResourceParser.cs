@@ -52,7 +52,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         }
 
         /// <inheritdoc />
-        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode)
+        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode, Func<string, string, bool> shouldImport = null)
         {
             ResourceJsonNode resource = ParseResourceJson(rawResource);
 
@@ -105,6 +105,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             // cannot use the native ResourceJsonNode and falls back to a Firely POCO rebuild and serialization.
             // A future native persistence-codec seam must carry the node through the two-argument constructor
             // and consume it in IRawResourceFactory in the same change.
+            if (shouldImport != null && !shouldImport(resource.Id, resource.ResourceType))
+            {
+                return new ImportResource(index, offset, length, !lastUpdatedIsNull, keepVersion, isDeleted, null) { IsSkipped = true };
+            }
+
             var resourceElement = new ResourceElement(element.ToTypedElement());
             var resourceWrapper = _resourceFactory.Create(resourceElement, isDeleted, true, keepVersion);
 

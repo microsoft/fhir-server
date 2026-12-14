@@ -38,18 +38,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
         public int ChannelMaxCapacity { get; set; } = DefaultChannelMaxCapacity;
 
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken, Func<string, bool> shouldImport = null)
         {
             EnsureArg.IsNotEmptyOrWhiteSpace(resourceLocation, nameof(resourceLocation));
 
             var outputChannel = Channel.CreateBounded<ImportResource>(ChannelMaxCapacity);
 
-            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
+            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, shouldImport, cancellationToken), cancellationToken);
 
             return (outputChannel, loadTask);
         }
 
-        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, Func<string, bool> shouldImport, CancellationToken cancellationToken)
         {
             string leaseId = null;
             long currentIndex = 0;
@@ -67,7 +67,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 foreach (var item in ReadLines(offset, bytesToRead, reader))
                 {
                     currentIndex++;
-                    await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode), cancellationToken);
+                    await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode, shouldImport), cancellationToken);
                 }
             }
             finally
@@ -140,21 +140,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
             return (line.ToString(), endOfLineLength); // output line is never null
         }
 
-        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode)
+        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode, Func<string, bool> shouldImport)
         {
             ImportResource importResource;
             try
             {
-                importResource = _importResourceParser.Parse(rawContent.Index, offset, rawContent.Length, rawContent.Content, importMode);
-
-                if (!string.IsNullOrEmpty(resourceType) && !resourceType.Equals(importResource.ResourceWrapper?.ResourceTypeName, StringComparison.Ordinal))
+                importResource = _importResourceParser.Parse(rawContent.Index, offset, rawContent.Length, rawContent.Content, importMode, (id, type) =>
                 {
-                    throw new FormatException("Resource type not match.");
-                }
+                    ValidateResourceType(resourceType, type);
+                    return shouldImport == null || shouldImport(id);
+                });
 
-                if (importResource.ResourceWrapper != null && importResource.ResourceWrapper.ResourceTypeName.Equals("SearchParameter", StringComparison.Ordinal))
+                if (!importResource.IsSkipped)
                 {
-                    throw new ArgumentException("SearchParameter resources cannot be processed by import.");
+                    ValidateResourceType(resourceType, importResource.ResourceWrapper?.ResourceTypeName);
                 }
             }
             catch (Exception ex)
@@ -164,6 +163,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
             }
 
             return importResource;
+        }
+
+        private static void ValidateResourceType(string expectedType, string actualType)
+        {
+            if (!string.IsNullOrEmpty(expectedType) && !expectedType.Equals(actualType, StringComparison.Ordinal))
+            {
+                throw new FormatException("Resource type not match.");
+            }
+
+            if (string.Equals(actualType, "SearchParameter", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("SearchParameter resources cannot be processed by import.");
+            }
         }
     }
 }

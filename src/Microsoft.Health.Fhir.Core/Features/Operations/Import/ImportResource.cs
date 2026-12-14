@@ -72,6 +72,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         public ResourceWrapper ResourceWrapper { get; set; }
 
         /// <summary>
+        /// Gets or sets whether the resource was filtered out before wrapper creation.
+        /// Skipped resources retain their input position and length but are not persisted.
+        /// </summary>
+        public bool IsSkipped { get; set; }
+
+        /// <summary>
         /// Processing error
         /// </summary>
         public string ImportError { get; set; }

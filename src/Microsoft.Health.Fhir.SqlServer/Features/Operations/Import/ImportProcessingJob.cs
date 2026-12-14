@@ -123,7 +123,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // This design was driven from assumption that worker/processing job deals with entire large file.
                 // This is not true anymore, as worker deals with just small portion of file accessing it by offset.
                 // We should just open reader and walk through all needed records in a single thread.
-                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken);
+                int numberOfShards = queueClient.ShardCount;
+                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken, id => SqlStoreClient.GetShardletId(id) % numberOfShards == shardId);
 
                 // Import to data store
                 var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, shardId, cancellationToken);
