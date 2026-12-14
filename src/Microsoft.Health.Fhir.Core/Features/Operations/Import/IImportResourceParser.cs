@@ -3,8 +3,6 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System;
-
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 {
     /// <summary>
@@ -20,8 +18,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// <param name="length">Raw resource Json length in bytes including EOL</param>
         /// <param name="rawResource">raw content in string format.</param>
         /// <param name="importMode">import mode.</param>
-        /// <param name="shouldImport">Optional resource ID and type filter evaluated before creating the resource wrapper and search indexes.</param>
-        /// <returns>ImportResource, including progress metadata for a skipped resource.</returns>
-        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode, Func<string, string, bool> shouldImport = null);
+        /// <returns>ImportResource</returns>
+        public ImportResource Parse(long index, long offset, int length, string rawResource, ImportMode importMode);
     }
 }
