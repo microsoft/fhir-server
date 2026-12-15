@@ -9,6 +9,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Threading;
 using EnsureThat;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Rest;
@@ -27,13 +28,21 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 {
     public class SearchParameterComparer : ISearchParameterComparer<SearchParameterInfo>
     {
-        private const int MaxCachedExpressions = 4096;
-        private const int MaxCachedExpressionLength = 4096;
+        internal const int MaxCachedExpressions = 4096;
+        internal const int MaxCachedExpressionLength = 4096;
+        internal const int MaxCachedTotalCharacters = 512 * 1024;
 
         // Parsing dominates comparison cost and the same expressions are compared many times during startup.
+        // Hits are lock-free via _flattenedExpressions.TryGetValue; misses synchronize FIFO eviction under
+        // _cacheMutationSync so we enforce both entry-count and total-character budgets without calling
+        // ConcurrentDictionary.Count (which acquires every lock stripe).
         private readonly ConcurrentDictionary<string, Expression[]> _flattenedExpressions = new(StringComparer.Ordinal);
+        private readonly Queue<string> _cacheInsertionOrder = new();
+        private readonly object _cacheMutationSync = new();
         private readonly FhirPathCompiler _compiler;
         private readonly ILogger<ISearchParameterComparer<SearchParameterInfo>> _logger;
+        private long _cachedTotalCharacters;
+        private long _expressionParseCount;
 
         public SearchParameterComparer(ILogger<ISearchParameterComparer<SearchParameterInfo>> logger)
         {
@@ -41,6 +50,30 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
 
             _compiler = new FhirPathCompiler();
             _logger = logger;
+        }
+
+        internal long ExpressionParseCount => Volatile.Read(ref _expressionParseCount);
+
+        internal int CachedExpressionCount
+        {
+            get
+            {
+                lock (_cacheMutationSync)
+                {
+                    return _cacheInsertionOrder.Count;
+                }
+            }
+        }
+
+        internal long CachedTotalCharacters
+        {
+            get
+            {
+                lock (_cacheMutationSync)
+                {
+                    return _cachedTotalCharacters;
+                }
+            }
         }
 
         public int Compare(SearchParameterInfo x, SearchParameterInfo y)
@@ -214,6 +247,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             return IsBaseResourceType(resourceTypeY) ? 1 : int.MinValue;
         }
 
+        internal bool IsExpressionCached(string expression) => _flattenedExpressions.ContainsKey(expression);
+
         private IReadOnlyList<Expression> GetFlattenedExpression(string expression)
         {
             if (expression.Length <= MaxCachedExpressionLength &&
@@ -223,24 +258,42 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search.Parameters
             }
 
             // Cache successful parses only so invalid expressions continue to throw and log on every call.
+            Interlocked.Increment(ref _expressionParseCount);
             var flattened = new List<Expression>();
             Flatten(_compiler.Parse(expression), flattened);
 
-            if (expression.Length > MaxCachedExpressionLength)
+            if (expression.Length > MaxCachedExpressionLength || expression.Length > MaxCachedTotalCharacters)
             {
                 return flattened;
             }
 
             Expression[] snapshot = flattened.ToArray();
 
-            // Clear-all is an intentional memory bound rather than an LRU. Under concurrency, Count/Clear/TryAdd
-            // is a soft threshold; dropping an entry only costs a reparse and never changes the result.
-            if (_flattenedExpressions.Count >= MaxCachedExpressions)
+            lock (_cacheMutationSync)
             {
-                _flattenedExpressions.Clear();
+                if (_flattenedExpressions.TryGetValue(expression, out cached))
+                {
+                    return cached;
+                }
+
+                while (_cacheInsertionOrder.Count > 0 &&
+                    (_cacheInsertionOrder.Count >= MaxCachedExpressions ||
+                     _cachedTotalCharacters + expression.Length > MaxCachedTotalCharacters))
+                {
+                    string oldest = _cacheInsertionOrder.Dequeue();
+                    if (_flattenedExpressions.TryRemove(oldest, out _))
+                    {
+                        _cachedTotalCharacters -= oldest.Length;
+                    }
+                }
+
+                if (_flattenedExpressions.TryAdd(expression, snapshot))
+                {
+                    _cacheInsertionOrder.Enqueue(expression);
+                    _cachedTotalCharacters += expression.Length;
+                }
             }
 
-            _flattenedExpressions.TryAdd(expression, snapshot);
             return snapshot;
         }
 
