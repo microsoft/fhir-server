@@ -163,7 +163,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
         private async Task WriteInvalidFormBodyResponseAsync(HttpContext context, Exception exception, int statusCode)
         {
             // The exception message is not returned to the caller: it can contain content from the request.
-            _logger.LogWarning(exception, "Rejecting POST search: the form body is invalid.");
+            _logger.LogWarning(
+                "Rejecting POST search with status code {StatusCode} due to invalid form body ({ExceptionType}).",
+                statusCode,
+                exception.GetType().Name);
 
             var body = new
             {

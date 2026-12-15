@@ -99,6 +99,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.Api
             LogLevel[] levels = GetLoggedLevels(logger);
             Assert.Contains(LogLevel.Warning, levels);
             Assert.DoesNotContain(LogLevel.Error, levels);
+            AssertSafeFormBodyWarningLog(logger, StatusCodes.Status400BadRequest, nameof(InvalidDataException), formBody);
         }
 
         [Fact]
@@ -134,6 +135,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.Api
             LogLevel[] levels = GetLoggedLevels(logger);
             Assert.Contains(LogLevel.Warning, levels);
             Assert.DoesNotContain(LogLevel.Error, levels);
+            AssertSafeFormBodyWarningLog(logger, statusCode, nameof(BadHttpRequestException), "client body failure");
         }
 
         [Fact]
@@ -199,6 +201,20 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.Api
                 .Where(call => call.GetMethodInfo().Name == nameof(ILogger.Log))
                 .Select(call => (LogLevel)call.GetArguments()[0])
                 .ToArray();
+        }
+
+        private static void AssertSafeFormBodyWarningLog(ILogger logger, int statusCode, string exceptionType, string requestData)
+        {
+            var warningCall = Assert.Single(
+                logger.ReceivedCalls(),
+                call => call.GetMethodInfo().Name == nameof(ILogger.Log)
+                    && (LogLevel)call.GetArguments()[0] == LogLevel.Warning);
+
+            Assert.Null(warningCall.GetArguments()[3]);
+            string message = warningCall.GetArguments()[2].ToString();
+            Assert.Contains(statusCode.ToString(), message);
+            Assert.Contains(exceptionType, message);
+            Assert.DoesNotContain(requestData, message);
         }
     }
 }
