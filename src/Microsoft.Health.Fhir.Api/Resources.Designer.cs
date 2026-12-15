@@ -538,6 +538,15 @@ namespace Microsoft.Health.Fhir.Api {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to The request form body is invalid and could not be read..
+        /// </summary>
+        public static string InvalidFormBody {
+            get {
+                return ResourceManager.GetString("InvalidFormBody", resourceCulture);
+            }
+        }
+
+        /// <summary>
         ///   Looks up a localized string similar to Invalid launch context parameters..
         /// </summary>
         public static string InvalidLaunchContext {

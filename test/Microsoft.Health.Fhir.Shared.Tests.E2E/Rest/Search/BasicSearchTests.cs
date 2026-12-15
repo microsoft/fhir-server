@@ -227,6 +227,33 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
             Assert.Contains(Core.Resources.TooManyParameters, response.Message);
         }
 
+        [Fact]
+        [Trait(Traits.Priority, Priority.One)]
+        public async Task GivenAValidFormBody_WhenPostingSearch_ThenTheSearchSucceeds()
+        {
+            using FhirResponse<Bundle> response = await Client.PostSearchAsync("Patient", null, "name=abc&_count=10");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(Bundle.BundleType.Searchset, response.Resource.Type);
+        }
+
+        // Bug 216907. The body must be sent as written: SearchPostAsync form-encodes it, turning "%00" into "%2500".
+        [Fact]
+        [Trait(Traits.Priority, Priority.One)]
+        public async Task GivenANullCharacterInTheFormBody_WhenPostingSearch_ThenBadRequestIsReturned()
+        {
+            using FhirClientException ex = await Assert.ThrowsAsync<FhirClientException>(
+                () => Client.PostSearchAsync("Patient", null, "name=abc%00&_count=10"));
+
+            Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
+
+            OperationOutcome.IssueComponent issue = Assert.Single(ex.OperationOutcome.Issue);
+            Assert.Equal(OperationOutcome.IssueSeverity.Error, issue.Severity);
+            Assert.Equal(OperationOutcome.IssueType.Invalid, issue.Code);
+            Assert.False(string.IsNullOrWhiteSpace(issue.Diagnostics));
+            TestHelper.AssertSecurityHeaders(ex.Headers);
+        }
+
         /// <summary>
         /// This test is based on the details of user story #101268
         /// </summary>

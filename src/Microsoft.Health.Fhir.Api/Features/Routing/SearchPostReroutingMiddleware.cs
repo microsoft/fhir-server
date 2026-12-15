@@ -6,12 +6,14 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
 using System.Web;
 using EnsureThat;
 using Hl7.Fhir.Model;
+using Hl7.Fhir.Utility;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
@@ -53,7 +55,26 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
                             _logger.LogInformation("Merging form content into query string.");
                             var queryString = request.QueryString.ToString();
                             var queryCollection = HttpUtility.ParseQueryString(queryString);
-                            var mergedPairs = GetUniqueFormAndQueryStringKeyValues(queryCollection, request.Form);
+
+                            // Reading the form can fail on invalid client input, for example a null character in the body.
+                            // That is a client error, so it must not fall through to the 500 handler below.
+                            IFormCollection formCollection;
+                            try
+                            {
+                                formCollection = request.Form;
+                            }
+                            catch (InvalidDataException ex)
+                            {
+                                await WriteInvalidFormBodyResponseAsync(context, ex, StatusCodes.Status400BadRequest);
+                                return;
+                            }
+                            catch (BadHttpRequestException ex)
+                            {
+                                await WriteInvalidFormBodyResponseAsync(context, ex, ex.StatusCode);
+                                return;
+                            }
+
+                            var mergedPairs = GetUniqueFormAndQueryStringKeyValues(queryCollection, formCollection);
                             request.Query = mergedPairs;
                         }
 
@@ -137,6 +158,36 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
             }
 
             await _next.Invoke(context);
+        }
+
+        private async Task WriteInvalidFormBodyResponseAsync(HttpContext context, Exception exception, int statusCode)
+        {
+            // The exception message is not returned to the caller: it can contain content from the request.
+            _logger.LogWarning(exception, "Rejecting POST search: the form body is invalid.");
+
+            var body = new
+            {
+                resourceType = nameof(OperationOutcome),
+                id = Guid.NewGuid().ToString(),
+                meta = new
+                {
+                    lastUpdated = Clock.UtcNow.ToString("o"),
+                },
+                issue = new[]
+                {
+                    new
+                    {
+                        severity = OperationOutcome.IssueSeverity.Error.GetLiteral(),
+                        code = OperationOutcome.IssueType.Invalid.GetLiteral(),
+                        diagnostics = Api.Resources.InvalidFormBody,
+                    },
+                },
+            };
+
+            // Response.Clear() is deliberately not called: nothing has been written yet, and it would drop
+            // the security headers added by earlier middleware.
+            context.Response.StatusCode = statusCode;
+            await context.Response.WriteAsJsonAsync(body);
         }
 
         private static QueryCollection GetUniqueFormAndQueryStringKeyValues(NameValueCollection queryCollection, IFormCollection formCollection)
