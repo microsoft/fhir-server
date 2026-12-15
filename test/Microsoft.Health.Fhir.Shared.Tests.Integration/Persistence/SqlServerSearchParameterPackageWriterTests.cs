@@ -349,6 +349,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var job = new FhirPackageInstallJob(
                 services,
                 _fixture.SearchParameterStatusManager,
+                _sqlFixture.SqlRetryService,
                 Options.Create(configuration),
                 Options.Create(new CoreFeatureConfiguration { SearchParameterCacheRefreshIntervalSeconds = 1 }),
                 NullLogger<FhirPackageInstallJob>.Instance);
