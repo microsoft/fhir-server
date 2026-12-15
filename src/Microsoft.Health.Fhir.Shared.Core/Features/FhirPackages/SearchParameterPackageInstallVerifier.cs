@@ -147,7 +147,9 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                     !MatchesCachedDefinition(candidate.Value.Resource, info) ||
                     info.SearchParameterStatus != SearchParameterStatus.Enabled ||
                     !info.IsSearchable ||
-                    info.IsPartiallySupported)
+                    !info.IsSupported ||
+                    info.IsPartiallySupported ||
+                    !HasCompatibleRegistrations(candidate.Value.Resource, info))
                 {
                     throw new FhirPackageWriteConflictException(
                         string.Format(CultureInfo.InvariantCulture, Core.Resources.FhirPackageSearchParameterCacheNotReady, candidate.Key),
@@ -161,6 +163,31 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             }
 
             return new FhirPackageInstallInspection(candidates.Keys.ToArray(), missing, lastUpdated);
+        }
+
+        private bool HasCompatibleRegistrations(SearchParameter expected, SearchParameterInfo info)
+        {
+            var bindings = _definitionManager.GetSearchParameterLookupBindings().ToArray();
+            foreach (string resourceType in _definitionManager.GetDerivedResourceTypes(info.BaseResourceTypes))
+            {
+                var registered = _definitionManager.GetSearchParameters(resourceType).Where(parameter => parameter.IsSupported).ToArray();
+                SearchParameterInfo binding = bindings
+                    .FirstOrDefault(entry => string.Equals(entry.ResourceType, resourceType, StringComparison.Ordinal) &&
+                        string.Equals(entry.Code, info.Code, StringComparison.Ordinal)).Parameter;
+                if (!registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, info.Url?.OriginalString, StringComparison.Ordinal) &&
+                        MatchesCachedDefinition(expected, parameter)) ||
+                    !MatchesCachedDefinition(expected, binding) ||
+                    binding.SearchParameterStatus != SearchParameterStatus.Enabled ||
+                    !binding.IsSearchable ||
+                    binding.IsPartiallySupported ||
+                    !registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, binding.Url?.OriginalString, StringComparison.Ordinal) &&
+                        MatchesCachedDefinition(expected, parameter)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual)
