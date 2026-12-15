@@ -2096,9 +2096,8 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
 
     private static void AssertEveryCteIsReferenced(string generatedSql)
     {
-        foreach (Match definition in Regex.Matches(generatedSql, @"\b(cte\d+) AS\s*\("))
+        foreach (string cte in Regex.Matches(generatedSql, @"\b(cte\d+) AS\s*\(").Select(definition => definition.Groups[1].Value))
         {
-            string cte = definition.Groups[1].Value;
             int references = Regex.Matches(generatedSql, $@"\b{cte}\b").Count;
             Assert.True(references > 1, $"{cte} is never referenced:{Environment.NewLine}{generatedSql}");
         }
