@@ -31,6 +31,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
         Task TryLogCacheUpdateProof(string process, string text, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Persists an invalid cache proof before the local cache changes.
+        /// </summary>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        Task InvalidateCacheUpdateProof(CancellationToken cancellationToken);
+
+        /// <summary>
         /// Checks whether all active instances have updated their search parameter caches
         /// </summary>
         /// <param name="updateEventsSince">Only cache update records after this time are considered for convergence.</param>

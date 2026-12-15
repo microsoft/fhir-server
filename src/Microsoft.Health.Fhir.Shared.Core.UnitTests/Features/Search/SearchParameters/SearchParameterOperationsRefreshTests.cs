@@ -151,6 +151,72 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenCacheUpdates_WhenProofInvalidationFails_ThenTheCacheIsNotChanged(bool backgroundRefresh)
+        {
+            // Arrange
+            var status = CreateStatus("http://test/SearchParameter/disabled", SearchParameterStatus.Disabled, SortParameterStatus.Disabled);
+            _statusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>()).Returns(new[] { status });
+            var error = new InvalidOperationException("Invalidation failed");
+            _statusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>()).Returns(Task.FromException(error));
+            using var operations = CreateOperations(packageInstallEnabled: true);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: backgroundRefresh));
+
+            // Assert
+            Assert.Same(error, exception);
+            _definitionManager.DidNotReceive().UpdateSearchParameterStatus(Arg.Any<string>(), Arg.Any<SearchParameterStatus>());
+            _definitionManager.DidNotReceive().AddNewSearchParameters(Arg.Any<IReadOnlyCollection<ITypedElement>>());
+            _statusDataStore.DidNotReceive().SyncStatuses(Arg.Any<IReadOnlyCollection<ResourceSearchParameterStatus>>());
+            await _statusDataStore.DidNotReceive().TryLogCacheUpdateProof(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenEarlierMatchingProofs_WhenTheNextProofWriteFails_ThenInvalidationPrecedesTheCacheChange()
+        {
+            // Arrange
+            var status = CreateStatus("http://test/SearchParameter/disabled", SearchParameterStatus.Disabled, SortParameterStatus.Disabled);
+            _statusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { status }, Array.Empty<ResourceSearchParameterStatus>(), Array.Empty<ResourceSearchParameterStatus>());
+            var proofs = new List<string> { "old-proof", "old-proof" };
+            _statusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>()).Returns(_ =>
+            {
+                proofs.Add(SearchParameterCacheFingerprint.InvalidFingerprint);
+                return Task.CompletedTask;
+            });
+            bool loseProof = true;
+            _statusDataStore.TryLogCacheUpdateProof(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(call =>
+            {
+                if (!loseProof)
+                {
+                    proofs.Add(call.ArgAt<string>(1));
+                }
+
+                return Task.CompletedTask;
+            });
+            _statusDataStore.When(x => x.SyncStatuses(Arg.Any<IReadOnlyCollection<ResourceSearchParameterStatus>>()))
+                .Do(_ => Assert.Equal(SearchParameterCacheFingerprint.InvalidFingerprint, proofs.Last()));
+            using var operations = CreateOperations(packageInstallEnabled: true);
+
+            // Act
+            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+
+            // Assert
+            Assert.Equal(new[] { "old-proof", SearchParameterCacheFingerprint.InvalidFingerprint }, proofs.TakeLast(2));
+            loseProof = false;
+            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+            Assert.Equal(proofs[^2], proofs[^1]);
+            Assert.NotEqual(SearchParameterCacheFingerprint.InvalidFingerprint, proofs[^1]);
+            await _statusDataStore.Received(1).InvalidateCacheUpdateProof(Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
         [InlineData(false, true, true, false)]
         [InlineData(true, false, true, false)]
         [InlineData(true, true, false, false)]
@@ -177,6 +243,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
                 SearchParameterCacheFingerprint.UpdateProcessName,
                 proof,
                 Arg.Any<CancellationToken>());
+            await _statusDataStore.Received(packageInstallEnabled && sqlStore ? 1 : 0).InvalidateCacheUpdateProof(Arg.Any<CancellationToken>());
         }
 
         [Fact]

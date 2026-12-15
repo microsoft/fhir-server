@@ -87,6 +87,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
             }
         }
 
+        public async Task InvalidateCacheUpdateProof(CancellationToken cancellationToken)
+        {
+            await using var cmd = new SqlCommand { CommandType = CommandType.StoredProcedure, CommandText = "dbo.LogEvent" };
+            cmd.Parameters.AddWithValue("@Process", SearchParameterCacheFingerprint.UpdateProcessName);
+            cmd.Parameters.AddWithValue("@Status", "Warn");
+            cmd.Parameters.AddWithValue("@Text", SearchParameterCacheFingerprint.InvalidFingerprint);
+            var eventId = cmd.Parameters.Add("@EventId", SqlDbType.BigInt);
+            eventId.Direction = ParameterDirection.Output;
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            if (eventId.Value == null || eventId.Value == DBNull.Value)
+            {
+                throw new InvalidOperationException("Unable to persist the SearchParameter cache proof invalidation.");
+            }
+        }
+
         public async Task<IReadOnlyCollection<ResourceSearchParameterStatus>> GetSearchParameterStatuses(CancellationToken cancellationToken, DateTimeOffset? startLastUpdated = null)
         {
             using var cmd = new SqlCommand();
@@ -218,9 +233,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
             var activeHosts = results.Select(r => r.hostName).ToHashSet();
 
             // Taking 2 latest events should guarantee that cache completed at least one full update cycle after updateEventsSince.
+            // EventDate has SQL datetime precision; an invalidation wins a timestamp tie to avoid accepting stale proofs.
             var eventsByHosts = results.Where(_ => !string.IsNullOrEmpty(_.lastUpdated))
                                        .GroupBy(_ => _.hostName)
-                                       .Select(g => new { g.Key, Value = g.OrderByDescending(_ => _.eventDate).Take(2).ToList() })
+                                       .Select(g => new { g.Key, Value = g.OrderByDescending(_ => _.eventDate)
+                                           .ThenByDescending(_ => updateProcess == SearchParameterCacheFingerprint.UpdateProcessName && _.lastUpdated == SearchParameterCacheFingerprint.InvalidFingerprint)
+                                           .Take(2).ToList() })
                                        .ToDictionary(_ => _.Key, _ => _.Value);
             var updatedHosts = new Dictionary<string, string>();
             foreach (var hostName in activeHosts)

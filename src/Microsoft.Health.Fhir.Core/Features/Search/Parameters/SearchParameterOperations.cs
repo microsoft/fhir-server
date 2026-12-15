@@ -242,6 +242,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 var results = await _searchParameterStatusManager.GetSearchParameterStatusUpdates(cancellationToken, _searchParamLastUpdated);
                 var statuses = results.Statuses;
 
+                if (statuses.Any() && _packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
+                {
+                    await _searchParameterStatusManager.InvalidateCacheUpdateProof(cancellationToken);
+                }
+
                 // First process any deletes or disables, then we will do any adds or updates
                 // this way any deleted or params which might have the same code or name as a new
                 // parameter will not cause conflicts. Disabled params just need to be removed when calculating the hash.
