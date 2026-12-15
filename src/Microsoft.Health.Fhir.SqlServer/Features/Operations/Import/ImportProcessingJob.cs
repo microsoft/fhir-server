@@ -220,7 +220,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 var error = new ImportJobErrorResult() { ErrorMessage = ex.Message, HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
                 throw new JobExecutionException(ex.Message, error, ex, true);
             }
-            catch (IntegrationDataStoreException ex) when (ex.StatusCode == HttpStatusCode.BadRequest)
+            catch (IntegrationDataStoreException ex) when (ex.StatusCode == HttpStatusCode.BadRequest && ex.InnerException is not RequestFailedException)
             {
                 _logger.LogJobWarning(ex, jobInfo, "Invalid import storage request. Import processing operation failed.");
                 var error = new ImportJobErrorResult() { ErrorMessage = ex.Message, HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
