@@ -127,9 +127,55 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             // Assert
             Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
             await _statusManager.Received(1).CheckCacheConsistencyAsync(
-                sqlNow, sqlNow.AddSeconds(-1), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+                sqlNow, sqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
             await _statusManager.Received(1).CheckCacheConsistencyAsync(
-                sqlNow, nextSqlNow.AddSeconds(-1), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+                sqlNow, nextSqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+        }
+
+        [Fact]
+        public async Task GivenAnIdleHostInItsInitialDelay_WhenWaitingForConvergence_ThenItsMissingProofPreventsEarlySuccess()
+        {
+            // Arrange
+            DateTime hostEvent = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified);
+            DateTime firstPoll = hostEvent.AddSeconds(12);
+            _configuration.ActiveHostsEventsMultiplier = 9;
+            _configuration.CacheUpdateMaxWaitMultiplier = 3;
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Installed());
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    false)
+                .Returns(new[] { firstPoll }, new[] { firstPoll.AddSeconds(1) });
+            string proof = LastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) +
+                "|" + SearchParameterCacheFingerprint.Calculate(_definitions);
+            int calls = 0;
+            _statusManager.CheckCacheConsistencyAsync(
+                    Arg.Any<DateTime>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<CancellationToken>(),
+                    SearchParameterCacheFingerprint.UpdateProcessName)
+                .Returns(call =>
+                {
+                    calls++;
+                    bool idleHostIncluded = hostEvent > call.ArgAt<DateTime>(1);
+                    return new CacheConsistencyResult
+                    {
+                        IsConsistent = !idleHostIncluded || calls > 1,
+                        SearchParameterVersion = proof,
+                    };
+                });
+
+            // Act
+            FhirPackageInstallJobResult result = await ExecuteAsync();
+
+            // Assert
+            Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
+            Assert.Equal(2, calls);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                firstPoll, firstPoll.AddSeconds(-24), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
         }
 
         [Fact]

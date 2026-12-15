@@ -41,6 +41,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
         private readonly ISqlRetryService _sqlRetryService;
         private readonly FhirPackageInstallJobConfiguration _configuration;
         private readonly int _refreshIntervalSeconds;
+        private readonly int _maxInitialDelaySeconds;
         private readonly ILogger<FhirPackageInstallJob> _logger;
 
         /// <summary>
@@ -65,6 +66,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _configuration = EnsureArg.IsNotNull(operationsConfiguration?.Value?.FhirPackageInstall, nameof(operationsConfiguration));
             _refreshIntervalSeconds = EnsureArg.IsNotNull(coreFeatures?.Value, nameof(coreFeatures)).SearchParameterCacheRefreshIntervalSeconds;
+            _maxInitialDelaySeconds = Math.Max(0, coreFeatures.Value.SearchParameterCacheRefreshMaxInitialDelaySeconds);
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -230,7 +232,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             string target = targetVersion.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
             var interval = TimeSpan.FromSeconds(_refreshIntervalSeconds);
             var timeout = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.CacheUpdateMaxWaitMultiplier);
-            var activeHostWindow = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.ActiveHostsEventsMultiplier);
+            var activeHostWindow = TimeSpan.FromSeconds(((double)_refreshIntervalSeconds * _configuration.ActiveHostsEventsMultiplier) + _maxInitialDelaySeconds);
             var stopwatch = Stopwatch.StartNew();
 
             while (stopwatch.Elapsed < timeout)
