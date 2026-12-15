@@ -67,12 +67,23 @@ steps:
       artifactType: 'container'
 
 - ${{ if eq(parameters.packageArtifacts, 'true') }}:
-  # https://eng.ms/docs/cloud-ai-platform/devdiv/one-engineering-system-1es/1es-docs/secure-supply-chain/ado-sbom-generator
-  - task: AzureArtifacts.manifest-generator-task.manifest-generator-task.ManifestGeneratorTask@1
-    displayName: 'SBOM Generation Task'
-    inputs:
-      BuildDropPath: '$(build.artifactStagingDirectory)'
-      BuildComponentPath: '$(Build.SourcesDirectory)'
+  - bash: |
+      set -euo pipefail
+      curl --fail --location --silent --show-error --retry 3 \
+        --output "$AGENT_TEMPDIRECTORY/sbom-tool" \
+        https://github.com/microsoft/sbom-tool/releases/download/v4.1.5/sbom-tool-linux-x64
+      echo "bf5d4f99bc98c119d549d08fc02ae92598a7a42772f17317c01031a92632e05b  $AGENT_TEMPDIRECTORY/sbom-tool" | sha256sum --check
+      chmod +x "$AGENT_TEMPDIRECTORY/sbom-tool"
+      "$AGENT_TEMPDIRECTORY/sbom-tool" generate \
+        -b "$BUILD_ARTIFACTSTAGINGDIRECTORY" \
+        -bc "$BUILD_SOURCESDIRECTORY" \
+        -pn "Microsoft FHIR Server" \
+        -pv "$PACKAGE_VERSION" \
+        -ps "Microsoft" \
+        -nsb "https://github.com/microsoft/fhir-server"
+    displayName: 'Generate SBOM'
+    env:
+      PACKAGE_VERSION: $(majorMinorPatch)
   - task: PublishBuildArtifacts@1
     displayName: 'Publish SBOM Artifacts'
     inputs:
