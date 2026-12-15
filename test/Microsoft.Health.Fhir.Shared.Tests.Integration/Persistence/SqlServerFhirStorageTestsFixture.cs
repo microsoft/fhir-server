@@ -283,7 +283,6 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 _fhirRequestContextAccessor,
                 importErrorSerializer,
                 new SqlStoreClient(SqlRetryService, NullLogger<SqlStoreClient>.Instance, SchemaInformation),
-                Substitute.For<IResourceWrapperFactory>(),
                 Parameters);
 
             // Create operation data store with real SqlQueueClient for reindex tests

@@ -465,6 +465,9 @@
   <data name="ExportParameterPathTraversalNotAllowed" xml:space="preserve">
     <value>The value '{0}' is not valid. Path traversal characters are not allowed.</value>
   </data>
+  <data name="InvalidExportContainerName" xml:space="preserve">
+    <value>The _container parameter is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number.</value>
+  </data>
   <data name="OAuth2ContentTypeMustBeFormUrlEncoded" xml:space="preserve">
     <value>Content-Type must be application/x-www-form-urlencoded.</value>
   </data>

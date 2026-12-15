@@ -87,6 +87,51 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Registration
             }));
         }
 
+        [Fact]
+        public void GivenOnlyAllowedHostsConfigured_WhenResolvingOptions_ThenOnlyConfiguredHostsAreAllowed()
+        {
+            using ServiceProvider provider = BuildProvider(new Dictionary<string, string>
+            {
+                ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = "forwarded.example",
+            });
+
+            ForwardedHeadersOptions options = provider.GetRequiredService<IOptions<ForwardedHeadersOptions>>().Value;
+
+            Assert.Equal(new[] { "forwarded.example" }, options.AllowedHosts);
+            Assert.Empty(options.KnownProxies);
+            Assert.Empty(options.KnownIPNetworks);
+        }
+
+        [Theory]
+        [InlineData("forwarded.example", "forwarded.example|/injected")]
+        [InlineData("*.example", "forwarded.example|/injected")]
+        [InlineData("other.example", "localhost|/injected")]
+        public async Task GivenAllowedHostsConfigured_WhenRequestHasForwardedHost_ThenHostIsAppliedOnlyWhenAllowed(
+            string allowedHost,
+            string expectedResult)
+        {
+            string body = await SendForwardedRequestAsync(
+                new Dictionary<string, string> { ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = allowedHost },
+                "10.0.0.4");
+
+            Assert.Equal(expectedResult, body);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("   ")]
+        [InlineData(null)]
+        public void GivenBlankAllowedHost_WhenBuildingTheServerGraph_ThenStartupFails(string value)
+        {
+            InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => BuildProvider(new Dictionary<string, string>
+            {
+                ["ASPNETCORE_FORWARDEDHEADERS_ENABLED"] = "true",
+                ["FhirServer:ForwardedHeaders:AllowedHosts:0"] = value,
+            }));
+            Assert.Contains("AllowedHosts", ex.Message);
+        }
+
         [Theory]
         [InlineData("FhirServer:ForwardedHeaders:KnownProxies:0", "10.0.0.4", "10.0.0.4", true)]
         [InlineData("FhirServer:ForwardedHeaders:KnownProxies:0", "10.0.0.4", "10.0.0.5", false)]

@@ -999,6 +999,15 @@ namespace Microsoft.Health.Fhir.Core {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Truncated search value for parameter &apos;{0}&apos;: a system, quantity code, or reference base URI is at or beyond the length the data store indexes. Evaluation is limited to the indexed prefix, which may return broader or incomplete search results..
+        /// </summary>
+        internal static string TruncatedSearchValue {
+            get {
+                return ResourceManager.GetString("TruncatedSearchValue", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to URI parameter &apos;{0}&apos; exceeds {1} characters. Evaluation is limited to the first {1} characters, which may return broader search results..
         /// </summary>
         internal static string LongUriSearchValue {
@@ -1949,6 +1958,15 @@ namespace Microsoft.Health.Fhir.Core {
         internal static string SmartScopeSearchParameterNotEnforceable {
             get {
                 return ResourceManager.GetString("SmartScopeSearchParameterNotEnforceable", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The granted SMART scope restricts access using the search parameter &apos;{0}&apos; with a code value that contains characters that are not supported. Token codes in SMART scopes may contain only characters from the Windows-1252 (Latin1) character set, excluding &apos;?&apos;..
+        /// </summary>
+        internal static string SmartScopeTokenCodeCharactersNotSupported {
+            get {
+                return ResourceManager.GetString("SmartScopeTokenCodeCharactersNotSupported", resourceCulture);
             }
         }
         

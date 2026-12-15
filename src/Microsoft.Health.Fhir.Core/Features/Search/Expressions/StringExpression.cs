@@ -22,12 +22,27 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
         /// <param name="value">The value.</param>
         /// <param name="ignoreCase">A flag indicating whether it's case and accent sensitive or not.</param>
         public StringExpression(StringOperator stringOperator, FieldName fieldName, int? componentIndex, string value, bool ignoreCase)
+            : this(stringOperator, fieldName, componentIndex, value, ignoreCase, requiresBinaryMatch: false)
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="StringExpression"/> class.
+        /// </summary>
+        /// <param name="stringOperator">The string operator.</param>
+        /// <param name="fieldName">The field name.</param>
+        /// <param name="componentIndex">The component index.</param>
+        /// <param name="value">The value.</param>
+        /// <param name="ignoreCase">A flag indicating whether it's case and accent sensitive or not.</param>
+        /// <param name="requiresBinaryMatch">A flag indicating whether an equality match must also be an exact binary match.</param>
+        public StringExpression(StringOperator stringOperator, FieldName fieldName, int? componentIndex, string value, bool ignoreCase, bool requiresBinaryMatch)
         {
             StringOperator = stringOperator;
             FieldName = fieldName;
             ComponentIndex = componentIndex;
             Value = value;
             IgnoreCase = ignoreCase;
+            RequiresBinaryMatch = requiresBinaryMatch;
         }
 
         /// <summary>
@@ -51,6 +66,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
         /// </summary>
         public bool IgnoreCase { get; }
 
+        /// <summary>
+        /// Gets a value indicating whether an equality match must also be an exact binary match. Linguistic collations
+        /// treat some distinct strings as equal (for example 'ß' and 'ss'); security constraints such as SMART scope
+        /// filters must not.
+        /// </summary>
+        public bool RequiresBinaryMatch { get; }
+
         public override TOutput AcceptVisitor<TContext, TOutput>(IExpressionVisitor<TContext, TOutput> visitor, TContext context)
         {
             EnsureArg.IsNotNull(visitor, nameof(visitor));
@@ -60,7 +82,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
 
         public override string ToString()
         {
-            return $"(String{StringOperator}{(IgnoreCase ? "IgnoreCase" : null)} {(ComponentIndex == null ? null : $"[{ComponentIndex}].")}{FieldName} '{Value}')";
+            return $"(String{StringOperator}{(IgnoreCase ? "IgnoreCase" : null)}{(RequiresBinaryMatch ? "Binary" : null)} {(ComponentIndex == null ? null : $"[{ComponentIndex}].")}{FieldName} '{Value}')";
         }
 
         public override void AddValueInsensitiveHashCode(ref HashCode hashCode)
@@ -70,6 +92,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
             hashCode.Add(FieldName);
             hashCode.Add(ComponentIndex);
             hashCode.Add(IgnoreCase);
+            hashCode.Add(RequiresBinaryMatch);
         }
 
         public override bool ValueInsensitiveEquals(Expression other)
@@ -78,7 +101,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
                    stringExpression.StringOperator == StringOperator &&
                    stringExpression.FieldName == FieldName &&
                    stringExpression.ComponentIndex == ComponentIndex &&
-                   stringExpression.IgnoreCase == IgnoreCase;
+                   stringExpression.IgnoreCase == IgnoreCase &&
+                   stringExpression.RequiresBinaryMatch == RequiresBinaryMatch;
         }
     }
 }
