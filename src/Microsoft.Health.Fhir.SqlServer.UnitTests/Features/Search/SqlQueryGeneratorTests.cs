@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -1561,6 +1561,58 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void GivenSmartScopeUnionAndIdTypeAndNumberFilters_WhenSqlGenerated_ThenIdFilterRestrictsTheTypeFilter(bool countOnly)
+    {
+        // Arrange - RiskAssessment?_id=abc&probability=0.5 with a SMART scope; _type is pushed down next to the union,
+        // _id is applied on the Resource table, and probability is split into Normal + Concatenation.
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-status");
+        var probabilityUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability");
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "RiskAssessment.status", ["RiskAssessment"]);
+        var probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, probabilityUrl, null, "RiskAssessment.prediction.probability", ["RiskAssessment"]);
+        var resourceType = new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType);
+        var id = new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id);
+
+        UnionExpression smartUnion = Expression.Union(
+            UnionOperator.All,
+            [CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)))]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        var sqlExpression = new SqlRootExpression(
+            [
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, smartUnion, SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.Equals(FieldName.Number, null, 0.5m)),
+                    SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.LessThanOrEqual(SqlFieldName.NumberLow, null, 0.5m)),
+                    SearchParamTableExpressionKind.Concatenation),
+            ],
+            [
+                Expression.SearchParameter(resourceType, Expression.StringEquals(FieldName.String, null, "RiskAssessment", false)),
+                Expression.SearchParameter(id, Expression.StringEquals(FieldName.String, null, "abc", false)),
+            ]);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(probabilityUrl).Returns((short)43);
+
+        // Act
+        var rewritten = (SqlRootExpression)sqlExpression.AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - the _id CTE joins the CTE emitted just before it, so the _type filter is not skipped.
+        string generatedSql = _strBuilder.ToString();
+        AssertEveryCteIsReferenced(generatedSql);
+        Match idCte = Regex.Match(generatedSql, @"\bcte(\d+) AS\s*\(\s*SELECT [^()]*?FROM dbo\.Resource\s+JOIN cte(\d+) ON ResourceTypeId = cte\d+\.T1");
+        Assert.True(idCte.Success, generatedSql);
+        Assert.Equal(int.Parse(idCte.Groups[1].Value) - 1, int.Parse(idCte.Groups[2].Value));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void GivenCompartmentUnionAndSmartScopeUnionWithQuantityFilter_WhenNumericRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheResult(bool countOnly)
     {
         // Arrange - fhirUser=Patient/123 with patient/Observation.rs?value-quantity=gt5, searching
@@ -2120,6 +2172,7 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             ["Practitioner"] = 2,
             ["Observation"] = 3,
             ["DiagnosticReport"] = 4,
+            ["RiskAssessment"] = 5,
         };
 
         _fhirModel.TryGetResourceTypeId(Arg.Any<string>(), out Arg.Any<short>())

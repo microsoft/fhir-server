@@ -901,7 +901,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindAll(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+            // After a union, CTE indexes no longer line up with table expressions, so restrict the CTE emitted just before this one.
+            int predecessorIndex = _unionVisited && searchParamTableExpression.ChainLevel == 0
+                ? _tableExpressionCounter - 1
+                : FindRestrictingPredecessorTableExpressionIndex();
 
             // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
             // where all data is aggregated.
