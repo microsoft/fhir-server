@@ -193,7 +193,7 @@ steps:
     SourceFolder: '$(Build.SourcesDirectory)'
     Contents: '**\*'
 
-- task: DropValidatorTask@0
+- task: DropValidatorTask@1
   displayName: 'SBOM Validator and Publisher Task'
   inputs:
     BuildDropPath: '$(Agent.TempDirectory)/artifacts/deploy'
