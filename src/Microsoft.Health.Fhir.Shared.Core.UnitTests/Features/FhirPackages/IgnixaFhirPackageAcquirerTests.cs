@@ -501,8 +501,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 {
                     await _serveTask;
                 }
-                catch (SocketException) when (_shutdown.IsCancellationRequested)
+                catch (SocketException ex) when (_shutdown.IsCancellationRequested)
                 {
+                    System.Diagnostics.Debug.WriteLine($"Ignoring expected socket exception during shutdown: {ex}");
                 }
 
                 _certificate.Dispose();
