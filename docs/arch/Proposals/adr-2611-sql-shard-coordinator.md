@@ -638,20 +638,116 @@ Two of the review's points change the plan (see the open questions and next step
 2. **Scale validation at 32–64 shards** before committing to the design, including the tail-latency model under
    correlated load.
 
+## Full-size experiment results (December 2026)
+
+The spike was run at full size against a single-database baseline with equal vCores. Both environments have since been
+torn down; all run data (harness results, Query Store, logs, metrics and configuration) was archived first.
+
+| | Sharded | Baseline |
+|---|---|---|
+| Databases | Catalog HS_Gen5_2 + 10 × HS_Gen5_8 shards (82 vCores) | 1 × HS_Gen5_80 (80 vCores) |
+| App tier | Container Apps, 8 replicas × 4 vCPU / 8 GiB | Same |
+| Data | 343.5 million resources, about 1 TB, deliberately cross-patient and loaded unsorted | Same dataset |
+| Image | `852f29188`, schema 126 (rerun after fixes; first run on `c51c7f26d4b3`) | Same |
+
+The harness ran two load sweeps, 300 s per step, at concurrency 32–512. Sweep A is a realistic mix of 30 call types with
+5% or 20% cross-shard transaction bundles. Sweep B is reweighted toward secondary-patient and pointer-path queries. Responses
+`408` and `409` were counted as errors and not retried.
+
+**Correctness.** The differential corpus returned the same results as the single database at full size: 489 of 489
+queries on data the load sweeps did not touch. Two mismatches were traced to a harness write that changed one
+Observation on the baseline only, so both servers were correct for their own data. Every sweep step had 0 bundle-span
+mismatches. The 5.5 million compartment pointers verified exact, with 0 missing and 0 orphans.
+
+**Load.** The sharded deployment loaded about 6.5–6.7K resources per second against 3.5–4.5K for the baseline. Shard
+CPU stayed under about 20%; the app tier was the limit.
+
+**Throughput.** Successful requests per second after the fixes:
+
+| Mix | c32 | c64 | c128 | c256 | c512 | Sharded / baseline |
+|---|---|---|---|---|---|---|
+| Sweep A, 5% cross-shard: sharded | 20.4 | 21.4 | 22.4 | 22.8 | 24.3 | 0.26–0.38× |
+| Sweep A, 5% cross-shard: baseline | 53.7 | 65.0 | 82.2 | 86.5 | 78.8 | |
+| Sweep A, 20% cross-shard: sharded | 16.7 | 21.0 | 18.4 | 21.0 | 23.1 | 0.22–0.34× |
+| Sweep A, 20% cross-shard: baseline | 59.4 | 70.4 | 84.3 | 81.8 | 67.2 | |
+| Sweep B (pointer stress): sharded | 12.7 | 14.7 | 14.3 | 15.5 | 19.4 | 0.12–0.14× |
+| Sweep B (pointer stress): baseline | 93.9 | 118.0 | 109.8 | 126.8 | 137.7 | |
+
+The fixes below raised sharded throughput by 8–51% on Sweep A and by 29–75% on Sweep B at c32–c128.
+
+**Latency by call type** (sharded p50 / baseline p50 at c32, Sweep A 5%):
+- **Parity (0.9–1.5×):** read by id, create and update, same-shard and cross-shard transaction bundles, Group and
+  participant changes. Single-shard work behaves like a smaller single database.
+- **Moderate (2–4×):** compartment search, `$everything`, sort, count, identifier lookup, `Patient.link`, narrow code
+  and date search. These pay one broadcast or one pointer hop.
+- **Severe (7–36×):** `_revinclude` onto Coverage (36×), Observation `_include` of subject (32×), secondary-patient
+  compartment search (23×), Coverage by subscriber (14×), external-reference search (11×) and `Group?member` (8×). These
+  combine a broadcast with pointer follow-ups or cross-shard include completion. At c512 the worst of them still time out
+  or fail for 14–99% of calls.
+
+**Why.** Two effects explain most of the gap:
+1. **Broadcast fixed cost.** A cross-patient search runs on 10 databases instead of one. Total index work is similar, but
+   parse, compile, plan and per-query overhead is paid 10 times, and at equal vCores that capacity is not available to other
+   requests.
+2. **Skew.** The hottest shard ran at 94–100% CPU from c32 onward while the shard mean was 59–96%, so one shard set the
+   throughput ceiling. Part of this was a harness query that always read the same 20 patients, but the pattern appeared at
+   every concurrency.
+
+**Cross-shard transactions.** In the full-size mixed load, cross-shard bundles ran at 0.9× the baseline's p50 at c32: the
+extra round trips measured on dev (see Performance trade-offs) were hidden by queueing.
+
+### Findings
+
+The full-size runs found 13 issues; 12 are fixed on `feature/patient-centric-sharding`.
+
+| Finding | Applies to | Fix |
+|---|---|---|
+| `ObservationBySubjectCodeDate` slow at high concurrency (p50 69 s at c512) | Sharded | Open |
+| Compile storm on the all-types Patient compartment query for pointer shards | Sharded | `671dac9b0` |
+| Pointer-shard patient search chose a row-goal plan | Sharded | `9b0a6d941` |
+| Cancel or timeout during `MergeResources` left an open transaction on a pooled connection; the heartbeat blocked behind it | Main | `d9d783f1d`, `6c28b35bc` |
+| Deadlock (1205) inside a transaction bundle returned `500` | Main | Fixed; now `409` |
+| Locator touch query scanned | Sharded | Schema 126 (`4ce81db57`) |
+| 60 s elastic transaction timeout aborted same-shard bundles at c512 | Sharded | 120 s, `408` (`17424a1b8`) |
+| Distributed transaction cancelled (1206) without a timeout returned `500` | Sharded | Retry, then `409` (`3e639b4c4`) |
+| Retry of a throttled (`429`) bundle entry reused consumed request and response streams | Main | `77beb24c2` |
+| Enlisted shard sessions stayed open 5–6.5 minutes after the client disconnected | Sharded | Unenlist on completion (`d849e3b7c`) |
+| A shard reached its 800-worker limit (Msg 10928) at c512 | Sharded | `SqlServer:Sharding:ShardMaxPoolSize` (`335848b90`) |
+| Type-scoped date searches skipped the bounded date-range rewrite and scanned millions of rows | Main | `06036c881` |
+| Harness computed the expected bundle shard span from the wrong patient | Harness | Fixed in the harness |
+
+Seven issues apply to today's single-database server, independent of sharding: four are fixed (the open-transaction
+leak, the deadlock `500`, the throttled-retry streams and the date-range rewrite), two are open (a row-goal plan that makes
+`Observation?subject=X&_count=1` take about 170 s at scale, and `$import` dropping or duplicating NDJSON lines that span
+multi-byte UTF-8 boundaries), and one is unconfirmed (`$import` read phase not retrying execution timeouts).
+
+### Conclusions
+
+- Patient-centric placement is **functionally correct** at 1 TB on a deliberately messy, cross-patient dataset, and
+  cross-shard transactions work through elastic transactions with no partial outcomes.
+- It **removes the 128 TB ceiling**, loads faster than one database, and keeps writes, reads by id and transactions at
+  parity.
+- At equal vCores it delivers **0.26–0.38× the baseline's throughput on a realistic mix and 0.12–0.14× on a pointer-heavy
+  mix**. Cross-patient search with includes, revincludes or pointer follow-ups is 7–36× slower at the median.
+- The direction stands, but this ADR should not be accepted for production until cross-patient cost per vCore improves
+  materially, 32–64 shard behavior matches the tail-latency model, and online bucket moves work.
+
 ## Performance trade-offs vs. a single SQL database
 
 | Workload | Effect |
 |---|---|
 | Single-patient reads and searches, `$everything`, SMART patient apps | Same or better, because each shard is smaller |
-| Selective cross-patient search (code, location, provider) | About N times the per-query fixed cost, plus tail-latency amplification: broadcast time is distributed as F^N, so at N = 10 the median equals the single-database p93. Total index work stays about the same because each shard holds 1/N of the data |
+| Selective cross-patient search (code, location, provider) | About N times the per-query fixed cost, plus tail-latency amplification: broadcast time is distributed as F^N, so at N = 10 the median equals the single-database p93. Total index work stays about the same because each shard holds 1/N of the data. Measured at N = 10: p50 2–4× the baseline for plain broadcasts, 7–36× with includes, revincludes or pointer follow-ups |
+| Overall throughput at equal vCores (measured, 10 shards) | 0.26–0.38× the single database on a realistic mix, 0.12–0.14× on a pointer-heavy mix. The hottest shard saturates first |
 | Broad scans, `_total=accurate`, analytics-style search | Parallelism across N shards can make these faster than today |
-| Writes | Single shard, roughly the same as today; reference-type writes cost N; writes that add a second patient add one pointer write |
+| Writes | Single shard, roughly the same as today (measured 0.9–1.0× p50 at c32); reference-type writes cost N; writes that add a second patient add one pointer write. Bulk load was about 1.6× faster than one database |
 | Single-patient transaction bundles | Same as today (atomic on one shard) |
 | Cross-shard transaction bundles | Atomic through elastic transactions, with locks held on every participant until commit. Measured cost: about 1.45 times single-shard `MergeResources` latency (p50 21 → 31 ms) and twice the lock hold time; simple two-row transactions add about 8–10 ms at p50. End to end on the dev environment (2 Hyperscale shards vs. one database), a warm two-entry cross-shard bundle took p50 172 ms vs. 85 ms. Per-call SQL latency was the same (about 5 ms). The extra time came from about 5 more round trips (locator, pointer and home-shard lookups; 25–35 ms), opening, enlisting and promoting the second shard's connection (15–20 ms), and the two-phase commit (about 22 ms). Mixed cross-shard bundles from the dev write tests (creates, conditional references and updates) took p50 630 vs. 429 ms |
 | Read by client-assigned ID for compartment resources | Up to 2 hops (locator) |
 
 ## Status
-Proposed
+Proposed. The full-size spike is complete (see Full-size experiment results). Acceptance waits on the gating work in
+Next steps.
 
 ## Consequences
 
@@ -663,6 +759,11 @@ Proposed
 
 ### Negative / risks
 - Every cross-patient search fans out, which multiplies DTU/vCore cost by about N for selective queries and amplifies tail latency.
+  At 10 shards and equal vCores this cut overall throughput to 0.26–0.38× of one database on a realistic mix.
+- Load skew matters more than total vCores: one hot shard saturated at 94–100% CPU while the mean was far lower, and a single
+  shard hit its worker limit. Per-shard connection pools (`ShardMaxPoolSize`) and MAXDOP need tuning per deployment.
+- Distributed transactions add new failure modes. The spike found and fixed enlisted sessions left open after client
+  disconnect, and cancelled distributed transactions (1206) that needed retry handling.
 - Reference-type replicas are written synchronously, but a failed replica write is repaired in the background. Until it is repaired, a join against that replica can return stale results.
 - Cross-shard transactions depend on elastic transactions from .NET on Linux against Hyperscale. The spike proved that this
   works, but the documentation still describes only .NET Framework, so Azure SQL team support must be confirmed.
@@ -692,9 +793,8 @@ Proposed
 10. Above what pointer fan-out should a patient-scoped search broadcast to all shards instead of following its pointers?
 
 ### Next steps
-1. **Spike:** run 2–4 local shards with `ShardedSearchService` and `ShardedFhirDataStore`, a static shard map, broadcast search
-   with `(sid, shard)` merge, replicated reference types, and compartment pointers. Measure fan-out overhead and p50/p99
-   against the F^N tail-latency model, using the E2E search suites and a large-scale test dataset.
+1. **Spike (done; see Full-size experiment results).** Built on 2–3 local shards, then validated on 2 and 10 Hyperscale
+   shards against a single-database baseline with about 1 TB of cross-patient data.
 2. **Elastic transaction spike (done: go; see section 5).** Remaining: failover injection and confirming support with the
    Azure SQL team. Original scope: run the
    Linux container image against two Hyperscale databases on one logical server, then on two servers joined by a
@@ -706,3 +806,12 @@ Proposed
 5. Validate at 32–64 shards: broadcast latency against the F^N model under correlated load, catalog and connection
    load, and import throughput per shard and per app replica.
 6. Design account-configurable placement rules, and how the re-home job applies a rule change to existing data.
+7. Port the four fixes that apply to today's single-database server (open-transaction leak, deadlock `500`, throttled
+   bundle retry, type-scoped date range), and fix the two open ones (row-goal plan for `subject` with `_count=1`, and
+   `$import` multi-byte line splitting).
+8. Reduce cross-patient cost per vCore before any acceptance decision: lower per-shard fixed cost (plan reuse, smaller query
+   shapes), batch pointer follow-ups further, prune broadcasts with placement rules, and fix the open
+   `ObservationBySubjectCodeDate` plan.
+9. Address skew: tune `ShardMaxPoolSize` (suggested starting point 40–50 for 8 pods on 8-vCore shards) and shard MAXDOP
+   (2–4), and evaluate hedged reads.
+10. Build online bucket moves and the re-home job (section 7), the main remaining engineering risk.
