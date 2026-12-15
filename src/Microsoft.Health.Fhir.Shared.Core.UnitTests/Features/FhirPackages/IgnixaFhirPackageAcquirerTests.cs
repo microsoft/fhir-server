@@ -532,6 +532,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 }
                 catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
                 {
+                    // Expected during shutdown: cancellation is used to stop the listener loop.
                 }
                 catch (SocketException) when (_shutdown.IsCancellationRequested)
                 {
