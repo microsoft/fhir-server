@@ -38,6 +38,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
         private const int MaxConcurrentInstallAttempts = 3;
         private readonly IServiceProvider _services;
         private readonly ISearchParameterStatusManager _statusManager;
+        private readonly ISqlRetryService _sqlRetryService;
         private readonly FhirPackageInstallJobConfiguration _configuration;
         private readonly int _refreshIntervalSeconds;
         private readonly ILogger<FhirPackageInstallJob> _logger;
@@ -47,18 +48,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
         /// </summary>
         /// <param name="services">The job scope, used to resolve the optional package feature at execution time.</param>
         /// <param name="statusManager">Checks cache convergence across active hosts.</param>
+        /// <param name="sqlRetryService">Reads the SQL Server clock used for cache events.</param>
         /// <param name="operationsConfiguration">The package queue and convergence settings.</param>
         /// <param name="coreFeatures">The SearchParameter cache refresh interval.</param>
         /// <param name="logger">The job logger.</param>
         public FhirPackageInstallJob(
             IServiceProvider services,
             ISearchParameterStatusManager statusManager,
+            ISqlRetryService sqlRetryService,
             IOptions<OperationsConfiguration> operationsConfiguration,
             IOptions<CoreFeatureConfiguration> coreFeatures,
             ILogger<FhirPackageInstallJob> logger)
         {
             _services = EnsureArg.IsNotNull(services, nameof(services));
             _statusManager = EnsureArg.IsNotNull(statusManager, nameof(statusManager));
+            _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _configuration = EnsureArg.IsNotNull(operationsConfiguration?.Value?.FhirPackageInstall, nameof(operationsConfiguration));
             _refreshIntervalSeconds = EnsureArg.IsNotNull(coreFeatures?.Value, nameof(coreFeatures)).SearchParameterCacheRefreshIntervalSeconds;
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
@@ -222,7 +226,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             IFhirPackageInstallVerifier verifier,
             CancellationToken cancellationToken)
         {
-            DateTime updateEventsSince = DateTime.UtcNow;
+            DateTime? updateEventsSince = null;
             string target = targetVersion.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
             var interval = TimeSpan.FromSeconds(_refreshIntervalSeconds);
             var timeout = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.CacheUpdateMaxWaitMultiplier);
@@ -231,9 +235,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
 
             while (stopwatch.Elapsed < timeout)
             {
+                using var cmd = new SqlCommand("SELECT GETUTCDATE()");
+                DateTime databaseNow = (await cmd.ExecuteReaderAsync(_sqlRetryService, reader => reader.GetDateTime(0), _logger, cancellationToken))[0];
+                updateEventsSince ??= databaseNow;
                 CacheConsistencyResult consistency = await _statusManager.CheckCacheConsistencyAsync(
-                    updateEventsSince,
-                    DateTime.UtcNow.Subtract(activeHostWindow),
+                    updateEventsSince.Value,
+                    databaseNow.Subtract(activeHostWindow),
                     cancellationToken,
                     SearchParameterCacheFingerprint.UpdateProcessName);
 

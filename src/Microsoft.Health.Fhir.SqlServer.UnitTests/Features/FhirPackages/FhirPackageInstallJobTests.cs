@@ -9,7 +9,9 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
@@ -19,6 +21,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.FhirPackages;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
@@ -41,7 +44,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
         private readonly IFhirPackageInstaller _installer = Substitute.For<IFhirPackageInstaller>();
         private readonly IFhirPackageInstallVerifier _verifier = Substitute.For<IFhirPackageInstallVerifier>();
         private readonly ISearchParameterStatusManager _statusManager = Substitute.For<ISearchParameterStatusManager>();
+        private readonly ISqlRetryService _sqlRetryService = Substitute.For<ISqlRetryService>();
         private readonly ISearchParameterDefinitionManager _definitions = Substitute.For<ISearchParameterDefinitionManager>();
+        private readonly FhirPackageInstallJobConfiguration _configuration = new FhirPackageInstallJobConfiguration
+        {
+            CacheUpdateMaxWaitMultiplier = 1,
+            ActiveHostsEventsMultiplier = 1,
+        };
         private readonly FhirPackageEntry _entryA = new FhirPackageEntry("package/a.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackageEntry _entryB = new FhirPackageEntry("package/b.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackage _package;
@@ -55,6 +64,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             _definitions.AllSearchParameters.Returns(Array.Empty<SearchParameterInfo>());
             _definitions.SearchParameterHashMap.Returns(new Dictionary<string, string>());
             _acquirer.AcquireAsync("example.package", "1.0.0", "trusted", Arg.Any<CancellationToken>()).Returns(_package);
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>())
+                .Returns(new[] { new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified) });
 
             var services = new ServiceCollection()
                 .AddSingleton(_acquirer)
@@ -64,18 +81,55 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
                 .BuildServiceProvider();
             var operations = new OperationsConfiguration
             {
-                FhirPackageInstall = new FhirPackageInstallJobConfiguration
-                {
-                    CacheUpdateMaxWaitMultiplier = 1,
-                    ActiveHostsEventsMultiplier = 1,
-                },
+                FhirPackageInstall = _configuration,
             };
             _job = new FhirPackageInstallJob(
                 services,
                 _statusManager,
+                _sqlRetryService,
                 Options.Create(operations),
                 Options.Create(new CoreFeatureConfiguration { SearchParameterCacheRefreshIntervalSeconds = 1 }),
                 NullLogger<FhirPackageInstallJob>.Instance);
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(1)]
+        public async Task GivenAWorkerClockSkew_WhenWaitingForConvergence_ThenCutoffsUseTheSqlClock(int skewDays)
+        {
+            // Arrange
+            DateTime sqlNow = DateTime.UtcNow.AddDays(skewDays);
+            DateTime nextSqlNow = sqlNow.AddSeconds(30);
+            _configuration.CacheUpdateMaxWaitMultiplier = 3;
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Installed());
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Is<SqlCommand>(cmd => cmd.CommandText == "SELECT GETUTCDATE()"),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    false)
+                .Returns(new[] { sqlNow }, new[] { nextSqlNow });
+            string proof = LastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) +
+                "|" + SearchParameterCacheFingerprint.Calculate(_definitions);
+            _statusManager.CheckCacheConsistencyAsync(
+                    Arg.Any<DateTime>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<CancellationToken>(),
+                    SearchParameterCacheFingerprint.UpdateProcessName)
+                .Returns(
+                    new CacheConsistencyResult { IsConsistent = false },
+                    new CacheConsistencyResult { IsConsistent = true, SearchParameterVersion = proof });
+
+            // Act
+            FhirPackageInstallJobResult result = await ExecuteAsync();
+
+            // Assert
+            Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                sqlNow, sqlNow.AddSeconds(-1), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                sqlNow, nextSqlNow.AddSeconds(-1), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
         }
 
         [Fact]
