@@ -1600,6 +1600,49 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(0, statistics["clientCancellations"].Value<int>());
         }
 
+        [Fact]
+        public async Task GivenAParallelTransaction_WhenASiblingFailsInternally_ThenCancelledEntriesAreCountedAsServiceTimeouts()
+        {
+            const int numberOfEntries = 2;
+
+            _bundleConfiguration.TransactionDefaultProcessingLogic = BundleProcessingLogic.Parallel;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            Hl7.Fhir.Model.Bundle bundle = CreateTransactionBundle("/Patient", "/Patient");
+
+            int runningEntries = 0;
+            var allEntriesRunning = new System.Threading.Tasks.TaskCompletionSource(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(callInfo =>
+                {
+                    callInfo.Arg<RouteContext>().Handler = async context =>
+                    {
+                        if (Interlocked.Increment(ref runningEntries) == 1)
+                        {
+                            // The first entry fails inside the service once its sibling is running, which cancels the sibling.
+                            await allEntriesRunning.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                            await WriteOperationOutcomeAsync(context, StatusCodes.Status500InternalServerError, OperationOutcome.IssueType.Exception, "Internal failure.");
+                            return;
+                        }
+
+                        allEntriesRunning.TrySetResult();
+                        await WaitForCancellationAndReturnRequestTimeoutAsync(context);
+                    };
+                });
+
+            var logger = new CapturingLogger();
+            BundleHandler bundleHandler = CreateBundleHandler(logger);
+
+            await Assert.ThrowsAsync<FhirTransactionFailedException>(() => bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default));
+
+            JObject statistics = JObject.Parse(logger.Messages.Single(m => m.Contains("\"bundleStatistics\"", StringComparison.Ordinal)));
+            Assert.Equal(numberOfEntries, statistics["errors"].Value<int>());
+            Assert.Equal(1, statistics["serviceTimeouts"].Value<int>());
+            Assert.Equal(0, statistics["customerErrors"].Value<int>());
+            Assert.Equal(0, statistics["clientCancellations"].Value<int>());
+        }
+
         private async System.Threading.Tasks.Task<JObject> RunBatchAndGetStatisticsAsync(int numberOfEntries, CancellationToken cancellationToken)
         {
             var bundle = new Hl7.Fhir.Model.Bundle { Type = BundleType.Batch };
