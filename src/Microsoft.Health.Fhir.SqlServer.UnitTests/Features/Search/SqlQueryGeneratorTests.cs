@@ -1262,6 +1262,205 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         Assert.DoesNotContain(VLatest.QuantitySearchParam.SingleValue.Metadata.Name, generatedSql);
     }
 
+    [Theory]
+    [InlineData(1, false, true)]
+    [InlineData(1, false, false)]
+    [InlineData(2, false, true)]
+    [InlineData(2, false, false)]
+    [InlineData(2, true, true)]
+    [InlineData(2, true, false)]
+    public void GivenSmartScopeUnionWithQuantityFilterAndSearchWithMultipleFilters_WhenNumericRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheResult(
+        int scopeLegs,
+        bool includeCategory,
+        bool countOnly)
+    {
+        // Arrange - system/Observation.rs?value-quantity=gt5 (optionally plus system/Observation.rs?category=vital-signs)
+        // with Observation?code=8867-4&status=final&value-quantity=gt10 (optionally &category=vital-signs, which crosses
+        // the INNER JOIN threshold of more than five table expressions).
+        var codeUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-code");
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-status");
+        var categoryUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-category");
+        var valueQuantityUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-value-quantity");
+        var code = new SearchParameterInfo("code", "code", SearchParamType.Token, codeUrl, null, "Observation.code", ["Observation"]);
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "Observation.status", ["Observation"]);
+        var category = new SearchParameterInfo("category", "category", SearchParamType.Token, categoryUrl, null, "Observation.category", ["Observation"]);
+        var valueQuantity = new SearchParameterInfo("value-quantity", "value-quantity", SearchParamType.Quantity, valueQuantityUrl, null, "Observation.value", ["Observation"]);
+
+        List<Expression> scopes = [CreateSmartScopeAnd(Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 5m)))];
+        if (scopeLegs > 1)
+        {
+            scopes.Add(CreateSmartScopeAnd(Expression.SearchParameter(category, Expression.StringEquals(FieldName.TokenCode, null, "vital-signs", false))));
+        }
+
+        UnionExpression smartUnion = Expression.Union(UnionOperator.All, scopes);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        List<SearchParamTableExpression> tableExpressions =
+        [
+            new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+            new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(code, Expression.StringEquals(FieldName.TokenCode, null, "8867-4", false)), SearchParamTableExpressionKind.Normal),
+            new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)), SearchParamTableExpressionKind.Normal),
+        ];
+        if (includeCategory)
+        {
+            tableExpressions.Add(new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(category, Expression.StringEquals(FieldName.TokenCode, null, "vital-signs", false)), SearchParamTableExpressionKind.Normal));
+        }
+
+        tableExpressions.Add(new SearchParamTableExpression(QuantityQueryGenerator.Instance, Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 10m)), SearchParamTableExpressionKind.Normal));
+
+        SqlRootExpression sqlExpression = new(tableExpressions, []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(codeUrl).Returns((short)39);
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(categoryUrl).Returns((short)42);
+        _fhirModel.GetSearchParamId(valueQuantityUrl).Returns((short)44);
+
+        // Act
+        var rewritten = (SqlRootExpression)sqlExpression.AcceptVisitor(NumericRangeRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - each CTE must feed a later CTE (or the final select); an unreferenced CTE is a filter that was silently dropped.
+        string generatedSql = _strBuilder.ToString();
+        AssertEveryCteIsReferenced(generatedSql);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void GivenSmartScopeUnionWithQuantityFilterAndInclude_WhenNumericRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheFilteredData(int scopeLegs)
+    {
+        // Arrange - system/Observation.rs?value-quantity=gt5 (optionally plus system/Observation.rs?category=vital-signs)
+        // with Observation?code=8867-4&status=final&value-quantity=gt10&_include=Observation:subject. The include replays the
+        // SMART scope union in a second statement, which rewinds the CTE counter.
+        var codeUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-code");
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-status");
+        var categoryUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-category");
+        var valueQuantityUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-value-quantity");
+        var subjectUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
+        var code = new SearchParameterInfo("code", "code", SearchParamType.Token, codeUrl, null, "Observation.code", ["Observation"]);
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "Observation.status", ["Observation"]);
+        var category = new SearchParameterInfo("category", "category", SearchParamType.Token, categoryUrl, null, "Observation.category", ["Observation"]);
+        var valueQuantity = new SearchParameterInfo("value-quantity", "value-quantity", SearchParamType.Quantity, valueQuantityUrl, null, "Observation.value", ["Observation"]);
+        var subject = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, subjectUrl, null, "Observation.subject", ["Patient"]);
+
+        List<Expression> scopes = [CreateSmartScopeAnd(Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 5m)))];
+        if (scopeLegs > 1)
+        {
+            scopes.Add(CreateSmartScopeAnd(Expression.SearchParameter(category, Expression.StringEquals(FieldName.TokenCode, null, "vital-signs", false))));
+        }
+
+        UnionExpression smartUnion = Expression.Union(UnionOperator.All, scopes);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        var include = new IncludeExpression(["Observation"], subject, "Observation", "Patient", null, false, false, false);
+        SqlRootExpression sqlExpression = new(
+            [
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(code, Expression.StringEquals(FieldName.TokenCode, null, "8867-4", false)), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(QuantityQueryGenerator.Instance, Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 10m)), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(IncludeQueryGenerator.Instance, include, SearchParamTableExpressionKind.Include),
+            ],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetResourceTypeId("Patient").Returns((short)1);
+        _fhirModel.GetSearchParamId(codeUrl).Returns((short)39);
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(categoryUrl).Returns((short)42);
+        _fhirModel.GetSearchParamId(valueQuantityUrl).Returns((short)44);
+        _fhirModel.GetSearchParamId(subjectUrl).Returns((short)45);
+
+        // Act - NumericRangeRewriter runs before IncludeRewriter adds the include limit and union entries.
+        var rewritten = (SqlRootExpression)sqlExpression.AcceptVisitor(NumericRangeRewriter.Instance, null);
+        rewritten = new SqlRootExpression(
+            [
+                .. rewritten.SearchParamTableExpressions,
+                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
+                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
+            ],
+            rewritten.ResourceTableExpressions);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], IncludeCount = 10, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - the statement that fills @FilteredData must use every filter; the include statement is checked separately
+        // because its replayed scope CTEs are not all referenced.
+        string generatedSql = _strBuilder.ToString();
+        string insertFilteredData = "INSERT INTO @FilteredData";
+        int insertIndex = generatedSql.IndexOf(insertFilteredData, StringComparison.Ordinal);
+        Assert.True(insertIndex >= 0, generatedSql);
+        int filterStatementEnd = generatedSql.IndexOf('\n', insertIndex);
+        AssertEveryCteIsReferenced(generatedSql.Substring(0, filterStatementEnd));
+        Assert.Contains("SELECT * FROM @FilteredData", generatedSql, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1, false, true)]
+    [InlineData(1, false, false)]
+    [InlineData(2, false, true)]
+    [InlineData(2, false, false)]
+    [InlineData(2, true, true)]
+    [InlineData(2, true, false)]
+    public void GivenSmartScopeUnionAndSearchWithBoundedDateRange_WhenDateTimeBoundedRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheResult(
+        int scopeLegs,
+        bool includeStatus,
+        bool countOnly)
+    {
+        // Arrange - system/Observation.rs?category=vital-signs (optionally plus system/Observation.rs?status=final) with
+        // Observation?code=8867-4&date=ge2024-01-01&date=lt2024-02-01 (optionally &status=final, which crosses the INNER JOIN
+        // threshold of more than five table expressions). No numeric filter is involved; the date range is split into Normal + Concatenation.
+        var codeUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-code");
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-status");
+        var categoryUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-category");
+        var dateUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-date");
+        var code = new SearchParameterInfo("code", "code", SearchParamType.Token, codeUrl, null, "Observation.code", ["Observation"]);
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "Observation.status", ["Observation"]);
+        var category = new SearchParameterInfo("category", "category", SearchParamType.Token, categoryUrl, null, "Observation.category", ["Observation"]);
+        var date = new SearchParameterInfo("date", "date", SearchParamType.Date, dateUrl, null, "Observation.effective", ["Observation"]);
+
+        List<Expression> scopes = [CreateSmartScopeAnd(Expression.SearchParameter(category, Expression.StringEquals(FieldName.TokenCode, null, "vital-signs", false)))];
+        if (scopeLegs > 1)
+        {
+            scopes.Add(CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false))));
+        }
+
+        UnionExpression smartUnion = Expression.Union(UnionOperator.All, scopes);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        List<SearchParamTableExpression> tableExpressions =
+        [
+            new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+            new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(code, Expression.StringEquals(FieldName.TokenCode, null, "8867-4", false)), SearchParamTableExpressionKind.Normal),
+        ];
+        if (includeStatus)
+        {
+            tableExpressions.Add(new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)), SearchParamTableExpressionKind.Normal));
+        }
+
+        tableExpressions.Add(new SearchParamTableExpression(
+            DateTimeQueryGenerator.Instance,
+            Expression.SearchParameter(
+                date,
+                Expression.And(
+                    Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero)),
+                    Expression.LessThan(FieldName.DateTimeStart, null, new DateTimeOffset(2024, 2, 1, 0, 0, 0, TimeSpan.Zero)))),
+            SearchParamTableExpressionKind.Normal));
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(codeUrl).Returns((short)39);
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(categoryUrl).Returns((short)42);
+        _fhirModel.GetSearchParamId(dateUrl).Returns((short)45);
+
+        // Act
+        var rewritten = (SqlRootExpression)new SqlRootExpression(tableExpressions, []).AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - the date range was split, and no filter was silently dropped.
+        Assert.Contains(rewritten.SearchParamTableExpressions, t => t.Kind == SearchParamTableExpressionKind.Concatenation);
+        AssertEveryCteIsReferenced(_strBuilder.ToString());
+    }
+
     [Fact]
     public void GivenSmartScopeUnion_WhenDirectNumericPredicateIsSplit_ThenBothBranchesJoinTheSameInput()
     {
@@ -1305,6 +1504,116 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         MatchCollection numberJoins = Regex.Matches(generatedSql, @"FROM dbo\.NumberSearchParam\s+WHERE EXISTS \(SELECT \* FROM (cte\d+) WHERE");
         Assert.Equal(2, numberJoins.Count);
         Assert.Equal(numberJoins[0].Groups[1].Value, numberJoins[1].Groups[1].Value);
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(2, false)]
+    public void GivenSmartScopeUnionFollowedByFilterAndSplitNumericPredicate_WhenSqlGenerated_ThenEveryFilterRestrictsTheResult(int scopeLegs, bool countOnly)
+    {
+        // Arrange - RiskAssessment?status=final&probability=0.5 after a SMART union; the probability predicate is split into Normal + Concatenation.
+        var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-status");
+        var probabilityUrl = new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability");
+        var status = new SearchParameterInfo("status", "status", SearchParamType.Token, statusUrl, null, "RiskAssessment.status", ["RiskAssessment"]);
+        var probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, probabilityUrl, null, "RiskAssessment.prediction.probability", ["RiskAssessment"]);
+
+        List<Expression> scopes = [CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)))];
+        if (scopeLegs > 1)
+        {
+            scopes.Add(CreateSmartScopeAnd(Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "amended", false))));
+        }
+
+        UnionExpression smartUnion = Expression.Union(UnionOperator.All, scopes);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        SqlRootExpression sqlExpression = new(
+            [
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)), SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.Equals(FieldName.Number, null, 0.5m)),
+                    SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    NumberQueryGenerator.Instance,
+                    Expression.SearchParameter(probability, Expression.LessThanOrEqual(SqlFieldName.NumberLow, null, 0.5m)),
+                    SearchParamTableExpressionKind.Concatenation),
+            ],
+            []);
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(statusUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(probabilityUrl).Returns((short)43);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(sqlExpression, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert - both probability branches restrict the status CTE, and no filter is left unreferenced.
+        string generatedSql = _strBuilder.ToString();
+        AssertEveryCteIsReferenced(generatedSql);
+        MatchCollection numberJoins = Regex.Matches(generatedSql, @"FROM dbo\.NumberSearchParam\s+WHERE EXISTS \(SELECT \* FROM (cte\d+) WHERE");
+        Assert.Equal(2, numberJoins.Count);
+        Assert.Equal(numberJoins[0].Groups[1].Value, numberJoins[1].Groups[1].Value);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GivenCompartmentUnionAndSmartScopeUnionWithQuantityFilter_WhenNumericRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheResult(bool countOnly)
+    {
+        // Arrange - fhirUser=Patient/123 with patient/Observation.rs?value-quantity=gt5, searching
+        // Observation?category=vital-signs&code=8867-4&status=final&method=auto&combo-code=8867-4&data-absent-reason=unknown&value-quantity=gt10.
+        var subjectUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
+        var performerUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-performer");
+        var valueQuantityUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-value-quantity");
+        var subject = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, subjectUrl, null, "Observation.subject", ["Patient"]);
+        var performer = new SearchParameterInfo("performer", "performer", SearchParamType.Reference, performerUrl, null, "Observation.performer", ["Patient"]);
+        var valueQuantity = new SearchParameterInfo("value-quantity", "value-quantity", SearchParamType.Quantity, valueQuantityUrl, null, "Observation.value", ["Observation"]);
+
+        UnionExpression compartmentUnion = Expression.Union(
+            UnionOperator.All,
+            [
+                Expression.SearchParameter(subject, Expression.StringEquals(FieldName.ReferenceResourceId, null, "123", false)),
+                Expression.SearchParameter(performer, Expression.StringEquals(FieldName.ReferenceResourceId, null, "123", false)),
+            ]);
+        UnionExpression smartUnion = Expression.Union(
+            UnionOperator.All,
+            [CreateSmartScopeAnd(Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 5m)))]);
+        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+
+        List<SearchParamTableExpression> tableExpressions =
+        [
+            new SearchParamTableExpression(ReferenceQueryGenerator.Instance, Expression.And(compartmentUnion), SearchParamTableExpressionKind.Normal),
+            new SearchParamTableExpression(QuantityQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
+        ];
+
+        short tokenParameterId = 50;
+        foreach ((string name, string value) in new[] { ("category", "vital-signs"), ("code", "8867-4"), ("status", "final"), ("method", "auto"), ("combo-code", "8867-4"), ("data-absent-reason", "unknown") })
+        {
+            var url = new Uri($"http://hl7.org/fhir/SearchParameter/Observation-{name}");
+            var parameter = new SearchParameterInfo(name, name, SearchParamType.Token, url, null, $"Observation.{name}", ["Observation"]);
+            _fhirModel.GetSearchParamId(url).Returns(tokenParameterId++);
+            tableExpressions.Add(new SearchParamTableExpression(
+                TokenQueryGenerator.Instance,
+                Expression.SearchParameter(parameter, Expression.StringEquals(FieldName.TokenCode, null, value, false)),
+                SearchParamTableExpressionKind.Normal));
+        }
+
+        tableExpressions.Add(new SearchParamTableExpression(QuantityQueryGenerator.Instance, Expression.SearchParameter(valueQuantity, Expression.GreaterThan(FieldName.Quantity, null, 10m)), SearchParamTableExpressionKind.Normal));
+
+        ConfigureResourceTypeIds();
+        _fhirModel.GetSearchParamId(subjectUrl).Returns((short)40);
+        _fhirModel.GetSearchParamId(performerUrl).Returns((short)41);
+        _fhirModel.GetSearchParamId(valueQuantityUrl).Returns((short)44);
+
+        // Act
+        var rewritten = (SqlRootExpression)new SqlRootExpression(tableExpressions, []).AcceptVisitor(NumericRangeRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+
+        // Assert
+        AssertEveryCteIsReferenced(_strBuilder.ToString());
     }
 
     [Fact]
@@ -1783,6 +2092,16 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         Assert.All(membership.ConditionalRules, rule => Assert.Equal("Device", rule.ResourceType));
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference);
         Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot);
+    }
+
+    private static void AssertEveryCteIsReferenced(string generatedSql)
+    {
+        foreach (Match definition in Regex.Matches(generatedSql, @"\b(cte\d+) AS\s*\("))
+        {
+            string cte = definition.Groups[1].Value;
+            int references = Regex.Matches(generatedSql, $@"\b{cte}\b").Count;
+            Assert.True(references > 1, $"{cte} is never referenced:{Environment.NewLine}{generatedSql}");
+        }
     }
 
     private static MultiaryExpression CreateSmartScopeAnd(Expression predicate)

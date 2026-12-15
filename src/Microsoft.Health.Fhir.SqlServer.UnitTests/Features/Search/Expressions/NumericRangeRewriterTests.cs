@@ -303,22 +303,27 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             Assert.Same(stringExpr, result.SearchParamTableExpressions[2].Predicate);
         }
 
-        [Fact]
-        public void GivenSmartScopeUnionWithNumericFilter_WhenRewritten_ThenTableExpressionIsReplacedByRangeVersion()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public void GivenSmartScopeUnionWithNumericFilter_WhenRewritten_ThenTableExpressionIsReplacedByRangeVersion(int chainLevel)
         {
             // Arrange
             var leg = Expression.And(Expression.GreaterThan(FieldName.Number, null, 5));
             leg.IsSmartV2UnionExpressionForScopesSearchParameters = true;
             var smartUnion = Expression.Union(UnionOperator.All, [leg]);
             smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
-            var sqlRoot = CreateSqlRootWithExpression(Expression.And(smartUnion));
+            var sqlRoot = new SqlRootExpression(
+                [new SearchParamTableExpression(null, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal, chainLevel)],
+                new System.Collections.Generic.List<SearchParameterExpressionBase>());
 
             // Act
             var result = (SqlRootExpression)sqlRoot.AcceptVisitor(NumericRangeRewriter.Instance, null);
 
-            // Assert - a single table expression, keeping its kind, with the range predicate inside the SMART union.
+            // Assert - a single table expression, keeping its kind and chain level, with the range predicate inside the SMART union.
             SearchParamTableExpression tableExpression = Assert.Single(result.SearchParamTableExpressions);
             Assert.Equal(SearchParamTableExpressionKind.Normal, tableExpression.Kind);
+            Assert.Equal(chainLevel, tableExpression.ChainLevel);
             var union = (UnionExpression)Assert.Single(((MultiaryExpression)tableExpression.Predicate).Expressions);
             Assert.True(union.IsSmartV2UnionExpressionForScopesSearchParameters);
             var rewrittenLeg = (MultiaryExpression)Assert.Single(union.Expressions);

@@ -753,8 +753,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // cannot be looked up by CTE index; reuse the input of the Normal half it was split from instead.
                 bool splitFromPreviousNormal = searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation
                     && _lastNormalCteIndex == _tableExpressionCounter - 1;
+
+                // For the same reason, after a union a Normal must restrict the CTE emitted just before it; looking it up by CTE
+                // index can land on a Concatenation entry and skip a filter. The first CTE of a SMART scope leg is excluded: it
+                // starts a new leg and does not intersect with its predecessor.
+                bool normalAfterUnion = _unionVisited
+                    && searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal
+                    && !context.SkipAppendIntersectionWithPredecessor;
                 int predecessorIndex = _smartUnionLegPredecessorIndex
-                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex : FindRestrictingPredecessorTableExpressionIndex());
+                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex
+                        : normalAfterUnion ? _tableExpressionCounter - 1
+                        : FindRestrictingPredecessorTableExpressionIndex());
 
                 if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal)
                 {
