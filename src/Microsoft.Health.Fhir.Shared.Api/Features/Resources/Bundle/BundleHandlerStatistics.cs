@@ -98,6 +98,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 .ToArray();
 
             int serviceTimeouts = _entries.Count(e => e.IsServiceTimeout);
+            int clientCancellations = _entries.Count(e => e.HttpStatusCode == (int)HttpStatusCode.RequestTimeout && !e.IsServiceTimeout);
             int failedRequests = _entries.Count(e => e.HttpStatusCode >= 500 || e.IsServiceTimeout);
             int customerFailedRequests = _entries.Count(e => e.HttpStatusCode >= 400 && e.HttpStatusCode < 500 && !e.IsServiceTimeout);
             int successedRequests = _entries.Count(e => e.HttpStatusCode >= 200 && e.HttpStatusCode < 300);
@@ -145,6 +146,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 errors = failedRequests,
                 customerErrors = customerFailedRequests,
                 serviceTimeouts,
+                clientCancellations,
                 statistics = finalStatistics,
                 resourceTypes = resourceTypesStatistics,
                 throttlingDelays = ThrottlingDelays,

@@ -23,6 +23,8 @@ using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Http.Headers;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
@@ -98,6 +100,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         private readonly IRouter _router;
         private readonly ILogger<BundleHandler> _logger;
         private readonly IBundleMetricHandler _metricHandler;
+
+        // Cancelled when the service starts shutting down, so aborted entries are not counted as client cancellations.
+        private readonly CancellationToken _applicationStoppingToken;
 
         // Total number of requests in the bundle.
         private int _requestCount;
@@ -188,6 +193,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             _outerHttpContext = httpContextAccessor.HttpContext;
             _httpAuthenticationFeature = _outerHttpContext.Features.Get<IHttpAuthenticationFeature>();
             _requestServices = _outerHttpContext.RequestServices;
+            _applicationStoppingToken = _requestServices?.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
             _originalRequestBase = _outerHttpContext.Request.PathBase;
             _emptyRequestsOrder = new List<int>();
             _referenceIdDictionary = new ConcurrentDictionary<string, (string resourceId, string resourceType)>();
@@ -890,6 +896,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                                         watch,
                                         httpContext,
                                         isOperationCancelledByClientError: false, // For sequential bundles this value is always 'false', as client errors are handled sequentially.
+                                        _applicationStoppingToken,
                                         cancellationToken);
 
                                     // For Batch bundles, we should include the 429 response for the throttled request and skip processing subsequent requests.
@@ -945,7 +952,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 }
 
                 HttpStatusCode httpStatusCode = GetFinalHttpStatusCode(entryComponent);
-                bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), _bundleConfiguration, cancellationToken);
+                bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), _bundleConfiguration, cancellationToken, _applicationStoppingToken);
                 statistics.RegisterNewEntry(httpVerb, resourceContext.ResourceType, resourceContext.Index, httpStatusCode, watch.Elapsed, resourceContext.IsConditionalOperation, isServiceTimeout);
 
                 if (_bundleType.Equals(BundleType.Transaction) && BundleHandlerRuntime.IsFailedTransactionEntry(entryComponent, httpStatusCode))

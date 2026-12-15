@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -1521,6 +1522,109 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(150, heavyEntry["indexValues"].Value<int>());
 
             Assert.Equal(JTokenType.Null, statistics["bundleRequestBodyBytes"].Type);
+        }
+
+        [Theory]
+        [InlineData(1, true)] // The bundle ran past the limit before the cancellation: the service is too slow.
+        [InlineData(100, false)] // The client cancelled before the limit: a customer error.
+        public async Task GivenASequentialBatch_WhenAShortEntryIsCancelled_ThenTheBundleElapsedTimeClassifiesTheTimeout(int maxExecutionTimeInSeconds, bool expectServiceTimeout)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = BundleProcessingLogic.Sequential;
+            _bundleConfiguration.MaxExecutionTimeInSeconds = maxExecutionTimeInSeconds;
+
+            using var cancellationTokenSource = new CancellationTokenSource();
+            int requestNumber = 0;
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(callInfo =>
+                {
+                    callInfo.Arg<RouteContext>().Handler = async context =>
+                    {
+                        if (Interlocked.Increment(ref requestNumber) == 1)
+                        {
+                            // The first entry is slow, so the bundle (not the second entry) runs past the limit.
+                            await Task.Delay(TimeSpan.FromMilliseconds(1100));
+                            context.Response.StatusCode = 200;
+                            return;
+                        }
+
+                        // The second entry is short and is cancelled.
+                        await cancellationTokenSource.CancelAsync();
+                        await WriteOperationOutcomeAsync(context, StatusCodes.Status408RequestTimeout, OperationOutcome.IssueType.Timeout, "The operation was canceled.");
+                    };
+                });
+
+            JObject statistics = await RunBatchAndGetStatisticsAsync(numberOfEntries: 2, cancellationTokenSource.Token);
+
+            Assert.Equal(1, statistics["success"].Value<int>());
+            Assert.Equal(expectServiceTimeout ? 1 : 0, statistics["errors"].Value<int>());
+            Assert.Equal(expectServiceTimeout ? 1 : 0, statistics["serviceTimeouts"].Value<int>());
+            Assert.Equal(expectServiceTimeout ? 0 : 1, statistics["customerErrors"].Value<int>());
+            Assert.Equal(expectServiceTimeout ? 0 : 1, statistics["clientCancellations"].Value<int>());
+        }
+
+        [Theory]
+        [InlineData(BundleProcessingLogic.Sequential)]
+        [InlineData(BundleProcessingLogic.Parallel)]
+        public async Task GivenABatch_WhenAnEntryIsCancelledWhileTheServiceIsStopping_ThenItIsCountedAsAServiceTimeout(BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.BatchDefaultProcessingLogic = processingLogic;
+            _bundleConfiguration.SupportsBundleOrchestrator = true;
+
+            using var applicationStopping = new CancellationTokenSource();
+            await applicationStopping.CancelAsync();
+            IHostApplicationLifetime applicationLifetime = Substitute.For<IHostApplicationLifetime>();
+            applicationLifetime.ApplicationStopping.Returns(applicationStopping.Token);
+            IServiceProvider requestServices = Substitute.For<IServiceProvider>();
+            requestServices.GetService(typeof(IHostApplicationLifetime)).Returns(applicationLifetime);
+            _httpContext.RequestServices = requestServices;
+
+            using var cancellationTokenSource = new CancellationTokenSource();
+
+            _router.When(r => r.RouteAsync(Arg.Any<RouteContext>()))
+                .Do(callInfo =>
+                {
+                    callInfo.Arg<RouteContext>().Handler = async context =>
+                    {
+                        // Shutdown aborts the request well before the max execution time.
+                        await cancellationTokenSource.CancelAsync();
+                        await WriteOperationOutcomeAsync(context, StatusCodes.Status408RequestTimeout, OperationOutcome.IssueType.Timeout, "The operation was canceled.");
+                    };
+                });
+
+            JObject statistics = await RunBatchAndGetStatisticsAsync(numberOfEntries: 1, cancellationTokenSource.Token);
+
+            Assert.Equal(1, statistics["errors"].Value<int>());
+            Assert.Equal(1, statistics["serviceTimeouts"].Value<int>());
+            Assert.Equal(0, statistics["customerErrors"].Value<int>());
+            Assert.Equal(0, statistics["clientCancellations"].Value<int>());
+        }
+
+        private async System.Threading.Tasks.Task<JObject> RunBatchAndGetStatisticsAsync(int numberOfEntries, CancellationToken cancellationToken)
+        {
+            var bundle = new Hl7.Fhir.Model.Bundle { Type = BundleType.Batch };
+            for (int i = 0; i < numberOfEntries; i++)
+            {
+                bundle.Entry.Add(new EntryComponent
+                {
+                    Request = new RequestComponent { Method = HTTPVerb.PUT, Url = $"/Patient/{i}" },
+                    Resource = new Patient { Id = i.ToString(CultureInfo.InvariantCulture) },
+                });
+            }
+
+            var logger = new CapturingLogger();
+            BundleHandler bundleHandler = CreateBundleHandler(logger);
+
+            try
+            {
+                await bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // The bundle may observe the cancellation after the entries are registered; statistics are still logged.
+            }
+
+            return JObject.Parse(logger.Messages.Single(m => m.Contains("\"bundleStatistics\"", StringComparison.Ordinal)));
         }
 
 #if !Stu3

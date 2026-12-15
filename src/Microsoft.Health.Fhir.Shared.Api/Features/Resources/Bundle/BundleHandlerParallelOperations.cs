@@ -81,7 +81,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             BundleExecutionContext bundleExecutionContext = new BundleExecutionContext(
                 _bundleConfiguration,
                 _bundleType.Value,
-                _requestCount);
+                _requestCount,
+                _applicationStoppingToken);
 
             using (CancellationTokenSource requestCancellationToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
@@ -412,6 +413,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                                     watch,
                                     httpContext,
                                     isOperationCancelledByClientError: bundleExecutionContext.IsTransactionFailedByClientError,
+                                    bundleExecutionContext.ApplicationStoppingToken,
                                     cancellationToken);
 
                                 // This action was throttled and then cancelled. Capture the entry and reuse it for subsequent actions.
@@ -468,7 +470,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             }
 
             HttpStatusCode httpStatusCode = GetFinalHttpStatusCode(entryComponent, bundleExecutionContext);
-            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleExecutionContext.Configuration, cancellationToken);
+            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleExecutionContext.Configuration, cancellationToken, bundleExecutionContext.ApplicationStoppingToken);
             statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, httpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation, isServiceTimeout);
 
             if (bundleExecutionContext.BundleType == BundleType.Transaction && BundleHandlerRuntime.IsFailedTransactionEntry(entryComponent, httpStatusCode))
@@ -485,12 +487,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             return entryComponent;
         }
 
-        private static EntryComponent HandleCancelledRetryRequest(Hl7.Fhir.Model.Bundle responseBundle, BundleHandlerInternalOperationExecutionContext resourceExecutionContext, BundleType? bundleType, BundleHandlerStatistics statistics, BundleConfiguration bundleConfiguration, Stopwatch watch, HttpContext httpContext, bool isOperationCancelledByClientError, CancellationToken cancellationToken)
+        private static EntryComponent HandleCancelledRetryRequest(Hl7.Fhir.Model.Bundle responseBundle, BundleHandlerInternalOperationExecutionContext resourceExecutionContext, BundleType? bundleType, BundleHandlerStatistics statistics, BundleConfiguration bundleConfiguration, Stopwatch watch, HttpContext httpContext, bool isOperationCancelledByClientError, CancellationToken applicationStoppingToken, CancellationToken cancellationToken)
         {
             const HttpStatusCode cancelledRequestHttpStatusCode = HttpStatusCode.RequestTimeout;
             EntryComponent entryComponent = CreateEntryComponentForCancelledRequest(httpContext);
 
-            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(cancelledRequestHttpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleConfiguration, cancellationToken);
+            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(cancelledRequestHttpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleConfiguration, cancellationToken, applicationStoppingToken);
             statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, cancelledRequestHttpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation, isServiceTimeout);
 
             if (bundleType.Equals(BundleType.Transaction))
@@ -539,19 +541,28 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 
             private int _transactionFailedByClientError;
 
-            public BundleExecutionContext(BundleConfiguration bundleConfiguration, BundleType bundleType, int requestCount)
+            public BundleExecutionContext(BundleConfiguration bundleConfiguration, BundleType bundleType, int requestCount, CancellationToken applicationStoppingToken)
             {
                 EnsureArg.IsNotNull(bundleConfiguration, nameof(bundleConfiguration));
 
                 Configuration = bundleConfiguration;
                 BundleType = bundleType;
                 RequestCount = requestCount;
+                ApplicationStoppingToken = applicationStoppingToken;
 
                 _transactionFailedByClientCancellation = 0;
                 _transactionFailedByClientError = 0;
             }
 
             public BundleConfiguration Configuration
+            {
+                get;
+            }
+
+            /// <summary>
+            /// Token that is cancelled when the service starts shutting down.
+            /// </summary>
+            public CancellationToken ApplicationStoppingToken
             {
                 get;
             }

@@ -101,6 +101,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(2, statisticsAsJson["errors"].Value<int>());
             Assert.Equal(2, statisticsAsJson["serviceTimeouts"].Value<int>());
             Assert.Equal(1, statisticsAsJson["customerErrors"].Value<int>());
+            Assert.Equal(1, statisticsAsJson["clientCancellations"].Value<int>());
         }
 
         [Fact]
