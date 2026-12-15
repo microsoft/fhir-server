@@ -235,7 +235,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
 
                 string proof = consistency.SearchParameterVersion;
                 int separator = proof?.IndexOf('|', StringComparison.Ordinal) ?? -1;
-                if (consistency.IsConsistent && separator > 0 &&
+                if (consistency.IsConsistent && proof != null && separator > 0 &&
                     string.CompareOrdinal(proof[..separator], target) >= 0)
                 {
                     FhirPackageInstallInspection current;
@@ -259,7 +259,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                     string currentVersion = current.LastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                     var definitions = _services.GetRequiredService<ISearchParameterDefinitionManager>();
                     string fingerprint = SearchParameterCacheFingerprint.Calculate(definitions);
-                    if (string.CompareOrdinal(proof[..separator], currentVersion) >= 0 &&
+                    if (proof != null &&
+                        string.CompareOrdinal(proof[..separator], currentVersion) >= 0 &&
                         string.Equals(proof[(separator + 1)..], fingerprint, StringComparison.Ordinal))
                     {
                         return true;
