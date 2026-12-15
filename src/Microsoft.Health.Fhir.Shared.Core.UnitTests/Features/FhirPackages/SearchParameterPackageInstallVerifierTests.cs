@@ -315,8 +315,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             Assert.True(exception.IsRetryable);
         }
 
-        [Fact]
-        public async Task GivenACompatibleIndexedBindingWithAnotherUrl_WhenInspecting_ThenTheResourceIsAccepted()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenACompatibleIndexedBindingWithAnotherUrl_WhenInspecting_ThenTheResourceIsAccepted(bool differentName)
         {
             // Arrange
             SearchParameter parameter = Parameter(UrlA, "a");
@@ -325,7 +327,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             SetupResults(Result(null, parameter));
             SearchParameterInfo cached = _cachedDefinitions[UrlA];
             var other = new SearchParameterInfo(
-                cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
+                differentName ? "another-name" : cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
                 cached.TargetResourceTypes, cached.BaseResourceTypes, cached.Description)
             {
                 SearchParameterStatus = SearchParameterStatus.Enabled,

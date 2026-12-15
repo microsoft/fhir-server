@@ -176,12 +176,12 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                         string.Equals(entry.Code, info.Code, StringComparison.Ordinal)).Parameter;
                 if (!registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, info.Url?.OriginalString, StringComparison.Ordinal) &&
                         MatchesCachedDefinition(expected, parameter)) ||
-                    !MatchesCachedDefinition(expected, binding) ||
+                    !MatchesCachedDefinition(expected, binding, compareName: false) ||
                     binding.SearchParameterStatus != SearchParameterStatus.Enabled ||
                     !binding.IsSearchable ||
                     binding.IsPartiallySupported ||
                     !registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, binding.Url?.OriginalString, StringComparison.Ordinal) &&
-                        MatchesCachedDefinition(expected, parameter)))
+                        MatchesCachedDefinition(expected, parameter, compareName: false)))
                 {
                     return false;
                 }
@@ -190,7 +190,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             return true;
         }
 
-        private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual)
+        private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual, bool compareName = true)
         {
             if (actual == null)
             {
@@ -202,7 +202,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             var actualComponents = actual.Component
                 .Select(component => (component.DefinitionUrl?.OriginalString, component.Expression));
 
-            return string.Equals(expected.Name, actual.Name, StringComparison.Ordinal) &&
+            return (!compareName || string.Equals(expected.Name, actual.Name, StringComparison.Ordinal)) &&
                 string.Equals(expected.Code, actual.Code, StringComparison.Ordinal) &&
                 string.Equals(expected.Type?.ToString(), actual.Type.ToString(), StringComparison.Ordinal) &&
                 string.Equals(expected.Expression, actual.Expression, StringComparison.Ordinal) &&
