@@ -406,6 +406,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested)
                 {
+                    // Expected during teardown after cancellation is requested.
+                    // Intentionally ignored so cleanup can proceed.
                 }
                 finally
                 {
