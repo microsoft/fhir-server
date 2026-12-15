@@ -77,7 +77,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
                 cmd.Parameters.AddWithValue("@Text", text);
                 await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
             }
-            catch (Exception ex)
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(ex, "Unable to write the SearchParameter cache update proof to the service-local event log.");
+            }
+            catch (InvalidOperationException ex)
             {
                 _logger.LogWarning(ex, "Unable to write the SearchParameter cache update proof to the service-local event log.");
             }
