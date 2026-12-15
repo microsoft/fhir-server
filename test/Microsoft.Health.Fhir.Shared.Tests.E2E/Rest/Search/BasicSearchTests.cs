@@ -8,6 +8,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
@@ -251,6 +253,27 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
             Assert.Equal(OperationOutcome.IssueSeverity.Error, issue.Severity);
             Assert.Equal(OperationOutcome.IssueType.Invalid, issue.Code);
             Assert.False(string.IsNullOrWhiteSpace(issue.Diagnostics));
+            TestHelper.AssertSecurityHeaders(ex.Headers);
+        }
+
+        [Fact]
+        [Trait(Traits.Priority, Priority.One)]
+        public async Task GivenAMultipartBodyWithoutTheFinalBoundary_WhenPostingSearch_ThenBadRequestIsReturned()
+        {
+            // The request is complete (Content-Length matches) but the multipart body never sends the closing boundary.
+            using var content = new StringContent(
+                "--testboundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nabc\r\n",
+                Encoding.UTF8,
+                MediaTypeHeaderValue.Parse("multipart/form-data; boundary=testboundary"));
+
+            using FhirClientException ex = await Assert.ThrowsAsync<FhirClientException>(
+                () => Client.PostSearchAsync("Patient", null, content));
+
+            Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
+
+            OperationOutcome.IssueComponent issue = Assert.Single(ex.OperationOutcome.Issue);
+            Assert.Equal(OperationOutcome.IssueSeverity.Error, issue.Severity);
+            Assert.Equal(OperationOutcome.IssueType.Invalid, issue.Code);
             TestHelper.AssertSecurityHeaders(ex.Headers);
         }
 

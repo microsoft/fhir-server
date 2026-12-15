@@ -152,6 +152,78 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.Api
             Assert.Contains(LogLevel.Error, GetLoggedLevels(logger));
         }
 
+        [Fact]
+        public async Task GivenSearchRequestViaPost_WhenMultipartBodyIsMissingTheFinalBoundary_ThenBadRequestIsReturnedWithoutAnErrorLog()
+        {
+            ILogger<SearchPostReroutingMiddleware> logger = Substitute.For<ILogger<SearchPostReroutingMiddleware>>();
+            var middleware = new SearchPostReroutingMiddleware(_requestDelegate, logger);
+            ConfigurePostSearch(
+                "multipart/form-data; boundary=testboundary",
+                Encoding.UTF8.GetBytes("--testboundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nabc\r\n"));
+            _httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+            await middleware.Invoke(_httpContext);
+
+            await _requestDelegate.DidNotReceive().Invoke(Arg.Any<HttpContext>());
+            Assert.Equal((int)HttpStatusCode.BadRequest, _httpContext.Response.StatusCode);
+            Assert.Equal("nosniff", _httpContext.Response.Headers["X-Content-Type-Options"].ToString());
+            AssertInvalidFormBodyOperationOutcome(ReadResponseBody());
+
+            LogLevel[] levels = GetLoggedLevels(logger);
+            Assert.Contains(LogLevel.Warning, levels);
+            Assert.DoesNotContain(LogLevel.Error, levels);
+            AssertSafeFormBodyWarningLog(logger, StatusCodes.Status400BadRequest, nameof(IOException), "testboundary");
+        }
+
+        [Fact]
+        public async Task GivenSearchRequestViaPost_WhenMultipartBoundaryLineHasUnexpectedData_ThenBadRequestIsReturnedWithoutAnErrorLog()
+        {
+            ILogger<SearchPostReroutingMiddleware> logger = Substitute.For<ILogger<SearchPostReroutingMiddleware>>();
+            var middleware = new SearchPostReroutingMiddleware(_requestDelegate, logger);
+            ConfigurePostSearch(
+                "multipart/form-data; boundary=testboundary",
+                Encoding.UTF8.GetBytes("--testboundary unexpected\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nabc\r\n--testboundary--\r\n"));
+
+            await middleware.Invoke(_httpContext);
+
+            await _requestDelegate.DidNotReceive().Invoke(Arg.Any<HttpContext>());
+            Assert.Equal((int)HttpStatusCode.BadRequest, _httpContext.Response.StatusCode);
+            AssertInvalidFormBodyOperationOutcome(ReadResponseBody());
+
+            LogLevel[] levels = GetLoggedLevels(logger);
+            Assert.Contains(LogLevel.Warning, levels);
+            Assert.DoesNotContain(LogLevel.Error, levels);
+            AssertSafeFormBodyWarningLog(logger, StatusCodes.Status400BadRequest, nameof(IOException), "unexpected");
+        }
+
+        [Fact]
+        public async Task GivenSearchRequestViaPost_WhenMultipartBodyIsComplete_ThenTheRequestIsReroutedToGet()
+        {
+            ConfigurePostSearch(
+                "multipart/form-data; boundary=testboundary",
+                Encoding.UTF8.GetBytes("--testboundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nabc\r\n--testboundary--\r\n"));
+
+            await _middleware.Invoke(_httpContext);
+
+            await _requestDelegate.Received(1).Invoke(Arg.Any<HttpContext>());
+            Assert.Equal(HttpMethods.Get, _httpContext.Request.Method);
+            Assert.Equal("abc", _httpContext.Request.Query["name"]);
+        }
+
+        [Fact]
+        public async Task GivenSearchRequestViaPost_WhenReadingTheFormThrowsAnUnrelatedIOException_ThenInternalServerErrorIsReturnedAndErrorIsLogged()
+        {
+            ILogger<SearchPostReroutingMiddleware> logger = Substitute.For<ILogger<SearchPostReroutingMiddleware>>();
+            var middleware = new SearchPostReroutingMiddleware(_requestDelegate, logger);
+            ConfigurePostSearchWithFailingFormRead(new IOException("The network connection was lost."));
+
+            await middleware.Invoke(_httpContext);
+
+            await _requestDelegate.DidNotReceive().Invoke(Arg.Any<HttpContext>());
+            Assert.Equal((int)HttpStatusCode.InternalServerError, _httpContext.Response.StatusCode);
+            Assert.Contains(LogLevel.Error, GetLoggedLevels(logger));
+        }
+
         private void ConfigurePostSearch(string contentType, byte[] requestBody)
         {
             _httpContext.Request.Method = HttpMethods.Post;

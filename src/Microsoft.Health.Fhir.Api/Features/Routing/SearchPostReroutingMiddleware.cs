@@ -25,6 +25,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
 {
     public class SearchPostReroutingMiddleware
     {
+        private const string MultipartUnexpectedEndOfStreamMessage = "Unexpected end of Stream";
+        private const string MultipartUnexpectedBoundaryDataMessage = "Unexpected data found on the boundary line.";
+
         private readonly RequestDelegate _next;
         private readonly ILogger<SearchPostReroutingMiddleware> _logger;
 
@@ -71,6 +74,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
                             catch (BadHttpRequestException ex)
                             {
                                 await WriteInvalidFormBodyResponseAsync(context, ex, ex.StatusCode);
+                                return;
+                            }
+                            catch (IOException ex) when (IsMalformedMultipartBody(ex))
+                            {
+                                await WriteInvalidFormBodyResponseAsync(context, ex, StatusCodes.Status400BadRequest);
                                 return;
                             }
 
@@ -158,6 +166,17 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
             }
 
             await _next.Invoke(context);
+        }
+
+        // ASP.NET Core's multipart reader reports a body that ends before the final boundary, or a boundary line followed by
+        // unexpected data, as a plain IOException, which can't be told apart from other I/O failures by type. Match the exact
+        // type (BadHttpRequestException and other IOException subclasses are excluded) and the framework messages so that
+        // real I/O failures still return 500.
+        private static bool IsMalformedMultipartBody(IOException exception)
+        {
+            return exception.GetType() == typeof(IOException)
+                && (exception.Message.StartsWith(MultipartUnexpectedEndOfStreamMessage, StringComparison.Ordinal)
+                    || exception.Message.StartsWith(MultipartUnexpectedBoundaryDataMessage, StringComparison.Ordinal));
         }
 
         private async Task WriteInvalidFormBodyResponseAsync(HttpContext context, Exception exception, int statusCode)
