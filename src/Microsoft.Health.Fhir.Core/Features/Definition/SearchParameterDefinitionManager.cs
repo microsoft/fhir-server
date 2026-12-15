@@ -144,8 +144,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 return value.Values
                     .SelectMany(x => x)
-                    .Where(uri => UrlLookup.TryGetValue(uri, out _))
-                    .Select(uri => UrlLookup[uri])
+                    .Select(uri => UrlLookup.TryGetValue(uri, out SearchParameterInfo parameter) ? parameter : null)
+                    .Where(parameter => parameter != null)
                     .ToList();
             }
 

@@ -668,6 +668,50 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Same(parameter, _searchParameterDefinitionManager.GetSearchParameter("Patient", "previous"));
         }
 
+        [Fact]
+        public async Task GivenConcurrentUrlRemoval_WhenEnumeratingSearchParameters_ThenEnumerationDoesNotThrow()
+        {
+            // Arrange
+            var parameter = new SearchParameterInfo("current", "current", SearchParamType.Reference, new Uri("http://test/SearchParameter/current"));
+            string url = parameter.Url.OriginalString;
+            _searchParameterDefinitionManager.UrlLookup = new ConcurrentDictionary<string, SearchParameterInfo>();
+            _searchParameterDefinitionManager.TypeLookup = new ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"] = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"]["current"] = new ConcurrentQueue<string>(new[] { url });
+            using var started = new ManualResetEventSlim();
+            using var stop = new CancellationTokenSource();
+
+            // Act
+            Task update = Task.Run(() =>
+            {
+                started.Set();
+                while (!stop.IsCancellationRequested)
+                {
+                    _searchParameterDefinitionManager.UrlLookup[url] = parameter;
+                    _searchParameterDefinitionManager.UrlLookup.TryRemove(url, out _);
+                }
+            });
+
+            try
+            {
+                started.Wait();
+                for (int i = 0; i < 20000; i++)
+                {
+                    Assert.All(_searchParameterDefinitionManager.GetSearchParameters("Patient"), result => Assert.Same(parameter, result));
+                }
+            }
+            finally
+            {
+                stop.Cancel();
+                await update;
+            }
+
+            // Assert
+            Assert.Empty(_searchParameterDefinitionManager.GetSearchParameters("Patient"));
+            _searchParameterDefinitionManager.UrlLookup[url] = parameter;
+            Assert.Same(parameter, Assert.Single(_searchParameterDefinitionManager.GetSearchParameters("Patient")));
+        }
+
 #if R5
         [Fact]
         public void GivenExcludedR5BuiltInComposites_WhenCalculatingFingerprint_ThenTheirUnresolvedComponentsDoNotBlockProof()
