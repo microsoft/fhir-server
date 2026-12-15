@@ -12,9 +12,9 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 {
-    /// <summary>
+    /// <content>
     /// Persistence tests for Stu3
-    /// </summary>
+    /// </content>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.DataSourceValidation)]
     public partial class FhirStorageTests : IClassFixture<FhirStorageTestsFixture>

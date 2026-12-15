@@ -13,9 +13,9 @@ using static Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchExpressi
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 {
-    /// <summary>
+    /// <content>
     /// Test class for STU3 Search Expressions
-    /// </summary>
+    /// </content>
     public partial class SearchOptionsFactoryTests
     {
         [Fact]

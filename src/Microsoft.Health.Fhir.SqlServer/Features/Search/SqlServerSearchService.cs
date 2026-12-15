@@ -358,7 +358,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         // Since we are already returning MaxItemCount number of resources we don't want
                         // to execute another search right now just to drop all the resources. We will return
                         // a "special" ct so that we the subsequent request will be handled correctly.
-                        var ct = (secondSearchResult.Results?.Any() ?? false) ? new ContinuationToken(new object[]
+                        var ct = (secondSearchResult.Results?.Any() ?? false)
+                            ? new ContinuationToken(new object[]
                             {
                                 SqlSearchConstants.SortSentinelValueForCt,
                                 0,
@@ -3172,9 +3173,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         {
             private readonly int _codeMaxLength = (int)VLatest.TokenSearchParam.Code.Metadata.MaxLength;
 
-            public IEnumerable<TokenListRow> GenerateRows(IList<Token> tokens)
+            public IEnumerable<TokenListRow> GenerateRows(IList<Token> input)
             {
-                foreach (var token in tokens)
+                foreach (var token in input)
                 {
                     string code;
                     string codeOverflow;

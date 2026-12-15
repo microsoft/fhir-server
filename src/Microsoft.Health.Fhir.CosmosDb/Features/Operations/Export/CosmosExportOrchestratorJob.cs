@@ -68,9 +68,9 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Operations.Export
                 {
                     // Skip any feed range/resource type combos that have already been queued.
                     // This scenario is when the coordinator is killed during queueing of export jobs.
-                    var notEnqueued = enqueuedRangesByResourceType.TryGetValue(resourceType, out var enqueuedRangesThisResourceType) ?
-                                            physicalPartitionFeedRanges.Where(x => !enqueuedRangesThisResourceType.Contains(x)) :
-                                            physicalPartitionFeedRanges;
+                    var notEnqueued = enqueuedRangesByResourceType.TryGetValue(resourceType, out var enqueuedRangesThisResourceType)
+                        ? physicalPartitionFeedRanges.Where(x => !enqueuedRangesThisResourceType.Contains(x))
+                        : physicalPartitionFeedRanges;
 
                     foreach (var partitionRange in notEnqueued)
                     {

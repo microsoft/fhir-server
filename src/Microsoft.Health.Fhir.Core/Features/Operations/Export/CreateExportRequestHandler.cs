@@ -94,9 +94,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 
             var requestorClaims = _claimsExtractor.Extract()?.OrderBy(claim => claim.Key, StringComparer.Ordinal).ToList();
 
-            string storageAccountConnectionHash = string.IsNullOrEmpty(_exportJobConfiguration.StorageAccountConnection) ?
-                string.Empty :
-                StringExtensions.ComputeHash(_exportJobConfiguration.StorageAccountConnection);
+            string storageAccountConnectionHash = string.IsNullOrEmpty(_exportJobConfiguration.StorageAccountConnection)
+                ? string.Empty
+                : StringExtensions.ComputeHash(_exportJobConfiguration.StorageAccountConnection);
 
             var filters = ParseFilter(request.Filters);
             ValidateTypeFilters(filters);
@@ -201,9 +201,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 
             formatConfiguration ??= new ExportJobFormatConfiguration()
             {
-                Format = useContainer ?
-                    $"{ExportFormatTags.Timestamp}-{ExportFormatTags.Id}/{ExportFormatTags.ResourceName}" :
-                    $"{ExportFormatTags.ResourceName}",
+                Format = useContainer
+                    ? $"{ExportFormatTags.Timestamp}-{ExportFormatTags.Id}/{ExportFormatTags.ResourceName}"
+                    : $"{ExportFormatTags.ResourceName}",
             };
 
             return formatConfiguration;

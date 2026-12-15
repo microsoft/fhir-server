@@ -31,7 +31,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             ExactDay,
         }
 
-        public override Expression VisitSearchParameter(SearchParameterExpression expression, bool preserveOverlappingLongDates)
+        public override Expression VisitSearchParameter(SearchParameterExpression expression, bool context)
         {
             if (!IsActivatedScalarTemporalParameter(expression))
             {
@@ -55,7 +55,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
             return ClassifyPrecision(startValue, endValue) switch
             {
-                Precision.ExactDay => BuildPredicate(expression, endPredicate, preserveOverlappingLongDates),
+                Precision.ExactDay => BuildPredicate(expression, endPredicate, context),
                 _ => expression,
             };
         }

@@ -58,15 +58,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
         internal override bool TryGenerateRow(
             short resourceTypeId,
-            long resourceSurrogateId,
+            long resourceRecordId,
             short searchParamId,
             (TokenSearchValue component1, NumberSearchValue component2, NumberSearchValue component3) searchValue,
             HashSet<TokenNumberNumberCompositeSearchParamListRow> results,
             out TokenNumberNumberCompositeSearchParamListRow row)
         {
-            if (_tokenRowGenerator.TryGenerateRow(resourceTypeId, resourceSurrogateId, default, searchValue.component1, null, out var token1Row) &&
-                _numberRowGenerator.TryGenerateRow(resourceTypeId, resourceSurrogateId, default, searchValue.component2, null, out var token2Row) &&
-                _numberRowGenerator.TryGenerateRow(resourceTypeId, resourceSurrogateId, default, searchValue.component3, null, out var token3Row))
+            if (_tokenRowGenerator.TryGenerateRow(resourceTypeId, resourceRecordId, default, searchValue.component1, null, out var token1Row) &&
+                _numberRowGenerator.TryGenerateRow(resourceTypeId, resourceRecordId, default, searchValue.component2, null, out var token2Row) &&
+                _numberRowGenerator.TryGenerateRow(resourceTypeId, resourceRecordId, default, searchValue.component3, null, out var token3Row))
             {
                 var token2LowValue = token2Row.LowValue ?? token2Row.SingleValue;
                 var token2HighValue = token2Row.HighValue ?? token2Row.SingleValue;
@@ -96,7 +96,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
                 bool hasRange = token2Row.SingleValue == null || token3Row.SingleValue == null;
                 row = new TokenNumberNumberCompositeSearchParamListRow(
                     resourceTypeId,
-                    resourceSurrogateId,
+                    resourceRecordId,
                     searchParamId,
                     token1Row.SystemId,
                     token1Row.Code,

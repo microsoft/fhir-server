@@ -429,7 +429,7 @@ namespace Microsoft.Health.Fhir.CosmosDb.UnitTests.Features.Storage.Search
                 _subqueryResults = subqueryResults;
             }
 
-            public ICosmosQuery<T> Create<T>(Container container, CosmosQueryContext context)
+            public ICosmosQuery<T> Create<T>(Container container, CosmosQueryContext queryContext)
             {
                 IReadOnlyList<FhirCosmosResourceWrapper> batch = _callIndex++ == 0 ? _primaryMatches : _subqueryResults;
                 return new TestCosmosQuery<T>(batch.Cast<T>().ToList());

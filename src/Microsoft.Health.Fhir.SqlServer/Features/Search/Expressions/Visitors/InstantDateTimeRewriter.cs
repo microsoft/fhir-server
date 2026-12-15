@@ -25,12 +25,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 : new SearchParameterExpression(expression.Parameter, predicate);
         }
 
-        public override Expression VisitTable(SearchParamTableExpression expression, object context)
+        public override Expression VisitTable(SearchParamTableExpression searchParamTableExpression, object context)
         {
-            Expression predicate = expression.Predicate?.AcceptVisitor(this, context);
-            return ReferenceEquals(predicate, expression.Predicate)
-                ? expression
-                : new SearchParamTableExpression(expression.QueryGenerator, predicate, expression.Kind, expression.ChainLevel);
+            Expression predicate = searchParamTableExpression.Predicate?.AcceptVisitor(this, context);
+            return ReferenceEquals(predicate, searchParamTableExpression.Predicate)
+                ? searchParamTableExpression
+                : new SearchParamTableExpression(searchParamTableExpression.QueryGenerator, predicate, searchParamTableExpression.Kind, searchParamTableExpression.ChainLevel);
         }
 
         private static bool IsInstant(SearchParameterInfo parameter)
@@ -56,9 +56,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
             public override Expression VisitChained(ChainedExpression expression, object context) => expression;
 
-            public override Expression VisitSqlChainLink(SqlChainLinkExpression expression, object context) => expression;
+            public override Expression VisitSqlChainLink(SqlChainLinkExpression sqlChainLinkExpression, object context) => sqlChainLinkExpression;
 
-            public override Expression VisitTable(SearchParamTableExpression expression, object context) => expression;
+            public override Expression VisitTable(SearchParamTableExpression searchParamTableExpression, object context) => searchParamTableExpression;
         }
     }
 }

@@ -21,9 +21,9 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
 {
-    /// <summary>
+    /// <content>
     /// Tests scenarios for the Conditional Create logic
-    /// </summary>
+    /// </content>
     public partial class ResourceHandlerTests
     {
         private static Tuple<string, string>[] DefaultSearchParams => new[] { Tuple.Create("_tag", Guid.NewGuid().ToString()) };

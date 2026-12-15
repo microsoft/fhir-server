@@ -540,21 +540,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                     WHERE Name = 'Observation';
                     """
                 : string.Empty;
-            string vectorRows = scenario is VectorReindexScenario.EvaluatedWithVector
-                or VectorReindexScenario.VectorInputVersionMismatch
-                or VectorReindexScenario.VectorResourceAbsentFromOrdinaryInput
-                or VectorReindexScenario.DuplicateVector
-                or VectorReindexScenario.InvalidVectorDimensions
-                ? $"""
-                    INSERT INTO @VectorSearchParams
-                        (ResourceTypeId, ResourceSurrogateId, SearchParamId, ChunkOrdinal, EmbeddingModelId, SourceTextHash, SourceTextCompressed, Embedding)
-                    SELECT RT.ResourceTypeId, @ResourceSurrogateId, 1, 0, M.EmbeddingModelId, @SourceTextHash, @SourceTextCompressed, @Embedding
-                    FROM dbo.ResourceType RT
-                    CROSS JOIN dbo.EmbeddingModel M
-                    WHERE RT.Name = 'Observation'
-                      AND M.ModelName = 'integration-test-model'
-                      AND M.ModelVersion = '1';
-                    {(scenario == VectorReindexScenario.DuplicateVector ? """
+            string duplicateVectorRow = scenario == VectorReindexScenario.DuplicateVector
+                ? """
 
                     INSERT INTO @VectorSearchParams
                         (ResourceTypeId, ResourceSurrogateId, SearchParamId, ChunkOrdinal, EmbeddingModelId, SourceTextHash, SourceTextCompressed, Embedding)
@@ -564,9 +551,25 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                     WHERE RT.Name = 'Observation'
                       AND M.ModelName = 'integration-test-model'
                       AND M.ModelVersion = '1';
-                    """ : string.Empty)}
                     """
                 : string.Empty;
+            string vectorRows = scenario is VectorReindexScenario.EvaluatedWithVector
+                or VectorReindexScenario.VectorInputVersionMismatch
+                or VectorReindexScenario.VectorResourceAbsentFromOrdinaryInput
+                or VectorReindexScenario.DuplicateVector
+                or VectorReindexScenario.InvalidVectorDimensions
+                    ? $"""
+                        INSERT INTO @VectorSearchParams
+                            (ResourceTypeId, ResourceSurrogateId, SearchParamId, ChunkOrdinal, EmbeddingModelId, SourceTextHash, SourceTextCompressed, Embedding)
+                        SELECT RT.ResourceTypeId, @ResourceSurrogateId, 1, 0, M.EmbeddingModelId, @SourceTextHash, @SourceTextCompressed, @Embedding
+                        FROM dbo.ResourceType RT
+                        CROSS JOIN dbo.EmbeddingModel M
+                        WHERE RT.Name = 'Observation'
+                          AND M.ModelName = 'integration-test-model'
+                          AND M.ModelVersion = '1';
+                        {duplicateVectorRow}
+                        """
+                    : string.Empty;
 
             if (scenario == VectorReindexScenario.DuplicateVector)
             {

@@ -60,12 +60,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return new SqlRootExpression(newTableExpressions, expression.ResourceTableExpressions);
         }
 
-        public override Expression VisitTable(SearchParamTableExpression tableExpression, object context)
+        public override Expression VisitTable(SearchParamTableExpression searchParamTableExpression, object context)
         {
-            var visitedPredicate = tableExpression.Predicate.AcceptVisitor(this, context);
+            var visitedPredicate = searchParamTableExpression.Predicate.AcceptVisitor(this, context);
 
             return new SearchParamTableExpression(
-                tableExpression.QueryGenerator,
+                searchParamTableExpression.QueryGenerator,
                 visitedPredicate,
                 SearchParamTableExpressionKind.NotExists);
         }

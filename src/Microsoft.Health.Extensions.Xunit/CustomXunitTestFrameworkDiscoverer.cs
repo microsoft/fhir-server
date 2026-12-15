@@ -40,12 +40,12 @@ namespace Microsoft.Health.Extensions.Xunit
         }
 
         /// <inheritdoc/>
-        protected override async ValueTask<bool> FindTestsForType(IXunitTestClass testClass, ITestFrameworkDiscoveryOptions options, Func<ITestCase, ValueTask<bool>> callback)
+        protected override async ValueTask<bool> FindTestsForType(IXunitTestClass testClass, ITestFrameworkDiscoveryOptions discoveryOptions, Func<ITestCase, ValueTask<bool>> discoveryCallback)
         {
             var classAttribute = testClass.Class.GetCustomAttributes(typeof(FixtureArgumentSetsAttribute), false).SingleOrDefault() as FixtureArgumentSetsAttribute;
             if (classAttribute == null && !testClass.Methods.Any(m => m.IsDefined(typeof(FixtureArgumentSetsAttribute), false)))
             {
-                return await base.FindTestsForType(testClass, options, callback);
+                return await base.FindTestsForType(testClass, discoveryOptions, discoveryCallback);
             }
 
             SingleFlag[][] classOpenSets = classAttribute == null ? Array.Empty<SingleFlag[]>() : Expand(classAttribute);
@@ -54,7 +54,7 @@ namespace Microsoft.Health.Extensions.Xunit
             foreach (MethodInfo method in testClass.Methods)
             {
                 var methodAttribute = method.GetCustomAttributes(typeof(FixtureArgumentSetsAttribute), false).SingleOrDefault() as FixtureArgumentSetsAttribute;
-                if (!await ExpandMethod(testClass, method, classAttribute, methodAttribute, classOpenSets, classClosedSets, options, callback))
+                if (!await ExpandMethod(testClass, method, classAttribute, methodAttribute, classOpenSets, classClosedSets, discoveryOptions, discoveryCallback))
                 {
                     return false;
                 }

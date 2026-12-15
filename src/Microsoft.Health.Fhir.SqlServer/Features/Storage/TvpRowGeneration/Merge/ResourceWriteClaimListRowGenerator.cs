@@ -36,9 +36,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             _searchParameterTypeMap = searchParameterTypeMap;
         }
 
-        public IEnumerable<ResourceWriteClaimListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> resources)
+        public IEnumerable<ResourceWriteClaimListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> input)
         {
-            foreach (var merge in resources.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
+            foreach (var merge in input.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
             {
                 var resource = merge.ResourceWrapper;
 

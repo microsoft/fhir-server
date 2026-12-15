@@ -38,11 +38,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
         protected SqlServerFhirModel Model { get; }
 
-        public virtual IEnumerable<TRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> resources)
+        public virtual IEnumerable<TRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> input)
         {
             EnsureInitialized();
 
-            foreach (var merge in resources.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
+            foreach (var merge in input.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
             {
                 var typeId = Model.GetResourceTypeId(merge.ResourceWrapper.ResourceTypeName);
                 var resourceMetadata = new ResourceMetadata(

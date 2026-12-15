@@ -86,9 +86,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Filters
             {
                 // if controllerActionDescriptor.ActionName is CustomError then retain the AuditEventType from previous context
                 // e.g. In case of 500 error - we want to make sure we log the AuditEventType of the original request for which the error occurred in RequestMetric.
-                fhirRequestContext.AuditEventType = KnownRoutes.CustomError.Contains(controllerActionDescriptor.ActionName, StringComparison.OrdinalIgnoreCase) ? fhirRequestContext.AuditEventType : _auditEventTypeMapping.GetAuditEventType(
-                    controllerActionDescriptor.ControllerName,
-                    controllerActionDescriptor.ActionName);
+                fhirRequestContext.AuditEventType = KnownRoutes.CustomError.Contains(controllerActionDescriptor.ActionName, StringComparison.OrdinalIgnoreCase)
+                    ? fhirRequestContext.AuditEventType
+                    : _auditEventTypeMapping.GetAuditEventType(
+                        controllerActionDescriptor.ControllerName,
+                        controllerActionDescriptor.ActionName);
 
                 // If this is a request from the batch and transaction route, we need to examine the payload to set the AuditEventType
                 if (fhirRequestContext.AuditEventType == AuditEventSubType.BundlePost)

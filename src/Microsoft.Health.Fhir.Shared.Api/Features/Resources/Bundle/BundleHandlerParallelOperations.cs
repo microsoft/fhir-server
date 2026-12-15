@@ -32,9 +32,9 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 {
-    /// <summary>
+    /// <content>
     /// Set of operations to handle a bundle in multiple parallel operations.
-    /// </summary>
+    /// </content>
     public partial class BundleHandler
     {
         private readonly BundleOrchestratorOperationStatus[] _bundleOperationInProgressStatusCodes = new BundleOrchestratorOperationStatus[]

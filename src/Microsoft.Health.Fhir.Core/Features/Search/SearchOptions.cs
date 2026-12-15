@@ -93,7 +93,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// </summary>
         public int MaxItemCount
         {
-            get => _maxItemCount;
+            get
+            {
+                return _maxItemCount;
+            }
 
             internal set
             {
@@ -116,7 +119,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// </summary>
         public int IncludeCount
         {
-            get => _includeCount;
+            get
+            {
+                return _includeCount;
+            }
+
             internal set
             {
                 if (value <= 0 && !IncludeContinuationTokenSearch)

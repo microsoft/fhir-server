@@ -29,7 +29,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
         {
         }
 
-        internal override bool TryGenerateRow(short resourceTypeId, long resourceSurrogateId, short searchParamId, TokenSearchValue searchValue, HashSet<TokenTextListRow> results, out TokenTextListRow row)
+        internal override bool TryGenerateRow(short resourceTypeId, long resourceRecordId, short searchParamId, TokenSearchValue searchValue, HashSet<TokenTextListRow> results, out TokenTextListRow row)
         {
             if (string.IsNullOrWhiteSpace(searchValue.Text))
             {
@@ -37,8 +37,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
                 return false;
             }
 
-            row = new TokenTextListRow(resourceTypeId, resourceSurrogateId, searchParamId, searchValue.Text);
-            return results == null || results.Add(new TokenTextListRow(resourceTypeId, resourceSurrogateId, searchParamId, searchValue.Text.ToLowerInvariant()));
+            row = new TokenTextListRow(resourceTypeId, resourceRecordId, searchParamId, searchValue.Text);
+            return results == null || results.Add(new TokenTextListRow(resourceTypeId, resourceRecordId, searchParamId, searchValue.Text.ToLowerInvariant()));
         }
     }
 }

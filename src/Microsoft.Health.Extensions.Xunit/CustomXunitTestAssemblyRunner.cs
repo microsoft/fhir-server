@@ -23,12 +23,12 @@ namespace Microsoft.Health.Extensions.Xunit
             return await Run(context);
         }
 
-        protected override ValueTask<RunSummary> RunTestCollection(XunitTestAssemblyRunnerContext context, IXunitTestCollection testCollection, IReadOnlyCollection<IXunitTestCase> testCases)
+        protected override ValueTask<RunSummary> RunTestCollection(XunitTestAssemblyRunnerContext ctxt, IXunitTestCollection testCollection, IReadOnlyCollection<IXunitTestCase> testCases)
         {
             var runner = new CustomXunitTestCollectionRunner();
 
             // Aggregator is a struct wrapping a mutable list; clone so collections don't share one.
-            return runner.Run(testCollection, testCases, context.ExplicitOption, context.MessageBus, context.Aggregator.Clone(), context.CancellationTokenSource, context.ParallelMode, context.Scheduler, context.AssemblyFixtureMappings);
+            return runner.Run(testCollection, testCases, ctxt.ExplicitOption, ctxt.MessageBus, ctxt.Aggregator.Clone(), ctxt.CancellationTokenSource, ctxt.ParallelMode, ctxt.Scheduler, ctxt.AssemblyFixtureMappings);
         }
     }
 }

@@ -13,15 +13,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 {
     internal class SearchParamListRowGenerator : ITableValuedParameterRowGenerator<IReadOnlyList<ResourceSearchParameterStatus>, SearchParamListRow>
     {
-        public IEnumerable<SearchParamListRow> GenerateRows(IReadOnlyList<ResourceSearchParameterStatus> searchParameterStatuses)
+        public IEnumerable<SearchParamListRow> GenerateRows(IReadOnlyList<ResourceSearchParameterStatus> input)
         {
-            var currentUrls = searchParameterStatuses.Select(searchParameterStatus =>
+            var currentUrls = input.Select(searchParameterStatus =>
                 new SearchParamListRow(
                     searchParameterStatus.Uri.OriginalString,
                     searchParameterStatus.Status.ToString(),
                     searchParameterStatus.IsPartiallySupported,
                     searchParameterStatus.LastUpdated));
-            var previousUrls = searchParameterStatuses.Where(_ => _.PreviousUri != null).Select(searchParameterStatus =>
+            var previousUrls = input.Where(_ => _.PreviousUri != null).Select(searchParameterStatus =>
                 new SearchParamListRow(
                     searchParameterStatus.PreviousUri.OriginalString,
                     SearchParameterStatus.Deleted.ToString(),

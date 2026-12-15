@@ -180,11 +180,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
             });
         }
 
-        public ICapabilityStatementBuilder AddGlobalInteraction(string systemInteraction)
+        public ICapabilityStatementBuilder AddGlobalInteraction(string interaction)
         {
-            EnsureArg.IsNotNullOrEmpty(systemInteraction, nameof(systemInteraction));
+            EnsureArg.IsNotNullOrEmpty(interaction, nameof(interaction));
 
-            _statement.Rest.Server().Interaction.Add(new ResourceInteractionComponent { Code = systemInteraction });
+            _statement.Rest.Server().Interaction.Add(new ResourceInteractionComponent { Code = interaction });
             return this;
         }
 

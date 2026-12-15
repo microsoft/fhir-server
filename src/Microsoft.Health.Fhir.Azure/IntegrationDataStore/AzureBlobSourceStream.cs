@@ -65,11 +65,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         public override long Position
         {
-            get
-            {
-                return _position;
-            }
-
+            get => _position;
             set => throw new NotImplementedException();
         }
 

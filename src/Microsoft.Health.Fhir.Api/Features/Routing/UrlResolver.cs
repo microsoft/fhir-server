@@ -395,15 +395,15 @@ namespace Microsoft.Health.Fhir.Api.Features.Routing
                     pathBase += "/";
                 }
 
-                uriString = address == null ?
-                    _linkGenerator.GetUriByRouteValues(
+                uriString = address == null
+                    ? _linkGenerator.GetUriByRouteValues(
                         httpContext,
                         routeName,
                         routeValues,
                         scheme,
                         new HostString(host),
-                        pathBase) :
-                    _linkGenerator.GetUriByAddress<RouteValuesAddress>(
+                        pathBase)
+                    : _linkGenerator.GetUriByAddress<RouteValuesAddress>(
                         httpContext,
                         address,
                         address.ExplicitValues,

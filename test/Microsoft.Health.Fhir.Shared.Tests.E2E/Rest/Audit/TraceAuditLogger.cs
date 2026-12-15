@@ -19,7 +19,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Audit
 
         public void LogAudit(
             AuditAction auditAction,
-            string action,
+            string operation,
             string resourceType,
             Uri requestUri,
             HttpStatusCode? statusCode,
@@ -33,7 +33,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Audit
         {
             _auditEntries.Add(new AuditEntry(
                 auditAction,
-                action,
+                operation,
                 resourceType,
                 requestUri,
                 statusCode,

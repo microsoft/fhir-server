@@ -5,9 +5,9 @@
 
 namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 {
-    /// <summary>
+    /// <content>
     /// FHIR STU3 specific portions of the bundle handler.
-    /// </summary>
+    /// </content>
     public partial class BundleHandler
     {
         private BundleHandler()

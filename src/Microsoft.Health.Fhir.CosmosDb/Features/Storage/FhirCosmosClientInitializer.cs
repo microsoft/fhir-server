@@ -127,9 +127,9 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Storage
 
             CosmosClientBuilder builder;
 
-            builder = configuration.UseManagedIdentity ?
-                new CosmosClientBuilder(host, _cosmosAccessTokenProviderFactory.Invoke().TokenCredential) :
-                new CosmosClientBuilder(host, key);
+            builder = configuration.UseManagedIdentity
+                ? new CosmosClientBuilder(host, _cosmosAccessTokenProviderFactory.Invoke().TokenCredential)
+                : new CosmosClientBuilder(host, key);
 
             if (configuration.ConnectionMode == ConnectionMode.Gateway)
             {

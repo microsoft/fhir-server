@@ -15,15 +15,15 @@ namespace Microsoft.Health.Extensions.Xunit
     /// </summary>
     internal sealed class CustomXunitTestCollectionRunner : XunitTestCollectionRunner
     {
-        protected override ValueTask<RunSummary> RunTestClass(XunitTestCollectionRunnerContext context, IXunitTestClass testClass, IReadOnlyCollection<IXunitTestCase> testCases)
+        protected override ValueTask<RunSummary> RunTestClass(XunitTestCollectionRunnerContext ctxt, IXunitTestClass testClass, IReadOnlyCollection<IXunitTestCase> testCases)
         {
             if (testClass == null)
             {
-                return base.RunTestClass(context, testClass, testCases);
+                return base.RunTestClass(ctxt, testClass, testCases);
             }
 
-            var runner = new CustomXunitTestClassRunner(context.CollectionFixtureMappings);
-            return runner.Run(testClass, testCases, context.ExplicitOption, context.MessageBus, context.Aggregator.Clone(), context.CancellationTokenSource, context.ParallelMode, context.Scheduler, context.CollectionFixtureMappings);
+            var runner = new CustomXunitTestClassRunner(ctxt.CollectionFixtureMappings);
+            return runner.Run(testClass, testCases, ctxt.ExplicitOption, ctxt.MessageBus, ctxt.Aggregator.Clone(), ctxt.CancellationTokenSource, ctxt.ParallelMode, ctxt.Scheduler, ctxt.CollectionFixtureMappings);
         }
     }
 }

@@ -91,7 +91,11 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// </summary>
         public VersioningConfiguration Versioning
         {
-            get => _versioning;
+            get
+            {
+                return _versioning;
+            }
+
             set
             {
                 _versioning = value;

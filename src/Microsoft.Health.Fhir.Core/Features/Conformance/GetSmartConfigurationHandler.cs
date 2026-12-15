@@ -149,8 +149,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
 
         private string GetAuthority()
         {
-            var authority = !string.IsNullOrEmpty(_smartIdentityProviderConfiguration.Authority) ?
-                _smartIdentityProviderConfiguration.Authority : _securityConfiguration.Authentication.Authority;
+            var authority = !string.IsNullOrEmpty(_smartIdentityProviderConfiguration.Authority)
+                ? _smartIdentityProviderConfiguration.Authority
+                : _securityConfiguration.Authentication.Authority;
             return authority?.TrimEnd('/');
         }
     }

@@ -7,9 +7,9 @@ using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core
 {
-    /// <summary>
+    /// <content>
     /// Provides access to R4 FHIR Models and Resources
-    /// </summary>
+    /// </content>
     public partial class VersionSpecificModelInfoProvider
     {
         public FhirSpecification Version => FhirSpecification.R4;

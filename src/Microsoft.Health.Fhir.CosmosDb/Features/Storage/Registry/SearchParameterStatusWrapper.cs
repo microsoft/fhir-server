@@ -21,7 +21,11 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Storage.Registry
         [JsonProperty("uri")]
         public Uri Uri
         {
-            get => _uri;
+            get
+            {
+                return _uri;
+            }
+
             set
             {
                 _uri = value;

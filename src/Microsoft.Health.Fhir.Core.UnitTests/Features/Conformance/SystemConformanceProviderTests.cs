@@ -209,7 +209,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
 
             public override IFhirRequestContext RequestContext
             {
-                get => _current;
+                get
+                {
+                    return _current;
+                }
+
                 set
                 {
                     _current = value;

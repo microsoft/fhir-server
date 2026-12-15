@@ -20,9 +20,9 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
 {
-    /// <summary>
+    /// <content>
     /// Tests scenarios for the Conditional Delete logic
-    /// </summary>
+    /// </content>
     public partial class ResourceHandlerTests
     {
         [Fact]

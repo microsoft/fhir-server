@@ -9,9 +9,9 @@ using Xunit;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
 {
-    /// <summary>
+    /// <content>
     /// FHIR R5 specific conformance tests.
-    /// </summary>
+    /// </content>
     public partial class ConformanceBuilderTests
     {
         [Fact]

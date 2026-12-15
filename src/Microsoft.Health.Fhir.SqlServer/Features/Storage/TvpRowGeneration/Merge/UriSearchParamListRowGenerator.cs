@@ -158,14 +158,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             }
         }
 
-        internal override bool TryGenerateRow(short resourceTypeId, long resourceSurrogateId, short searchParamId, UriSearchValue searchValue, HashSet<UriSearchParamListRow> results, out UriSearchParamListRow row)
+        internal override bool TryGenerateRow(short resourceTypeId, long resourceRecordId, short searchParamId, UriSearchValue searchValue, HashSet<UriSearchParamListRow> results, out UriSearchParamListRow row)
         {
             // Truncate explicitly to what the column stores, so that values differing only past the indexed length are
             // de-duplicated here instead of colliding on the table type's primary key in SQL. Writes and reindex exclude
             // such values before rows are generated (see FindCollidingUriSearchParameter); this is a safety net.
             string uri = searchValue.Uri.Length > IndexedUriMaxLength ? searchValue.Uri[..IndexedUriMaxLength] : searchValue.Uri;
 
-            row = new UriSearchParamListRow(resourceTypeId, resourceSurrogateId, searchParamId, uri);
+            row = new UriSearchParamListRow(resourceTypeId, resourceRecordId, searchParamId, uri);
             return results == null || results.Add(row);
         }
     }

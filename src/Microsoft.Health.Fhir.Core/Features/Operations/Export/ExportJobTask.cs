@@ -169,9 +169,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 
                 _contextAccessor.RequestContext = fhirRequestContext;
 
-                string connectionHash = string.IsNullOrEmpty(_exportJobConfiguration.StorageAccountConnection) ?
-                    string.Empty :
-                    Microsoft.Health.Core.Extensions.StringExtensions.ComputeHash(_exportJobConfiguration.StorageAccountConnection);
+                string connectionHash = string.IsNullOrEmpty(_exportJobConfiguration.StorageAccountConnection)
+                    ? string.Empty
+                    : Microsoft.Health.Core.Extensions.StringExtensions.ComputeHash(_exportJobConfiguration.StorageAccountConnection);
 
                 if (string.IsNullOrEmpty(exportJobRecord.StorageAccountUri))
                 {

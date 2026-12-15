@@ -34,10 +34,10 @@ namespace Microsoft.Health.Extensions.Xunit
             _collectionFixtureMappings = collectionFixtureMappings;
         }
 
-        protected override async ValueTask<bool> OnTestClassStarting(XunitTestClassRunnerContext context)
+        protected override async ValueTask<bool> OnTestClassStarting(XunitTestClassRunnerContext ctxt)
         {
-            InjectFixtureArguments(context);
-            return await base.OnTestClassStarting(context);
+            InjectFixtureArguments(ctxt);
+            return await base.OnTestClassStarting(ctxt);
         }
 
         // Seeds DataStore/Format into the fixture cache so a class fixture ctor taking them resolves.

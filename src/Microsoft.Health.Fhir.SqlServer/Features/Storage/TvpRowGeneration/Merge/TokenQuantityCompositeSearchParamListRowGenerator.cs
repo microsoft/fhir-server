@@ -59,14 +59,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
         internal override bool TryGenerateRow(
             short resourceTypeId,
-            long resourceSurrogateId,
+            long resourceRecordId,
             short searchParamId,
             (TokenSearchValue component1, QuantitySearchValue component2) searchValue,
             HashSet<TokenQuantityCompositeSearchParamListRow> results,
             out TokenQuantityCompositeSearchParamListRow row)
         {
-            if (_tokenRowGenerator.TryGenerateRow(resourceTypeId, resourceSurrogateId, default, searchValue.component1, null, out var token1Row) &&
-                _quantityRowGenerator.TryGenerateRow(resourceTypeId, resourceSurrogateId, default, searchValue.component2, null, out var token2Row))
+            if (_tokenRowGenerator.TryGenerateRow(resourceTypeId, resourceRecordId, default, searchValue.component1, null, out var token1Row) &&
+                _quantityRowGenerator.TryGenerateRow(resourceTypeId, resourceRecordId, default, searchValue.component2, null, out var token2Row))
             {
                 var token2LowValue = token2Row.LowValue ?? token2Row.SingleValue;
                 var token2HighValue = token2Row.HighValue ?? token2Row.SingleValue;
@@ -83,7 +83,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
                 row = new TokenQuantityCompositeSearchParamListRow(
                     resourceTypeId,
-                    resourceSurrogateId,
+                    resourceRecordId,
                     searchParamId,
                     token1Row.SystemId,
                     token1Row.Code,

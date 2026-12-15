@@ -26,13 +26,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Converters
             var startString = value.Scalar("start")?.ToString();
             var endString = value.Scalar("end")?.ToString();
 
-            PartialDateTime start = string.IsNullOrWhiteSpace(startString) ?
-                PartialDateTime.MinValue :
-                PartialDateTime.Parse(startString);
+            PartialDateTime start = string.IsNullOrWhiteSpace(startString)
+                ? PartialDateTime.MinValue
+                : PartialDateTime.Parse(startString);
 
-            PartialDateTime end = string.IsNullOrWhiteSpace(endString) ?
-                PartialDateTime.MaxValue :
-                PartialDateTime.Parse(endString);
+            PartialDateTime end = string.IsNullOrWhiteSpace(endString)
+                ? PartialDateTime.MaxValue
+                : PartialDateTime.Parse(endString);
 
             yield return new DateTimeSearchValue(start, end);
         }

@@ -53,9 +53,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         [Fact]
         public void GivenAFhirPathExpressionWithTwoPossibleOutcomeTypes_WhenResolve_TwoTypesReturned()
         {
-            var path = (ModelInfoProvider.Version == FhirSpecification.R5) ?
-                "CarePlan.activity.plannedActivityDetail.product" :
-                "CarePlan.activity.detail.product";
+            var path = (ModelInfoProvider.Version == FhirSpecification.R5)
+                ? "CarePlan.activity.plannedActivityDetail.product"
+                : "CarePlan.activity.detail.product";
             var expression = _compiler.Parse(path);
             SearchParameterTypeResult[] results = SearchParameterToTypeResolver.Resolve(
                 "CarePlan",

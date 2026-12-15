@@ -75,19 +75,23 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
         public virtual Expression VisitMultiary(MultiaryExpression expression, TContext context)
         {
             IReadOnlyList<Expression> rewrittenExpressions = VisitArray(expression.Expressions, context);
-            return ReferenceEquals(rewrittenExpressions, expression.Expressions) ? expression : new MultiaryExpression(expression.MultiaryOperation, rewrittenExpressions)
-            {
-                IsSmartV2UnionExpressionForScopesSearchParameters = expression.IsSmartV2UnionExpressionForScopesSearchParameters,
-            };
+            return ReferenceEquals(rewrittenExpressions, expression.Expressions)
+                ? expression
+                : new MultiaryExpression(expression.MultiaryOperation, rewrittenExpressions)
+                {
+                    IsSmartV2UnionExpressionForScopesSearchParameters = expression.IsSmartV2UnionExpressionForScopesSearchParameters,
+                };
         }
 
         public virtual Expression VisitUnion(UnionExpression expression, TContext context)
         {
             IReadOnlyList<Expression> rewrittenExpressions = VisitArray(expression.Expressions, context);
-            return ReferenceEquals(rewrittenExpressions, expression.Expressions) ? expression : new UnionExpression(expression.Operator, rewrittenExpressions)
-            {
-                IsSmartV2UnionExpressionForScopesSearchParameters = expression.IsSmartV2UnionExpressionForScopesSearchParameters,
-            };
+            return ReferenceEquals(rewrittenExpressions, expression.Expressions)
+                ? expression
+                : new UnionExpression(expression.Operator, rewrittenExpressions)
+                {
+                    IsSmartV2UnionExpressionForScopesSearchParameters = expression.IsSmartV2UnionExpressionForScopesSearchParameters,
+                };
         }
 
         public virtual Expression VisitString(StringExpression expression, TContext context)

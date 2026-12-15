@@ -26,9 +26,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             _memoryStreamManager = new RecyclableMemoryStreamManager();
         }
 
-        public IEnumerable<ResourceListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> mergeWrappers)
+        public IEnumerable<ResourceListRow> GenerateRows(IReadOnlyList<MergeResourceWrapper> input)
         {
-            foreach (var merge in mergeWrappers)
+            foreach (var merge in input)
             {
                 var wrapper = merge.ResourceWrapper;
                 using var stream = new RecyclableMemoryStream(_memoryStreamManager, tag: nameof(ResourceListRowGenerator));

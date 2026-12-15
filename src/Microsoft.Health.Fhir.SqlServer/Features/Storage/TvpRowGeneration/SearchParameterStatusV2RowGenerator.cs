@@ -13,9 +13,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 {
     internal class SearchParameterStatusV2RowGenerator : ITableValuedParameterRowGenerator<List<ResourceSearchParameterStatus>, SearchParamTableTypeV2Row>
     {
-        public IEnumerable<SearchParamTableTypeV2Row> GenerateRows(List<ResourceSearchParameterStatus> searchParameterStatuses)
+        public IEnumerable<SearchParamTableTypeV2Row> GenerateRows(List<ResourceSearchParameterStatus> input)
         {
-            return searchParameterStatuses.Select(searchParameterStatus => new SearchParamTableTypeV2Row(
+            return input.Select(searchParameterStatus => new SearchParamTableTypeV2Row(
                     searchParameterStatus.Uri.OriginalString,
                     searchParameterStatus.Status.ToString(),
                     searchParameterStatus.IsPartiallySupported))

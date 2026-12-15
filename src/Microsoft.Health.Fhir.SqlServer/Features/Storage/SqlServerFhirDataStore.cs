@@ -1393,10 +1393,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return await _sqlStoreClient.GetResourcesByTransactionIdAsync(transactionId, _compressedRawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, cancellationToken);
         }
 
-        public async Task<ResourceWrapper> UpdateSearchParameterIndicesAsync(ResourceWrapper resource, CancellationToken cancellationToken)
+        public async Task<ResourceWrapper> UpdateSearchParameterIndicesAsync(ResourceWrapper resourceWrapper, CancellationToken cancellationToken)
         {
-            await BulkUpdateSearchParameterIndicesAsync(new[] { resource }, cancellationToken);
-            return resource;
+            await BulkUpdateSearchParameterIndicesAsync(new[] { resourceWrapper }, cancellationToken);
+            return resourceWrapper;
         }
 
         public async Task<int?> GetProvisionedDataStoreCapacityAsync(CancellationToken cancellationToken = default)

@@ -94,8 +94,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
                 }).ToArray());
             var entries = Enumerable.Range(0, RowCount).Select(i =>
             {
-                var value = components.Length == 1 ? CreateValue(components[0], i) : new CompositeSearchValue(
-                    components.Select(c => (IReadOnlyList<ISearchValue>)new[] { CreateValue(c, i) }).ToArray());
+                var value = components.Length == 1
+                    ? CreateValue(components[0], i)
+                    : new CompositeSearchValue(
+                        components.Select(c => (IReadOnlyList<ISearchValue>)new[] { CreateValue(c, i) }).ToArray());
                 return new SearchIndexEntry(parameter, value);
             }).ToArray();
             var resources = Wrap(entries.Concat(entries).ToArray());

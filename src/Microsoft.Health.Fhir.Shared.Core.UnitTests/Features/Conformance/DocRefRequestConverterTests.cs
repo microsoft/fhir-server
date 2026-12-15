@@ -93,7 +93,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Conformance
                         Assert.True(unsupported);
 
                         var p = parameters.Any(x => string.Equals(x.Item1, DocRefRequestConverter.OnDemandParameterName, StringComparison.OrdinalIgnoreCase))
-                            ? DocRefRequestConverter.OnDemandParameterName : DocRefRequestConverter.ProfileParameterName;
+                            ? DocRefRequestConverter.OnDemandParameterName
+                            : DocRefRequestConverter.ProfileParameterName;
                         var result = (SearchResult)x[0];
                         Assert.NotNull(result);
                         Assert.Equal(1, result.SearchIssues?.Count ?? 0);

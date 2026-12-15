@@ -42,8 +42,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 DateTimeOffset boundedStart = leftValue.SafeAddTicks(-TimeSpan.TicksPerDay);
                 BinaryOperator boundedStartOperator = left.BinaryOperator == BinaryOperator.GreaterThan &&
                     leftValue < DateTimeOffset.MinValue.AddTicks(TimeSpan.TicksPerDay)
-                    ? BinaryOperator.GreaterThanOrEqual
-                    : left.BinaryOperator;
+                        ? BinaryOperator.GreaterThanOrEqual
+                        : left.BinaryOperator;
 
                 return Expression.And(
                     Expression.Equals(SqlFieldName.DateTimeIsLongerThanADay, left.ComponentIndex, false),

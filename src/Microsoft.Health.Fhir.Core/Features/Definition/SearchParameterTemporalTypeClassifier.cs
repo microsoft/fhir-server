@@ -70,16 +70,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 ITypeSerializationInfo type = matches[0].Type[0];
                 if (i == path.Length - 1)
                 {
-                    return type is IStructureDefinitionReference reference ? reference.ReferredType switch
-                    {
-                        "date" => TemporalType.Date,
-                        "dateTime" => TemporalType.DateTime,
-                        "instant" => TemporalType.Instant,
-                        "Period" => TemporalType.Period,
-                        "Timing" => TemporalType.Timing,
-                        _ => TemporalType.Unknown,
-                    }
-                    : TemporalType.Unknown;
+                    return type is IStructureDefinitionReference reference
+                        ? reference.ReferredType switch
+                        {
+                            "date" => TemporalType.Date,
+                            "dateTime" => TemporalType.DateTime,
+                            "instant" => TemporalType.Instant,
+                            "Period" => TemporalType.Period,
+                            "Timing" => TemporalType.Timing,
+                            _ => TemporalType.Unknown,
+                        }
+                        : TemporalType.Unknown;
                 }
 
                 summary = type switch
