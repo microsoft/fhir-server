@@ -75,6 +75,12 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser.Code
             throw new ResourceNotSupportedException(resourceType);
         }
 
+        public IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings()
+        {
+            return TypeLookup.SelectMany(resource =>
+                resource.Value.Select(entry => (resource.Key, entry.Key, entry.Value)));
+        }
+
         public SearchParameterInfo GetSearchParameter(string resourceType, string code)
         {
             if (TypeLookup.TryGetValue(resourceType, out ConcurrentDictionary<string, SearchParameterInfo> lookup) &&

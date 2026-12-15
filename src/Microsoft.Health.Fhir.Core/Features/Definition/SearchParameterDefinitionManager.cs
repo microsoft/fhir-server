@@ -152,6 +152,27 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             throw new ResourceNotSupportedException(resourceType);
         }
 
+        /// <inheritdoc />
+        public IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings()
+        {
+            EnsureInitialized();
+
+            foreach (var resource in TypeLookup)
+            {
+                foreach (var entry in resource.Value)
+                {
+                    foreach (string url in entry.Value)
+                    {
+                        if (UrlLookup.TryGetValue(url, out SearchParameterInfo parameter))
+                        {
+                            yield return (resource.Key, entry.Key, parameter);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         public SearchParameterInfo GetSearchParameter(string resourceType, string code)
         {
             EnsureInitialized();

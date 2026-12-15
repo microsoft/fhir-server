@@ -233,7 +233,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 else
                 {
                     _logger.LogError(msg);
-                    throw new InvalidOperationException(msg);
+                    throw new SearchParameterCacheRefreshTimeoutException(msg);
                 }
             }
 
@@ -335,6 +335,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                         // A watermark can advance even when a definition was not loaded. Report the actual cache as well.
                         string version = _searchParamLastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                         string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
+                        if (fingerprint == null)
+                        {
+                            _logger.LogWarning("Cannot publish a valid package cache proof: a live composite has stale or unresolved component bindings.");
+                            fingerprint = SearchParameterCacheFingerprint.InvalidFingerprint;
+                        }
+
                         await _searchParameterStatusManager.TryLogCacheUpdateProof(SearchParameterCacheFingerprint.UpdateProcessName, $"{version}|{fingerprint}", cancellationToken);
                     }
                 }

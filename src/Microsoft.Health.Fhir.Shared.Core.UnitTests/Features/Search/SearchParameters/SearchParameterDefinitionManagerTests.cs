@@ -576,6 +576,117 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public void GivenAReferencedDefinitionIsReplaced_WhenAddingTheUpdatedParameter_ThenExistingCompositeSnapshotsAreNotMutated()
+        {
+            const string componentUrl = "http://test/SearchParameter/component";
+            const string compositeUrl = "http://test/SearchParameter/composite";
+
+#if Stu3
+            ResourceReference CreateDefinition(string url) => new ResourceReference(url);
+#else
+            string CreateDefinition(string url) => url;
+#endif
+
+            SearchParameter CreateComponent(Hl7.Fhir.Model.SearchParamType type, string expression) =>
+                new SearchParameter
+                {
+                    Url = componentUrl,
+                    Name = "component",
+                    Code = "component",
+                    Type = type,
+                    Expression = expression,
+#if Stu3 || R4 || R4B
+                    Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                    Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                };
+
+            // Arrange
+            SearchParameter originalComponent = CreateComponent(Hl7.Fhir.Model.SearchParamType.String, "Patient.name");
+            var composite = new SearchParameter
+            {
+                Url = compositeUrl,
+                Name = "composite",
+                Code = "composite",
+                Type = Hl7.Fhir.Model.SearchParamType.Composite,
+                Expression = "Patient",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Component = new List<SearchParameter.ComponentComponent>
+                {
+                    new SearchParameter.ComponentComponent
+                    {
+                        Definition = CreateDefinition(componentUrl),
+                        Expression = "name",
+                    },
+                },
+            };
+
+            _searchParameterDefinitionManager.AddNewSearchParameters(new[]
+            {
+                originalComponent.ToTypedElement(),
+                composite.ToTypedElement(),
+            });
+            SearchParameterInfo compositeInfo = _searchParameterDefinitionManager.GetSearchParameter(compositeUrl);
+            SearchParameterInfo originalBinding = compositeInfo.Component.Single().ResolvedSearchParameter;
+            Assert.Equal(SearchParamType.String, originalBinding.Type);
+
+            // Act
+            _searchParameterDefinitionManager.DeleteSearchParameter(componentUrl, calculateHash: false);
+            SearchParameter replacement = CreateComponent(Hl7.Fhir.Model.SearchParamType.Token, "Patient.identifier");
+            _searchParameterDefinitionManager.AddNewSearchParameters(new[] { replacement.ToTypedElement() });
+
+            // Assert
+            SearchParameterInfo currentComponent = _searchParameterDefinitionManager.GetSearchParameter(componentUrl);
+            Assert.NotSame(currentComponent, originalBinding);
+            Assert.Same(originalBinding, compositeInfo.Component.Single().ResolvedSearchParameter);
+            Assert.Null(SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager));
+        }
+
+        [Fact]
+        public void GivenLookupKeysDifferFromDefinitionCodes_WhenReadingBindings_ThenTheActualLookupKeysAreReturned()
+        {
+            // Arrange
+            var parameter = new SearchParameterInfo("current", "current", SearchParamType.Reference, new Uri("http://test/SearchParameter/current"));
+            _searchParameterDefinitionManager.UrlLookup = new ConcurrentDictionary<string, SearchParameterInfo>();
+            _searchParameterDefinitionManager.UrlLookup[parameter.Url.OriginalString] = parameter;
+            _searchParameterDefinitionManager.TypeLookup = new ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"] = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"]["previous"] = new ConcurrentQueue<string>(new[] { parameter.Url.OriginalString });
+
+            // Act
+            var binding = Assert.Single(_searchParameterDefinitionManager.GetSearchParameterLookupBindings());
+
+            // Assert
+            Assert.Equal("Patient", binding.ResourceType);
+            Assert.Equal("previous", binding.Code);
+            Assert.Same(parameter, binding.Parameter);
+            Assert.Same(parameter, _searchParameterDefinitionManager.GetSearchParameter("Patient", "previous"));
+        }
+
+#if R5
+        [Fact]
+        public void GivenExcludedR5BuiltInComposites_WhenCalculatingFingerprint_ThenTheirUnresolvedComponentsDoNotBlockProof()
+        {
+            // Arrange
+            var excluded = _searchParameterDefinitionManager.GetSearchParameter("http://hl7.org/fhir/SearchParameter/TestScript-scope-artifact-conformance");
+            Assert.True(excluded.IsSystemDefined);
+            Assert.Contains(excluded.Component, component => component.ResolvedSearchParameter == null);
+            Assert.DoesNotContain(_searchParameterDefinitionManager.GetSearchParameters("TestScript"), parameter => ReferenceEquals(parameter, excluded));
+
+            // Act
+            string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
+
+            // Assert
+            Assert.NotNull(fingerprint);
+        }
+#endif
+
+        [Fact]
         public async Task GivenExistingSearchParameters_WhenStartingSearchParameterDefinitionManager_ThenExistingParametersAdded()
         {
             // Create some existing search paramters that will be returned when searching for resources

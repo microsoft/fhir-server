@@ -213,6 +213,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
         }
 
         [Fact]
+        public async Task GivenAStaleComposite_WhenRefreshing_ThenAnInvalidProofReplacesEarlierValidProofs()
+        {
+            // Arrange
+            var oldComponent = FingerprintParameter("subject", new[] { "Patient" });
+            var composite = CreateFingerprintComposite(oldComponent.Url, oldComponent);
+            _definitionManager.AllSearchParameters.Returns(new[] { composite });
+            _definitionManager.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "composite", composite) });
+            _definitionManager.GetSearchParameters("Patient").Returns(new[] { composite });
+            _statusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { CreateStatus("http://test/SearchParameter/disabled", SearchParameterStatus.Disabled, SortParameterStatus.Disabled) });
+            SetupSearchResults(Array.Empty<SearchParameter>());
+            using var operations = CreateOperations(packageInstallEnabled: true);
+            string watermark = FirstReadLastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
+
+            // Act
+            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+
+            // Assert
+            await _statusDataStore.Received(1).TryLogCacheUpdateProof(
+                SearchParameterCacheFingerprint.UpdateProcessName,
+                $"{watermark}|{SearchParameterCacheFingerprint.InvalidFingerprint}",
+                Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
         public void GivenEquivalentCachesInDifferentOrders_WhenCalculatingFingerprints_ThenOnlyActualDifferencesChangeTheProof()
         {
             // Arrange
@@ -241,6 +267,172 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
             second.SearchParameterHashMap.Returns(new Dictionary<string, string> { ["Patient"] = "different", ["Observation"] = "o" });
             Assert.NotEqual(fingerprint, SearchParameterCacheFingerprint.Calculate(second));
         }
+
+        [Fact]
+        public void GivenEquivalentDefinitionsWithDifferentEffectiveLookupBindings_WhenCalculatingFingerprints_ThenProofsDiffer()
+        {
+            // Arrange
+            var first = Substitute.For<ISearchParameterDefinitionManager>();
+            var second = Substitute.For<ISearchParameterDefinitionManager>();
+            var firstBinding = new SearchParameterInfo(
+                "reference-a",
+                "reference",
+                Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference,
+                new Uri("http://test/SearchParameter/reference-a"),
+                expression: "Patient.subject",
+                targetResourceTypes: new[] { "Patient" },
+                baseResourceTypes: new[] { "Patient" });
+            var secondBinding = new SearchParameterInfo(
+                "reference-b",
+                "reference",
+                Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference,
+                new Uri("http://test/SearchParameter/reference-b"),
+                expression: "Patient.subject",
+                targetResourceTypes: new[] { "Observation" },
+                baseResourceTypes: new[] { "Patient" });
+            var definitions = new[] { firstBinding, secondBinding };
+
+            first.AllSearchParameters.Returns(definitions);
+            second.AllSearchParameters.Returns(definitions);
+            first.SearchParameterHashMap.Returns(new Dictionary<string, string> { ["Patient"] = "same" });
+            second.SearchParameterHashMap.Returns(new Dictionary<string, string> { ["Patient"] = "same" });
+            first.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "reference", firstBinding) });
+            second.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "reference", secondBinding) });
+
+            // Act
+            string firstFingerprint = SearchParameterCacheFingerprint.Calculate(first);
+            string secondFingerprint = SearchParameterCacheFingerprint.Calculate(second);
+
+            // Assert
+            Assert.NotEqual(firstFingerprint, secondFingerprint);
+        }
+
+        [Fact]
+        public void GivenCompositeWithStaleResolvedComponent_WhenCalculatingFingerprints_ThenTheCacheCannotBeProvenConverged()
+        {
+            // Arrange
+            var definitionsWithStaleBinding = Substitute.For<ISearchParameterDefinitionManager>();
+            var definitionsWithCurrentBinding = Substitute.For<ISearchParameterDefinitionManager>();
+            var currentComponent = new SearchParameterInfo(
+                "subject",
+                "subject",
+                Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference,
+                new Uri("http://test/SearchParameter/subject"),
+                expression: "Patient.subject",
+                targetResourceTypes: new[] { "Patient" },
+                baseResourceTypes: new[] { "Patient" });
+            var staleComponent = new SearchParameterInfo(
+                "subject",
+                "subject",
+                Microsoft.Health.Fhir.ValueSets.SearchParamType.Reference,
+                new Uri("http://test/SearchParameter/subject"),
+                expression: "Patient.subject",
+                targetResourceTypes: new[] { "Observation" },
+                baseResourceTypes: new[] { "Patient" });
+            var staleComposite = CreateFingerprintComposite(currentComponent.Url, staleComponent);
+            var currentComposite = CreateFingerprintComposite(currentComponent.Url, currentComponent);
+            var definitions = new[] { currentComponent, staleComposite };
+
+            definitionsWithStaleBinding.AllSearchParameters.Returns(definitions);
+            definitionsWithCurrentBinding.AllSearchParameters.Returns(new[] { currentComponent, currentComposite });
+            definitionsWithStaleBinding.SearchParameterHashMap.Returns(new Dictionary<string, string>());
+            definitionsWithCurrentBinding.SearchParameterHashMap.Returns(new Dictionary<string, string>());
+            definitionsWithStaleBinding.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "composite", staleComposite) });
+            definitionsWithCurrentBinding.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "composite", currentComposite) });
+            definitionsWithStaleBinding.GetSearchParameters("Patient").Returns(new[] { staleComposite });
+            definitionsWithCurrentBinding.GetSearchParameters("Patient").Returns(new[] { currentComposite });
+            definitionsWithStaleBinding.TryGetSearchParameter(currentComponent.Url.OriginalString, out Arg.Any<SearchParameterInfo>())
+                .Returns(callInfo =>
+                {
+                    callInfo[1] = currentComponent;
+                    return true;
+                });
+            definitionsWithCurrentBinding.TryGetSearchParameter(currentComponent.Url.OriginalString, out Arg.Any<SearchParameterInfo>())
+                .Returns(callInfo =>
+                {
+                    callInfo[1] = currentComponent;
+                    return true;
+                });
+
+            // Act
+            string staleFingerprint = SearchParameterCacheFingerprint.Calculate(definitionsWithStaleBinding);
+            string currentFingerprint = SearchParameterCacheFingerprint.Calculate(definitionsWithCurrentBinding);
+
+            // Assert
+            Assert.Null(staleFingerprint);
+            Assert.NotNull(currentFingerprint);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenCompositeWithMissingOrCompositeComponent_WhenCalculatingFingerprints_ThenTheCacheCannotBeProvenConverged(bool hasCompositeReplacement)
+        {
+            // Arrange
+            var manager = Substitute.For<ISearchParameterDefinitionManager>();
+            var referencedUrl = new Uri("http://test/SearchParameter/subject");
+            var staleComponent = FingerprintParameter("subject", new[] { "Patient" });
+            var composite = CreateFingerprintComposite(referencedUrl, staleComponent);
+            var replacement = CreateFingerprintComposite(referencedUrl, staleComponent);
+            manager.AllSearchParameters.Returns(new[] { composite });
+            manager.SearchParameterHashMap.Returns(new Dictionary<string, string>());
+            manager.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "composite", composite) });
+            manager.GetSearchParameters("Patient").Returns(new[] { composite });
+            manager.TryGetSearchParameter(referencedUrl.OriginalString, out Arg.Any<SearchParameterInfo>())
+                .Returns(callInfo =>
+                {
+                    callInfo[1] = hasCompositeReplacement ? replacement : null;
+                    return hasCompositeReplacement;
+                });
+
+            // Act
+            string fingerprint = SearchParameterCacheFingerprint.Calculate(manager);
+
+            // Assert
+            Assert.Null(fingerprint);
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public void GivenAnUnresolvedCompositeThatIsNotIndexedOrSearchable_WhenCalculatingFingerprints_ThenItDoesNotBlockProof(bool unregistered, bool unsupported)
+        {
+            // Arrange
+            var manager = Substitute.For<ISearchParameterDefinitionManager>();
+            var composite = CreateFingerprintComposite(new Uri("http://test/SearchParameter/missing"), null);
+            composite.IsSystemDefined = true;
+            composite.IsSupported = !unsupported;
+            composite.IsSearchable = !unsupported;
+            manager.AllSearchParameters.Returns(new[] { composite });
+            manager.SearchParameterHashMap.Returns(new Dictionary<string, string>());
+            if (!unregistered)
+            {
+                manager.GetSearchParameterLookupBindings().Returns(new[] { ("Patient", "composite", composite) });
+                manager.GetSearchParameters("Patient").Returns(new[] { composite });
+            }
+
+            // Act
+            string fingerprint = SearchParameterCacheFingerprint.Calculate(manager);
+
+            // Assert
+            Assert.NotNull(fingerprint);
+        }
+
+        private static SearchParameterInfo CreateFingerprintComposite(Uri componentUrl, SearchParameterInfo resolvedComponent) =>
+            new SearchParameterInfo(
+                "composite",
+                "composite",
+                Microsoft.Health.Fhir.ValueSets.SearchParamType.Composite,
+                new Uri("http://test/SearchParameter/composite"),
+                components: new[]
+                {
+                    new SearchParameterComponentInfo(componentUrl, "Patient.subject")
+                    {
+                        ResolvedSearchParameter = resolvedComponent,
+                    },
+                },
+                expression: "Patient",
+                baseResourceTypes: new[] { "Patient" });
 
         private static SearchParameterInfo FingerprintParameter(string name, string[] bases) =>
             new SearchParameterInfo(

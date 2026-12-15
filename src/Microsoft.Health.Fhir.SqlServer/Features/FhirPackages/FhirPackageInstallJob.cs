@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -120,7 +121,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             }
             catch (FhirPackageAcquisitionException ex)
             {
-                throw Failure(result, ex, ex.IsRetryable, !ex.IsRetryable);
+                throw Failure(result, ex, ex.IsRetryable, ex.IsCustomerCaused);
             }
             catch (FhirPackageWriteConflictException ex)
             {
@@ -137,6 +138,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                 result.Issues = ex.Issues.ToArray();
                 throw Failure(result, ex, isRetryable: false, isCustomerCaused: true);
             }
+            catch (SearchParameterCacheRefreshTimeoutException ex)
+            {
+                throw Failure(result, ex, isRetryable: true, isCustomerCaused: false);
+            }
             catch (SqlException ex)
             {
                 bool isRetryable = ex.IsSqlTransientException() || ex.IsRetriable() || ex.IsExecutionTimeout();
@@ -150,15 +155,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             IFhirPackageInstallVerifier verifier,
             CancellationToken cancellationToken)
         {
+            await installer.ValidateAsync(package, cancellationToken);
+
             FhirPackageInstallInspection inspection = await verifier.InspectAsync(package, cancellationToken);
             if (inspection.CanonicalUrls.Count == 0)
             {
-                // Preserve the installer's normal diagnostic for packages with no installable resources.
                 await installer.InstallAsync(package, cancellationToken);
                 throw new InvalidOperationException("The package installer returned without installing a SearchParameter.");
             }
-
-            await installer.ValidateAsync(package, cancellationToken);
 
             for (int attempt = 0; inspection.MissingEntries.Count > 0 && attempt < MaxConcurrentInstallAttempts; attempt++)
             {
@@ -238,19 +242,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                 if (consistency.IsConsistent && proof != null && separator > 0 &&
                     string.CompareOrdinal(proof[..separator], target) >= 0)
                 {
-                    FhirPackageInstallInspection current;
-                    try
-                    {
-                        current = await verifier.InspectAsync(package, cancellationToken);
-                    }
-                    catch (InvalidOperationException ex)
-                    {
-                        throw new FhirPackageWriteConflictException(
-                            "The committed package SearchParameters could not be inspected during cache convergence. Retry the install job.",
-                            isRetryable: true,
-                            ex);
-                    }
-
+                    FhirPackageInstallInspection current = await verifier.InspectAsync(package, cancellationToken);
                     if (current.MissingEntries.Count > 0 || !current.LastUpdated.HasValue)
                     {
                         throw new FhirPackageWriteConflictException("The committed package SearchParameters changed during cache convergence. Retry the install job.", isRetryable: true);

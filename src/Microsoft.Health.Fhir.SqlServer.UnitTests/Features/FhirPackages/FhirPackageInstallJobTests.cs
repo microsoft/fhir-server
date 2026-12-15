@@ -15,6 +15,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
+using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.FhirPackages;
@@ -119,7 +120,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
         public async Task GivenFinalInspectionTimesOut_WhenWaitingForConvergence_ThenTheCommittedStateIsRetryable()
         {
             // Arrange
-            var failure = new InvalidOperationException("cache refresh lock timed out");
+            var failure = new SearchParameterCacheRefreshTimeoutException("cache refresh lock timed out");
             _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
                 .Returns(
                     _ => Task.FromResult(Installed()),
@@ -134,8 +135,72 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
             Assert.Equal(FhirPackageInstallJobState.Committed, result.State);
             Assert.True(result.IsRetryable);
-            Assert.Contains("could not be inspected", result.Message, StringComparison.Ordinal);
-            Assert.Same(failure, Assert.IsType<FhirPackageWriteConflictException>(exception.InnerException).InnerException);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenAnInvalidPackage_WhenTheJobRuns_ThenValidationPrecedesInspection()
+        {
+            // Arrange
+            var failure = new FhirPackageException(OperationOutcomeConstants.IssueType.Conflict, "system-defined URL");
+            _installer.ValidateAsync(_package, Arg.Any<CancellationToken>()).Returns<Task>(_ => throw failure);
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.False(result.IsRetryable);
+            Assert.True(exception.IsCustomerCaused);
+            await _verifier.DidNotReceiveWithAnyArgs().InspectAsync(default, default);
+            await _installer.DidNotReceiveWithAnyArgs().InstallAsync(default, default);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenARefreshLockTimeoutBeforeVerification_WhenTheJobRuns_ThenItIsRetryable(bool duringWrite)
+        {
+            // Arrange
+            var failure = new SearchParameterCacheRefreshTimeoutException("cache refresh lock timed out");
+            if (duringWrite)
+            {
+                _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Inspection(_entryA));
+                _installer.InstallAsync(Arg.Any<FhirPackage>(), Arg.Any<CancellationToken>())
+                    .Returns<Task<FhirPackageInstallResult>>(_ => throw failure);
+            }
+            else
+            {
+                _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
+                    .Returns<Task<FhirPackageInstallInspection>>(_ => throw failure);
+            }
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.Equal(FhirPackageInstallJobState.Verifying, result.State);
+            Assert.True(result.IsRetryable);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenAnUnexpectedInspectionFailure_WhenWaitingForConvergence_ThenItPropagates()
+        {
+            // Arrange
+            var failure = new InvalidOperationException("unexpected failure");
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
+                .Returns(_ => Task.FromResult(Installed()), _ => Task.FromException<FhirPackageInstallInspection>(failure));
+            SetCacheProof(LastUpdated, SearchParameterCacheFingerprint.Calculate(_definitions));
+
+            // Act
+            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            Assert.Same(failure, exception);
         }
 
         [Fact]
@@ -233,6 +298,22 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             Assert.True(result.IsRetryable);
             Assert.Equal(FhirPackageInstallJobState.Verifying, result.State);
             await _installer.DidNotReceiveWithAnyArgs().InstallAsync(default, default);
+        }
+
+        [Fact]
+        public async Task GivenANonRetryableOperatorAcquisitionFailure_WhenTheJobRuns_ThenItIsNotCustomerCaused()
+        {
+            // Arrange
+            _acquirer.AcquireAsync("example.package", "1.0.0", "trusted", Arg.Any<CancellationToken>())
+                .Returns<Task<FhirPackage>>(_ => throw new FhirPackageAcquisitionException("invalid source policy", isRetryable: false, isCustomerCaused: false));
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.False(result.IsRetryable);
+            Assert.False(exception.IsCustomerCaused);
         }
 
         [Theory]

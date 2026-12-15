@@ -38,6 +38,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 .Where(x => x.IsSupported);
         }
 
+        /// <inheritdoc />
+        public IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings() =>
+            _inner.GetSearchParameterLookupBindings().Where(binding => binding.Parameter.IsSupported);
+
         public bool TryGetSearchParameter(string resourceType, string code, out SearchParameterInfo searchParameter)
         {
             searchParameter = null;
