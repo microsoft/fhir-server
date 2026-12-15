@@ -468,7 +468,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             }
 
             HttpStatusCode httpStatusCode = GetFinalHttpStatusCode(entryComponent, bundleExecutionContext);
-            statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, httpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation);
+            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleExecutionContext.Configuration, cancellationToken);
+            statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, httpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation, isServiceTimeout);
 
             if (bundleExecutionContext.BundleType == BundleType.Transaction && BundleHandlerRuntime.IsFailedTransactionEntry(entryComponent, httpStatusCode))
             {
@@ -489,7 +490,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             const HttpStatusCode cancelledRequestHttpStatusCode = HttpStatusCode.RequestTimeout;
             EntryComponent entryComponent = CreateEntryComponentForCancelledRequest(httpContext);
 
-            statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, cancelledRequestHttpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation);
+            bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(cancelledRequestHttpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), bundleConfiguration, cancellationToken);
+            statistics.RegisterNewEntry(resourceExecutionContext.HttpVerb, resourceExecutionContext.ResourceType, resourceExecutionContext.Index, cancelledRequestHttpStatusCode, watch.Elapsed, resourceExecutionContext.IsConditionalOperation, isServiceTimeout);
 
             if (bundleType.Equals(BundleType.Transaction))
             {

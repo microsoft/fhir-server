@@ -945,7 +945,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 }
 
                 HttpStatusCode httpStatusCode = GetFinalHttpStatusCode(entryComponent);
-                statistics.RegisterNewEntry(httpVerb, resourceContext.ResourceType, resourceContext.Index, httpStatusCode, watch.Elapsed, resourceContext.IsConditionalOperation);
+                bool isServiceTimeout = BundleHandlerRuntime.IsServiceTimeout(httpStatusCode, TimeSpan.FromMilliseconds(statistics.ElapsedMilliseconds), _bundleConfiguration, cancellationToken);
+                statistics.RegisterNewEntry(httpVerb, resourceContext.ResourceType, resourceContext.Index, httpStatusCode, watch.Elapsed, resourceContext.IsConditionalOperation, isServiceTimeout);
 
                 if (_bundleType.Equals(BundleType.Transaction) && BundleHandlerRuntime.IsFailedTransactionEntry(entryComponent, httpStatusCode))
                 {
