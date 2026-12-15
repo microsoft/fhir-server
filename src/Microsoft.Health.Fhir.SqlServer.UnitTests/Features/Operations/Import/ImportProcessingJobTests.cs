@@ -427,6 +427,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         public async Task GivenStorageBadRequestWrappedByStore_WhenExecuted_ThenJobShouldFailWithInternalServerError()
         {
             // Arrange
+            ImportProcessingJobDefinition inputData = GetInputData();
+            inputData.ErrorContainerName = "private-container";
             var storeException = new IntegrationDataStoreException(new RequestFailedException(400, "Raw storage error."), HttpStatusCode.BadRequest);
             var importErrorStoreFactory = Substitute.For<IImportErrorStoreFactory>();
             importErrorStoreFactory.InitializeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -444,12 +446,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
 
             // Act
             var exception = await Assert.ThrowsAsync<JobExecutionException>(
-                () => job.ExecuteAsync(GetJobInfo(GetInputData(), null), CancellationToken.None));
+                () => job.ExecuteAsync(GetJobInfo(inputData, null), CancellationToken.None));
 
             // Assert
             var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
             Assert.Equal(HttpStatusCode.InternalServerError, error.HttpStatusCode);
             Assert.False(exception.IsCustomerCaused);
+            Assert.Same(storeException, exception.InnerException);
         }
 
         [Fact]
