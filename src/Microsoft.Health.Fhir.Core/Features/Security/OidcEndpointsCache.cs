@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -106,12 +107,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
         {
             // An invalid authority is stored as null, so only callers that use it fail.
             var endpoints = new Dictionary<string, OidcEndpoints>(StringComparer.Ordinal);
-            foreach (string authority in new[] { _securityConfiguration.Authentication?.Authority, _smartIdentityProviderConfiguration.Authority })
+            IEnumerable<string> authorities = new[] { _securityConfiguration.Authentication?.Authority, _smartIdentityProviderConfiguration.Authority }
+                .Where(authority => !string.IsNullOrWhiteSpace(authority))
+                .Select(Normalize)
+                .Distinct(StringComparer.Ordinal);
+            foreach (string authority in authorities)
             {
-                if (!string.IsNullOrWhiteSpace(authority) && !endpoints.ContainsKey(Normalize(authority)))
-                {
-                    endpoints[Normalize(authority)] = await DiscoverNormalizedEndpointsAsync(Normalize(authority), cancellationToken);
-                }
+                endpoints[authority] = await DiscoverNormalizedEndpointsAsync(authority, cancellationToken);
             }
 
             return endpoints.ToFrozenDictionary(StringComparer.Ordinal);

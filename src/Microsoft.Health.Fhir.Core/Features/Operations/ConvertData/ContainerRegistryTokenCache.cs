@@ -85,7 +85,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
         {
             if (accessToken?.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase) == true)
             {
-                var jwtToken = new JwtSecurityTokenHandler().ReadToken(accessToken.Substring(7)) as JwtSecurityToken;
+                var jwtToken = (JwtSecurityToken)new JwtSecurityTokenHandler().ReadToken(accessToken.Substring(7));
                 return new DateTimeOffset(jwtToken.ValidTo).AddMinutes(-5);
             }
 

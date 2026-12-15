@@ -26,54 +26,23 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Caching)]
-    public class SqlServerPartitionCacheTests : IAsyncLifetime
+    public class SqlServerPartitionCacheTests : IClassFixture<SqlServerPartitionCacheTests.PartitionDatabases>
     {
         private const string ParameterId = "Test.Partition.Value";
         private const string TextParameterId = "Test.Partition.Text";
         private const string CrossDatabaseQueriesUnavailable = "Cross-database queries aren't enabled on this SQL server.";
 
-        private readonly string _serverConnectionString = EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString);
-        private readonly string _applicationDatabase = NewDatabaseName("app");
-        private readonly string _alphaDatabase = NewDatabaseName("alpha");
-        private readonly string _betaDatabase = NewDatabaseName("beta");
-        private ISqlConnectionBuilder _connectionBuilder;
-        private SqlPartitionInfo _alpha;
-        private SqlPartitionInfo _beta;
-        private bool _crossDatabaseQueriesUnavailable;
+        private readonly ISqlConnectionBuilder _connectionBuilder;
+        private readonly SqlPartitionInfo _alpha;
+        private readonly SqlPartitionInfo _beta;
+        private readonly bool _crossDatabaseQueriesUnavailable;
 
-        public async ValueTask InitializeAsync()
+        public SqlServerPartitionCacheTests(PartitionDatabases databases)
         {
-            await CreateDatabaseAsync(_applicationDatabase, "CustomQuery_app", parameterValue: null);
-
-            try
-            {
-                await ExecuteAsync(null, $"SELECT TOP (0) name FROM [{_applicationDatabase}].sys.objects");
-            }
-            catch (SqlException)
-            {
-                _crossDatabaseQueriesUnavailable = true;
-                return;
-            }
-
-            await CreateDatabaseAsync(_alphaDatabase, "CustomQuery_alpha", parameterValue: 1);
-            await CreateDatabaseAsync(_betaDatabase, "CustomQuery_beta", parameterValue: 2);
-
-            _connectionBuilder = new DefaultSqlConnectionBuilder(
-                Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
-                SqlConfigurableRetryFactory.CreateNoneRetryProvider());
-
-            _alpha = new SqlPartitionInfo { Id = "alpha", Database = _alphaDatabase };
-            _beta = new SqlPartitionInfo { Id = "beta", Database = _betaDatabase };
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            SqlConnection.ClearAllPools();
-            foreach (string database in new[] { _applicationDatabase, _alphaDatabase, _betaDatabase })
-            {
-                // Standalone batch from master: Azure SQL Database (used in CI) requires DROP DATABASE alone in its batch.
-                await ExecuteAsync(null, $"DROP DATABASE IF EXISTS [{database}]");
-            }
+            _connectionBuilder = databases.ConnectionBuilder;
+            _alpha = databases.Alpha;
+            _beta = databases.Beta;
+            _crossDatabaseQueriesUnavailable = databases.CrossDatabaseQueriesUnavailable;
         }
 
         [Fact]
@@ -129,7 +98,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             ExistingResourceSearchParamStats alpha = await cache.GetAsync(_alpha);
             ExistingResourceSearchParamStats beta = cache.Get(_beta);
 
-            Assert.Equal([("dbo.TokenSearchParam", "Code", (short)10, (short)1, (short?)null)], alpha.Stats);
+            Assert.Equal([("dbo.TokenSearchParam", "Code", (short)10, (short)1, null)], alpha.Stats);
             Assert.Equal([("dbo.ReferenceSearchParam", "ReferenceResourceId", (short)20, (short)2, (short?)3)], beta.Stats);
         }
 
@@ -154,47 +123,102 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             Assert.False(beta.Contains("http://alpha/skewed"));
         }
 
-        private static string NewDatabaseName(string partition) => $"PartitionCache_{partition}_{Guid.NewGuid():N}";
-
-        private string GetConnectionString(string database) =>
-            new SqlConnectionStringBuilder(_serverConnectionString) { InitialCatalog = database ?? "master" }.ToString();
-
-        private async Task CreateDatabaseAsync(string database, string procedureName, int? parameterValue)
+        /// <summary>
+        /// Creates an application database and two partition databases once for the class (each test reads them only),
+        /// keeping the number of databases low on Azure SQL in CI.
+        /// </summary>
+        public sealed class PartitionDatabases : IAsyncLifetime
         {
-            await ExecuteAsync(null, $"CREATE DATABASE [{database}]");
-            await ExecuteAsync(database, $"CREATE PROCEDURE dbo.[{procedureName}] AS SELECT 1");
-            if (parameterValue.HasValue)
+            private readonly string _serverConnectionString = EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString);
+            private readonly string _applicationDatabase = NewDatabaseName("app");
+            private readonly string _alphaDatabase = NewDatabaseName("alpha");
+            private readonly string _betaDatabase = NewDatabaseName("beta");
+
+            public ISqlConnectionBuilder ConnectionBuilder { get; private set; }
+
+            public SqlPartitionInfo Alpha { get; private set; }
+
+            public SqlPartitionInfo Beta { get; private set; }
+
+            public bool CrossDatabaseQueriesUnavailable { get; private set; }
+
+            public async ValueTask InitializeAsync()
             {
-                string name = parameterValue == 1 ? "alpha" : "beta";
-                string stat = parameterValue == 1
-                    ? "ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1"
-                    : "ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_2_ReferenceResourceTypeId_3";
-                string table = parameterValue == 1 ? "TokenSearchParam" : "ReferenceSearchParam";
+                await CreateDatabaseAsync(_applicationDatabase, "CustomQuery_app", parameterValue: null);
 
-                // Stand-ins for the schema's procedures, returning the same columns.
-                const string statsProperties =
-                    "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
-                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
-                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2)) AS s (stat_name, table_name, skew)";
-                string searchParams =
-                    "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
-                    $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even')";
-                await ExecuteAsync(database, $"CREATE PROCEDURE dbo.GetResourceSearchParamStats AS SELECT TableName = '{table}', StatsName = '{stat}', DatabaseName = db_name()");
-                await ExecuteAsync(database, statsProperties);
-                await ExecuteAsync(database, searchParams);
-                string parameters =
-                    "CREATE TABLE dbo.Parameters (Id varchar(100) NOT NULL PRIMARY KEY, Number float NULL, Char varchar(4000) NULL); " +
-                    $"INSERT INTO dbo.Parameters (Id, Number, Char) VALUES ('{ParameterId}', {parameterValue.Value}, NULL), ('{TextParameterId}', NULL, 'text-{parameterValue.Value}')";
-                await ExecuteAsync(database, parameters);
+                try
+                {
+                    await ExecuteAsync(null, $"SELECT TOP (0) name FROM [{_applicationDatabase}].sys.objects");
+                }
+                catch (SqlException)
+                {
+                    CrossDatabaseQueriesUnavailable = true;
+                    return;
+                }
+
+                await CreateDatabaseAsync(_alphaDatabase, "CustomQuery_alpha", parameterValue: 1);
+                await CreateDatabaseAsync(_betaDatabase, "CustomQuery_beta", parameterValue: 2);
+
+                ConnectionBuilder = new DefaultSqlConnectionBuilder(
+                    Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
+                    SqlConfigurableRetryFactory.CreateNoneRetryProvider());
+
+                Alpha = new SqlPartitionInfo { Id = "alpha", Database = _alphaDatabase };
+                Beta = new SqlPartitionInfo { Id = "beta", Database = _betaDatabase };
             }
-        }
 
-        private async Task ExecuteAsync(string database, string sql)
-        {
-            await using var connection = new SqlConnection(GetConnectionString(database));
-            await connection.OpenAsync();
-            await using var command = new SqlCommand(sql, connection) { CommandTimeout = 300 };
-            await command.ExecuteNonQueryAsync();
+            public async ValueTask DisposeAsync()
+            {
+                SqlConnection.ClearAllPools();
+                foreach (string database in new[] { _applicationDatabase, _alphaDatabase, _betaDatabase })
+                {
+                    // Standalone batch from master: Azure SQL Database (used in CI) requires DROP DATABASE alone in its batch.
+                    await ExecuteAsync(null, $"DROP DATABASE IF EXISTS [{database}]");
+                }
+            }
+
+            private static string NewDatabaseName(string partition) => $"PartitionCache_{partition}_{Guid.NewGuid():N}";
+
+            private string GetConnectionString(string database) =>
+                new SqlConnectionStringBuilder(_serverConnectionString) { InitialCatalog = database ?? "master" }.ToString();
+
+            private async Task CreateDatabaseAsync(string database, string procedureName, int? parameterValue)
+            {
+                await ExecuteAsync(null, $"CREATE DATABASE [{database}]");
+                await ExecuteAsync(database, $"CREATE PROCEDURE dbo.[{procedureName}] AS SELECT 1");
+                if (parameterValue.HasValue)
+                {
+                    string name = parameterValue == 1 ? "alpha" : "beta";
+                    string stat = parameterValue == 1
+                        ? "ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1"
+                        : "ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_2_ReferenceResourceTypeId_3";
+                    string table = parameterValue == 1 ? "TokenSearchParam" : "ReferenceSearchParam";
+
+                    // Stand-ins for the schema's procedures, returning the same columns.
+                    const string statsProperties =
+                        "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
+                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
+                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2)) AS s (stat_name, table_name, skew)";
+                    string searchParams =
+                        "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
+                        $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even')";
+                    await ExecuteAsync(database, $"CREATE PROCEDURE dbo.GetResourceSearchParamStats AS SELECT TableName = '{table}', StatsName = '{stat}', DatabaseName = db_name()");
+                    await ExecuteAsync(database, statsProperties);
+                    await ExecuteAsync(database, searchParams);
+                    string parameters =
+                        "CREATE TABLE dbo.Parameters (Id varchar(100) NOT NULL PRIMARY KEY, Number float NULL, Char varchar(4000) NULL); " +
+                        $"INSERT INTO dbo.Parameters (Id, Number, Char) VALUES ('{ParameterId}', {parameterValue.Value}, NULL), ('{TextParameterId}', NULL, 'text-{parameterValue.Value}')";
+                    await ExecuteAsync(database, parameters);
+                }
+            }
+
+            private async Task ExecuteAsync(string database, string sql)
+            {
+                await using var connection = new SqlConnection(GetConnectionString(database));
+                await connection.OpenAsync();
+                await using var command = new SqlCommand(sql, connection) { CommandTimeout = 300 };
+                await command.ExecuteNonQueryAsync();
+            }
         }
     }
 }
