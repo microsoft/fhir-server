@@ -49,7 +49,7 @@ jobs:
     parameters:
       version: ${{ parameters.version }}
 
-  - task: AzureKeyVault@1
+  - task: AzureKeyVault@2
     displayName: 'Azure Key Vault: ${{ parameters.keyVaultName }}'
     inputs:
       azureSubscription: $(ConnectedServiceName)
