@@ -28,7 +28,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         /// </summary>
         /// <param name="cancellationToken">Cancellation token</param>
         /// <param name="zeroWaitForSemaphore">Whether to wait for the semaphore to become available.</param>
-        /// <returns>A task that returns true if the refresh was performed, false if it was skipped due to exceeding the lock interval.</returns>
+        /// <returns>A task that returns true if the refresh was completed, or false if it was skipped or definitions were unavailable.</returns>
         Task<bool> GetAndApplySearchParameterUpdates(CancellationToken cancellationToken, bool zeroWaitForSemaphore = false);
 
         string GetSearchParameterHash(string resourceType);

@@ -247,36 +247,35 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
         }
 
         [Fact]
-        public async Task GivenAMissingDefinition_WhenTheWatermarkAdvances_ThenThePublishedProofDiffersFromACompleteCache()
+        public async Task GivenAMissingDefinition_WhenItBecomesAvailable_ThenRefreshRetriesWithoutAdvancingTheWatermark()
         {
             // Arrange
             const string url = "http://test/SearchParameter/missing";
             _statusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
             _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
-                .Returns(new[] { CreateStatus(url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled) });
+                .Returns(new[] { CreateStatus("http://test/SearchParameter/disabled", SearchParameterStatus.Disabled, SortParameterStatus.Disabled) });
             SetupSearchResults(Array.Empty<SearchParameter>());
             using var operations = CreateOperations(packageInstallEnabled: true);
-
-            var completeCache = Substitute.For<ISearchParameterDefinitionManager>();
-            completeCache.AllSearchParameters.Returns(new[]
-            {
-                new SearchParameterInfo("missing", "missing", Microsoft.Health.Fhir.ValueSets.SearchParamType.Token, new Uri(url), expression: "Patient.identifier"),
-            });
-            completeCache.SearchParameterHashMap.Returns(new Dictionary<string, string>());
-            string missingFingerprint = SearchParameterCacheFingerprint.Calculate(_definitionManager);
-            string completeFingerprint = SearchParameterCacheFingerprint.Calculate(completeCache);
-            string watermark = FirstReadLastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
+            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+            var status = CreateStatus(url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled, FirstReadLastUpdated.AddSeconds(1));
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>()).Returns(new[] { status });
 
             // Act
-            await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+            bool incomplete = await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
 
             // Assert
+            Assert.False(incomplete);
             Assert.Equal(FirstReadLastUpdated, operations.SearchParamLastUpdated);
-            Assert.NotEqual(completeFingerprint, missingFingerprint);
-            await _statusDataStore.Received(1).TryLogCacheUpdateProof(
-                SearchParameterCacheFingerprint.UpdateProcessName,
-                $"{watermark}|{missingFingerprint}",
-                Arg.Any<CancellationToken>());
+            _definitionManager.DidNotReceive().AddNewSearchParameters(Arg.Any<IReadOnlyCollection<ITypedElement>>());
+            await _statusDataStore.Received(1).TryLogCacheUpdateProof(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+
+            SetupSearchResults(new[] { CreateSearchParameter(url, SearchParamType.Token) });
+            bool complete = await operations.GetAndApplySearchParameterUpdates(CancellationToken.None, zeroWaitForSemaphore: true);
+
+            Assert.True(complete);
+            Assert.Equal(status.LastUpdated, operations.SearchParamLastUpdated);
+            _definitionManager.Received(1).AddNewSearchParameters(Arg.Any<IReadOnlyCollection<ITypedElement>>());
+            await _statusDataStore.Received(3).GetSearchParameterStatuses(Arg.Any<CancellationToken>(), FirstReadLastUpdated);
         }
 
         [Fact]

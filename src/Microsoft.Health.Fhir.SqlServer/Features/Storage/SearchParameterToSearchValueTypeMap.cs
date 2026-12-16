@@ -21,7 +21,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     /// </summary>
     internal class SearchParameterToSearchValueTypeMap
     {
-        private readonly ConcurrentDictionary<SearchParameterInfo, Type> _compositeMap = new ConcurrentDictionary<SearchParameterInfo, Type>();
+        private readonly ConcurrentDictionary<string, Type> _compositeMap = new ConcurrentDictionary<string, Type>();
 
         public Type GetSearchValueType(SearchParameterInfo searchParameter)
         {
@@ -30,14 +30,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 return GetSearchValueTypeForSearchParameterType(searchParameter.Type);
             }
 
-            if (!_compositeMap.TryGetValue(searchParameter, out Type type))
-            {
-                type = GetCompositeSearchValueType(searchParameter);
-
-                _compositeMap.TryAdd(searchParameter, type);
-            }
-
-            return type;
+            var componentTypes = searchParameter.Component
+                .Select(component => GetSearchValueTypeForSearchParameterType(component.ResolvedSearchParameter.Type))
+                .ToArray();
+            string key = string.Join("|", componentTypes.Select(type => type.FullName));
+            return _compositeMap.GetOrAdd(key, _ => GetCompositeSearchValueType(componentTypes));
         }
 
         public Type GetSearchValueType(SearchIndexEntry searchIndexEntry)
@@ -54,12 +51,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             return searchValueType;
         }
 
-        private static Type GetCompositeSearchValueType(SearchParameterInfo searchParameter)
+        private static Type GetCompositeSearchValueType(Type[] componentTypes)
         {
-            Debug.Assert(searchParameter.Type == SearchParamType.Composite, "Method called with non-composite search parameter");
-
-            return typeof(Tuple).Assembly.GetType($"{typeof(ValueTuple).FullName}`{searchParameter.Component.Count}", throwOnError: true)
-                .MakeGenericType(searchParameter.Component.Select(component => GetSearchValueTypeForSearchParameterType(component.ResolvedSearchParameter.Type)).ToArray());
+            return typeof(Tuple).Assembly.GetType($"{typeof(ValueTuple).FullName}`{componentTypes.Length}", throwOnError: true)
+                .MakeGenericType(componentTypes);
         }
 
         private static Type GetSearchValueTypeForSearchParameterType(SearchParamType searchParameterType) =>

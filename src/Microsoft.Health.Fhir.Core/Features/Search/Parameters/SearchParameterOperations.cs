@@ -219,7 +219,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         /// </summary>
         /// <param name="cancellationToken">Cancellation token</param>
         /// <param name="zeroWaitForSemaphore">Whether to wait for the semaphore to become available.</param>
-        /// <returns>A task that returns true if the refresh was performed, false if it was skipped due to exceeding the lock interval.</returns>
+        /// <returns>A task that returns true if the refresh was completed, or false if it was skipped or definitions were unavailable.</returns>
         public async Task<bool> GetAndApplySearchParameterUpdates(CancellationToken cancellationToken = default, bool zeroWaitForSemaphore = false)
         {
             if (!await _refreshSemaphore.WaitAsync(TimeSpan.FromSeconds(zeroWaitForSemaphore ? 0 : maxSecondsToWait), cancellationToken))
@@ -274,6 +274,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 // Batch fetch all SearchParameter resources in one call
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
+                // Retry the same statuses if a replica has not received every definition yet.
+                if (statusesToFetch.Any(p => !searchParamResources.ContainsKey(p.Uri.OriginalString)))
+                {
+                    return false;
+                }
+
                 // Composites resolve their components when added, so add every non-composite first; otherwise a composite
                 // could land in an earlier chunk than a component it references.
                 statusesToFetch = statusesToFetch
@@ -284,13 +290,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 bool addedDefinitions = false;
                 foreach (var searchParam in statusesToFetch)
                 {
-                    if (!searchParamResources.TryGetValue(searchParam.Uri.OriginalString, out var searchParamResource))
-                    {
-                        _logger.LogInformation(
-                            "Updated SearchParameter status found for SearchParameter: {Url}, but did not find any SearchParameter resources when querying for this url.",
-                            searchParam.Uri);
-                        continue;
-                    }
+                    var searchParamResource = searchParamResources[searchParam.Uri.OriginalString];
 
                     // check if search param is in cache and add if does not exist
                     if (_searchParameterDefinitionManager.TryGetSearchParameter(searchParam.Uri.OriginalString, out var existingSearchParam))
