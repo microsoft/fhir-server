@@ -219,7 +219,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         /// </summary>
         /// <param name="cancellationToken">Cancellation token</param>
         /// <param name="zeroWaitForSemaphore">Whether to wait for the semaphore to become available.</param>
-        /// <returns>A task that returns true if the refresh was performed, false if it was skipped due to exceeding the lock interval.</returns>
+        /// <returns>A task that returns true if the refresh was completed, or false if it was skipped or definitions were unavailable.</returns>
         public async Task<bool> GetAndApplySearchParameterUpdates(CancellationToken cancellationToken = default, bool zeroWaitForSemaphore = false)
         {
             if (!await _refreshSemaphore.WaitAsync(TimeSpan.FromSeconds(zeroWaitForSemaphore ? 0 : maxSecondsToWait), cancellationToken))
@@ -233,7 +233,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 else
                 {
                     _logger.LogError(msg);
-                    throw new InvalidOperationException(msg);
+                    throw new SearchParameterCacheRefreshTimeoutException(msg);
                 }
             }
 
@@ -241,6 +241,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
             {
                 var results = await _searchParameterStatusManager.GetSearchParameterStatusUpdates(cancellationToken, _searchParamLastUpdated);
                 var statuses = results.Statuses;
+
+                if (statuses.Any() && _packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
+                {
+                    await _searchParameterStatusManager.InvalidateCacheUpdateProof(cancellationToken);
+                }
 
                 // First process any deletes or disables, then we will do any adds or updates
                 // this way any deleted or params which might have the same code or name as a new
@@ -269,6 +274,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 // Batch fetch all SearchParameter resources in one call
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
+                // Retry live definitions that a replica has not received yet.
+                if (statusesToFetch.Any(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
+                    !searchParamResources.ContainsKey(p.Uri.OriginalString)))
+                {
+                    _logger.LogWarning("Deferring SearchParameter cache refresh until all live definitions are available.");
+                    return false;
+                }
+
                 // Composites resolve their components when added, so add every non-composite first; otherwise a composite
                 // could land in an earlier chunk than a component it references.
                 statusesToFetch = statusesToFetch
@@ -281,9 +294,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 {
                     if (!searchParamResources.TryGetValue(searchParam.Uri.OriginalString, out var searchParamResource))
                     {
-                        _logger.LogInformation(
-                            "Updated SearchParameter status found for SearchParameter: {Url}, but did not find any SearchParameter resources when querying for this url.",
-                            searchParam.Uri);
                         continue;
                     }
 
@@ -332,9 +342,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
 
                     if (_packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
                     {
-                        // A watermark can advance even when a definition was not loaded. Report the actual cache as well.
+                        // Report the actual cache as well as the watermark.
                         string version = _searchParamLastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                         string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
+                        if (fingerprint == null)
+                        {
+                            _logger.LogWarning("Cannot publish a valid package cache proof: a live composite has stale or unresolved component bindings.");
+                            fingerprint = SearchParameterCacheFingerprint.InvalidFingerprint;
+                        }
+
                         await _searchParameterStatusManager.TryLogCacheUpdateProof(SearchParameterCacheFingerprint.UpdateProcessName, $"{version}|{fingerprint}", cancellationToken);
                     }
                 }

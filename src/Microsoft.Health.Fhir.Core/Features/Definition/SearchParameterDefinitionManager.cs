@@ -144,12 +144,33 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             {
                 return value.Values
                     .SelectMany(x => x)
-                    .Where(uri => UrlLookup.TryGetValue(uri, out _))
-                    .Select(uri => UrlLookup[uri])
+                    .Select(uri => UrlLookup.TryGetValue(uri, out SearchParameterInfo parameter) ? parameter : null)
+                    .Where(parameter => parameter != null)
                     .ToList();
             }
 
             throw new ResourceNotSupportedException(resourceType);
+        }
+
+        /// <inheritdoc />
+        public IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings()
+        {
+            EnsureInitialized();
+
+            foreach (var resource in TypeLookup)
+            {
+                foreach (var entry in resource.Value)
+                {
+                    foreach (string url in entry.Value)
+                    {
+                        if (UrlLookup.TryGetValue(url, out SearchParameterInfo parameter))
+                        {
+                            yield return (resource.Key, entry.Key, parameter);
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         public SearchParameterInfo GetSearchParameter(string resourceType, string code)
@@ -383,6 +404,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             string continuationToken = null;
             int totalLoaded = 0;
+            var composites = new List<ITypedElement>();
 
             do
             {
@@ -404,38 +426,55 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 {
                     foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
                     {
-                        try
+                        if (string.Equals(searchParam.Children("type").FirstOrDefault()?.Value as string, "composite", StringComparison.OrdinalIgnoreCase))
                         {
-                            SearchParameterDefinitionBuilder.Build(
-                                new List<ITypedElement>() { searchParam },
-                                UrlLookup,
-                                TypeLookup,
-                                _modelInfoProvider,
-                                _searchParameterComparer,
-                                _logger);
-
-                            totalLoaded++;
+                            composites.Add(searchParam);
                         }
-                        catch (FhirException ex)
+                        else
                         {
-                            var issueDetails = new StringBuilder();
-                            foreach (OperationOutcomeIssue issue in ex.Issues)
-                            {
-                                issueDetails.Append(issue.Diagnostics).Append("; ");
-                            }
-
-                            _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
-                        }
-                        catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
-                        {
-                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
+                            LoadSearchParameter(searchParam);
                         }
                     }
                 }
             }
             while (continuationToken != null);
 
+            foreach (ITypedElement composite in composites)
+            {
+                LoadSearchParameter(composite);
+            }
+
             _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
+
+            void LoadSearchParameter(ITypedElement searchParam)
+            {
+                try
+                {
+                    SearchParameterDefinitionBuilder.Build(
+                        new List<ITypedElement>() { searchParam },
+                        UrlLookup,
+                        TypeLookup,
+                        _modelInfoProvider,
+                        _searchParameterComparer,
+                        _logger);
+
+                    totalLoaded++;
+                }
+                catch (FhirException ex)
+                {
+                    var issueDetails = new StringBuilder();
+                    foreach (OperationOutcomeIssue issue in ex.Issues)
+                    {
+                        issueDetails.Append(issue.Diagnostics).Append("; ");
+                    }
+
+                    _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
+                }
+                catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                {
+                    _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
+                }
+            }
         }
 
         private bool TryGetFromTypeLookup(string resourceType, string code, out SearchParameterInfo searchParameter)

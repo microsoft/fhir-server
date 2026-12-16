@@ -264,6 +264,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             await _searchParameterStatusDataStore.TryLogCacheUpdateProof(process, text, cancellationToken);
         }
 
+        /// <summary>
+        /// Persists an invalid cache proof before the local cache changes.
+        /// </summary>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        public async Task InvalidateCacheUpdateProof(CancellationToken cancellationToken)
+        {
+            await _searchParameterStatusDataStore.InvalidateCacheUpdateProof(cancellationToken);
+        }
+
         private struct TempStatus
         {
             public SearchParameterStatus Status;

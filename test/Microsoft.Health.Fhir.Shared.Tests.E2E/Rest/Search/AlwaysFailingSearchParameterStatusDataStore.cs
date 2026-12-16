@@ -32,6 +32,8 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
 
         public Task TryLogCacheUpdateProof(string process, string proof, CancellationToken cancellationToken) => Task.CompletedTask;
 
+        public Task InvalidateCacheUpdateProof(CancellationToken cancellationToken) => Task.CompletedTask;
+
         public Task<CacheConsistencyResult> CheckCacheConsistencyAsync(DateTime updateEventsSince, DateTime activeHostsSince, CancellationToken cancellationToken, string updateProcess = null) => Task.FromResult(new CacheConsistencyResult());
     }
 }

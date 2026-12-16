@@ -147,7 +147,9 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                     !MatchesCachedDefinition(candidate.Value.Resource, info) ||
                     info.SearchParameterStatus != SearchParameterStatus.Enabled ||
                     !info.IsSearchable ||
-                    info.IsPartiallySupported)
+                    !info.IsSupported ||
+                    info.IsPartiallySupported ||
+                    !HasCompatibleRegistrations(candidate.Value.Resource, info))
                 {
                     throw new FhirPackageWriteConflictException(
                         string.Format(CultureInfo.InvariantCulture, Core.Resources.FhirPackageSearchParameterCacheNotReady, candidate.Key),
@@ -163,7 +165,32 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             return new FhirPackageInstallInspection(candidates.Keys.ToArray(), missing, lastUpdated);
         }
 
-        private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual)
+        private bool HasCompatibleRegistrations(SearchParameter expected, SearchParameterInfo info)
+        {
+            var bindings = _definitionManager.GetSearchParameterLookupBindings().ToArray();
+            foreach (string resourceType in _definitionManager.GetDerivedResourceTypes(info.BaseResourceTypes))
+            {
+                var registered = _definitionManager.GetSearchParameters(resourceType).Where(parameter => parameter.IsSupported).ToArray();
+                SearchParameterInfo binding = bindings
+                    .FirstOrDefault(entry => string.Equals(entry.ResourceType, resourceType, StringComparison.Ordinal) &&
+                        string.Equals(entry.Code, info.Code, StringComparison.Ordinal)).Parameter;
+                if (!registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, info.Url?.OriginalString, StringComparison.Ordinal) &&
+                        MatchesCachedDefinition(expected, parameter)) ||
+                    !MatchesCachedDefinition(expected, binding, compareName: false) ||
+                    binding.SearchParameterStatus != SearchParameterStatus.Enabled ||
+                    !binding.IsSearchable ||
+                    binding.IsPartiallySupported ||
+                    !registered.Any(parameter => string.Equals(parameter.Url?.OriginalString, binding.Url?.OriginalString, StringComparison.Ordinal) &&
+                        MatchesCachedDefinition(expected, parameter, compareName: false)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool MatchesCachedDefinition(SearchParameter expected, SearchParameterInfo actual, bool compareName = true)
         {
             if (actual == null)
             {
@@ -175,7 +202,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
             var actualComponents = actual.Component
                 .Select(component => (component.DefinitionUrl?.OriginalString, component.Expression));
 
-            return string.Equals(expected.Name, actual.Name, StringComparison.Ordinal) &&
+            return (!compareName || string.Equals(expected.Name, actual.Name, StringComparison.Ordinal)) &&
                 string.Equals(expected.Code, actual.Code, StringComparison.Ordinal) &&
                 string.Equals(expected.Type?.ToString(), actual.Type.ToString(), StringComparison.Ordinal) &&
                 string.Equals(expected.Expression, actual.Expression, StringComparison.Ordinal) &&

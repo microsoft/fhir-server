@@ -349,6 +349,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var job = new FhirPackageInstallJob(
                 services,
                 _fixture.SearchParameterStatusManager,
+                _sqlFixture.SqlRetryService,
                 Options.Create(configuration),
                 Options.Create(new CoreFeatureConfiguration { SearchParameterCacheRefreshIntervalSeconds = 1 }),
                 NullLogger<FhirPackageInstallJob>.Instance);
@@ -406,6 +407,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested)
                 {
+                    // Expected during teardown after cancellation is requested.
+                    // Intentionally ignored so cleanup can proceed.
                 }
                 finally
                 {

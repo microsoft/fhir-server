@@ -42,6 +42,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
         private readonly ISearchParameterStatusManager _statuses = Substitute.For<ISearchParameterStatusManager>();
         private readonly ISearchParameterDefinitionManager _definitions = Substitute.For<ISearchParameterDefinitionManager>();
         private readonly Dictionary<string, SearchParameterInfo> _cachedDefinitions = new Dictionary<string, SearchParameterInfo>(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<SearchParameterInfo>> _registrations = new Dictionary<string, List<SearchParameterInfo>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, SearchParameterInfo> _bindings = new Dictionary<string, SearchParameterInfo>(StringComparer.Ordinal);
         private readonly IModelInfoProvider _model = new VersionSpecificModelInfoProvider();
         private readonly SearchParameterPackageInstallVerifier _verifier;
 
@@ -55,6 +57,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                     call[1] = _cachedDefinitions.TryGetValue(url, out SearchParameterInfo info) ? info : null;
                     return info != null;
                 });
+            _definitions.GetDerivedResourceTypes(Arg.Any<IReadOnlyCollection<string>>())
+                .Returns(call => call.ArgAt<IReadOnlyCollection<string>>(0).ToArray());
+            _definitions.GetSearchParameters(Arg.Any<string>())
+                .Returns(call => _registrations.TryGetValue(call.ArgAt<string>(0), out List<SearchParameterInfo> values) ? values : new List<SearchParameterInfo>());
+            _definitions.GetSearchParameterLookupBindings()
+                .Returns(_ => _bindings.Select(binding => (binding.Key, binding.Value.Code, binding.Value)).ToArray());
             _verifier = new SearchParameterPackageInstallVerifier(
                 _search.CreateMockScopeProvider(),
                 _operations,
@@ -209,6 +217,132 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             Assert.True(exception.IsRetryable);
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task GivenARegistrationOrBindingIsMissing_WhenInspecting_ThenTheFailureIsRetryable(bool missingBinding, bool derivedType)
+        {
+            // Arrange
+            SearchParameter parameter = Parameter(UrlA, "a");
+            SetupDefinition(parameter);
+            SetupStatuses(Status(UrlA));
+            SetupResults(Result(null, parameter));
+            string resourceType = derivedType ? "Observation" : "Patient";
+            if (derivedType)
+            {
+                _definitions.GetDerivedResourceTypes(Arg.Any<IReadOnlyCollection<string>>())
+                    .Returns(new[] { "Patient", resourceType });
+                _registrations[resourceType] = new List<SearchParameterInfo> { _cachedDefinitions[UrlA] };
+            }
+
+            if (missingBinding)
+            {
+                _bindings.Remove(resourceType);
+            }
+            else
+            {
+                _registrations[resourceType].Clear();
+            }
+
+            // Act
+            FhirPackageWriteConflictException exception = await Assert.ThrowsAsync<FhirPackageWriteConflictException>(
+                () => _verifier.InspectAsync(Package(parameter), CancellationToken.None));
+
+            // Assert
+            Assert.True(exception.IsRetryable);
+        }
+
+        [Fact]
+        public async Task GivenAnEffectiveReferenceBindingWithDifferentTargets_WhenInspecting_ThenTheFailureIsRetryable()
+        {
+            // Arrange
+            SearchParameter parameter = Parameter(UrlA, "a");
+            parameter.Type = SearchParamType.Reference;
+            SetupDefinition(parameter);
+            SetupStatuses(Status(UrlA));
+            SetupResults(Result(null, parameter));
+            SearchParameterInfo cached = _cachedDefinitions[UrlA];
+            var other = new SearchParameterInfo(
+                cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
+                new[] { "Observation" }, cached.BaseResourceTypes, cached.Description)
+            {
+                SearchParameterStatus = SearchParameterStatus.Enabled,
+                IsSearchable = true,
+            };
+            _registrations["Patient"].Add(other);
+            _bindings["Patient"] = other;
+
+            // Act
+            FhirPackageWriteConflictException exception = await Assert.ThrowsAsync<FhirPackageWriteConflictException>(
+                () => _verifier.InspectAsync(Package(parameter), CancellationToken.None));
+
+            // Assert
+            Assert.True(exception.IsRetryable);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenAnUnsupportedOrUnindexedBinding_WhenInspecting_ThenTheFailureIsRetryable(bool unsupported)
+        {
+            // Arrange
+            SearchParameter parameter = Parameter(UrlA, "a");
+            SetupDefinition(parameter);
+            SetupStatuses(Status(UrlA));
+            SetupResults(Result(null, parameter));
+            SearchParameterInfo cached = _cachedDefinitions[UrlA];
+            var other = new SearchParameterInfo(
+                cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
+                cached.TargetResourceTypes, cached.BaseResourceTypes, cached.Description)
+            {
+                SearchParameterStatus = SearchParameterStatus.Enabled,
+                IsSearchable = true,
+                IsSupported = !unsupported,
+            };
+            if (unsupported)
+            {
+                _registrations["Patient"].Add(other);
+            }
+
+            _bindings["Patient"] = other;
+
+            // Act
+            FhirPackageWriteConflictException exception = await Assert.ThrowsAsync<FhirPackageWriteConflictException>(
+                () => _verifier.InspectAsync(Package(parameter), CancellationToken.None));
+
+            // Assert
+            Assert.True(exception.IsRetryable);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenACompatibleIndexedBindingWithAnotherUrl_WhenInspecting_ThenTheResourceIsAccepted(bool differentName)
+        {
+            // Arrange
+            SearchParameter parameter = Parameter(UrlA, "a");
+            SetupDefinition(parameter);
+            SetupStatuses(Status(UrlA));
+            SetupResults(Result(null, parameter));
+            SearchParameterInfo cached = _cachedDefinitions[UrlA];
+            var other = new SearchParameterInfo(
+                differentName ? "another-name" : cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
+                cached.TargetResourceTypes, cached.BaseResourceTypes, cached.Description)
+            {
+                SearchParameterStatus = SearchParameterStatus.Enabled,
+                IsSearchable = true,
+            };
+            _registrations["Patient"].Add(other);
+            _bindings["Patient"] = other;
+
+            // Act
+            FhirPackageInstallInspection inspection = await _verifier.InspectAsync(Package(parameter), CancellationToken.None);
+
+            // Assert
+            Assert.Empty(inspection.MissingEntries);
+        }
+
         [Fact]
         public async Task GivenDuplicateResourcesOnDifferentPages_WhenInspecting_ThenTheyAreRejected()
         {
@@ -303,6 +437,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             }
 
             _cachedDefinitions[parameter.Url] = definition;
+            foreach (string resourceType in definition.BaseResourceTypes)
+            {
+                _registrations[resourceType] = new List<SearchParameterInfo> { definition };
+                _bindings[resourceType] = definition;
+            }
         }
 
         private void SetupResults(params SearchResult[] results) =>

@@ -49,6 +49,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             await Task.CompletedTask; // noop
         }
 
+        public Task InvalidateCacheUpdateProof(CancellationToken cancellationToken) => Task.CompletedTask;
+
         public async Task<IReadOnlyCollection<ResourceSearchParameterStatus>> GetSearchParameterStatuses(CancellationToken cancellationToken, DateTimeOffset? startLastUpdated = null)
         {
             if (_statusResults == null)

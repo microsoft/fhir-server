@@ -76,7 +76,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.FhirPackages
 
             if (!_options.Sources.TryGetValue(source, out FhirPackageSourceOptions sourceOptions) || sourceOptions == null)
             {
-                throw new FhirPackageAcquisitionException("The requested package source is not configured.", isRetryable: false);
+                throw new FhirPackageAcquisitionException("The requested package source is not configured.", isRetryable: false, isCustomerCaused: true);
             }
 
             NpmPackageIdentity identity;
@@ -86,7 +86,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.FhirPackages
             }
             catch (ArgumentException)
             {
-                throw new FhirPackageAcquisitionException("The package name or exact version is invalid.", isRetryable: false);
+                throw new FhirPackageAcquisitionException("The package name or exact version is invalid.", isRetryable: false, isCustomerCaused: true);
             }
 
             NpmPackageSourcePolicy policy;
@@ -101,7 +101,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.FhirPackages
             }
             catch (Exception ex) when (ex is ArgumentException || ex is UriFormatException)
             {
-                throw new FhirPackageAcquisitionException("The configured package source policy is invalid.", isRetryable: false);
+                throw new FhirPackageAcquisitionException("The configured package source policy is invalid.", isRetryable: false, isCustomerCaused: false);
             }
 
             try
@@ -132,11 +132,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.FhirPackages
                 (exception.Error == PackageAcquisitionError.HttpFailure &&
                     exception.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or
                         HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout);
+            bool customerCaused = exception.Error == PackageAcquisitionError.HttpFailure &&
+                exception.StatusCode == HttpStatusCode.NotFound;
 
             string message = exception.Error == PackageAcquisitionError.TransportFailure
                 ? "Package acquisition failed due to a transport or TLS error. Check registry connectivity and certificate trust before retrying."
                 : exception.Message;
-            return new FhirPackageAcquisitionException(message, retryable, exception);
+            return new FhirPackageAcquisitionException(message, retryable, customerCaused, exception);
         }
 
         internal async ValueTask<AuthenticationHeaderValue> AuthenticateAsync(string source, Uri destination, CancellationToken cancellationToken)

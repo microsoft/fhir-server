@@ -9,15 +9,19 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
+using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.FhirPackages;
+using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
@@ -40,7 +44,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
         private readonly IFhirPackageInstaller _installer = Substitute.For<IFhirPackageInstaller>();
         private readonly IFhirPackageInstallVerifier _verifier = Substitute.For<IFhirPackageInstallVerifier>();
         private readonly ISearchParameterStatusManager _statusManager = Substitute.For<ISearchParameterStatusManager>();
+        private readonly ISqlRetryService _sqlRetryService = Substitute.For<ISqlRetryService>();
         private readonly ISearchParameterDefinitionManager _definitions = Substitute.For<ISearchParameterDefinitionManager>();
+        private readonly FhirPackageInstallJobConfiguration _configuration = new FhirPackageInstallJobConfiguration
+        {
+            CacheUpdateMaxWaitMultiplier = 1,
+            ActiveHostsEventsMultiplier = 1,
+        };
         private readonly FhirPackageEntry _entryA = new FhirPackageEntry("package/a.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackageEntry _entryB = new FhirPackageEntry("package/b.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackage _package;
@@ -54,6 +64,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             _definitions.AllSearchParameters.Returns(Array.Empty<SearchParameterInfo>());
             _definitions.SearchParameterHashMap.Returns(new Dictionary<string, string>());
             _acquirer.AcquireAsync("example.package", "1.0.0", "trusted", Arg.Any<CancellationToken>()).Returns(_package);
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>())
+                .Returns(new[] { new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified) });
 
             var services = new ServiceCollection()
                 .AddSingleton(_acquirer)
@@ -63,18 +81,101 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
                 .BuildServiceProvider();
             var operations = new OperationsConfiguration
             {
-                FhirPackageInstall = new FhirPackageInstallJobConfiguration
-                {
-                    CacheUpdateMaxWaitMultiplier = 1,
-                    ActiveHostsEventsMultiplier = 1,
-                },
+                FhirPackageInstall = _configuration,
             };
             _job = new FhirPackageInstallJob(
                 services,
                 _statusManager,
+                _sqlRetryService,
                 Options.Create(operations),
                 Options.Create(new CoreFeatureConfiguration { SearchParameterCacheRefreshIntervalSeconds = 1 }),
                 NullLogger<FhirPackageInstallJob>.Instance);
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(1)]
+        public async Task GivenAWorkerClockSkew_WhenWaitingForConvergence_ThenCutoffsUseTheSqlClock(int skewDays)
+        {
+            // Arrange
+            DateTime sqlNow = DateTime.UtcNow.AddDays(skewDays);
+            DateTime nextSqlNow = sqlNow.AddSeconds(30);
+            _configuration.CacheUpdateMaxWaitMultiplier = 3;
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Installed());
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Is<SqlCommand>(cmd => cmd.CommandText == "SELECT GETUTCDATE()"),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    false)
+                .Returns(new[] { sqlNow }, new[] { nextSqlNow });
+            string proof = LastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) +
+                "|" + SearchParameterCacheFingerprint.Calculate(_definitions);
+            _statusManager.CheckCacheConsistencyAsync(
+                    Arg.Any<DateTime>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<CancellationToken>(),
+                    SearchParameterCacheFingerprint.UpdateProcessName)
+                .Returns(
+                    new CacheConsistencyResult { IsConsistent = false },
+                    new CacheConsistencyResult { IsConsistent = true, SearchParameterVersion = proof });
+
+            // Act
+            FhirPackageInstallJobResult result = await ExecuteAsync();
+
+            // Assert
+            Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                sqlNow, sqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                sqlNow, nextSqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+        }
+
+        [Fact]
+        public async Task GivenAnIdleHostInItsInitialDelay_WhenWaitingForConvergence_ThenItsMissingProofPreventsEarlySuccess()
+        {
+            // Arrange
+            DateTime hostEvent = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified);
+            DateTime firstPoll = hostEvent.AddSeconds(12);
+            _configuration.ActiveHostsEventsMultiplier = 9;
+            _configuration.CacheUpdateMaxWaitMultiplier = 3;
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Installed());
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    false)
+                .Returns(new[] { firstPoll }, new[] { firstPoll.AddSeconds(1) });
+            string proof = LastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) +
+                "|" + SearchParameterCacheFingerprint.Calculate(_definitions);
+            int calls = 0;
+            _statusManager.CheckCacheConsistencyAsync(
+                    Arg.Any<DateTime>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<CancellationToken>(),
+                    SearchParameterCacheFingerprint.UpdateProcessName)
+                .Returns(call =>
+                {
+                    calls++;
+                    bool idleHostIncluded = hostEvent > call.ArgAt<DateTime>(1);
+                    return new CacheConsistencyResult
+                    {
+                        IsConsistent = !idleHostIncluded || calls > 1,
+                        SearchParameterVersion = proof,
+                    };
+                });
+
+            // Act
+            FhirPackageInstallJobResult result = await ExecuteAsync();
+
+            // Assert
+            Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
+            Assert.Equal(2, calls);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                firstPoll, firstPoll.AddSeconds(-24), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
         }
 
         [Fact]
@@ -119,7 +220,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
         public async Task GivenFinalInspectionTimesOut_WhenWaitingForConvergence_ThenTheCommittedStateIsRetryable()
         {
             // Arrange
-            var failure = new InvalidOperationException("cache refresh lock timed out");
+            var failure = new SearchParameterCacheRefreshTimeoutException("cache refresh lock timed out");
             _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
                 .Returns(
                     _ => Task.FromResult(Installed()),
@@ -134,8 +235,72 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
             Assert.Equal(FhirPackageInstallJobState.Committed, result.State);
             Assert.True(result.IsRetryable);
-            Assert.Contains("could not be inspected", result.Message, StringComparison.Ordinal);
-            Assert.Same(failure, Assert.IsType<FhirPackageWriteConflictException>(exception.InnerException).InnerException);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenAnInvalidPackage_WhenTheJobRuns_ThenValidationPrecedesInspection()
+        {
+            // Arrange
+            var failure = new FhirPackageException(OperationOutcomeConstants.IssueType.Conflict, "system-defined URL");
+            _installer.ValidateAsync(_package, Arg.Any<CancellationToken>()).Returns<Task>(_ => throw failure);
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.False(result.IsRetryable);
+            Assert.True(exception.IsCustomerCaused);
+            await _verifier.DidNotReceiveWithAnyArgs().InspectAsync(default, default);
+            await _installer.DidNotReceiveWithAnyArgs().InstallAsync(default, default);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenARefreshLockTimeoutBeforeVerification_WhenTheJobRuns_ThenItIsRetryable(bool duringWrite)
+        {
+            // Arrange
+            var failure = new SearchParameterCacheRefreshTimeoutException("cache refresh lock timed out");
+            if (duringWrite)
+            {
+                _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Inspection(_entryA));
+                _installer.InstallAsync(Arg.Any<FhirPackage>(), Arg.Any<CancellationToken>())
+                    .Returns<Task<FhirPackageInstallResult>>(_ => throw failure);
+            }
+            else
+            {
+                _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
+                    .Returns<Task<FhirPackageInstallInspection>>(_ => throw failure);
+            }
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.Equal(FhirPackageInstallJobState.Verifying, result.State);
+            Assert.True(result.IsRetryable);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenAnUnexpectedInspectionFailure_WhenWaitingForConvergence_ThenItPropagates()
+        {
+            // Arrange
+            var failure = new InvalidOperationException("unexpected failure");
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>())
+                .Returns(_ => Task.FromResult(Installed()), _ => Task.FromException<FhirPackageInstallInspection>(failure));
+            SetCacheProof(LastUpdated, SearchParameterCacheFingerprint.Calculate(_definitions));
+
+            // Act
+            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            Assert.Same(failure, exception);
         }
 
         [Fact]
@@ -233,6 +398,22 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             Assert.True(result.IsRetryable);
             Assert.Equal(FhirPackageInstallJobState.Verifying, result.State);
             await _installer.DidNotReceiveWithAnyArgs().InstallAsync(default, default);
+        }
+
+        [Fact]
+        public async Task GivenANonRetryableOperatorAcquisitionFailure_WhenTheJobRuns_ThenItIsNotCustomerCaused()
+        {
+            // Arrange
+            _acquirer.AcquireAsync("example.package", "1.0.0", "trusted", Arg.Any<CancellationToken>())
+                .Returns<Task<FhirPackage>>(_ => throw new FhirPackageAcquisitionException("invalid source policy", isRetryable: false, isCustomerCaused: false));
+
+            // Act
+            JobExecutionException exception = await Assert.ThrowsAsync<JobExecutionException>(() => _job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            var result = Assert.IsType<FhirPackageInstallJobResult>(exception.Error);
+            Assert.False(result.IsRetryable);
+            Assert.False(exception.IsCustomerCaused);
         }
 
         [Theory]

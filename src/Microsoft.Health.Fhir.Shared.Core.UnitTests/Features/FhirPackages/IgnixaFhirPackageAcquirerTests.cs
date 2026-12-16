@@ -122,6 +122,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.False(exception.IsRetryable);
+            Assert.False(exception.IsCustomerCaused);
             Assert.Contains("source policy is invalid", exception.Message, StringComparison.Ordinal);
             Assert.Equal(0, credential.Calls);
         }
@@ -142,6 +143,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.False(exception.IsRetryable);
+            Assert.True(exception.IsCustomerCaused);
             Assert.Contains("exact version is invalid", exception.Message, StringComparison.Ordinal);
             Assert.Equal(0, credential.Calls);
         }
@@ -159,21 +161,26 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.False(exception.IsRetryable);
+            Assert.True(exception.IsCustomerCaused);
             Assert.Contains("not configured", exception.Message, StringComparison.Ordinal);
             Assert.Equal(0, credential.Calls);
         }
 
         [Theory]
-        [InlineData(HttpStatusCode.RequestTimeout, true)]
-        [InlineData(HttpStatusCode.TooManyRequests, true)]
-        [InlineData(HttpStatusCode.InternalServerError, true)]
-        [InlineData(HttpStatusCode.BadGateway, true)]
-        [InlineData(HttpStatusCode.ServiceUnavailable, true)]
-        [InlineData(HttpStatusCode.GatewayTimeout, true)]
-        [InlineData(HttpStatusCode.NotImplemented, false)]
-        [InlineData(HttpStatusCode.HttpVersionNotSupported, false)]
-        [InlineData(HttpStatusCode.Forbidden, false)]
-        public void GivenAnHttpAcquisitionFailure_WhenMappingIt_ThenOnlySupportedTransientStatusesAreRetryable(HttpStatusCode status, bool retryable)
+        [InlineData(HttpStatusCode.RequestTimeout, true, false)]
+        [InlineData(HttpStatusCode.TooManyRequests, true, false)]
+        [InlineData(HttpStatusCode.InternalServerError, true, false)]
+        [InlineData(HttpStatusCode.BadGateway, true, false)]
+        [InlineData(HttpStatusCode.ServiceUnavailable, true, false)]
+        [InlineData(HttpStatusCode.GatewayTimeout, true, false)]
+        [InlineData(HttpStatusCode.NotImplemented, false, false)]
+        [InlineData(HttpStatusCode.HttpVersionNotSupported, false, false)]
+        [InlineData(HttpStatusCode.Forbidden, false, false)]
+        [InlineData(HttpStatusCode.NotFound, false, true)]
+        public void GivenAnHttpAcquisitionFailure_WhenMappingIt_ThenRetryabilityAndCustomerCauseAreClassifiedIndependently(
+            HttpStatusCode status,
+            bool retryable,
+            bool customerCaused)
         {
             // Arrange
             var failure = new PackageAcquisitionException(PackageAcquisitionError.HttpFailure, status);
@@ -183,6 +190,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.Equal(retryable, result.IsRetryable);
+            Assert.Equal(customerCaused, result.IsCustomerCaused);
             Assert.Same(failure, result.InnerException);
         }
 
@@ -205,7 +213,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
         [InlineData(PackageAcquisitionError.AuthenticationFailure, false)]
         [InlineData(PackageAcquisitionError.DigestMismatch, false)]
         [InlineData(PackageAcquisitionError.CacheFailure, false)]
-        public void GivenANonHttpAcquisitionFailure_WhenMappingIt_ThenItsRetryabilityIsClassified(PackageAcquisitionError error, bool retryable)
+        public void GivenANonHttpAcquisitionFailure_WhenMappingIt_ThenRetryabilityAndCustomerCauseAreClassifiedIndependently(
+            PackageAcquisitionError error,
+            bool retryable)
         {
             // Arrange
             var failure = new PackageAcquisitionException(error);
@@ -215,6 +225,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.Equal(retryable, result.IsRetryable);
+            Assert.False(result.IsCustomerCaused);
         }
 
         [Fact]
@@ -501,8 +512,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 {
                     await _serveTask;
                 }
-                catch (SocketException) when (_shutdown.IsCancellationRequested)
+                catch (SocketException ex) when (_shutdown.IsCancellationRequested)
                 {
+                    System.Diagnostics.Debug.WriteLine($"Ignoring expected socket exception during shutdown: {ex}");
                 }
 
                 _certificate.Dispose();
@@ -531,6 +543,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 }
                 catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
                 {
+                    // Expected during shutdown: cancellation is used to stop the listener loop.
                 }
                 catch (SocketException) when (_shutdown.IsCancellationRequested)
                 {

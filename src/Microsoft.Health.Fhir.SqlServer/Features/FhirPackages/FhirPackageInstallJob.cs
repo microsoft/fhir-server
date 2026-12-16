@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -37,8 +38,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
         private const int MaxConcurrentInstallAttempts = 3;
         private readonly IServiceProvider _services;
         private readonly ISearchParameterStatusManager _statusManager;
+        private readonly ISqlRetryService _sqlRetryService;
         private readonly FhirPackageInstallJobConfiguration _configuration;
         private readonly int _refreshIntervalSeconds;
+        private readonly int _maxInitialDelaySeconds;
         private readonly ILogger<FhirPackageInstallJob> _logger;
 
         /// <summary>
@@ -46,20 +49,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
         /// </summary>
         /// <param name="services">The job scope, used to resolve the optional package feature at execution time.</param>
         /// <param name="statusManager">Checks cache convergence across active hosts.</param>
+        /// <param name="sqlRetryService">Reads the SQL Server clock used for cache events.</param>
         /// <param name="operationsConfiguration">The package queue and convergence settings.</param>
         /// <param name="coreFeatures">The SearchParameter cache refresh interval.</param>
         /// <param name="logger">The job logger.</param>
         public FhirPackageInstallJob(
             IServiceProvider services,
             ISearchParameterStatusManager statusManager,
+            ISqlRetryService sqlRetryService,
             IOptions<OperationsConfiguration> operationsConfiguration,
             IOptions<CoreFeatureConfiguration> coreFeatures,
             ILogger<FhirPackageInstallJob> logger)
         {
             _services = EnsureArg.IsNotNull(services, nameof(services));
             _statusManager = EnsureArg.IsNotNull(statusManager, nameof(statusManager));
+            _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             _configuration = EnsureArg.IsNotNull(operationsConfiguration?.Value?.FhirPackageInstall, nameof(operationsConfiguration));
             _refreshIntervalSeconds = EnsureArg.IsNotNull(coreFeatures?.Value, nameof(coreFeatures)).SearchParameterCacheRefreshIntervalSeconds;
+            _maxInitialDelaySeconds = Math.Max(0, coreFeatures.Value.SearchParameterCacheRefreshMaxInitialDelaySeconds);
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -120,7 +127,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             }
             catch (FhirPackageAcquisitionException ex)
             {
-                throw Failure(result, ex, ex.IsRetryable, !ex.IsRetryable);
+                throw Failure(result, ex, ex.IsRetryable, ex.IsCustomerCaused);
             }
             catch (FhirPackageWriteConflictException ex)
             {
@@ -137,6 +144,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                 result.Issues = ex.Issues.ToArray();
                 throw Failure(result, ex, isRetryable: false, isCustomerCaused: true);
             }
+            catch (SearchParameterCacheRefreshTimeoutException ex)
+            {
+                throw Failure(result, ex, isRetryable: true, isCustomerCaused: false);
+            }
             catch (SqlException ex)
             {
                 bool isRetryable = ex.IsSqlTransientException() || ex.IsRetriable() || ex.IsExecutionTimeout();
@@ -150,15 +161,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             IFhirPackageInstallVerifier verifier,
             CancellationToken cancellationToken)
         {
+            await installer.ValidateAsync(package, cancellationToken);
+
             FhirPackageInstallInspection inspection = await verifier.InspectAsync(package, cancellationToken);
             if (inspection.CanonicalUrls.Count == 0)
             {
-                // Preserve the installer's normal diagnostic for packages with no installable resources.
                 await installer.InstallAsync(package, cancellationToken);
                 throw new InvalidOperationException("The package installer returned without installing a SearchParameter.");
             }
-
-            await installer.ValidateAsync(package, cancellationToken);
 
             for (int attempt = 0; inspection.MissingEntries.Count > 0 && attempt < MaxConcurrentInstallAttempts; attempt++)
             {
@@ -218,39 +228,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             IFhirPackageInstallVerifier verifier,
             CancellationToken cancellationToken)
         {
-            DateTime updateEventsSince = DateTime.UtcNow;
+            DateTime? updateEventsSince = null;
             string target = targetVersion.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
             var interval = TimeSpan.FromSeconds(_refreshIntervalSeconds);
             var timeout = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.CacheUpdateMaxWaitMultiplier);
-            var activeHostWindow = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.ActiveHostsEventsMultiplier);
+            var activeHostWindow = TimeSpan.FromSeconds(((double)_refreshIntervalSeconds * _configuration.ActiveHostsEventsMultiplier) + _maxInitialDelaySeconds);
             var stopwatch = Stopwatch.StartNew();
 
             while (stopwatch.Elapsed < timeout)
             {
+                using var cmd = new SqlCommand("SELECT GETUTCDATE()");
+                DateTime databaseNow = (await cmd.ExecuteReaderAsync(_sqlRetryService, reader => reader.GetDateTime(0), _logger, cancellationToken))[0];
+                updateEventsSince ??= databaseNow;
                 CacheConsistencyResult consistency = await _statusManager.CheckCacheConsistencyAsync(
-                    updateEventsSince,
-                    DateTime.UtcNow.Subtract(activeHostWindow),
+                    updateEventsSince.Value,
+                    databaseNow.Subtract(activeHostWindow),
                     cancellationToken,
                     SearchParameterCacheFingerprint.UpdateProcessName);
 
                 string proof = consistency.SearchParameterVersion;
                 int separator = proof?.IndexOf('|', StringComparison.Ordinal) ?? -1;
-                if (consistency.IsConsistent && separator > 0 &&
+                if (consistency.IsConsistent && proof != null && separator > 0 &&
                     string.CompareOrdinal(proof[..separator], target) >= 0)
                 {
-                    FhirPackageInstallInspection current;
-                    try
-                    {
-                        current = await verifier.InspectAsync(package, cancellationToken);
-                    }
-                    catch (InvalidOperationException ex)
-                    {
-                        throw new FhirPackageWriteConflictException(
-                            "The committed package SearchParameters could not be inspected during cache convergence. Retry the install job.",
-                            isRetryable: true,
-                            ex);
-                    }
-
+                    FhirPackageInstallInspection current = await verifier.InspectAsync(package, cancellationToken);
                     if (current.MissingEntries.Count > 0 || !current.LastUpdated.HasValue)
                     {
                         throw new FhirPackageWriteConflictException("The committed package SearchParameters changed during cache convergence. Retry the install job.", isRetryable: true);
@@ -259,7 +260,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                     string currentVersion = current.LastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                     var definitions = _services.GetRequiredService<ISearchParameterDefinitionManager>();
                     string fingerprint = SearchParameterCacheFingerprint.Calculate(definitions);
-                    if (string.CompareOrdinal(proof[..separator], currentVersion) >= 0 &&
+                    if (proof != null &&
+                        string.CompareOrdinal(proof[..separator], currentVersion) >= 0 &&
                         string.Equals(proof[(separator + 1)..], fingerprint, StringComparison.Ordinal))
                     {
                         return true;

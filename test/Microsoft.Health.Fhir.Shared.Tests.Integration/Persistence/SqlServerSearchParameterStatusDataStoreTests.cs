@@ -88,6 +88,19 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 Assert.Equal(2, converged.ActiveHosts);
                 Assert.Equal(2, converged.ConvergedHosts);
                 Assert.Equal(proofA, converged.SearchParameterVersion);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, SearchParameterCacheFingerprint.InvalidFingerprint);
+                CacheConsistencyResult invalidated = await CheckPackageCacheAsync(since);
+                Assert.False(invalidated.IsConsistent);
+                Assert.Equal(1, invalidated.ConvergedHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(10), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(11), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                CacheConsistencyResult reconverged = await CheckPackageCacheAsync(since);
+                Assert.True(reconverged.IsConsistent);
+                Assert.Equal(proofA, reconverged.SearchParameterVersion);
             }
             finally
             {
