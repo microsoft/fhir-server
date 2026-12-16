@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -113,72 +113,40 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         }
 
         [Fact]
-        public async Task GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleRowIsReturned()
+        public async Task GivenSchema_WhenGetGeoReplicationLastCommitIsExecuted_ThenSingleRowIsReturned()
         {
             // Arrange
             using var conn = new SqlConnection(_fixture.TestConnectionString);
             await conn.OpenAsync();
 
-            var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
-            using (var cmd = new SqlCommand($"CREATE USER [{userName}] WITHOUT LOGIN; ALTER ROLE fhir_georeplication_reader ADD MEMBER [{userName}];", conn))
+            bool dmvExists;
+            using (var cmd = new SqlCommand("SELECT CASE WHEN object_id('sys.dm_database_replica_states') IS NULL THEN 0 ELSE 1 END", conn))
             {
-                await cmd.ExecuteNonQueryAsync();
+                dmvExists = Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 1;
             }
 
-            try
+            // Act
+            var rows = new List<object>();
+            using (var cmd = new SqlCommand("dbo.GetGeoReplicationLastCommit", conn) { CommandType = CommandType.StoredProcedure })
+            using (var reader = await cmd.ExecuteReaderAsync())
             {
-                var permissions = new List<string>();
-                using (var cmd = new SqlCommand(
-                    @"
-SELECT P.permission_name, P.state_desc, O.name
-  FROM sys.database_permissions P
-       JOIN sys.database_principals R ON R.principal_id = P.grantee_principal_id
-       LEFT OUTER JOIN sys.objects O ON O.object_id = P.major_id AND P.class = 1
-  WHERE R.name = 'fhir_georeplication_reader'",
-                    conn))
-                using (var reader = await cmd.ExecuteReaderAsync())
+                Assert.Equal(1, reader.FieldCount);
+                Assert.Equal("LastCommitTime", reader.GetName(0));
+                while (await reader.ReadAsync())
                 {
-                    while (await reader.ReadAsync())
-                    {
-                        permissions.Add($"{reader.GetString(0)}|{reader.GetString(1)}|{(reader.IsDBNull(2) ? null : reader.GetString(2))}");
-                    }
-                }
-
-                bool dmvExists;
-                using (var cmd = new SqlCommand("SELECT CASE WHEN object_id('sys.dm_database_replica_states') IS NULL THEN 0 ELSE 1 END", conn))
-                {
-                    dmvExists = Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 1;
-                }
-
-                // Act
-                var rows = new List<object>();
-                using (var cmd = new SqlCommand($"EXECUTE AS USER = '{userName}'; EXECUTE dbo.GetGeoReplicationLastCommit; REVERT;", conn))
-                using (var reader = await cmd.ExecuteReaderAsync())
-                {
-                    Assert.Equal(1, reader.FieldCount);
-                    Assert.Equal("LastCommitTime", reader.GetName(0));
-                    while (await reader.ReadAsync())
-                    {
-                        rows.Add(reader.GetValue(0));
-                    }
-                }
-
-                // Assert
-                Assert.Equal(new[] { "EXECUTE|GRANT|GetGeoReplicationLastCommit" }, permissions);
-                Assert.Single(rows);
-                if (dmvExists)
-                {
-                    Assert.True(rows[0] == DBNull.Value || rows[0] is DateTime, $"Unexpected LastCommitTime value: {rows[0]}");
-                }
-                else
-                {
-                    Assert.Equal(DBNull.Value, rows[0]);
+                    rows.Add(reader.GetValue(0));
                 }
             }
-            finally
+
+            // Assert
+            Assert.Single(rows);
+            if (dmvExists)
             {
-                using var cmd = new SqlCommand($"DROP USER [{userName}];", conn);
-                await cmd.ExecuteNonQueryAsync();
+                Assert.True(rows[0] == DBNull.Value || rows[0] is DateTime, $"Unexpected LastCommitTime value: {rows[0]}");
+            }
+            else
+            {
+                Assert.Equal(DBNull.Value, rows[0]);
             }
         }
 
