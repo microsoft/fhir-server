@@ -42,7 +42,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
     {
         private readonly IMediator _mediator;
         private readonly RequestContextAccessor<IFhirRequestContext> _contextAccessor;
-        private readonly IQueueClient _queueClient;
         private ImportJobConfiguration _importConfiguration;
         private ILogger<ImportOrchestratorJob> _logger;
         private IIntegrationDataStoreClient _integrationDataStoreClient;
@@ -73,7 +72,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             _mediator = mediator;
             _contextAccessor = contextAccessor;
             _integrationDataStoreClient = integrationDataStoreClient;
-            _queueClient = queueClient;
             _importConfiguration = importConfiguration.Value;
             _logger = loggerFactory.CreateLogger<ImportOrchestratorJob>();
             _auditLogger = auditLogger;
@@ -83,7 +81,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
         public int PollingPeriodSec { get; set; }
 
-        public async Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
+        public Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
+        {
+            throw new InvalidOperationException("Import orchestrator jobs must be executed with the shard-specific queue client.");
+        }
+
+        public async Task<string> ExecuteAsync(JobInfo jobInfo, IQueueClient queueClient, CancellationToken cancellationToken)
         {
             var inputData = jobInfo.DeserializeDefinition<ImportOrchestratorJobDefinition>();
             var fhirRequestContext = new FhirRequestContext(
@@ -108,7 +111,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 await ValidateResourcesAsync(inputData, cancellationToken);
                 _logger.LogJobInformation(jobInfo, "Input resources validated.");
 
-                await EnqueueProcessingJobsAsync(jobInfo, inputData, result, cancellationToken);
+                if (await queueClient.GetCurrentShardIdAsync(cancellationToken) == 0)
+                {
+                    for (int shardId = 1; shardId < queueClient.NumberOfShards; shardId++)
+                    {
+                        await _timeoutRetries.ExecuteAsync(() => queueClient.ForShard(shardId).EnqueueAsync(jobInfo.QueueType, new[] { jobInfo.Definition }, jobInfo.GroupId, false, cancellationToken));
+                    }
+                }
+
+                await EnqueueProcessingJobsAsync(jobInfo, inputData, result, queueClient, cancellationToken);
                 _logger.LogJobInformation(jobInfo, "Registration of processing jobs completed.");
             }
             catch (Exception ex) when ((ex is OperationCanceledException || ex is TaskCanceledException) && cancellationToken.IsCancellationRequested)
@@ -256,7 +267,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             await mediator.PublishAsync(importJobMetricsNotification, CancellationToken.None);
         }
 
-        private async Task EnqueueProcessingJobsAsync(JobInfo coord, ImportOrchestratorJobDefinition coordDefinition, ImportOrchestratorJobResult result, CancellationToken cancellationToken)
+        private async Task EnqueueProcessingJobsAsync(JobInfo coord, ImportOrchestratorJobDefinition coordDefinition, ImportOrchestratorJobResult result, IQueueClient queueClient, CancellationToken cancellationToken)
         {
             var inputs = new List<InputResource>();
             var bytesToRead = coordDefinition.ProcessingUnitBytesToRead == 0
@@ -293,7 +304,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 });
             }
 
-            result.CreatedJobs = await EnqueueProcessingJobsAsync(inputs, coord.GroupId, coordDefinition, cancellationToken);
+            result.CreatedJobs = await EnqueueProcessingJobsAsync(inputs, coord.GroupId, coordDefinition, queueClient, cancellationToken);
         }
 
         private static void AddNewInput(List<InputResource> inputs, InputResource input, long offset, int bytesToRead)
@@ -317,7 +328,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private async Task<int> EnqueueProcessingJobsAsync(IReadOnlyCollection<InputResource> inputs, long groupId, ImportOrchestratorJobDefinition coordDefinition, CancellationToken cancellationToken)
+        private async Task<int> EnqueueProcessingJobsAsync(IReadOnlyCollection<InputResource> inputs, long groupId, ImportOrchestratorJobDefinition coordDefinition, IQueueClient queueClient, CancellationToken cancellationToken)
         {
             var definitions = new List<ImportProcessingJobDefinition>();
             foreach (var input in inputs.OrderBy(_ => RandomNumberGenerator.GetInt32((int)1e9)))
@@ -344,13 +355,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             var orchestratorInfo = new JobInfo() { GroupId = groupId, Id = groupId };
             try
             {
-                var jobs = 0;
-                for (var shardId = 0; shardId < _queueClient.NumberOfShards; shardId++)
-                {
-                    jobs = (await _timeoutRetries.ExecuteAsync(async () => (await _queueClient.ForShard(shardId).EnqueueAsync(QueueType.Import, cancellationToken, groupId: groupId, definitions: definitions.ToArray())).Select(_ => _.Id).OrderBy(_ => _).ToList())).Count;
-                }
-
-                return jobs;
+                return (await _timeoutRetries.ExecuteAsync(() => queueClient.EnqueueAsync(QueueType.Import, cancellationToken, groupId: groupId, definitions: definitions.ToArray()))).Count;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
