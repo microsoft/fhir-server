@@ -562,6 +562,60 @@ RAISERROR('Test',18,127)
         }
 
         [Fact]
+        public void GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleNullRowIsReturned()
+        {
+            // Arrange
+            var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
+            ExecuteSql($"CREATE USER [{userName}] WITHOUT LOGIN; ALTER ROLE fhir_georeplication_reader ADD MEMBER [{userName}];");
+
+            try
+            {
+                var permissions = new List<string>();
+                using (var conn = new SqlConnection(_fixture.TestConnectionString))
+                {
+                    conn.Open();
+                    using var cmd = new SqlCommand(
+                        @"
+SELECT P.permission_name, P.state_desc, O.name
+  FROM sys.database_permissions P
+       JOIN sys.database_principals R ON R.principal_id = P.grantee_principal_id
+       LEFT OUTER JOIN sys.objects O ON O.object_id = P.major_id AND P.class = 1
+  WHERE R.name = 'fhir_georeplication_reader'",
+                        conn);
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        permissions.Add($"{reader.GetString(0)}|{reader.GetString(1)}|{(reader.IsDBNull(2) ? null : reader.GetString(2))}");
+                    }
+                }
+
+                // Act
+                var rows = new List<object>();
+                using (var conn = new SqlConnection(_fixture.TestConnectionString))
+                {
+                    conn.Open();
+                    using var cmd = new SqlCommand($"EXECUTE AS USER = '{userName}'; EXECUTE dbo.GetGeoReplicationLastCommit; REVERT;", conn);
+                    using var reader = cmd.ExecuteReader();
+                    Assert.Equal("LastCommitTime", reader.GetName(0));
+                    Assert.Equal(1, reader.FieldCount);
+                    while (reader.Read())
+                    {
+                        rows.Add(reader.GetValue(0));
+                    }
+                }
+
+                // Assert
+                Assert.Equal(new[] { "EXECUTE|GRANT|GetGeoReplicationLastCommit" }, permissions);
+                Assert.Single(rows);
+                Assert.Equal(DBNull.Value, rows[0]);
+            }
+            finally
+            {
+                ExecuteSql($"ALTER ROLE fhir_georeplication_reader DROP MEMBER [{userName}]; DROP USER [{userName}];");
+            }
+        }
+
+        [Fact]
         public async Task PeriodsLongerThanLeasesAreHonored()
         {
             const string watchdog = nameof(TestPeriodWatchdog);
