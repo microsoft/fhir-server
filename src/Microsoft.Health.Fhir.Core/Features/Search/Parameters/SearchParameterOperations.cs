@@ -274,11 +274,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 // Batch fetch all SearchParameter resources in one call
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
-                // Retry the same statuses if a replica has not received every definition yet.
-                if (statusesToFetch.Any(p => !searchParamResources.ContainsKey(p.Uri.OriginalString)))
-                {
-                    return false;
-                }
+                // Retry live definitions that a replica has not received yet.
+                var unresolvedUrls = statusesToFetch
+                    .Where(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
+                        !searchParamResources.ContainsKey(p.Uri.OriginalString))
+                    .Select(p => p.Uri.OriginalString)
+                    .ToHashSet(StringComparer.Ordinal);
 
                 // Composites resolve their components when added, so add every non-composite first; otherwise a composite
                 // could land in an earlier chunk than a component it references.
@@ -290,7 +291,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 bool addedDefinitions = false;
                 foreach (var searchParam in statusesToFetch)
                 {
-                    var searchParamResource = searchParamResources[searchParam.Uri.OriginalString];
+                    if (!searchParamResources.TryGetValue(searchParam.Uri.OriginalString, out var searchParamResource))
+                    {
+                        continue;
+                    }
 
                     // check if search param is in cache and add if does not exist
                     if (_searchParameterDefinitionManager.TryGetSearchParameter(searchParam.Uri.OriginalString, out var existingSearchParam))
@@ -322,7 +326,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 }
 
                 // Once added to the definition manager we can update their status
-                await _searchParameterStatusManager.ApplySearchParameterStatuses(statuses, cancellationToken);
+                await _searchParameterStatusManager.ApplySearchParameterStatuses(
+                    statuses.Where(p => !unresolvedUrls.Contains(p.Uri.OriginalString)).ToArray(), cancellationToken);
+
+                if (unresolvedUrls.Count > 0)
+                {
+                    return false;
+                }
 
                 if (results.LastUpdated.HasValue)
                 {
@@ -337,7 +347,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
 
                     if (_packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
                     {
-                        // A watermark can advance even when a definition was not loaded. Report the actual cache as well.
+                        // Report the actual cache as well as the watermark.
                         string version = _searchParamLastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                         string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
                         if (fingerprint == null)

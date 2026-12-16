@@ -278,6 +278,36 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
             await _statusDataStore.Received(3).GetSearchParameterStatuses(Arg.Any<CancellationToken>(), FirstReadLastUpdated);
         }
 
+        [Theory]
+        [InlineData(SearchParameterStatus.Enabled, false)]
+        [InlineData(SearchParameterStatus.PendingDelete, true)]
+        [InlineData(SearchParameterStatus.PendingHardDelete, true)]
+        public async Task GivenAMissingDefinition_WhenOtherDefinitionsAreAvailable_ThenTheyAreApplied(SearchParameterStatus missingStatus, bool complete)
+        {
+            // Arrange
+            const string missingUrl = "http://test/SearchParameter/missing";
+            var available = CreateSearchParameter("http://test/SearchParameter/available", SearchParamType.Token);
+            var previous = CreateStatus("http://test/SearchParameter/disabled", SearchParameterStatus.Disabled, SortParameterStatus.Disabled);
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>()).Returns(new[] { previous });
+            await _operations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+            var updated = FirstReadLastUpdated.AddSeconds(1);
+            var missing = CreateStatus(missingUrl, missingStatus, SortParameterStatus.Disabled, updated);
+            var present = CreateStatus(available.Url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled, updated);
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>()).Returns(new[] { missing, present });
+            SetupSearchResults(new[] { available });
+
+            // Act
+            bool result = await _operations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+
+            // Assert
+            Assert.Equal(complete, result);
+            Assert.Equal(complete ? updated : FirstReadLastUpdated, _operations.SearchParamLastUpdated);
+            _definitionManager.Received(1).AddNewSearchParameters(Arg.Is<IReadOnlyCollection<ITypedElement>>(items =>
+                items.Count == 1 && items.Single().GetStringScalar("url") == available.Url));
+            _statusDataStore.Received(1).SyncStatuses(Arg.Is<IReadOnlyCollection<ResourceSearchParameterStatus>>(items =>
+                items.Contains(present) && (complete || !items.Contains(missing))));
+        }
+
         [Fact]
         public async Task GivenAStaleComposite_WhenRefreshing_ThenAnInvalidProofReplacesEarlierValidProofs()
         {
