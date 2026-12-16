@@ -92,7 +92,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await channel.Writer.WriteAsync(new ImportResource(0, 0, importedResource.RawResource.Data.Length, true, false, false, importedResource));
                 channel.Writer.Complete();
 
-                var result = await importer.Import(channel, CreateSuccessfulErrorStore(), importMode, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+                var result = await importer.Import(channel, CreateSuccessfulErrorStore(), importMode, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
                 Assert.Equal(1, result.SucceededResources);
                 Assert.Equal(0, result.FailedResources);
