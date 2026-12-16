@@ -731,6 +731,67 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 #endif
 
         [Fact]
+        public async Task GivenACompositeBeforeItsComponentOnAnotherPage_WhenStarting_ThenBothAreRegistered()
+        {
+            // Arrange
+            const string componentUrl = "http://test/SearchParameter/component";
+            const string compositeUrl = "http://test/SearchParameter/composite";
+#if Stu3
+            ResourceReference CreateDefinition(string url) => new ResourceReference(url);
+#else
+            string CreateDefinition(string url) => url;
+#endif
+            var component = new SearchParameter
+            {
+                Url = componentUrl,
+                Name = "component",
+                Code = "component",
+                Type = Hl7.Fhir.Model.SearchParamType.String,
+                Expression = "Patient.name",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+            };
+            var composite = new SearchParameter
+            {
+                Url = compositeUrl,
+                Name = "composite",
+                Code = "composite",
+                Type = Hl7.Fhir.Model.SearchParamType.Composite,
+                Expression = "Patient",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Component = new List<SearchParameter.ComponentComponent>
+                {
+                    new SearchParameter.ComponentComponent { Definition = CreateDefinition(componentUrl), Expression = "name" },
+                },
+            };
+            var search = Substitute.For<ISearchService>();
+            search.SearchAsync(Arg.Is<SearchOptions>(options => options.ContinuationToken == null), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(composite, "next"));
+            search.SearchAsync(Arg.Is<SearchOptions>(options => options.ContinuationToken == "next"), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(component, null));
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance, _mediator, search.CreateMockScopeProvider(), _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()));
+
+            // Act
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            // Assert
+            SearchParameterInfo componentInfo = manager.GetSearchParameter(componentUrl);
+            SearchParameterInfo compositeInfo = manager.GetSearchParameter(compositeUrl);
+            Assert.Same(componentInfo, Assert.Single(compositeInfo.Component).ResolvedSearchParameter);
+            Assert.Contains(manager.GetSearchParameters("Patient"), parameter => ReferenceEquals(parameter, compositeInfo));
+        }
+
+        [Fact]
         public async Task GivenExistingSearchParameters_WhenStartingSearchParameterDefinitionManager_ThenExistingParametersAdded()
         {
             // Create some existing search paramters that will be returned when searching for resources
