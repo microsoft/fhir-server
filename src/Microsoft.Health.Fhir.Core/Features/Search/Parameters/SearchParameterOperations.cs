@@ -275,11 +275,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
                 // Retry live definitions that a replica has not received yet.
-                var unresolvedUrls = statusesToFetch
-                    .Where(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
-                        !searchParamResources.ContainsKey(p.Uri.OriginalString))
-                    .Select(p => p.Uri.OriginalString)
-                    .ToHashSet(StringComparer.Ordinal);
+                if (statusesToFetch.Any(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
+                    !searchParamResources.ContainsKey(p.Uri.OriginalString)))
+                {
+                    _logger.LogWarning("Deferring SearchParameter cache refresh until all live definitions are available.");
+                    return false;
+                }
 
                 // Composites resolve their components when added, so add every non-composite first; otherwise a composite
                 // could land in an earlier chunk than a component it references.
@@ -326,13 +327,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 }
 
                 // Once added to the definition manager we can update their status
-                await _searchParameterStatusManager.ApplySearchParameterStatuses(
-                    statuses.Where(p => !unresolvedUrls.Contains(p.Uri.OriginalString)).ToArray(), cancellationToken);
-
-                if (unresolvedUrls.Count > 0)
-                {
-                    return false;
-                }
+                await _searchParameterStatusManager.ApplySearchParameterStatuses(statuses, cancellationToken);
 
                 if (results.LastUpdated.HasValue)
                 {

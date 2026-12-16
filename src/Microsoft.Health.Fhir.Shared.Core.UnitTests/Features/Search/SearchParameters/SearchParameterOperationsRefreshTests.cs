@@ -282,7 +282,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
         [InlineData(SearchParameterStatus.Enabled, false)]
         [InlineData(SearchParameterStatus.PendingDelete, true)]
         [InlineData(SearchParameterStatus.PendingHardDelete, true)]
-        public async Task GivenAMissingDefinition_WhenOtherDefinitionsAreAvailable_ThenTheyAreApplied(SearchParameterStatus missingStatus, bool complete)
+        public async Task GivenAMissingDefinition_WhenOtherDefinitionsAreAvailable_ThenOnlyMissingLiveDefinitionsDeferRefresh(SearchParameterStatus missingStatus, bool complete)
         {
             // Arrange
             const string missingUrl = "http://test/SearchParameter/missing";
@@ -302,10 +302,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
             // Assert
             Assert.Equal(complete, result);
             Assert.Equal(complete ? updated : FirstReadLastUpdated, _operations.SearchParamLastUpdated);
-            _definitionManager.Received(1).AddNewSearchParameters(Arg.Is<IReadOnlyCollection<ITypedElement>>(items =>
+            _definitionManager.Received(complete ? 1 : 0).AddNewSearchParameters(Arg.Is<IReadOnlyCollection<ITypedElement>>(items =>
                 items.Count == 1 && items.Single().GetStringScalar("url") == available.Url));
-            _statusDataStore.Received(1).SyncStatuses(Arg.Is<IReadOnlyCollection<ResourceSearchParameterStatus>>(items =>
-                items.Contains(present) && (complete || !items.Contains(missing))));
+            _statusDataStore.Received(complete ? 1 : 0).SyncStatuses(Arg.Is<IReadOnlyCollection<ResourceSearchParameterStatus>>(items =>
+                items.Contains(present) && items.Contains(missing)));
         }
 
         [Fact]
