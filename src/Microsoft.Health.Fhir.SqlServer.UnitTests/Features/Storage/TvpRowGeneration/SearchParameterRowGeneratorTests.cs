@@ -233,7 +233,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         [Fact]
         public void GivenManyClaims_WhenGeneratingRows_ThenDeduplicationUsesAllFieldsAndLinearComparisons()
         {
-            // Arrange
             var model = Substitute.For<ISqlServerFhirModel>();
             model.GetClaimTypeId("role").Returns((byte)1);
             var claims = Enumerable.Range(0, RowCount).Select(i => KeyValuePair.Create("role", $"Role-{i}")).ToArray();
@@ -241,17 +240,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
                 claims.Select(c => KeyValuePair.Create(c.Key, c.Value.ToLowerInvariant()))).ToArray());
             var generator = new ResourceWriteClaimListRowGenerator(model);
 
-            // Act
             var rows = AssertRows(generator.GenerateRows(resources));
 
-            // Assert
             Assert.Equal(claims.Select(c => c.Value), rows.Select(r => r.ClaimValue));
         }
 
         [Fact]
         public void GivenHistoryNullAndNonmatchingEntries_WhenGeneratingSearchRows_ThenOnlyCurrentMatchingValuesAreYielded()
         {
-            // Arrange
             var tokenParam = new SearchParameterInfo("code", "code", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/code"));
             var stringParam = new SearchParameterInfo("name", "name", ValueSets.SearchParamType.String, new Uri("https://example.org/search/name"));
 
@@ -290,10 +286,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
 
             var generator = new TokenSearchParamListRowGenerator(CreateModel(tokenParam), new SearchParameterToSearchValueTypeMap());
 
-            // Act
             var rows = generator.GenerateRows(resources).ToArray();
 
-            // Assert
             var row = Assert.Single(rows);
             Assert.Equal(3, row.ResourceSurrogateId);
             Assert.Equal("match", row.Code);
@@ -302,7 +296,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         [Fact]
         public void GivenMultipleResources_WhenGeneratingRows_ThenDeduplicationResetsPerResource()
         {
-            // Arrange
             var tokenParam = new SearchParameterInfo("code", "code", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/code"));
             var compositeParam = new SearchParameterInfo(
                 "comp",
@@ -324,16 +317,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
                     new[] { new TokenSearchValue("system", "b", "B") },
                 }));
 
-            // Reuse the same ResourceSurrogateId across both wrappers so rows would collide if
-            // deduplication state were not cleared between resources.
+            const long sharedResourceSurrogateId = 42;
             var resources = new[]
             {
                 new MergeResourceWrapper(
-                    new ResourceWrapper("p1", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, tokenEntry, compositeEntry, compositeEntry }, null, null, resourceSurrogateId: 42),
+                    new ResourceWrapper("p1", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, tokenEntry, compositeEntry, compositeEntry }, null, null, resourceSurrogateId: sharedResourceSurrogateId),
                     keepHistory: false,
                     hasVersionToCompare: false),
                 new MergeResourceWrapper(
-                    new ResourceWrapper("p2", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, compositeEntry }, null, null, resourceSurrogateId: 42),
+                    new ResourceWrapper("p2", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, compositeEntry }, null, null, resourceSurrogateId: sharedResourceSurrogateId),
                     keepHistory: false,
                     hasVersionToCompare: false),
             };
@@ -346,11 +338,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
                 new TokenSearchParamListRowGenerator(compositeModel, map),
                 map);
 
-            // Act
             var tokenRows = tokenGenerator.GenerateRows(resources).ToArray();
             var compositeRows = compositeGenerator.GenerateRows(resources).ToArray();
 
-            // Assert
             Assert.Equal(2, tokenRows.Length);
             Assert.Equal(2, compositeRows.Length);
         }
