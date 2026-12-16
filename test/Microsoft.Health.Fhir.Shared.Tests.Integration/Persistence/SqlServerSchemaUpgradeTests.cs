@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.IO;
 using System.Linq;
@@ -106,6 +107,86 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             {
                 await (snapshotHelper?.DeleteDatabase(snapshotDatabaseName) ?? Task.CompletedTask);
                 await (diffHelper?.DeleteDatabase(diffDatabaseName) ?? Task.CompletedTask);
+            }
+        }
+
+        [Fact]
+        public async Task GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleRowIsReturned()
+        {
+            // Same limitation as the schema comparison test: custom databases can't be created with SQL workload identity (AB#122858).
+            if (!EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString).Contains("(local)", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Arrange
+            var databaseName = SqlServerFhirStorageTestsFixture.GetDatabaseName("GeoReader");
+            SqlServerFhirStorageTestHelper testHelper = null;
+            try
+            {
+                (testHelper, _) = await SetupTestHelperAndCreateDatabase(databaseName, SchemaVersionConstants.Max);
+                var connectionString = new SqlConnectionStringBuilder(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString)) { InitialCatalog = databaseName }.ToString();
+
+                using var conn = new SqlConnection(connectionString);
+                await conn.OpenAsync();
+
+                var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
+                using (var cmd = new SqlCommand($"CREATE USER [{userName}] WITHOUT LOGIN; ALTER ROLE fhir_georeplication_reader ADD MEMBER [{userName}];", conn))
+                {
+                    await cmd.ExecuteNonQueryAsync();
+                }
+
+                var permissions = new List<string>();
+                using (var cmd = new SqlCommand(
+                    @"
+SELECT P.permission_name, P.state_desc, O.name
+  FROM sys.database_permissions P
+       JOIN sys.database_principals R ON R.principal_id = P.grantee_principal_id
+       LEFT OUTER JOIN sys.objects O ON O.object_id = P.major_id AND P.class = 1
+  WHERE R.name = 'fhir_georeplication_reader'",
+                    conn))
+                using (var reader = await cmd.ExecuteReaderAsync())
+                {
+                    while (await reader.ReadAsync())
+                    {
+                        permissions.Add($"{reader.GetString(0)}|{reader.GetString(1)}|{(reader.IsDBNull(2) ? null : reader.GetString(2))}");
+                    }
+                }
+
+                bool dmvExists;
+                using (var cmd = new SqlCommand("SELECT CASE WHEN object_id('sys.dm_database_replica_states') IS NULL THEN 0 ELSE 1 END", conn))
+                {
+                    dmvExists = Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 1;
+                }
+
+                // Act
+                var rows = new List<object>();
+                using (var cmd = new SqlCommand($"EXECUTE AS USER = '{userName}'; EXECUTE dbo.GetGeoReplicationLastCommit; REVERT;", conn))
+                using (var reader = await cmd.ExecuteReaderAsync())
+                {
+                    Assert.Equal(1, reader.FieldCount);
+                    Assert.Equal("LastCommitTime", reader.GetName(0));
+                    while (await reader.ReadAsync())
+                    {
+                        rows.Add(reader.GetValue(0));
+                    }
+                }
+
+                // Assert
+                Assert.Equal(new[] { "EXECUTE|GRANT|GetGeoReplicationLastCommit" }, permissions);
+                Assert.Single(rows);
+                if (dmvExists)
+                {
+                    Assert.True(rows[0] == DBNull.Value || rows[0] is DateTime, $"Unexpected LastCommitTime value: {rows[0]}");
+                }
+                else
+                {
+                    Assert.Equal(DBNull.Value, rows[0]);
+                }
+            }
+            finally
+            {
+                await (testHelper?.DeleteDatabase(databaseName) ?? Task.CompletedTask);
             }
         }
 
