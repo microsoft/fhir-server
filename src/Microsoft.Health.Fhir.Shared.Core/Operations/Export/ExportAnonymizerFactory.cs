@@ -50,7 +50,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     LogFetchFailure(ex, ex.IsCustomerCaused, exportJobRecord);
                     throw;
                 }
-                catch (Exception ex) when (ex is ContainerRegistryNotAuthorizedException || ex is ContainerRegistryNotFoundException)
+                catch (Exception ex) when (ex is ContainerRegistryNotAuthorizedException
+                    || ex is ContainerRegistryNotFoundException
+                    || ex is Microsoft.Health.Fhir.TemplateManagement.Exceptions.ImageNotFoundException)
                 {
                     // The customer's registry denied access or does not exist.
                     LogFetchFailure(ex, isCustomerCaused: true, exportJobRecord);
