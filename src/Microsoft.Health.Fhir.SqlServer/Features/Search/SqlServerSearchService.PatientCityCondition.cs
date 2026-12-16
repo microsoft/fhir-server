@@ -52,7 +52,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return true;
         }
 
-        private async Task<SqlSearchQueryResult> ExecutePatientCityConditionQueryAsync(SqlConnection centralConnection, SqlSearchOptions options, PatientCityConditionQuery query, CancellationToken cancellationToken)
+        private async Task<SqlSearchQueryResult> ExecutePatientCityConditionQueryAsync(SqlConnection centralConnection, SqlSearchOptions options, PatientCityConditionQuery query, int numberOfShards, CancellationToken cancellationToken)
         {
             if (_sqlRetryService is not SqlRetryService retryService)
             {
@@ -144,7 +144,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
             if (query.ConditionFirst)
             {
                 _logger.LogInformation("Sharded Patient city and Condition search: first filter is {FirstFilter}", "Condition code");
-                var referencedPatients = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                var referencedPatients = (await Task.WhenAll(Enumerable.Range(0, numberOfShards).Select(shard => OnShardAsync(shard, async (command, token) =>
                 {
                     command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
@@ -166,7 +166,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
                     return options.CountOnly ? new SqlSearchQueryResult { TotalCount = 0 } : new SqlSearchQueryResult { MatchedResources = new(), IncludedResources = new() };
                 }
 
-                matches = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                matches = (await Task.WhenAll(Enumerable.Range(0, numberOfShards).Select(shard => OnShardAsync(shard, async (command, token) =>
                 {
                     command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
@@ -184,7 +184,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
             else
             {
                 _logger.LogInformation("Sharded Patient city and Condition search: first filter is {FirstFilter}", "Patient city");
-                var candidates = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                var candidates = (await Task.WhenAll(Enumerable.Range(0, numberOfShards).Select(shard => OnShardAsync(shard, async (command, token) =>
                 {
                     command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
@@ -199,7 +199,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
                     return options.CountOnly ? new SqlSearchQueryResult { TotalCount = 0 } : new SqlSearchQueryResult { MatchedResources = new(), IncludedResources = new() };
                 }
 
-                matches = (await Task.WhenAll(Enumerable.Range(0, _numberOfShards.Value).Select(shard => OnShardAsync(shard, async (command, token) =>
+                matches = (await Task.WhenAll(Enumerable.Range(0, numberOfShards).Select(shard => OnShardAsync(shard, async (command, token) =>
                 {
                     command.Parameters.Clear();
 #pragma warning disable CA2100 // Only model-derived numeric IDs are interpolated.
@@ -221,7 +221,7 @@ SELECT R.ResourceTypeId, R.ResourceId, R.Version, R.IsDeleted, R.ResourceSurroga
             }
 
             var selected = matches.Take(options.MaxItemCount).ToArray();
-            var groups = selected.GroupBy(row => SqlStoreClient.GetShardletId(row.ResourceId) % _numberOfShards.Value);
+            var groups = selected.GroupBy(row => SqlStoreClient.GetShardletId(row.ResourceId) % numberOfShards);
             var results = await Task.WhenAll(groups.Select(group => OnShardAsync(group.Key, async (command, token) =>
             {
                 command.Parameters.Clear();

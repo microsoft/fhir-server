@@ -96,7 +96,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly SearchParameterInfo _fakeLastUpdate = new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated);
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IFhirDataStore _fhirDataStore;
-        private readonly Lazy<byte> _numberOfShards;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
 
         private static readonly string[] NewLineSeparators = ["\r\n", "\n"];
@@ -192,7 +191,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _fhirSqlServerConfiguration = EnsureArg.IsNotNull(fhirSqlServerConfiguration, nameof(fhirSqlServerConfiguration));
             _coreFeatureConfiguration = EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
             _fhirDataStore = fhirDataStore;
-            _numberOfShards = new Lazy<byte>(() => fhirDataStore is SqlServerFhirDataStore store ? store.GetNumberOfShards() : (byte)1);
             _model = model;
             _sqlRootExpressionRewriter = sqlRootExpressionRewriter;
             _instantDateTimeRewriter = instantDateTimeRewriter;
@@ -248,7 +246,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
-            if (_numberOfShards.Value > 1)
+            int numberOfShards = _fhirDataStore is SqlServerFhirDataStore store ? store.GetNumberOfShards() : 1;
+            if (numberOfShards > 1)
             {
                 ValidateShardedSearch(searchOptions);
             }
@@ -261,7 +260,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     // page or sort phase recorded in the includes continuation token, so no further phases are run.
                     try
                     {
-                        return await RunSearch(sqlSearchOptions, cancellationToken);
+                        return await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
                     }
                     catch (SqlException ex) when (ex.Number is SqlErrorCodes.TimeoutExpired or 1222)
                     {
@@ -281,7 +280,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                 sqlSearchOptions.SortQuerySecondPhase = includesContinuationToken.SortQuerySecondPhase ?? false;
 
-                SearchResult includesSearchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+                SearchResult includesSearchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
 
                 if (includesSearchResult.Results.Count() < sqlSearchOptions.IncludeCount
                     && includesSearchResult.IncludesContinuationToken == null
@@ -292,7 +291,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     sqlSearchOptions.IncludeCount = sqlSearchOptions.IncludeCount - includesSearchResult.Results.Count();
                     sqlSearchOptions.SortQuerySecondPhase = true;
 
-                    var secondPhaseIncludesSearchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+                    var secondPhaseIncludesSearchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
 
                     var finalResults = new List<SearchResultEntry>();
                     finalResults.AddRange(includesSearchResult.Results);
@@ -339,7 +338,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return includesSearchResult;
             }
 
-            SearchResult searchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+            SearchResult searchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
             int resultCount = searchResult.Results.Count(r => r.SearchEntryMode == SearchEntryMode.Match);
 
             if (!sqlSearchOptions.IsSortWithFilter &&
@@ -360,7 +359,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         sqlSearchOptions.SortQuerySecondPhase = true;
                         sqlSearchOptions.ContinuationToken = null;
                         sqlSearchOptions.MaxItemCount = 1;
-                        var secondSearchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+                        var secondSearchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
 
                         // Since we are already returning MaxItemCount number of resources we don't want
                         // to execute another search right now just to drop all the resources. We will return
@@ -400,7 +399,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             sqlSearchOptions.IncludeCount = 0;
                         }
 
-                        var secondSearchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+                        var secondSearchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
 
                         finalResultsInOrder.AddRange(secondSearchResult.Results);
 
@@ -434,7 +433,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             if (sqlSearchOptions.IncludeTotal == TotalType.Accurate && !sqlSearchOptions.CountOnly)
             {
                 // If this is the first page and there aren't any more pages
-                if (_numberOfShards.Value == 1 && isFirstPage && searchResult.ContinuationToken == null)
+                if (numberOfShards == 1 && isFirstPage && searchResult.ContinuationToken == null)
                 {
                     // Count the match results on the page.
                     searchResult.TotalCount = searchResult.Results.Count(r => r.SearchEntryMode == SearchEntryMode.Match);
@@ -447,7 +446,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         sqlSearchOptions.CountOnly = true;
 
                         // And perform a second read.
-                        var countOnlySearchResult = await RunSearch(sqlSearchOptions, cancellationToken);
+                        var countOnlySearchResult = await RunSearch(sqlSearchOptions, numberOfShards, cancellationToken);
 
                         searchResult.TotalCount = countOnlySearchResult.TotalCount;
                     }
@@ -526,7 +525,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 string.Join(", ", parameterCodes));
         }
 
-        private async Task<SearchResult> RunSearch(SqlSearchOptions sqlSearchOptions, CancellationToken cancellationToken)
+        private async Task<SearchResult> RunSearch(SqlSearchOptions sqlSearchOptions, int numberOfShards, CancellationToken cancellationToken)
         {
             var fhirContext = _requestContextAccessor.RequestContext;
             if (fhirContext != null
@@ -536,11 +535,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 var useQueryCache = Convert.ToString(useQueryCacheObj);
                 if (string.Equals(useQueryCache, QueryCacheSetting.Enabled, StringComparison.OrdinalIgnoreCase))
                 {
-                    return await SearchImpl(sqlSearchOptions, true, cancellationToken);
+                    return await SearchImpl(sqlSearchOptions, true, numberOfShards, cancellationToken);
                 }
                 else if (string.Equals(useQueryCache, QueryCacheSetting.Disabled, StringComparison.OrdinalIgnoreCase))
                 {
-                    return await SearchImpl(sqlSearchOptions, false, cancellationToken);
+                    return await SearchImpl(sqlSearchOptions, false, numberOfShards, cancellationToken);
                 }
                 else if (string.Equals(useQueryCache, QueryCacheSetting.Both, StringComparison.OrdinalIgnoreCase))
                 {
@@ -550,8 +549,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     using var tokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     var token = tokenSource.Token;
 
-                    var tryWithQueryCache = SearchImpl(sqlSearchOptions, true, token);
-                    var tryWithoutQueryCache = SearchImpl(sqlSearchOptions, false, token);
+                    var tryWithQueryCache = SearchImpl(sqlSearchOptions, true, numberOfShards, token);
+                    var tryWithoutQueryCache = SearchImpl(sqlSearchOptions, false, numberOfShards, token);
 
                     var result = await Task.WhenAny(tryWithQueryCache, tryWithoutQueryCache);
                     await tokenSource.CancelAsync();
@@ -561,16 +560,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 }
                 else // equals default or an invalid value
                 {
-                    return await SearchImpl(sqlSearchOptions, _fhirSqlServerConfiguration.ReuseQueryPlans, cancellationToken);
+                    return await SearchImpl(sqlSearchOptions, _fhirSqlServerConfiguration.ReuseQueryPlans, numberOfShards, cancellationToken);
                 }
             }
             else
             {
-                return await SearchImpl(sqlSearchOptions, _fhirSqlServerConfiguration.ReuseQueryPlans, cancellationToken);
+                return await SearchImpl(sqlSearchOptions, _fhirSqlServerConfiguration.ReuseQueryPlans, numberOfShards, cancellationToken);
             }
         }
 
-        private async Task<SearchResult> SearchImpl(SqlSearchOptions sqlSearchOptions, bool reuseQueryPlans, CancellationToken cancellationToken)
+        private async Task<SearchResult> SearchImpl(SqlSearchOptions sqlSearchOptions, bool reuseQueryPlans, int numberOfShards, CancellationToken cancellationToken)
         {
             if (sqlSearchOptions.IsIncludesOperation)
             {
@@ -595,7 +594,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 ?.AcceptVisitor(IncludeRewriter.Instance)
                 ?? SqlRootExpression.WithResourceTableExpressions();
             expression = AttachSmartCompartmentMembership(expression, searchExpression, clonedSearchOptions);
-            if (_numberOfShards.Value > 1 && clonedSearchOptions.IsSmartCompartmentSearch)
+            if (numberOfShards > 1 && clonedSearchOptions.IsSmartCompartmentSearch)
             {
                 throw new BadRequestException("SMART compartment searches are not supported across shards.");
             }
@@ -605,7 +604,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             // Reads by resource ids is handled directly via GetAsync().
             // Search result is set only on success, otherwise it is null.
             // SqlServerFhirDataStore uses the same retry class, so it is not needed to call this inside _sqlRetryService.ExecuteSql down below.
-            if (_numberOfShards.Value == 1 && await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
+            if (numberOfShards == 1 && await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
             {
                 _logger.LogInformation("Get resources by ids was handled via GetAsync()");
                 return result;
@@ -680,10 +679,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                         try
                         {
-                            SqlSearchQueryResult queryResult = _numberOfShards.Value > 1 && TryGetPatientCityConditionQuery(sqlSearchOptions, out var patientQuery)
-                                ? await ExecutePatientCityConditionQueryAsync(sqlCommand.Connection, clonedSearchOptions, patientQuery, cancellationToken)
-                                : _numberOfShards.Value > 1
-                                    ? await ExecuteShardedSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken)
+                            SqlSearchQueryResult queryResult = numberOfShards > 1 && TryGetPatientCityConditionQuery(sqlSearchOptions, out var patientQuery)
+                                ? await ExecutePatientCityConditionQueryAsync(sqlCommand.Connection, clonedSearchOptions, patientQuery, numberOfShards, cancellationToken)
+                                : numberOfShards > 1
+                                    ? await ExecuteShardedSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, numberOfShards, cancellationToken)
                                     : await ExecuteSearchCommandAsync(sqlCommand, clonedSearchOptions, exportTimeTravel, isSortValueNeeded, cancellationToken);
                             if (queryResult.TotalCount.HasValue)
                             {
@@ -836,14 +835,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
         }
 
-        private async Task<SqlSearchQueryResult> ExecuteShardedSearchCommandAsync(SqlCommand sqlCommand, SqlSearchOptions searchOptions, bool exportTimeTravel, bool isSortValueNeeded, CancellationToken cancellationToken)
+        private async Task<SqlSearchQueryResult> ExecuteShardedSearchCommandAsync(SqlCommand sqlCommand, SqlSearchOptions searchOptions, bool exportTimeTravel, bool isSortValueNeeded, int numberOfShards, CancellationToken cancellationToken)
         {
             if (_sqlRetryService is not SqlRetryService retryService)
             {
                 throw new InvalidOperationException("Shard routing requires SqlRetryService.");
             }
 
-            var tasks = new Task<SqlSearchQueryResult>[_numberOfShards.Value];
+            var tasks = new Task<SqlSearchQueryResult>[numberOfShards];
             for (int shardId = 1; shardId < tasks.Length; shardId++)
             {
                 tasks[shardId] = ExecuteShardAsync(retryService.ForShard(shardId));

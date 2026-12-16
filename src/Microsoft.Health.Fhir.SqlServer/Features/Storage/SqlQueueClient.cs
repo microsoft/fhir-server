@@ -65,7 +65,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 {
                     lock (_numberOfShardsLocker)
                     {
-                        _numberOfShardsParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger);
+                        _numberOfShardsParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger, throwOnFirstReadFailure: true);
                     }
                 }
 

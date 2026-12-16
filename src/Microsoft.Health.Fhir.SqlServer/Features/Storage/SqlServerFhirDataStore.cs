@@ -140,7 +140,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 lock (_flagLocker)
                 {
-                    _numberOfShards ??= new CachedParameter<SqlServerFhirDataStore>("NumberOfShards", 1, _logger);
+                    _numberOfShards ??= new CachedParameter<SqlServerFhirDataStore>("NumberOfShards", 1, _logger, throwOnFirstReadFailure: true);
                 }
             }
         }
