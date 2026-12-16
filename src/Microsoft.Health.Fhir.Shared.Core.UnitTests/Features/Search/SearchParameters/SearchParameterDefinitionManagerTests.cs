@@ -777,9 +777,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             search.SearchAsync(Arg.Is<SearchOptions>(options => options.ContinuationToken == "next"), Arg.Any<CancellationToken>())
                 .Returns(GetSearchResultFromSearchParam(component, null));
             var manager = new SearchParameterDefinitionManager(
-                ModelInfoProvider.Instance, _mediator, search.CreateMockScopeProvider(), _searchParameterComparer,
-                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
-                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()));
+                ModelInfoProvider.Instance,
+                _mediator,
+                search.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(),
+                _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
 
             // Act
             await manager.EnsureInitializedAsync(CancellationToken.None);

@@ -673,8 +673,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             // Arrange
             var url = new Uri("http://example.org/SearchParameter/observation-subject");
             SearchParameterInfo Parameter(string target) => new SearchParameterInfo(
-                "subject", "subject", ValueSets.SearchParamType.Reference, url,
-                expression: "Observation.subject", targetResourceTypes: new[] { target });
+                "subject",
+                "subject",
+                ValueSets.SearchParamType.Reference,
+                url,
+                expression: "Observation.subject",
+                targetResourceTypes: new[] { target });
             _definitionManager.GetSearchParameters("Observation").Returns(new[] { Parameter("Patient") }, new[] { Parameter("Practitioner") });
             var observation = Samples.GetDefaultObservation().ToPoco<Observation>();
             observation.Subject = new ResourceReference("Patient/patient-1");

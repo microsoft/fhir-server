@@ -264,8 +264,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             SetupResults(Result(null, parameter));
             SearchParameterInfo cached = _cachedDefinitions[UrlA];
             var other = new SearchParameterInfo(
-                cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
-                new[] { "Observation" }, cached.BaseResourceTypes, cached.Description)
+                cached.Name,
+                cached.Code,
+                cached.Type,
+                new Uri(UrlB),
+                cached.Component,
+                cached.Expression,
+                new[] { "Observation" },
+                cached.BaseResourceTypes,
+                cached.Description)
             {
                 SearchParameterStatus = SearchParameterStatus.Enabled,
                 IsSearchable = true,
@@ -293,8 +300,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             SetupResults(Result(null, parameter));
             SearchParameterInfo cached = _cachedDefinitions[UrlA];
             var other = new SearchParameterInfo(
-                cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
-                cached.TargetResourceTypes, cached.BaseResourceTypes, cached.Description)
+                cached.Name,
+                cached.Code,
+                cached.Type,
+                new Uri(UrlB),
+                cached.Component,
+                cached.Expression,
+                cached.TargetResourceTypes,
+                cached.BaseResourceTypes,
+                cached.Description)
             {
                 SearchParameterStatus = SearchParameterStatus.Enabled,
                 IsSearchable = true,
@@ -327,8 +341,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             SetupResults(Result(null, parameter));
             SearchParameterInfo cached = _cachedDefinitions[UrlA];
             var other = new SearchParameterInfo(
-                differentName ? "another-name" : cached.Name, cached.Code, cached.Type, new Uri(UrlB), cached.Component, cached.Expression,
-                cached.TargetResourceTypes, cached.BaseResourceTypes, cached.Description)
+                differentName ? "another-name" : cached.Name,
+                cached.Code,
+                cached.Type,
+                new Uri(UrlB),
+                cached.Component,
+                cached.Expression,
+                cached.TargetResourceTypes,
+                cached.BaseResourceTypes,
+                cached.Description)
             {
                 SearchParameterStatus = SearchParameterStatus.Enabled,
                 IsSearchable = true,
