@@ -43,7 +43,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _logger = logger;
         }
 
-        public Stream DownloadResource(Uri resourceUri, long startOffset, CancellationToken cancellationToken)
+        public async Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(resourceUri, nameof(resourceUri));
 
@@ -52,7 +52,10 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 return InMemoryTestDataSource.GetStream(startOffset);
             }
 
-            return new AzureBlobSourceStream(() => _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri), startOffset, _logger, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            BlobClient client = await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri);
+            var options = new BlobOpenReadOptions(allowModifications: true) { Position = startOffset };
+            return await client.OpenReadAsync(options, cancellationToken);
         }
 
         public async Task<Uri> PrepareResourceAsync(string containerId, string fileName, CancellationToken cancellationToken)
