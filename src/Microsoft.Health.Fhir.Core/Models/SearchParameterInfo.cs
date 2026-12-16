@@ -25,8 +25,6 @@ namespace Microsoft.Health.Fhir.Core.Models
     {
         public static readonly SearchParameterInfo ResourceTypeSearchParameter = new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType, SearchParamType.Token, SearchParameterNames.ResourceTypeUri, null, "Resource.type().name", null);
 
-        public static readonly SearchParameterInfo ScoreSearchParameter = new SearchParameterInfo(SearchParameterNames.Score, SearchParameterNames.Score, SearchParamType.Special);
-
         public SearchParameterInfo(
             string name,
             string code,
@@ -36,9 +34,7 @@ namespace Microsoft.Health.Fhir.Core.Models
             string expression = null,
             IReadOnlyList<string> targetResourceTypes = null,
             IReadOnlyList<string> baseResourceTypes = null,
-            string description = null,
-            VectorSearchParameterConfig vectorConfig = null,
-            string definitionStatus = null)
+            string description = null)
             : this(name, code)
         {
             Url = url;
@@ -48,8 +44,6 @@ namespace Microsoft.Health.Fhir.Core.Models
             TargetResourceTypes = targetResourceTypes;
             BaseResourceTypes = baseResourceTypes;
             Description = description;
-            VectorConfig = vectorConfig;
-            DefinitionStatus = definitionStatus;
         }
 
         public SearchParameterInfo(string name, string code)
@@ -76,13 +70,19 @@ namespace Microsoft.Health.Fhir.Core.Models
             Code = wrapper.Code;
             Type = searchParamType;
             Url = new Uri(wrapper.Url);
+            IsLegacyVectorParameter = Type == SearchParamType.Special && wrapper.HasVectorSearchConfig;
+            if (IsLegacyVectorParameter)
+            {
+                // A definition can be visible between materialization and applying its persisted status.
+                IsSupported = false;
+                IsSearchable = false;
+            }
+
             Expression = wrapper.Expression;
             Description = wrapper.Description;
-            DefinitionStatus = wrapper.Status;
             Component = components;
             TargetResourceTypes = wrapper.Target;
             BaseResourceTypes = wrapper.Base;
-            VectorConfig = wrapper.VectorConfig;
 
             string GetComponentDefinition(ITypedElement component)
             {
@@ -105,11 +105,6 @@ namespace Microsoft.Health.Fhir.Core.Models
 
         public string Description { get; set; }
 
-        /// <summary>
-        /// Gets the publication status declared by the FHIR SearchParameter definition.
-        /// </summary>
-        public string DefinitionStatus { get; }
-
         public string Expression { get; }
 
         public IReadOnlyList<string> TargetResourceTypes { get; } = Array.Empty<string>();
@@ -120,10 +115,7 @@ namespace Microsoft.Health.Fhir.Core.Models
 
         public SearchParamType Type { get; set; }
 
-        /// <summary>
-        /// Gets vector-specific configuration when this definition is a vector SearchParameter.
-        /// </summary>
-        public VectorSearchParameterConfig VectorConfig { get; }
+        internal bool IsLegacyVectorParameter { get; }
 
         /// <summary>
         /// Gets the temporal leaf type derived from the active model during definition loading.
@@ -168,6 +160,11 @@ namespace Microsoft.Health.Fhir.Core.Models
         /// Returns true if this parameter is defined by the FHIR specification (out-of-the-box) and should not be modified or deleted by users
         /// </summary>
         public bool IsSystemDefined { get; set; }
+
+        internal SearchParameterStatus GetEffectiveStatus(SearchParameterStatus storedStatus) =>
+            IsLegacyVectorParameter && storedStatus is SearchParameterStatus.Supported or SearchParameterStatus.Enabled
+                ? SearchParameterStatus.Unsupported
+                : storedStatus;
 
         public bool Equals([AllowNull] SearchParameterInfo other)
         {

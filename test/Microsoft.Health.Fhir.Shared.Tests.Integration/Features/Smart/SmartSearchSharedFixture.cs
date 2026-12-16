@@ -117,9 +117,22 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             var resourceRequest = new ResourceRequest(httpMethod);
             var compartmentIndices = Substitute.For<CompartmentIndices>();
             var searchIndices = _searchIndexer.Extract(resourceElement);
+            MarkSortValues(searchIndices);
             var wrapper = new ResourceWrapper(resourceElement, rawResource, resourceRequest, false, searchIndices, compartmentIndices, new List<KeyValuePair<string, string>>(), "hash");
 
             return await _scopedDataStore.Value.UpsertAsync(new ResourceWrapperOperation(wrapper, true, true, null, false, false, bundleResourceContext: null), CancellationToken.None);
+        }
+
+        // Mirrors ResourceWrapperFactory, which this fixture bypasses: sort queries only read values flagged as min/max.
+        private static void MarkSortValues(IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        {
+            foreach (IGrouping<Uri, ISupportSortSearchValue> values in searchIndices
+                .Where(e => e.Value is ISupportSortSearchValue)
+                .GroupBy(e => e.SearchParameter.Url, e => (ISupportSortSearchValue)e.Value))
+            {
+                values.Aggregate((min, v) => v.CompareTo(min, ComparisonRange.Min) < 0 ? v : min).IsMin = true;
+                values.Aggregate((max, v) => v.CompareTo(max, ComparisonRange.Max) > 0 ? v : max).IsMax = true;
+            }
         }
 
         private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()

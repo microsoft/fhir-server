@@ -26,7 +26,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Context
 
         public string Resource { get; }
 
-        // Indictes whether access to a resource should be restricted to the User, Patient or System levels
+        // The context prefix the scope declared: patient, user or system. It records what the token asked
+        // for. The compartment that is actually enforced is held by AccessControlContext and can differ,
+        // for example a patient scope authorized against the Practitioner compartment when
+        // EnableSmartPatientScopePractitionerFallback is enabled.
         public string User { get; }
 
         // read, write or both

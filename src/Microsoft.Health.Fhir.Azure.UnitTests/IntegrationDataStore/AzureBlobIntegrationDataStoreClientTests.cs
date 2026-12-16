@@ -6,10 +6,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -51,97 +54,6 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
         {
             // Arrange & Act & Assert
             Assert.Throws<ArgumentNullException>(() => new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, null));
-        }
-
-        [Fact(Skip = "Local tests need emulator.")]
-        public async Task GivenTextFileOnBlob_WhenDownloadContent_ThenContentShouldBeSame()
-        {
-            IIntegrationDataStoreClientInitializer initializer = GetClientInitializer();
-            BlobServiceClient client = await initializer.GetAuthorizedClientAsync();
-
-            string containerName = Guid.NewGuid().ToString("N");
-            string blobName = Guid.NewGuid().ToString("N");
-
-            var container = client.GetBlobContainerClient(containerName);
-            await container.CreateAsync();
-            try
-            {
-                using MemoryStream sourceStream = new MemoryStream();
-                using StreamWriter writer = new StreamWriter(sourceStream);
-
-                int lineNumber = (1024 * 1024) + 3;
-                while (lineNumber-- > 0)
-                {
-                    await writer.WriteLineAsync(Guid.NewGuid().ToString("N"));
-                }
-
-                await writer.FlushAsync();
-
-                var blob = container.GetBlockBlobClient(blobName);
-                sourceStream.Position = 0;
-                blob.Upload(sourceStream);
-
-                sourceStream.Position = 0;
-                AzureBlobIntegrationDataStoreClient blobClient = new AzureBlobIntegrationDataStoreClient(initializer, GetIntegrationDataStoreConfigurationOption(), new NullLogger<AzureBlobIntegrationDataStoreClient>());
-                using Stream targetStream = blobClient.DownloadResource(blob.Uri, 0, CancellationToken.None);
-                using StreamReader sourceReader = new StreamReader(sourceStream);
-                using StreamReader targetReader = new StreamReader(targetStream);
-
-                while (!sourceReader.EndOfStream)
-                {
-                    Assert.Equal(sourceReader.ReadLine(), targetReader.ReadLine());
-                }
-            }
-            finally
-            {
-                await container.DeleteIfExistsAsync();
-            }
-        }
-
-        [Fact(Skip = "Local tests need emulator.")]
-        public async Task GivenTextFileOnBlob_WhenLoadFromMiddle_ThenContentShouldBeSame()
-        {
-            IIntegrationDataStoreClientInitializer initializer = GetClientInitializer();
-            BlobServiceClient client = await initializer.GetAuthorizedClientAsync();
-
-            string containerName = Guid.NewGuid().ToString("N");
-            string blobName = Guid.NewGuid().ToString("N");
-
-            var container = client.GetBlobContainerClient(containerName);
-            await container.CreateAsync();
-            try
-            {
-                using MemoryStream sourceStream = new MemoryStream();
-                using StreamWriter writer = new StreamWriter(sourceStream);
-
-                int lineNumber = (1024 * 1024) + 3;
-                while (lineNumber-- > 0)
-                {
-                    await writer.WriteLineAsync(Guid.NewGuid().ToString("N"));
-                }
-
-                await writer.FlushAsync();
-
-                var blob = container.GetBlockBlobClient(blobName);
-                sourceStream.Position = 0;
-                blob.Upload(sourceStream);
-
-                long startPosition = 2021;
-                sourceStream.Position = startPosition;
-                AzureBlobIntegrationDataStoreClient blobClient = new AzureBlobIntegrationDataStoreClient(initializer, GetIntegrationDataStoreConfigurationOption(), new NullLogger<AzureBlobIntegrationDataStoreClient>());
-                using Stream targetStream = blobClient.DownloadResource(blob.Uri, startPosition, CancellationToken.None);
-                using StreamReader sourceReader = new StreamReader(sourceStream);
-                using StreamReader targetReader = new StreamReader(targetStream);
-
-                while (!sourceReader.EndOfStream)
-                {
-                    Assert.Equal(sourceReader.ReadLine(), targetReader.ReadLine());
-                }
-            }
-            finally
-            {
-                await container.DeleteIfExistsAsync();
-            }
         }
 
         [Fact(Skip = "Local tests need emulator.")]
@@ -409,13 +321,79 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
         }
 
         [Fact]
-        public void GivenNullUri_WhenDownloadingResource_ThenThrowsArgumentNullException()
+        public async Task GivenNullUri_WhenDownloadingResource_ThenThrowsArgumentNullException()
         {
             // Arrange
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
             // Act & Assert
-            Assert.Throws<ArgumentNullException>(() => client.DownloadResource(null, 0, CancellationToken.None));
+            await Assert.ThrowsAsync<ArgumentNullException>(() => client.DownloadResourceAsync(null, 0, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GivenBlob_WhenDownloadingResource_ThenOpensAtOffsetAndReturnsOwnedStream()
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            var blob = Substitute.For<BlobClient>();
+            var inner = new MemoryStream(Encoding.UTF8.GetBytes("0123456789"));
+            using var cancellation = new CancellationTokenSource();
+            _clientInitializer.GetAuthorizedBlobClientAsync(uri).Returns(blob);
+            blob.OpenReadAsync(Arg.Any<BlobOpenReadOptions>(), Arg.Any<CancellationToken>()).Returns(call =>
+            {
+                inner.Position = call.ArgAt<BlobOpenReadOptions>(0).Position;
+                return Task.FromResult<Stream>(inner);
+            });
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            using (Stream stream = await client.DownloadResourceAsync(uri, 5, cancellation.Token))
+            {
+                var bytes = new byte[3];
+                Assert.Equal(3, await stream.ReadAsync(bytes, 0, bytes.Length, cancellation.Token));
+                Assert.Equal("567", Encoding.UTF8.GetString(bytes));
+            }
+
+            await blob.Received(1).OpenReadAsync(Arg.Is<BlobOpenReadOptions>(options => options.Position == 5 && options.Conditions == null), cancellation.Token);
+            Assert.False(inner.CanRead);
+        }
+
+        [Fact]
+        public async Task GivenCancelledToken_WhenDownloadingResource_ThenDoesNotCreateBlobClient()
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.DownloadResourceAsync(uri, 0, cancellation.Token));
+            await _clientInitializer.DidNotReceive().GetAuthorizedBlobClientAsync(Arg.Any<Uri>());
+        }
+
+        [Fact]
+        public async Task GivenBlobOpenFailure_WhenDownloadingResource_ThenPropagatesFailure()
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            var blob = Substitute.For<BlobClient>();
+            var failure = new InvalidOperationException("open failed");
+            _clientInitializer.GetAuthorizedBlobClientAsync(uri).Returns(blob);
+            blob.OpenReadAsync(Arg.Any<BlobOpenReadOptions>(), Arg.Any<CancellationToken>()).Returns(Task.FromException<Stream>(failure));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => client.DownloadResourceAsync(uri, 0, CancellationToken.None));
+
+            Assert.Same(failure, actual);
+        }
+
+        [Fact]
+        public async Task GivenInMemorySource_WhenDownloadingResource_ThenStartsAtOffsetWithoutBlobClient()
+        {
+            var uri = new Uri("inmemorytest://test");
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            using Stream initial = await client.DownloadResourceAsync(uri, 0, CancellationToken.None);
+            using Stream offset = await client.DownloadResourceAsync(uri, 5, CancellationToken.None);
+            initial.Position = 5;
+            Assert.Equal(initial.ReadByte(), offset.ReadByte());
+            await _clientInitializer.DidNotReceive().GetAuthorizedBlobClientAsync(Arg.Any<Uri>());
         }
 
         [Fact]
@@ -436,6 +414,73 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
 
             // Act & Assert
             await Assert.ThrowsAsync<ArgumentNullException>(() => client.PrepareResourceAsync("container", null, CancellationToken.None));
+        }
+
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        public async Task GivenInvalidContainerName_WhenPreparingResource_ThenBadRequestIsThrownAndContainerIsNotCreated(string containerName)
+        {
+            // Arrange
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            _clientInitializer.GetAuthorizedClientAsync().Returns(blobServiceClient);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.PrepareResourceAsync(containerName, "file.ndjson", CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            blobServiceClient.DidNotReceive().GetBlobContainerClient(Arg.Any<string>());
+        }
+
+        [Theory]
+        [InlineData(PublicAccessType.Blob)]
+        [InlineData(PublicAccessType.BlobContainer)]
+        public async Task GivenExistingContainerWithPublicAccess_WhenPreparingResource_ThenBadRequestIsThrown(PublicAccessType publicAccess)
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: publicAccess);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            container.DidNotReceive().GetBlobClient(Arg.Any<string>());
+        }
+
+        [Fact]
+        public async Task GivenExistingPrivateContainer_WhenPreparingResource_ThenBlobUriIsReturned()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: PublicAccessType.None);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            Uri result = await client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenNewContainer_WhenPreparingResource_ThenPublicAccessIsNotQueried()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: null);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            Uri result = await client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
+            await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
         }
 
         [Fact]
@@ -557,6 +602,32 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
                             {
                                 StorageAccountConnection = "UseDevelopmentStorage=true",
                             });
+        }
+
+        private BlobContainerClient SetupContainer(PublicAccessType? existingPublicAccess)
+        {
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            var blob = Substitute.For<BlobClient>();
+            _clientInitializer.GetAuthorizedClientAsync().Returns(blobServiceClient);
+            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            container.GetBlobClient(Arg.Any<string>()).Returns(blob);
+            blob.Uri.Returns(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"));
+
+            if (existingPublicAccess.HasValue)
+            {
+                // CreateIfNotExistsAsync returns null when the container already exists.
+                container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Task.FromResult<Response<BlobContainerInfo>>(null));
+                BlobContainerProperties properties = BlobsModelFactory.BlobContainerProperties(lastModified: DateTimeOffset.UtcNow, eTag: new ETag("etag"), publicAccess: existingPublicAccess.Value);
+                container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(Response.FromValue(properties, Substitute.For<Response>()));
+            }
+            else
+            {
+                BlobContainerInfo info = BlobsModelFactory.BlobContainerInfo(new ETag("etag"), DateTimeOffset.UtcNow);
+                container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Response.FromValue(info, Substitute.For<Response>()));
+            }
+
+            return container;
         }
     }
 }

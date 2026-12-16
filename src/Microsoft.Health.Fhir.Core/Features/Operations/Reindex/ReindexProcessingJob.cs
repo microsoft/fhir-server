@@ -299,7 +299,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
             // Set by ExecuteAsync; also called directly (for example in tests), so make sure there is a result to add to.
             _result ??= new ReindexProcessingJobResult();
 
-            await _resourceWrapperFactory.UpdateAsync(resources, cancellationToken);
+            foreach (var resource in resources)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _resourceWrapperFactory.Update(resource);
+            }
 
             // The data store can leave out values it can't index: it removes them from the wrapper and returns warnings.
             // Indexing isn't repeated on a retry, so restore the computed indices before each attempt to report the same warnings.
@@ -311,6 +315,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
                     resources[i].UpdateSearchIndices(computedIndices[i]);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 return await store.BulkUpdateSearchParameterIndicesAsync(resources, cancellationToken);
             });
             if (warnings?.Count > 0)

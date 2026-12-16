@@ -158,4 +158,16 @@
   <data name="StorageAccountNotFound" xml:space="preserve">
     <value>The storage account not found.</value>
   </data>
+  <data name="InvalidExportContainerName" xml:space="preserve">
+    <value>The export container name is not valid.</value>
+  </data>
+  <data name="ExportContainerAllowsPublicAccess" xml:space="preserve">
+    <value>The export container allows public access. Use a container with public access disabled.</value>
+  </data>
+  <data name="InvalidImportErrorContainerName" xml:space="preserve">
+    <value>The import error container name is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number.</value>
+  </data>
+  <data name="ImportErrorContainerAllowsPublicAccess" xml:space="preserve">
+    <value>The import error container allows public access. Use a container with public access disabled.</value>
+  </data>
 </root>

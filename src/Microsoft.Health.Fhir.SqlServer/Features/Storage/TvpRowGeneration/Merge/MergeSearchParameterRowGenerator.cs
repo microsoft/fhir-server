@@ -56,7 +56,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
 
                 foreach (SearchIndexEntry v in merge.ResourceWrapper.SearchIndices)
                 {
-                    if (v.SearchParameter.VectorConfig != null || _searchParameterTypeMap.GetSearchValueType(v) != typeof(TSearchValue))
+                    if (_searchParameterTypeMap.GetSearchValueType(v) != typeof(TSearchValue))
                     {
                         continue;
                     }

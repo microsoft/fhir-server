@@ -249,11 +249,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         }
 
         [Fact]
-        public void GivenHistoryNullAndVectorEntries_WhenGeneratingSearchRows_ThenOnlyCurrentNonVectorMatchingValuesAreYielded()
+        public void GivenHistoryNullAndNonmatchingEntries_WhenGeneratingSearchRows_ThenOnlyCurrentMatchingValuesAreYielded()
         {
             // Arrange
             var tokenParam = new SearchParameterInfo("code", "code", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/code"));
-            var vectorParam = new SearchParameterInfo("vec", "vec", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/vec"), vectorConfig: new VectorSearchParameterConfig());
             var stringParam = new SearchParameterInfo("name", "name", ValueSets.SearchParamType.String, new Uri("https://example.org/search/name"));
 
             var tokenValue = new TokenSearchValue("system", "match", "Match");
@@ -278,7 +277,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
                         false,
                         new[]
                         {
-                            new SearchIndexEntry(vectorParam, new TokenSearchValue("system", "vector", "Vector")),
                             new SearchIndexEntry(stringParam, new StringSearchValue("ignored")),
                             new SearchIndexEntry(tokenParam, tokenValue),
                             new SearchIndexEntry(tokenParam, tokenValue),

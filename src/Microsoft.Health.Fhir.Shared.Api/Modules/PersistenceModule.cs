@@ -28,7 +28,7 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddScoped<ResourceIdProvider>();
 
             services.AddSingleton<IRawResourceFactory, RawResourceFactory>();
-            services.AddScoped<IResourceWrapperFactory, ResourceWrapperFactory>();
+            services.AddSingleton<IResourceWrapperFactory, ResourceWrapperFactory>();
 
             services.AddScoped<TransactionBundleValidator>();
             services.AddScoped<ResourceReferenceResolver>();
