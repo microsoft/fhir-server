@@ -51,6 +51,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             CacheUpdateMaxWaitMultiplier = 1,
             ActiveHostsEventsMultiplier = 1,
         };
+
         private readonly FhirPackageEntry _entryA = new FhirPackageEntry("package/a.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackageEntry _entryB = new FhirPackageEntry("package/b.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackage _package;
