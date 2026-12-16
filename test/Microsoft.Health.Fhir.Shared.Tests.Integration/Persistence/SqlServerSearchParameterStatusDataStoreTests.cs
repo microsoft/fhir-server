@@ -547,19 +547,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         [Fact]
         public async Task GivenUpsertStatuses_WhenStatusValueChanges_ThenChangeIsReflectedInDatabase()
         {
-            await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
             // Comprehensive test for all status transition scenarios
             // Consolidates multiple transition tests into one comprehensive test
 
             // Arrange
+            var initialStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
             var testUri = "http://hl7.org/fhir/SearchParameter/Test-StatusChanges-" + Guid.NewGuid();
             var status = new ResourceSearchParameterStatus
             {
                 Uri = new Uri(testUri),
                 Status = SearchParameterStatus.Disabled,
                 IsPartiallySupported = false,
-                LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated,
+                LastUpdated = initialStatuses.Max(s => s.LastUpdated),
             };
 
             try
@@ -574,12 +573,10 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
                 await Task.Delay(100);
 
-                await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
                 // Transition to Enabled
                 status.Status = SearchParameterStatus.Enabled;
                 status.IsPartiallySupported = true;
-                status.LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated;
+                status.LastUpdated = statuses1.Max(s => s.LastUpdated);
                 await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
 
                 var statuses2 = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
@@ -591,12 +588,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
                 await Task.Delay(100);
 
-                await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
                 // Transition to Supported
                 status.Status = SearchParameterStatus.Supported;
                 status.IsPartiallySupported = false;
-                status.LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated;
+
+                // These data-store-only statuses have no resource definitions. The application cache
+                // must defer their refresh, so use the database snapshot's concurrency token instead.
+                status.LastUpdated = statuses2.Max(s => s.LastUpdated);
                 await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
 
                 var statuses3 = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
@@ -604,6 +602,46 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 Assert.Equal(SearchParameterStatus.Supported, dbStatus3.Status);
                 Assert.False(dbStatus3.IsPartiallySupported);
                 Assert.True(dbStatus3.LastUpdated >= lastUpdated2);
+            }
+            finally
+            {
+                await _testHelper.DeleteSearchParameterStatusAsync(testUri);
+            }
+        }
+
+        [Fact]
+        public async Task GivenUpsertStatuses_WhenLastUpdatedIsStale_ThenUpdateIsRejectedAndStatusIsUnchanged()
+        {
+            // Arrange
+            var initialStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+            var testUri = "http://hl7.org/fhir/SearchParameter/Test-StaleStatus-" + Guid.NewGuid();
+            var status = new ResourceSearchParameterStatus
+            {
+                Uri = new Uri(testUri),
+                Status = SearchParameterStatus.Disabled,
+                IsPartiallySupported = false,
+                LastUpdated = initialStatuses.Max(s => s.LastUpdated),
+            };
+
+            try
+            {
+                await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
+                var createdStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+                var createdStatus = createdStatuses.Single(s => s.Uri.OriginalString == testUri);
+                Assert.True(createdStatus.LastUpdated > status.LastUpdated);
+
+                // Act - retain the token from before the first write.
+                status.Status = SearchParameterStatus.Enabled;
+                status.IsPartiallySupported = true;
+                await Assert.ThrowsAsync<Microsoft.Health.Fhir.Core.Features.Persistence.BadRequestException>(
+                    () => _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None));
+
+                // Assert
+                var finalStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+                var unchangedStatus = finalStatuses.Single(s => s.Uri.OriginalString == testUri);
+                Assert.Equal(SearchParameterStatus.Disabled, unchangedStatus.Status);
+                Assert.False(unchangedStatus.IsPartiallySupported);
+                Assert.Equal(createdStatus.LastUpdated, unchangedStatus.LastUpdated);
             }
             finally
             {

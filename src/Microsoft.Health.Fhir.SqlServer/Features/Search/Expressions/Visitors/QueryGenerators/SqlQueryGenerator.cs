@@ -1326,6 +1326,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(includeExpression.SourceResourceType), true));
                 }
 
+                if (context.IsIncludesOperation && !IsIncludesCount(context) && !context.ContainsIterativeInclude)
+                {
+                    // Matches must not consume the include limit before the final union excludes them.
+                    var includedTable = includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias;
+                    delimited.BeginDelimitedElement().Append("NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
+                        .Append(" WHERE ").Append(_cteMainSelect).Append(".T1 = ").Append(VLatest.Resource.ResourceTypeId, includedTable)
+                        .Append(" AND ").Append(_cteMainSelect).Append(".Sid1 = ").Append(VLatest.Resource.ResourceSurrogateId, includedTable).Append(")");
+                }
+
                 var includesContinuationToken = IncludesContinuationToken.FromString(context.IncludesContinuationToken);
                 if (context.IsIncludesOperation && !IsIncludesCount(context) && includesContinuationToken?.IncludeResourceTypeId != null && includesContinuationToken?.IncludeResourceSurrogateId != null)
                 {
@@ -1692,10 +1701,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindIncludeUnionAll(SearchOptions context)
         {
-            if (IsIncludesCount(context))
+            if (context.IsIncludesOperation)
             {
                 // Each union branch excludes matched resources; the include CTEs themselves do not, so :iterate
-                // can read them before this exclusion. The final count removes duplicates across branches with DISTINCT.
+                // can read them before this exclusion. The final limit or count removes duplicates across branches.
                 for (var index = 0; index < _includeCteIds.Count; index++)
                 {
                     var includeCte = _includeCteIds[index];
@@ -1727,18 +1736,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.AppendLine();
             }
 
-            // Excluding a cte for matched resources for $includes operation.
-            var rootCte = _cteMainSelect;
-            var skip = 0;
-            if (context.IsIncludesOperation)
-            {
-                rootCte = _includeCteIds.FirstOrDefault();
-                skip = rootCte == null ? 0 : 1;
-            }
+            StringBuilder.Append("FROM ").AppendLine(_cteMainSelect);
 
-            StringBuilder.Append("FROM ").AppendLine(rootCte);
-
-            foreach (var includeCte in _includeCteIds.Skip(skip))
+            foreach (var includeCte in _includeCteIds)
             {
                 StringBuilder.AppendLine("UNION ALL");
                 StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial");

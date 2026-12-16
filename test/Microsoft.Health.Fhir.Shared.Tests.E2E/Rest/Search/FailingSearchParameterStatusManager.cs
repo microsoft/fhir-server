@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Medino;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Messages.Search;
 
@@ -17,7 +18,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
     /// SearchParameterDefinitionManagerInitialized, simulating a status-stage failure.
     /// Other ISearchParameterStatusManager methods are no-ops.
     /// </summary>
-    public class FailingSearchParameterStatusManager : ISearchParameterStatusManager
+    public class FailingSearchParameterStatusManager : ISearchParameterStatusManager, INotificationHandler<SearchParameterDefinitionManagerInitialized>
     {
         public Task HandleAsync(SearchParameterDefinitionManagerInitialized notification, CancellationToken cancellationToken)
             => throw new InvalidOperationException("Simulated status-stage search parameter initialization failure.");

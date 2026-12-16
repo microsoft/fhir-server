@@ -86,13 +86,6 @@ namespace Microsoft.Health.Fhir.Api.Features.Context
                 // Carry on. Any jobs depending on instance configuration will fail later if initialization was unsuccessful.
             }
 
-            // https://www.hl7.org/fhir/http.html#custom
-            // If X-Request-Id header is present, then put it value into X-Correlation-Id header for response.
-            if (context.Request.Headers.TryGetValue(KnownHeaders.RequestId, out var requestId) && !string.IsNullOrEmpty(requestId))
-            {
-                context.Response.Headers[KnownHeaders.CorrelationId] = requestId;
-            }
-
             var fhirRequestContext = new FhirRequestContext(
                 method: request.Method,
                 uriString: uriInString,
@@ -101,10 +94,13 @@ namespace Microsoft.Health.Fhir.Api.Features.Context
                 requestHeaders: context.Request.Headers,
                 responseHeaders: context.Response.Headers);
 
-            context.Response.Headers[KnownHeaders.RequestId] = correlationId;
-            context.Response.Headers[XContentTypeOptions] = XContentTypeOptionsValue;
-            context.Response.Headers[XFrameOptions] = XFrameOptionsValue;
-            context.Response.Headers[ContentSecurityPolicy] = ContentSecurityPolicyValue;
+            SetResponseHeaders();
+            context.Response.OnStarting(() =>
+            {
+                // Exception handlers can clear headers before writing an error response.
+                SetResponseHeaders();
+                return Task.CompletedTask;
+            });
 
             using ActionTimer requestTimer = _logger.BeginTimedScope(nameof(FhirRequestContextMiddleware));
             fhirRequestContext.RequestTimer = requestTimer;
@@ -113,6 +109,20 @@ namespace Microsoft.Health.Fhir.Api.Features.Context
 
             // Call the next delegate/middleware in the pipeline
             await _next(context);
+
+            void SetResponseHeaders()
+            {
+                // https://www.hl7.org/fhir/http.html#custom
+                if (context.Request.Headers.TryGetValue(KnownHeaders.RequestId, out var requestId) && !string.IsNullOrEmpty(requestId))
+                {
+                    context.Response.Headers[KnownHeaders.CorrelationId] = requestId;
+                }
+
+                context.Response.Headers[KnownHeaders.RequestId] = correlationId;
+                context.Response.Headers[XContentTypeOptions] = XContentTypeOptionsValue;
+                context.Response.Headers[XFrameOptions] = XFrameOptionsValue;
+                context.Response.Headers[ContentSecurityPolicy] = ContentSecurityPolicyValue;
+            }
         }
     }
 }

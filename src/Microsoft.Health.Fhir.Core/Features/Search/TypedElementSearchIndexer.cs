@@ -362,6 +362,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
                 if (searchValues != null)
                 {
+                    if (searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count > 0)
+                    {
+                        // Typed elements can report Reference rather than ResourceReference, so check the parsed type too.
+                        searchValues.RemoveAll(value => value is ReferenceSearchValue reference &&
+                            !string.IsNullOrEmpty(reference.ResourceType) &&
+                            !allowedReferenceResourceTypes.Contains(reference.ResourceType, StringComparer.Ordinal));
+                    }
+
                     if (searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count == 1)
                     {
                         // For references, if the type is not specified in the reference string, we can set the type on the search value because

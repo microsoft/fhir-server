@@ -667,8 +667,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(familyName, nameSearchValue.String);
          }
 
-        [Fact]
-        public void GivenUpdatedReferenceTargetsAtTheSameUrl_WhenExtracting_ThenTheCurrentTargetsAreUsed()
+        [Theory]
+        [InlineData("Patient/patient-1")]
+        [InlineData("https://example.org/Patient/patient-1")]
+        public void GivenUpdatedReferenceTargetsAtTheSameUrl_WhenExtracting_ThenTheCurrentTargetsAreUsed(string reference)
         {
             // Arrange
             var url = new Uri("http://example.org/SearchParameter/observation-subject");
@@ -681,11 +683,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 targetResourceTypes: new[] { target });
             _definitionManager.GetSearchParameters("Observation").Returns(new[] { Parameter("Patient") }, new[] { Parameter("Practitioner") });
             var observation = Samples.GetDefaultObservation().ToPoco<Observation>();
-            observation.Subject = new ResourceReference("Patient/patient-1");
+            observation.Subject = new ResourceReference(reference);
 
             // Act and assert
             Assert.Single(_searchIndexer.Extract(observation.ToResourceElement()));
             Assert.Empty(_searchIndexer.Extract(observation.ToResourceElement()));
+
+            observation.Subject = new ResourceReference("Practitioner/practitioner-1");
+            Assert.Single(_searchIndexer.Extract(observation.ToResourceElement()));
         }
 
         [Fact]

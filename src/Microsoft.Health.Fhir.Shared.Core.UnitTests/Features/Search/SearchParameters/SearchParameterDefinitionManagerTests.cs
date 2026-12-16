@@ -523,6 +523,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             _searchParameterSupportResolver
                 .IsSearchParameterSupported(Arg.Is<SearchParameterInfo>(p => p.Name == "test" && p.Component.All(c => c.ResolvedSearchParameter != null)))
                 .Returns((true, false));
+            _searchParameterStatusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[]
+                {
+                    new ResourceSearchParameterStatus
+                    {
+                        Uri = new Uri(ResourceId),
+                        Status = SearchParameterStatus.Enabled,
+                        LastUpdated = DateTimeOffset.UtcNow,
+                    },
+                });
 
             // ValidateSearchParameterAsync only validates; it no longer updates the definition manager cache.
             // Component resolution is verified implicitly: the support resolver mock above returns (true, false)
@@ -743,6 +753,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 #endif
             var component = new SearchParameter
             {
+                Id = "component",
                 Url = componentUrl,
                 Name = "component",
                 Code = "component",
@@ -756,6 +767,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             };
             var composite = new SearchParameter
             {
+                Id = "composite",
                 Url = compositeUrl,
                 Name = "composite",
                 Code = "composite",
