@@ -34,7 +34,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = 0;
 
             var store = Substitute.For<IIntegrationDataStoreClient>();
-            store.DownloadResource(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(stream);
+            store.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(stream);
             store.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(string.Empty);
             var parser = Substitute.For<IImportResourceParser>();
             var wrapper = new ResourceWrapper("selected", "1", "Patient", new RawResource("{}", Core.Models.FhirResourceFormat.Json, true), new ResourceRequest("POST"), DateTimeOffset.UtcNow, false, null, null, null, "SearchParam");
