@@ -12,12 +12,14 @@ using System.Threading.Tasks;
 using Azure;
 using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.ExportDestinationClient;
 
 namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
@@ -72,11 +74,22 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
 
         private async Task CreateContainerAsync(BlobServiceClient blobClient, string containerId, CancellationToken cancellationToken)
         {
+            if (!ExportContainerNameValidator.IsValid(containerId))
+            {
+                _logger.LogWarning("Rejected export to an invalid or reserved container name.");
+                throw new DestinationConnectionException(Resources.InvalidExportContainerName, HttpStatusCode.BadRequest);
+            }
+
             _blobContainer = blobClient.GetBlobContainerClient(containerId);
 
             try
             {
-                await _blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+                // Never write export data into a container that allows anonymous read.
+                if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(_blobContainer, cancellationToken))
+                {
+                    _logger.LogWarning("Rejected export to a container that allows public access.");
+                    throw new DestinationConnectionException(Resources.ExportContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
+                }
             }
             catch (RequestFailedException se)
             {

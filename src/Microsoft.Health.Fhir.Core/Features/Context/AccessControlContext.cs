@@ -38,12 +38,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Context
         /// <summary>
         /// For a SMART on FHIR request, this is the resource type of the authorized compartment.
         /// Patient scopes use the selected Patient context; user scopes use the user's compartment.
+        /// When CoreFeatureConfiguration.EnableSmartPatientScopePractitionerFallback is enabled, a patient
+        /// scope with a Practitioner fhirUser and no patient claim uses the Practitioner compartment instead.
         /// </summary>
         public string CompartmentResourceType { get; set; } = null;
 
         /// <summary>
         /// For a SMART on FHIR request, this identifies the authorized compartment.
         /// Patient scopes use the selected patient id; user scopes use the user's resource id.
+        /// When CoreFeatureConfiguration.EnableSmartPatientScopePractitionerFallback is enabled, a patient
+        /// scope with a Practitioner fhirUser and no patient claim uses the practitioner's resource id instead.
         /// </summary>
         public string CompartmentId { get; set; } = null;
 
