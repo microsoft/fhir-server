@@ -21,18 +21,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Security
         private const string DiscoveryUrl = Authority + "/.well-known/openid-configuration";
 
         [Theory]
-        [InlineData(@"{ ""authorization_endpoint"": ""https://idp/authorize"", ""token_endpoint"": ""https://idp/token"", ""issuer"": ""https://idp"", ""jwks_uri"": ""https://idp/keys"" }", "https://idp/authorize", "https://idp/token", "https://idp", "https://idp/keys", true)]
-        [InlineData(@"{}", Authority + "/oauth2/v2.0/authorize", Authority + "/oauth2/v2.0/token", Authority + "/v2.0", Authority + "/discovery/v2.0/keys", false)] // no endpoints in the document
-        [InlineData(null, Authority + "/oauth2/v2.0/authorize", Authority + "/oauth2/v2.0/token", Authority + "/v2.0", Authority + "/discovery/v2.0/keys", false)] // 404
+        [InlineData(@"{ ""authorization_endpoint"": ""https://idp/authorize"", ""token_endpoint"": ""https://idp/token"", ""issuer"": ""https://idp"", ""jwks_uri"": ""https://idp/keys"" }", "https://idp/authorize", "https://idp/token", "https://idp", "https://idp/keys")]
+        [InlineData(@"{}", Authority + "/oauth2/v2.0/authorize", Authority + "/oauth2/v2.0/token", Authority + "/v2.0", Authority + "/discovery/v2.0/keys")] // no endpoints in the document
+        [InlineData(null, Authority + "/oauth2/v2.0/authorize", Authority + "/oauth2/v2.0/token", Authority + "/v2.0", Authority + "/discovery/v2.0/keys")] // 404
         public async Task GivenADiscoveryResponse_WhenEndpointsAreRead_ThenTheDocumentIsUsedOrTheEntraIdPatternIsTheFallback(
-            string discoveryDocument, string authorizationEndpoint, string tokenEndpoint, string issuer, string jwksUri, bool isDiscovered)
+            string discoveryDocument, string authorizationEndpoint, string tokenEndpoint, string issuer, string jwksUri)
         {
             StubHttpMessageHandler handler = discoveryDocument == null ? StubHttpMessageHandler.NotFound : StubHttpMessageHandler.Json((DiscoveryUrl, discoveryDocument));
             OidcEndpointsCache cache = TestOidcEndpointsCache.Create(Security(Authority), handler: handler);
 
             OidcEndpoints endpoints = await cache.GetEndpointsAsync(Authority);
 
-            Assert.Equal(new OidcEndpoints(new Uri(authorizationEndpoint), new Uri(tokenEndpoint), issuer, jwksUri, isDiscovered), endpoints);
+            Assert.Equal(new OidcEndpoints(new Uri(authorizationEndpoint), new Uri(tokenEndpoint), issuer, jwksUri), endpoints);
             Assert.Equal([new Uri(DiscoveryUrl)], handler.Requests);
         }
 

@@ -57,7 +57,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             }
 
             var sqlSearchService = (SqlServerSearchService)_fixture.SearchService;
-            foreach (var stat in await sqlSearchService.GetStatsFromDatabase(CancellationToken.None))
+            foreach (var stat in await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync())
             {
                 _output.WriteLine($"database {stat}");
             }
@@ -131,7 +131,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await SetReferenceResourceTypeFilteredStatsFlagAsync(enabled: false);
                 await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
 
-                var disabledDatabase = (await sqlSearchService.GetStatsFromDatabase(CancellationToken.None)).ToList();
+                var disabledDatabase = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync()).ToList();
                 Assert.Contains(disabledDatabase, s => IsReferenceIdStat(s) && s.ReferenceResourceTypeId == null);
                 Assert.DoesNotContain(disabledDatabase, s => IsReferenceIdStat(s) && s.ReferenceResourceTypeId == patientTypeId);
 
@@ -140,7 +140,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await SetReferenceResourceTypeFilteredStatsFlagAsync(enabled: true);
                 await _fixture.SearchService.SearchAsync(resourceType, query, CancellationToken.None);
 
-                var enabledDatabase = (await sqlSearchService.GetStatsFromDatabase(CancellationToken.None)).ToList();
+                var enabledDatabase = (await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync()).ToList();
                 Assert.Contains(enabledDatabase, s => IsReferenceIdStat(s) && s.ReferenceResourceTypeId == patientTypeId);
             }
             finally

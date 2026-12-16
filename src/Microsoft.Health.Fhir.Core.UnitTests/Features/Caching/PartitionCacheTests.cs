@@ -269,6 +269,41 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             await WaitUntilAsync(() => cache.Get(PartitionA) == "loaded");
         }
 
+        [Fact]
+        public async Task GivenBackgroundRefresh_WhenAReaderThatSawTheOldValueExpireResumesAfterARefresh_ThenTheOldValueIsNotPutBack()
+        {
+            var time = new PausingTimeProvider();
+            int calls = 0;
+            var cache = new TestPartitionCache<string>(
+                (_, _, _) => ++calls switch
+                {
+                    1 => new ValueTask<string>("v1"),
+                    2 => new ValueTask<string>("v2"),
+                    _ => throw new InvalidOperationException("refresh failed"),
+                },
+                TimeSpan.FromSeconds(60),
+                time,
+                refreshInBackground: true);
+
+            Assert.Equal("v1", await cache.GetAsync(PartitionA));
+            time.Advance(TimeSpan.FromSeconds(60));
+
+            // The late reader stops while checking whether v1 expired; meanwhile another reader's refresh loads v2.
+            Task<string> lateRead = time.ReadWithPause(() => cache.Get(PartitionA));
+            await time.Paused.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("v1", await cache.GetAsync(PartitionA));
+            await WaitUntilAsync(() => cache.Get(PartitionA) == "v2");
+            await Task.Delay(200);
+
+            time.Resume();
+            await lateRead.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // A load started by the late reader would fail and restore v1. A load would start in the background, so give it time to show.
+            await Task.Delay(200);
+            Assert.Equal("v2", await cache.GetAsync(PartitionA));
+            Assert.Equal(2, cache.Loads.Count);
+        }
+
         private static async Task WaitUntilAsync(Func<bool> condition)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -298,6 +333,41 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
 
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter) =>
                 _logged.TrySetResult();
+        }
+
+        // Pauses the first clock read on the thread running ReadWithPause, until Resume is called.
+        private sealed class PausingTimeProvider : FakeTimeProvider
+        {
+            private readonly TaskCompletionSource _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly ManualResetEventSlim _resume = new();
+            private int _pausedThreadId = -1;
+
+            public Task Paused => _paused.Task;
+
+            public override DateTimeOffset GetUtcNow()
+            {
+                if (Interlocked.CompareExchange(ref _pausedThreadId, -1, Environment.CurrentManagedThreadId) == Environment.CurrentManagedThreadId)
+                {
+                    _paused.TrySetResult();
+                    _resume.Wait(TimeSpan.FromSeconds(10));
+                }
+
+                return base.GetUtcNow();
+            }
+
+            public Task<T> ReadWithPause<T>(Func<T> read)
+            {
+                var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var thread = new Thread(() =>
+                {
+                    Volatile.Write(ref _pausedThreadId, Environment.CurrentManagedThreadId);
+                    result.SetResult(read());
+                });
+                thread.Start();
+                return result.Task;
+            }
+
+            public void Resume() => _resume.Set();
         }
     }
 }

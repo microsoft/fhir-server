@@ -137,7 +137,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
 
             if (Interlocked.CompareExchange(ref _backgroundLoadRunning, 1, 0) == 0)
             {
-                _ = Task.Run(() => LoadInBackgroundAsync(current));
+                // A reader can pause after seeing the entry expire while another load replaces it. Loading from the replaced
+                // entry could put its value back if that load failed, so only the current entry is reloaded.
+                if (ReferenceEquals(Volatile.Read(ref _entry), current))
+                {
+                    _ = Task.Run(() => LoadInBackgroundAsync(current));
+                }
+                else
+                {
+                    Volatile.Write(ref _backgroundLoadRunning, 0);
+                }
             }
 
             return true;

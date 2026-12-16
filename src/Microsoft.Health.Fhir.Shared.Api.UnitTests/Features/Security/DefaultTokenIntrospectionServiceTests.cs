@@ -88,7 +88,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
             var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, "Test"));
             var signingKeys = new SigningKeyCache(
-                TestOidcEndpointsCache.Create(securityConfiguration),
                 StubHttpMessageHandler.NotFound.ToFactory(),
                 Options.Create(securityConfiguration),
                 NullLogger<SigningKeyCache>.Instance);

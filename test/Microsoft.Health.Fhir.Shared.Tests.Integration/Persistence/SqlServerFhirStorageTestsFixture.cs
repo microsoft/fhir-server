@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
@@ -162,6 +163,12 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
         internal async Task<IReadOnlyCollection<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromCacheAsync() =>
             (await ExistingStats.GetAsync()).Stats;
+
+        internal async Task<IReadOnlyList<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromDatabaseAsync()
+        {
+            using var cmd = new SqlCommand("dbo.GetResourceSearchParamStats") { CommandType = CommandType.StoredProcedure };
+            return await cmd.ExecuteReaderAsync(SqlRetryService, ResourceSearchParamStatsCache.ReadStat, NullLogger.Instance, CancellationToken.None);
+        }
 
         internal static string GetDatabaseName(string test = null)
         {

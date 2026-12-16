@@ -99,6 +99,33 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.ConvertData
         }
 
         [Fact]
+        public async Task GivenAnUnexpiredToken_WhenItsRefreshFails_ThenTheTokenIsKeptRatherThanFetchedOnUse()
+        {
+            // Arrange: only the first token request succeeds.
+            string loaded = BearerToken(_time.GetUtcNow().AddHours(2));
+            int calls = 0;
+            _tokenProvider.GetTokenAsync(Registry, Arg.Any<CancellationToken>()).Returns(_ => ++calls == 1 ? loaded : throw new InvalidOperationException("token request failed"));
+            ContainerRegistryTokenCache cache = CreateCache();
+            Assert.Equal(loaded, await cache.ExecuteWithTokenAsync(Registry, Task.FromResult, CancellationToken.None));
+
+            // Act: the background refresh fails.
+            _time.Advance(ContainerRegistryTokenCache.Expiry);
+            await cache.GetAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (Volatile.Read(ref calls) < 2)
+            {
+                await Task.Delay(10, timeout.Token);
+            }
+
+            await Task.Delay(200);
+            string token = await cache.ExecuteWithTokenAsync(Registry, Task.FromResult, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(loaded, token);
+            Assert.Equal(2, calls);
+        }
+
+        [Fact]
         public void GivenAToken_WhenGettingItsExpiry_ThenABearerJwtExpiresFiveMinutesEarlyAndAnyOtherTokenInThirtyMinutes()
         {
             DateTimeOffset now = _time.GetUtcNow();

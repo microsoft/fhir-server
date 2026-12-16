@@ -23,16 +23,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly FrozenDictionary<string, double> _numbers;
         private readonly FrozenDictionary<string, string> _strings;
 
-        internal DatabaseParameters(IReadOnlyDictionary<string, double> numbers, IReadOnlyDictionary<string, string> strings = null)
+        internal DatabaseParameters(IReadOnlyDictionary<string, double> numbers, IReadOnlyDictionary<string, string> strings)
         {
             _numbers = Normalize(EnsureArg.IsNotNull(numbers, nameof(numbers)));
-            _strings = Normalize(strings ?? FrozenDictionary<string, string>.Empty);
+            _strings = Normalize(EnsureArg.IsNotNull(strings, nameof(strings)));
         }
 
         /// <summary>
         /// Gets the settings to use when <c>dbo.Parameters</c> can't be read: every parameter takes its default.
         /// </summary>
-        internal static DatabaseParameters Empty { get; } = new(new Dictionary<string, double>());
+        internal static DatabaseParameters Empty { get; } = new(new Dictionary<string, double>(), new Dictionary<string, string>());
 
         /// <summary>
         /// Gets a numeric parameter.

@@ -10,9 +10,11 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Microsoft.Health.Fhir.Api.Features.Security;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -27,19 +29,16 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
     public class SigningKeyCacheTests
     {
         private const string Authority = "https://idp.example.com";
+        private const string DiscoveryUrl = Authority + "/.well-known/openid-configuration";
 
         [Fact]
-        public async Task GivenADiscoveredJwksUri_WhenKeysAreRead_ThenTheyComeFromThatUriAndDiscoveryRunsOnce()
+        public async Task GivenADiscoveryDocumentWithOnlyAJwksUri_WhenKeysAreRead_ThenTheyComeFromThatUri()
         {
-            // Arrange: the keys are published somewhere other than the Entra ID pattern, so only the discovery document can point there.
-            using RSA rsa = RSA.Create(2048);
-            RSAParameters key = rsa.ExportParameters(false);
-            string jwks = $@"{{ ""keys"": [ {{ ""kty"": ""RSA"", ""use"": ""sig"", ""kid"": ""key-1"", ""n"": ""{Base64UrlEncoder.Encode(key.Modulus)}"", ""e"": ""{Base64UrlEncoder.Encode(key.Exponent)}"" }} ] }}";
+            // Arrange: no authorization or token endpoint, which signing keys don't need.
             StubHttpMessageHandler handler = StubHttpMessageHandler.Json(
-                (Authority + "/.well-known/openid-configuration", @"{ ""authorization_endpoint"": ""https://idp.example.com/a"", ""token_endpoint"": ""https://idp.example.com/t"", ""jwks_uri"": ""https://keys.example.com/jwks"" }"),
-                ("https://keys.example.com/jwks", jwks));
-            SecurityConfiguration security = Security(Authority);
-            var cache = new SigningKeyCache(TestOidcEndpointsCache.Create(security, handler: handler), handler.ToFactory(), Options.Create(security), NullLogger<SigningKeyCache>.Instance);
+                (DiscoveryUrl, @"{ ""issuer"": ""https://idp.example.com"", ""jwks_uri"": ""https://keys.example.com/jwks"" }"),
+                ("https://keys.example.com/jwks", Jwks("key-1")));
+            SigningKeyCache cache = CreateCache(Authority, handler);
 
             // Act
             IReadOnlyCollection<SecurityKey> keys = await cache.GetAsync();
@@ -47,58 +46,83 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
             // Assert
             Assert.Equal("key-1", Assert.Single(keys).KeyId);
-            Assert.Equal([new Uri(Authority + "/.well-known/openid-configuration"), new Uri("https://keys.example.com/jwks")], handler.Requests);
+            Assert.Equal([new Uri(DiscoveryUrl), new Uri("https://keys.example.com/jwks")], handler.Requests);
         }
 
         [Fact]
-        public async Task GivenDiscoveryFailedForTheCachedEndpoints_WhenKeysAreRead_ThenDiscoveryRunsAgainAndTheEntraIdFallbackIsNeverUsedForKeys()
+        public async Task GivenTheJwksUriMoved_WhenTheKeysAreReloaded_ThenTheDiscoveryDocumentIsReadAgainAndTheNewUriIsUsed()
         {
-            // Arrange: the first discovery fails (the endpoints cache keeps the Entra ID fallback); the second succeeds.
-            string jwks = @"{ ""keys"": [] }";
+            // Arrange
+            var time = new FakeTimeProvider();
             int discoveries = 0;
-            var handler = new StubHttpMessageHandler(request => request.RequestUri.AbsolutePath.EndsWith("openid-configuration", StringComparison.Ordinal)
-                ? (++discoveries == 1
-                    ? new HttpResponseMessage(HttpStatusCode.NotFound)
-                    : Json(@"{ ""authorization_endpoint"": ""https://idp.example.com/a"", ""token_endpoint"": ""https://idp.example.com/t"", ""jwks_uri"": ""https://keys.example.com/jwks"" }"))
-                : Json(jwks));
-            SecurityConfiguration security = Security(Authority);
-            var cache = new SigningKeyCache(TestOidcEndpointsCache.Create(security, handler: handler), handler.ToFactory(), Options.Create(security), NullLogger<SigningKeyCache>.Instance);
+            var handler = new StubHttpMessageHandler(request => request.RequestUri == new Uri(DiscoveryUrl)
+                ? Json($@"{{ ""jwks_uri"": ""https://keys.example.com/jwks-{++discoveries}"" }}")
+                : Json(Jwks(request.RequestUri.AbsolutePath.TrimStart('/'))));
+            SigningKeyCache cache = CreateCache(Authority, handler, time);
+            Assert.Equal("jwks-1", Assert.Single(await cache.GetAsync()).KeyId);
 
             // Act
-            IReadOnlyCollection<SecurityKey> keys = await cache.GetAsync();
+            time.Advance(SigningKeyCache.Expiry);
+            await cache.GetAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (Assert.Single(await cache.GetAsync()).KeyId != "jwks-2")
+            {
+                await Task.Delay(10, timeout.Token);
+            }
 
             // Assert
-            Assert.NotNull(keys);
-            Assert.Equal(new Uri("https://keys.example.com/jwks"), handler.Requests.Last());
-            Assert.DoesNotContain(new Uri(Authority + "/discovery/v2.0/keys"), handler.Requests);
+            Assert.Equal(new Uri("https://keys.example.com/jwks-2"), handler.Requests.Last());
+        }
+
+        [Theory]
+        [InlineData("http://idp.example.com", "https://keys.example.com/jwks")]
+        [InlineData(Authority, "http://keys.example.com/jwks")]
+        public async Task GivenADocumentNotServedOverHttps_WhenKeysAreRead_ThenThereAreNoKeysAndTheKeysAreNotFetched(string authority, string jwksUri)
+        {
+            StubHttpMessageHandler handler = StubHttpMessageHandler.Json(
+                (authority + "/.well-known/openid-configuration", $@"{{ ""jwks_uri"": ""{jwksUri}"" }}"),
+                (jwksUri, Jwks("key-1")));
+            SigningKeyCache cache = CreateCache(authority, handler);
+
+            Assert.Null(await cache.GetAsync());
+            Assert.DoesNotContain(new Uri(jwksUri), handler.Requests);
         }
 
         [Fact]
-        public async Task GivenDiscoveryKeepsFailing_WhenKeysAreRead_ThenThereAreNoKeysRatherThanEntraIdFallbackKeys()
+        public async Task GivenDiscoveryFails_WhenKeysAreRead_ThenThereAreNoKeysRatherThanEntraIdFallbackKeys()
         {
             StubHttpMessageHandler handler = StubHttpMessageHandler.NotFound;
-            SecurityConfiguration security = Security(Authority);
-            var cache = new SigningKeyCache(TestOidcEndpointsCache.Create(security, handler: handler), handler.ToFactory(), Options.Create(security), NullLogger<SigningKeyCache>.Instance);
+            SigningKeyCache cache = CreateCache(Authority, handler);
 
             Assert.Null(await cache.GetAsync());
-            Assert.DoesNotContain(new Uri(Authority + "/discovery/v2.0/keys"), handler.Requests);
+            Assert.Equal([new Uri(DiscoveryUrl)], handler.Requests);
         }
 
         [Fact]
         public async Task GivenNoAuthority_WhenKeysAreRead_ThenThereAreNoKeysAndNothingIsFetched()
         {
             StubHttpMessageHandler handler = StubHttpMessageHandler.NotFound;
-            SecurityConfiguration security = Security(null);
-            var cache = new SigningKeyCache(TestOidcEndpointsCache.Create(security, handler: handler), handler.ToFactory(), Options.Create(security), NullLogger<SigningKeyCache>.Instance);
+            SigningKeyCache cache = CreateCache(null, handler);
 
             Assert.Empty(await cache.GetAsync());
             Assert.Empty(handler.Requests);
         }
 
+        private static SigningKeyCache CreateCache(string authority, StubHttpMessageHandler handler, TimeProvider timeProvider = null) =>
+            new(
+                handler.ToFactory(),
+                Options.Create(new SecurityConfiguration { Authentication = new AuthenticationConfiguration { Authority = authority } }),
+                NullLogger<SigningKeyCache>.Instance,
+                timeProvider);
+
+        private static string Jwks(string keyId)
+        {
+            using RSA rsa = RSA.Create(2048);
+            RSAParameters key = rsa.ExportParameters(false);
+            return $@"{{ ""keys"": [ {{ ""kty"": ""RSA"", ""use"": ""sig"", ""kid"": ""{keyId}"", ""n"": ""{Base64UrlEncoder.Encode(key.Modulus)}"", ""e"": ""{Base64UrlEncoder.Encode(key.Exponent)}"" }} ] }}";
+        }
+
         private static HttpResponseMessage Json(string json) =>
             new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
-
-        private static SecurityConfiguration Security(string authority) =>
-            new() { Authentication = new AuthenticationConfiguration { Authority = authority } };
     }
 }

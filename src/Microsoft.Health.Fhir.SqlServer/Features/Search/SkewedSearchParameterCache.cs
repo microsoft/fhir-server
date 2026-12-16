@@ -52,21 +52,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _logger = logger;
         }
 
-        /// <summary>
-        /// Gets the IDs of the search parameters whose statistic (<c>ST_&lt;column&gt;_WHERE_ResourceTypeId_&lt;id&gt;_SearchParamId_&lt;id&gt;</c>)
-        /// has a skew above the threshold.
-        /// </summary>
-        /// <param name="stats">The statistic names and skews from <c>dbo.GetResourceSearchParamStatsProperties</c>.</param>
-        /// <param name="skewThreshold">The skew above which a search parameter is skewed.</param>
-        /// <returns>The distinct search parameter IDs.</returns>
-        internal static IReadOnlyCollection<short> GetSkewedSearchParamIds(IEnumerable<(string StatName, double? Skew)> stats, double skewThreshold) =>
-            stats
-                .Where(stat => stat.Skew > skewThreshold)
-                .Select(stat => StatNamePattern.Match(stat.StatName))
-                .Where(match => match.Success)
-                .Select(match => short.Parse(match.Groups[2].Value))
-                .ToHashSet();
-
         /// <inheritdoc />
         protected override async ValueTask<SkewedSearchParameters> GetRemoteDataAsync(IPartitionInfo partition, bool async, CancellationToken cancellationToken)
         {
@@ -88,7 +73,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 async,
                 cancellationToken);
 
-            IReadOnlyCollection<short> searchParamIds = GetSkewedSearchParamIds(stats, _configuration.QueryPlanReuseCheckerSkewThreshold);
+            // A search parameter is skewed when its statistic, ST_<column>_WHERE_ResourceTypeId_<id>_SearchParamId_<id>, has a skew above the threshold.
+            HashSet<short> searchParamIds = stats
+                .Where(stat => stat.Skew > _configuration.QueryPlanReuseCheckerSkewThreshold)
+                .Select(stat => StatNamePattern.Match(stat.StatName))
+                .Where(match => match.Success)
+                .Select(match => short.Parse(match.Groups[2].Value))
+                .ToHashSet();
             if (searchParamIds.Count == 0)
             {
                 return SkewedSearchParameters.None;

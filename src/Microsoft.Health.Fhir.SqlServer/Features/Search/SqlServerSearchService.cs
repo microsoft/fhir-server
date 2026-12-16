@@ -1926,12 +1926,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             await new ResourceSearchParamStats(existingStats, _queryGeneratorFactory).Create(expression, _sqlRetryService, _logger, (SqlServerFhirModel)_model, referenceResourceTypeFilteredStatsEnabled, cancel);
         }
 
-        internal async Task<IReadOnlyList<(string TableName, string ColumnName, short ResourceTypeId, short SearchParamId, short? ReferenceResourceTypeId)>> GetStatsFromDatabase(CancellationToken cancel)
-        {
-            using var cmd = new SqlCommand() { CommandText = "dbo.GetResourceSearchParamStats", CommandType = CommandType.StoredProcedure };
-            return await cmd.ExecuteReaderAsync(_sqlRetryService, ResourceSearchParamStatsCache.ReadStat, _logger, cancel);
-        }
-
         private Expression AddContinuationToken(SqlSearchOptions sqlSearchOptions)
         {
             Expression searchExpression = sqlSearchOptions.Expression;

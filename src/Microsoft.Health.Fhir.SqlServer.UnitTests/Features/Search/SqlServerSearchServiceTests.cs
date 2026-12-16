@@ -676,7 +676,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             }
 
             // Act
-            bool isLongRunning = SqlServerSearchService.IsLongRunning(new DatabaseParameters(numbers), elapsedMilliseconds);
+            bool isLongRunning = SqlServerSearchService.IsLongRunning(new DatabaseParameters(numbers, new Dictionary<string, string>()), elapsedMilliseconds);
 
             // Assert
             Assert.Equal(expected, isLongRunning);

@@ -115,9 +115,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             SkewedSearchParameters alpha = await cache.GetAsync(_alpha);
             SkewedSearchParameters beta = cache.Get(_beta);
 
-            // Each database has the same search parameter IDs; only parameter 1 is skewed, and the URL comes from that database.
+            // Each database has the same search parameter IDs; only parameter 1 is skewed above 30 (for two resource types), and
+            // the URL comes from that database. Skews at the threshold or unknown don't count, nor do other statistic names.
             Assert.True(alpha.Contains("http://alpha/skewed"));
             Assert.False(alpha.Contains("http://alpha/even"));
+            Assert.False(alpha.Contains("http://alpha/at-threshold"));
+            Assert.False(alpha.Contains("http://alpha/no-skew"));
+            Assert.False(alpha.Contains("http://alpha/reference-type-filtered"));
             Assert.False(alpha.Contains("http://beta/skewed"));
             Assert.True(beta.Contains("http://beta/skewed"));
             Assert.False(beta.Contains("http://alpha/skewed"));
@@ -198,10 +202,16 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                     const string statsProperties =
                         "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
                         "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
-                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2)) AS s (stat_name, table_name, skew)";
+                        "('ST_Code_WHERE_ResourceTypeId_11_SearchParamId_1', 'TokenSearchParam', 50), " +
+                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2), " +
+                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_3', 'TokenSearchParam', 30), " +
+                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_4', 'TokenSearchParam', NULL), " +
+                        "('ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_5_ReferenceResourceTypeId_3', 'ReferenceSearchParam', 100), " +
+                        "('_WA_Sys_00000002_12345678', 'TokenSearchParam', 100)) AS s (stat_name, table_name, skew)";
                     string searchParams =
                         "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
-                        $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even')";
+                        $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even'), (3, 'http://{name}/at-threshold'), " +
+                        $"(4, 'http://{name}/no-skew'), (5, 'http://{name}/reference-type-filtered')";
                     await ExecuteAsync(database, $"CREATE PROCEDURE dbo.GetResourceSearchParamStats AS SELECT TableName = '{table}', StatsName = '{stat}', DatabaseName = db_name()");
                     await ExecuteAsync(database, statsProperties);
                     await ExecuteAsync(database, searchParams);

@@ -24,8 +24,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
     /// (used for <c>$convert-data</c> templates and anonymized export configurations), reloaded in the background every 30 minutes.
     /// </summary>
     /// <remarks>
-    /// A token past its own expiry, a registry that isn't configured and a registry whose token failed to load all get a token
-    /// fetched directly. Use <see cref="ExecuteWithTokenAsync{T}"/>, which also retries once with a new token if the registry
+    /// When a registry's token fails to load, its previous token is kept while it is unexpired. A token past its own expiry, a
+    /// registry that isn't configured and a registry with no token all get a token fetched directly. Use <see cref="ExecuteWithTokenAsync{T}"/>, which also retries once with a new token if the registry
     /// rejects the cached one (for example, right after access to the registry changed).
     /// </remarks>
     public class ContainerRegistryTokenCache : GlobalCache<IReadOnlyDictionary<string, (string Token, DateTimeOffset ExpiresOn)>>
@@ -36,6 +36,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
         private readonly ConvertDataConfiguration _convertDataConfiguration;
         private readonly TimeProvider _timeProvider;
         private readonly ILogger<ContainerRegistryTokenCache> _logger;
+        private IReadOnlyDictionary<string, (string Token, DateTimeOffset ExpiresOn)> _lastLoaded;
 
         public ContainerRegistryTokenCache(
             IContainerRegistryTokenProvider tokenProvider,
@@ -95,6 +96,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
         /// <inheritdoc />
         protected override async ValueTask<IReadOnlyDictionary<string, (string Token, DateTimeOffset ExpiresOn)>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken)
         {
+            // Loads run one at a time, so the previous load's tokens can be read without a lock.
+            IReadOnlyDictionary<string, (string Token, DateTimeOffset ExpiresOn)> previous = _lastLoaded;
             var tokens = new Dictionary<string, (string Token, DateTimeOffset ExpiresOn)>(StringComparer.OrdinalIgnoreCase);
             foreach (string registryServer in _convertDataConfiguration.ContainerRegistryServers.Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -103,15 +106,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
                     string token = await _tokenProvider.GetTokenAsync(registryServer, cancellationToken);
                     tokens[registryServer] = (token, GetExpiry(token, _timeProvider.GetUtcNow()));
                 }
-#pragma warning disable CA1031 // One registry's failure must not drop the others; its token is fetched on use instead.
+#pragma warning disable CA1031 // One registry's failure must not drop the others or its own unexpired token.
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
 #pragma warning restore CA1031
                 {
-                    _logger.LogWarning(ex, "Failed to get a token for container registry {RegistryServer}. It is fetched on use instead.", registryServer);
+                    _logger.LogWarning(ex, "Failed to get a token for container registry {RegistryServer}. Its previous token is kept while unexpired.", registryServer);
+                    if (previous != null && previous.TryGetValue(registryServer, out var token) && token.ExpiresOn > _timeProvider.GetUtcNow())
+                    {
+                        tokens[registryServer] = token;
+                    }
                 }
             }
 
-            return tokens.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+            _lastLoaded = tokens.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+            return _lastLoaded;
         }
 
         private async Task<string> GetTokenAsync(string registryServer, CancellationToken cancellationToken)

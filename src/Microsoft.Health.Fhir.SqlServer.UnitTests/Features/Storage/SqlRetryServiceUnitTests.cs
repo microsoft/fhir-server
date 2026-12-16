@@ -124,7 +124,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         {
             // Arrange: only the "replica" partition sends its reads to the replica.
             var parameters = new TestPartitionCache<DatabaseParameters>((partition, _, _) => new ValueTask<DatabaseParameters>(
-                new DatabaseParameters(new Dictionary<string, double> { [SqlRetryService.ReplicaTrafficRatioParameterId] = partition?.Id == "replica" ? 1 : 0 })));
+                new DatabaseParameters(new Dictionary<string, double> { [SqlRetryService.ReplicaTrafficRatioParameterId] = partition?.Id == "replica" ? 1 : 0 }, new Dictionary<string, string>())));
             var service = CreateServiceForPartition(partitionId, parameters, new CoreFeatureConfiguration { SupportsSqlReplicas = true });
             var stop = new OperationCanceledException("Stop before opening the connection.");
             _sqlConnectionBuilder.GetSqlConnectionAsync(Arg.Any<bool>(), Arg.Any<string>()).Returns(Task.FromException<SqlConnection>(stop));

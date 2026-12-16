@@ -36,8 +36,8 @@ namespace Microsoft.Health.Fhir.Azure
         private readonly ILogger<AnonymizationConfigurationArtifactProvider> _logger;
         private readonly IExportClientInitializer<BlobServiceClient> _exportClientInitializer;
         private readonly ExportJobConfiguration _exportJobConfiguration;
-        private OciArtifactProvider _anonymizationConfigurationCollectionProvider;
         private readonly ContainerRegistryTokenCache _containerRegistryTokens;
+        private OciArtifactProvider _anonymizationConfigurationCollectionProvider;
         private BlobServiceClient _blobClient;
 
         public AnonymizationConfigurationArtifactProvider(

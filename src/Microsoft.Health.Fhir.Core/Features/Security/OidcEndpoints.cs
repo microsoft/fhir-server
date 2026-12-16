@@ -14,11 +14,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
     /// <param name="TokenEndpoint">The OAuth2 token endpoint.</param>
     /// <param name="Issuer">The issuer of the tokens.</param>
     /// <param name="JwksUri">Where the token signing keys are published; passed to the SMART configuration as published.</param>
-    /// <param name="IsDiscovered">
-    /// Whether the endpoints came from the discovery document; <see langword="false"/> when discovery failed and the Entra ID
-    /// URL pattern was assumed instead.
-    /// </param>
 #pragma warning disable CA1056 // JwksUri is passed through as published and may be missing.
-    public sealed record OidcEndpoints(Uri AuthorizationEndpoint, Uri TokenEndpoint, string Issuer, string JwksUri, bool IsDiscovered);
+    public sealed record OidcEndpoints(Uri AuthorizationEndpoint, Uri TokenEndpoint, string Issuer, string JwksUri);
 #pragma warning restore CA1056
 }

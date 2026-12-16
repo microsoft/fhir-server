@@ -93,15 +93,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
             return result ?? throw new UriFormatException($"The authority '{authority}' isn't a valid URL.");
         }
 
-        /// <summary>
-        /// Discovers an authority's endpoints now, without the cache; for callers that can't use the Entra ID fallback.
-        /// </summary>
-        /// <param name="authority">The authority, with or without a trailing slash.</param>
-        /// <param name="cancellationToken">The cancellation token.</param>
-        /// <returns>The endpoints, or <see langword="null"/> if the authority isn't a valid URL.</returns>
-        public Task<OidcEndpoints> DiscoverEndpointsAsync(string authority, CancellationToken cancellationToken = default) =>
-            DiscoverNormalizedEndpointsAsync(Normalize(EnsureArg.IsNotNullOrWhiteSpace(authority, nameof(authority))), cancellationToken);
-
         /// <inheritdoc />
         protected override async ValueTask<IReadOnlyDictionary<string, OidcEndpoints>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken)
         {
@@ -113,7 +104,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
                 .Distinct(StringComparer.Ordinal);
             foreach (string authority in authorities)
             {
-                endpoints[authority] = await DiscoverNormalizedEndpointsAsync(authority, cancellationToken);
+                endpoints[authority] = await DiscoverEndpointsAsync(authority, cancellationToken);
             }
 
             return endpoints.ToFrozenDictionary(StringComparer.Ordinal);
@@ -124,7 +115,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
         private static bool IsTransientStatusCode(HttpStatusCode code) =>
             code == HttpStatusCode.TooManyRequests || (int)code >= 500;
 
-        private async Task<OidcEndpoints> DiscoverNormalizedEndpointsAsync(string authority, CancellationToken cancellationToken)
+        private async Task<OidcEndpoints> DiscoverEndpointsAsync(string authority, CancellationToken cancellationToken)
         {
             string openIdConfigUrl = authority + "/.well-known/openid-configuration";
             try
@@ -145,7 +136,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
 
                 if (!string.IsNullOrEmpty(authEndpoint) && !string.IsNullOrEmpty(tokenEndpoint))
                 {
-                    return new OidcEndpoints(new Uri(authEndpoint), new Uri(tokenEndpoint), issuer, jwksUri, IsDiscovered: true);
+                    return new OidcEndpoints(new Uri(authEndpoint), new Uri(tokenEndpoint), issuer, jwksUri);
                 }
 
                 _logger.LogWarning("OIDC discovery document at {Url} did not contain authorization_endpoint or token_endpoint. Falling back to Entra ID URL pattern.", openIdConfigUrl);
@@ -163,8 +154,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Security
                     new Uri(authority + "/oauth2/v2.0/authorize"),
                     new Uri(authority + "/oauth2/v2.0/token"),
                     authority + "/v2.0",
-                    authority + "/discovery/v2.0/keys",
-                    IsDiscovered: false);
+                    authority + "/discovery/v2.0/keys");
             }
             catch (UriFormatException ex)
             {
