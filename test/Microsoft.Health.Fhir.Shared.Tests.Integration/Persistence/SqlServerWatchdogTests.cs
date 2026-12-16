@@ -562,7 +562,7 @@ RAISERROR('Test',18,127)
         }
 
         [Fact]
-        public void GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleNullRowIsReturned()
+        public void GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleRowIsReturned()
         {
             // Arrange
             var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
@@ -607,7 +607,14 @@ SELECT P.permission_name, P.state_desc, O.name
                 // Assert
                 Assert.Equal(new[] { "EXECUTE|GRANT|GetGeoReplicationLastCommit" }, permissions);
                 Assert.Single(rows);
-                Assert.Equal(DBNull.Value, rows[0]);
+                if (Convert.ToInt32(ExecuteSql("SELECT CASE WHEN object_id('sys.dm_database_replica_states') IS NULL THEN 0 ELSE 1 END")) == 0)
+                {
+                    Assert.Equal(DBNull.Value, rows[0]);
+                }
+                else
+                {
+                    Assert.True(rows[0] == DBNull.Value || rows[0] is DateTime, $"Unexpected LastCommitTime value: {rows[0]}");
+                }
             }
             finally
             {
