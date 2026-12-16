@@ -55,16 +55,16 @@ namespace Microsoft.Health.JobManagement
 
         private async Task ExecuteShardedAsync(byte queueType, short runningJobCount, string workerName, CancellationTokenSource cancellationTokenSource, IQueueClient shardedQueueClient)
         {
-            int shardCount = shardedQueueClient.IsShardedQueue(queueType) ? shardedQueueClient.ShardCount : 1;
-            int startingShard = RandomNumberGenerator.GetInt32(shardCount);
-            var workersPerShard = new int[shardCount];
+            int numberOfShards = shardedQueueClient.IsShardedQueue(queueType) ? shardedQueueClient.NumberOfShards : 1;
+            int startingShard = RandomNumberGenerator.GetInt32(numberOfShards);
+            var workersPerShard = new int[numberOfShards];
             for (int worker = 0; worker < runningJobCount; worker++)
             {
-                workersPerShard[(startingShard + worker) % shardCount]++;
+                workersPerShard[(startingShard + worker) % numberOfShards]++;
             }
 
             var shardWorkers = new List<Task>();
-            for (int shardId = 0; shardId < shardCount; shardId++)
+            for (int shardId = 0; shardId < numberOfShards; shardId++)
             {
                 if (workersPerShard[shardId] == 0)
                 {
@@ -85,7 +85,7 @@ namespace Microsoft.Health.JobManagement
                     cancellationTokenSource,
                     shardQueue,
                     databaseShardId,
-                    fixedWorkerTarget: shardCount > 1));
+                    fixedWorkerTarget: numberOfShards > 1));
             }
 
             await Task.WhenAll(shardWorkers);

@@ -15,7 +15,7 @@ namespace Microsoft.Health.JobManagement
         /// <summary>
         /// Gets the number of shards available to the client.
         /// </summary>
-        byte ShardCount { get; }
+        byte NumberOfShards { get; }
 
         /// <summary>
         /// Determines whether the specified queue is hosted independently on each shard.

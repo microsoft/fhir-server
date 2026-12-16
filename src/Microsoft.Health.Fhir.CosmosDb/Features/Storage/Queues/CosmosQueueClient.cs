@@ -54,7 +54,7 @@ public class CosmosQueueClient : IQueueClient
         _retryPolicy = _retryExceptionPolicyFactory.BackgroundWorkerRetryPolicy;
     }
 
-    public byte ShardCount => 1;
+    public byte NumberOfShards => 1;
 
     public bool IsShardedQueue(byte queueType) => false;
 

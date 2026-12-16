@@ -27,8 +27,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
     public class SqlQueueClient : IQueueClient
     {
-        private static CachedParameter<SqlQueueClient> _shardCountParameter;
-        private static readonly object _shardCountLocker = new object();
+        private static CachedParameter<SqlQueueClient> _numberOfShardsParameter;
+        private static readonly object _numberOfShardsLocker = new object();
         private readonly SchemaInformation _schemaInformation;
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlRetryService _centralSqlRetryService;
@@ -57,19 +57,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _logger = source._logger;
         }
 
-        public byte ShardCount
+        public byte NumberOfShards
         {
             get
             {
-                if (_shardCountParameter == null)
+                if (_numberOfShardsParameter == null)
                 {
-                    lock (_shardCountLocker)
+                    lock (_numberOfShardsLocker)
                     {
-                        _shardCountParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger);
+                        _numberOfShardsParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger);
                     }
                 }
 
-                double count = _shardCountParameter.GetValue(_centralSqlRetryService);
+                double count = _numberOfShardsParameter.GetValue(_centralSqlRetryService);
                 if (!double.IsFinite(count) || count < 1 || count > byte.MaxValue || count != Math.Truncate(count))
                 {
                     throw new InvalidOperationException("NumberOfShards must be an integer between 1 and 255.");
@@ -83,7 +83,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public IQueueClient ForShard(int shardId)
         {
-            if (shardId < 0 || shardId >= ShardCount)
+            if (shardId < 0 || shardId >= NumberOfShards)
             {
                 throw new ArgumentOutOfRangeException(nameof(shardId));
             }
@@ -121,9 +121,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             if (databaseName.Length >= 4 && databaseName[^4] == '_' &&
                 int.TryParse(databaseName.AsSpan(databaseName.Length - 3), NumberStyles.None, CultureInfo.InvariantCulture, out int shardId))
             {
-                if (shardId >= ShardCount)
+                if (shardId >= NumberOfShards)
                 {
-                    throw new InvalidOperationException($"Database {databaseName} identifies shard {shardId}, outside configured shard count {ShardCount}.");
+                    throw new InvalidOperationException($"Database {databaseName} identifies shard {shardId}, outside configured shard count {NumberOfShards}.");
                 }
 
                 return shardId;

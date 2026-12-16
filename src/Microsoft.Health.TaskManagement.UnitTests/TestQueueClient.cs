@@ -18,7 +18,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
         private List<JobInfo> jobInfos = new List<JobInfo>();
         private long largestId = 0;
 
-        public byte ShardCount => 1;
+        public byte NumberOfShards => 1;
 
         public Action DequeueFaultAction { get; set; }
 

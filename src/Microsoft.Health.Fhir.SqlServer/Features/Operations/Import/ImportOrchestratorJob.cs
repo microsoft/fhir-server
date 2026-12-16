@@ -345,7 +345,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             try
             {
                 var jobs = 0;
-                for (var shardId = 0; shardId < _queueClient.ShardCount; shardId++)
+                for (var shardId = 0; shardId < _queueClient.NumberOfShards; shardId++)
                 {
                     jobs = (await _timeoutRetries.ExecuteAsync(async () => (await _queueClient.ForShard(shardId).EnqueueAsync(QueueType.Import, cancellationToken, groupId: groupId, definitions: definitions.ToArray())).Select(_ => _.Id).OrderBy(_ => _).ToList())).Count;
                 }
