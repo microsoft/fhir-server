@@ -48,13 +48,15 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
     [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Schema)]
-    public class SqlServerSchemaUpgradeTests
+    public class SqlServerSchemaUpgradeTests : IClassFixture<SqlServerFhirStorageTestsFixture>
     {
         private const string MasterDatabaseName = "master";
+        private readonly SqlServerFhirStorageTestsFixture _fixture;
         private readonly ITestOutputHelper _output;
 
-        public SqlServerSchemaUpgradeTests(ITestOutputHelper output)
+        public SqlServerSchemaUpgradeTests(SqlServerFhirStorageTestsFixture fixture, ITestOutputHelper output)
         {
+            _fixture = fixture;
             _output = output;
         }
 
@@ -113,29 +115,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         [Fact]
         public async Task GivenGeoReplicationReaderRole_WhenMemberExecutesGetGeoReplicationLastCommit_ThenSingleRowIsReturned()
         {
-            // Same limitation as the schema comparison test: custom databases can't be created with SQL workload identity (AB#122858).
-            if (!EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString).Contains("(local)", StringComparison.OrdinalIgnoreCase))
+            // Arrange
+            using var conn = new SqlConnection(_fixture.TestConnectionString);
+            await conn.OpenAsync();
+
+            var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
+            using (var cmd = new SqlCommand($"CREATE USER [{userName}] WITHOUT LOGIN; ALTER ROLE fhir_georeplication_reader ADD MEMBER [{userName}];", conn))
             {
-                return;
+                await cmd.ExecuteNonQueryAsync();
             }
 
-            // Arrange
-            var databaseName = SqlServerFhirStorageTestsFixture.GetDatabaseName("GeoReader");
-            SqlServerFhirStorageTestHelper testHelper = null;
             try
             {
-                (testHelper, _) = await SetupTestHelperAndCreateDatabase(databaseName, SchemaVersionConstants.Max);
-                var connectionString = new SqlConnectionStringBuilder(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString)) { InitialCatalog = databaseName }.ToString();
-
-                using var conn = new SqlConnection(connectionString);
-                await conn.OpenAsync();
-
-                var userName = "GeoReaderTest_" + Guid.NewGuid().ToString("N");
-                using (var cmd = new SqlCommand($"CREATE USER [{userName}] WITHOUT LOGIN; ALTER ROLE fhir_georeplication_reader ADD MEMBER [{userName}];", conn))
-                {
-                    await cmd.ExecuteNonQueryAsync();
-                }
-
                 var permissions = new List<string>();
                 using (var cmd = new SqlCommand(
                     @"
@@ -186,7 +177,8 @@ SELECT P.permission_name, P.state_desc, O.name
             }
             finally
             {
-                await (testHelper?.DeleteDatabase(databaseName) ?? Task.CompletedTask);
+                using var cmd = new SqlCommand($"DROP USER [{userName}];", conn);
+                await cmd.ExecuteNonQueryAsync();
             }
         }
 
