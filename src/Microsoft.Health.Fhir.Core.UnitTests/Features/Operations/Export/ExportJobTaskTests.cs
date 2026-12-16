@@ -913,6 +913,70 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Theory]
+        [InlineData("parseFailure", true)]
+        [InlineData("customerFetchFailure", true)]
+        [InlineData("serviceFetchFailure", false)]
+        public async Task GivenAnonymizationConfigurationFailure_WhenExportProcessingExecutes_ThenFailureClassificationIsPreserved(string scenario, bool expectedCustomerCaused)
+        {
+            // Arrange
+            Exception failure = scenario switch
+            {
+                "parseFailure" => new FailedToParseAnonymizationConfigurationException("The configuration is invalid, please specify any fhirPathRules"),
+                "customerFetchFailure" => new AnonymizationConfigurationFetchException("The condition specified using HTTP conditional header(s) is not met.", new InvalidOperationException(), isCustomerCaused: true),
+                _ => new AnonymizationConfigurationFetchException("Service unavailable.", new InvalidOperationException()),
+            };
+            var record = CreateExportJobRecord(anonymizationConfigurationLocation: "anonymization-config");
+            var factory = Substitute.For<IAnonymizerFactory>();
+            factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>())
+                .Returns<Task<IAnonymizer>>(_ => throw failure);
+            var processingJob = CreateProcessingJob(CreateExportJobTask(anonymizerFactory: factory.CreateMockScopeProvider()));
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(record) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
+            var failureDetails = Assert.IsType<ExportJobRecord>(exception.Error).FailureDetails;
+            Assert.Equal(expectedCustomerCaused, failureDetails.IsCustomerCaused);
+            Assert.Equal(HttpStatusCode.BadRequest, failureDetails.FailureStatusCode);
+        }
+
+        [Theory]
+        [InlineData("customerConfigurationFailure", true)]
+        [InlineData("unclassifiedFailure", false)]
+        public async Task GivenAnonymizerFailure_WhenExportProcessingExecutes_ThenOnlyCustomerConfigurationFailuresAreCustomerCaused(string scenario, bool expectedCustomerCaused)
+        {
+            // Arrange
+            Exception failure = scenario == "customerConfigurationFailure"
+                ? new FailedToAnonymizeResourceException("Anonymization method unknownmethod not supported.", new InvalidOperationException(), isCustomerCaused: true)
+                : new InvalidOperationException("Anonymizer engine failure.");
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns(CreateSearchResult(new[] { CreateSearchResultEntry("1", "Patient") }));
+            IAnonymizer anonymizer = Substitute.For<IAnonymizer>();
+            anonymizer.Anonymize(Arg.Any<ResourceElement>()).Returns<ResourceElement>(_ => throw failure);
+            var factory = Substitute.For<IAnonymizerFactory>();
+            factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(anonymizer));
+            var record = CreateExportJobRecord(anonymizationConfigurationLocation: "anonymization-config");
+            var processingJob = CreateProcessingJob(CreateExportJobTask(anonymizerFactory: factory.CreateMockScopeProvider()));
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(record) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
+            var failureDetails = Assert.IsType<ExportJobRecord>(exception.Error).FailureDetails;
+            Assert.Equal(expectedCustomerCaused, failureDetails.IsCustomerCaused);
+            Assert.Equal(HttpStatusCode.BadRequest, failureDetails.FailureStatusCode);
+        }
+
+        [Theory]
         [MemberData(nameof(JobFailureTestData.ExportClassificationCases), MemberType = typeof(JobFailureTestData))]
         public async Task GivenSearchFailure_WhenExportProcessingExecutes_ThenUnderlyingErrorsDetermineClassification(string scenario, bool expectedCustomerCaused)
         {

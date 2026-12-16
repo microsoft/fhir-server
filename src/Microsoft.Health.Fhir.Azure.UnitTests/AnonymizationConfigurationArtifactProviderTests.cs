@@ -11,10 +11,12 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Azure.Containers.ContainerRegistry;
 using Azure.Core;
 using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -215,6 +217,51 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
             clientInitializer.Received(1).GetAuthorizedClient(Arg.Any<ExportJobConfiguration>());
         }
 
+        [Theory]
+        [InlineData(400, true)]
+        [InlineData(403, true)]
+        [InlineData(412, true)]
+        [InlineData(429, false)]
+        [InlineData(500, false)]
+        [InlineData(503, false)]
+        public async Task GivenStorageRejectsConfigurationRequest_WhenFetchingFromBlob_ThenCustomerCausedMatchesStatus(int status, bool expectedCustomerCaused)
+        {
+            // Arrange
+            var container = Substitute.For<BlobContainerClient>();
+            container.ExistsAsync(Arg.Any<CancellationToken>())
+                .Returns<Task<Response<bool>>>(_ => throw new RequestFailedException(status, "Storage request failed."));
+            using var provider = CreateBlobProvider(container);
+            using var stream = new MemoryStream();
+
+            // Act
+            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(CreateBlobJobRecord(), stream, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
+            Assert.IsType<RequestFailedException>(exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenConfigurationLargerThanLimit_WhenFetchingFromBlob_ThenFailureIsCustomerCaused()
+        {
+            // Arrange
+            var blob = Substitute.For<BlobClient>();
+            blob.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
+            blob.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>())
+                .Returns(Response.FromValue(BlobsModelFactory.BlobProperties(contentLength: (1024 * 1024) + 1), Substitute.For<Response>()));
+            var container = Substitute.For<BlobContainerClient>();
+            container.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
+            container.GetBlobClient(Arg.Any<string>()).Returns(blob);
+            using var provider = CreateBlobProvider(container);
+            using var stream = new MemoryStream();
+
+            // Act
+            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(CreateBlobJobRecord(), stream, CancellationToken.None));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+        }
+
         [Fact]
         public async Task GivenJobRecordWithAcrReference_WhenFetchingAsync_ThenUsesAcrPath()
         {
@@ -297,6 +344,34 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
             {
                 await Assert.ThrowsAsync<FileNotFoundException>(() => _provider.FetchAsync(jobRecord, stream, CancellationToken.None));
             }
+        }
+
+        private static AnonymizationConfigurationArtifactProvider CreateBlobProvider(BlobContainerClient container)
+        {
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
+            clientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobServiceClient);
+
+            return new AnonymizationConfigurationArtifactProvider(
+                clientInitializer,
+                Substitute.For<IContainerRegistryTokenProvider>(),
+                Options.Create(new ExportJobConfiguration()),
+                new NullLogger<AnonymizationConfigurationArtifactProvider>());
+        }
+
+        private static ExportJobRecord CreateBlobJobRecord()
+        {
+            return new ExportJobRecord(
+                new Uri("https://localhost/$export"),
+                ExportJobType.All,
+                "Dummy",
+                resourceType: null,
+                filters: null,
+                "hash",
+                rollingFileSizeInMB: 1,
+                anonymizationConfigurationCollectionReference: null,
+                anonymizationConfigurationLocation: "config.json");
         }
 
         private static async Task PushConfigurationAsync(string repository, string tag, string configContent)
