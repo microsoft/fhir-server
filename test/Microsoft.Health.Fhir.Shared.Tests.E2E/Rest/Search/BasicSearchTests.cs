@@ -238,6 +238,8 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
         [InlineData("Patient", "[null]")]
         [InlineData("Patient", "[[1]]")]
         [InlineData("Patient", "[{}]")]
+        [InlineData("Patient", "[{},12345]")]
+        [InlineData("Patient", "[{},103,12345]")]
         [Trait(Traits.Priority, Priority.One)]
         [HttpIntegrationFixtureArgumentSets(dataStores: DataStore.SqlServer)]
         public async Task GivenAMalformedContinuationToken_WhenSearching_ThenBadRequestIsReturned(string search, string continuationToken)

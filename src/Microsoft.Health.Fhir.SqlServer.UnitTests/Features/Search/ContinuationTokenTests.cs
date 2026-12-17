@@ -329,6 +329,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [InlineData("[true]")]
         [InlineData("[[1]]")]
         [InlineData("[{}]")]
+        [InlineData("[{},12345]")]
+        [InlineData("[{},103,12345]")]
+        [InlineData("[{\"a\":1},12345]")]
         [InlineData("[-1]")]
         [InlineData("[1,-1]")]
         public void GivenATokenThatIsNotAnIssuedShape_WhenFromString_ThenReturnsNull(string json)

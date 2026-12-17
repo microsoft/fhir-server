@@ -16,7 +16,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
     {
         // the token is an array.
         private object[] _tokens;
-        private static readonly JsonSerializerOptions Options = new JsonSerializerOptions() { Converters = { new ContinuationTokenConverter() } };
+        private static readonly JsonSerializerOptions Options = new JsonSerializerOptions() { Converters = { new SearchContinuationTokenConverter() } };
 
         public ContinuationToken(object[] tokens)
         {
@@ -153,6 +153,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private static bool IsInteger(object value)
         {
             return value is long or int or short;
+        }
+
+        /// <summary>
+        /// Search tokens do not contain objects. The shared converter turns a JSON object into a string, which would then pass as a sort value.
+        /// </summary>
+        private sealed class SearchContinuationTokenConverter : ContinuationTokenConverter
+        {
+            public override object Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType == JsonTokenType.StartObject)
+                {
+                    throw new NotSupportedException();
+                }
+
+                return base.Read(ref reader, typeToConvert, options);
+            }
         }
     }
 }
