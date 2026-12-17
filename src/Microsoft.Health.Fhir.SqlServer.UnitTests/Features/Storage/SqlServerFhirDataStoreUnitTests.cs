@@ -624,7 +624,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 procedureName);
         }
 
-        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlServerFhirDataStore> logger = null, ILogger<SqlStoreClient> storeClientLogger = null)
+        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlStoreClient> storeClientLogger = null)
         {
             sqlTransactionHandler ??= new SqlTransactionHandler();
 
