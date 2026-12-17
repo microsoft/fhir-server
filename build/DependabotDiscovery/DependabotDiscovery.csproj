@@ -73,8 +73,10 @@
     <PackageReference Include="Ignixa.Extensions.FirelySdk5" />
     <PackageReference Include="Ignixa.FhirPath" />
     <PackageReference Include="Ignixa.PackageManagement" />
+    <PackageReference Include="Ignixa.Search" />
     <PackageReference Include="Ignixa.Serialization" />
     <PackageReference Include="Ignixa.Specification" />
+    <PackageReference Include="Ignixa.Validation" />
     <PackageReference Include="Medino" />
     <PackageReference Include="Medino.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.ApplicationInsights.AspNetCore" />

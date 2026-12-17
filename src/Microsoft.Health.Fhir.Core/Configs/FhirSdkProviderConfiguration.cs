@@ -10,7 +10,8 @@ using Microsoft.Extensions.Configuration;
 namespace Microsoft.Health.Fhir.Core.Configs
 {
     /// <summary>
-    /// Selects the SDK provider for each migrated seam. Every seam uses <see cref="SystemDefault"/>
+    /// Selects the SDK provider for each migrated seam. <see cref="Import"/> defaults to
+    /// <see cref="FhirSdkProvider.Ignixa"/>; every other seam uses <see cref="SystemDefault"/>
     /// unless its own override is set.
     /// </summary>
     public sealed class FhirSdkProviderConfiguration
@@ -23,9 +24,9 @@ namespace Microsoft.Health.Fhir.Core.Configs
         public FhirSdkProvider SystemDefault { get; set; } = FhirSdkProvider.Firely;
 
         /// <summary>
-        /// Gets or sets the import provider override.
+        /// Gets or sets the import provider override. Defaults to <see cref="FhirSdkProvider.Ignixa"/>.
         /// </summary>
-        public FhirSdkProvider? Import { get; set; }
+        public FhirSdkProvider? Import { get; set; } = FhirSdkProvider.Ignixa;
 
         /// <summary>
         /// Gets or sets the FHIRPath provider override.
