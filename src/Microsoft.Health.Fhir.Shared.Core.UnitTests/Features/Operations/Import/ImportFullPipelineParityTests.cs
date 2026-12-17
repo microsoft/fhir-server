@@ -868,9 +868,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             int checkedPairs = 0;
             int checkedConcreteResources = 0;
 
-            Assert.False(_schemaContext.IsSchemaConcreteResourceType("Resource"));
-            Assert.False(_schemaContext.IsSchemaConcreteResourceType("DomainResource"));
-            Assert.False(_schemaContext.IsSchemaConcreteResourceType("CodeableConcept"));
+            Assert.False(_schemaContext.IsConcreteResourceType("Resource"));
+            Assert.False(_schemaContext.IsConcreteResourceType("DomainResource"));
+            Assert.False(_schemaContext.IsConcreteResourceType("CodeableConcept"));
 
             foreach (string resourceType in _modelInfoProvider.GetResourceTypeNames())
             {
@@ -879,7 +879,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                     continue;
                 }
 
-                if (!_schemaContext.IsSchemaConcreteResourceType(resourceType))
+                if (!_schemaContext.IsConcreteResourceType(resourceType))
                 {
                     violations.Add($"Supported resource type '{resourceType}' is not recognized as a concrete schema resource.");
                 }
@@ -887,19 +887,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             foreach (string resourceType in _schemaContext.Schema.ResourceTypeNames)
             {
-                if (!_schemaContext.IsSchemaConcreteResourceType(resourceType))
+                if (!_schemaContext.IsConcreteResourceType(resourceType))
                 {
                     continue;
                 }
 
                 checkedConcreteResources++;
-
-                // Some schema-defined concrete resources (e.g. R5 Citation) are excluded from
-                // ModelInfoProvider.GetResourceTypeNames() and have no SearchParameterDefinitionManager entry.
-                if (!_schemaContext.IsConcreteResourceType(resourceType))
-                {
-                    continue;
-                }
 
                 foreach (SearchParameterInfo sp in _searchParameterDefinitionManager.GetSearchParameters(resourceType))
                 {
