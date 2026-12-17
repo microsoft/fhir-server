@@ -38,18 +38,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
         public int ChannelMaxCapacity { get; set; } = DefaultChannelMaxCapacity;
 
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken, Func<string, string> selectResourceId = null)
         {
             EnsureArg.IsNotEmptyOrWhiteSpace(resourceLocation, nameof(resourceLocation));
 
             var outputChannel = Channel.CreateBounded<ImportResource>(ChannelMaxCapacity);
 
-            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
+            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, selectResourceId, cancellationToken), cancellationToken);
 
             return (outputChannel, loadTask);
         }
 
-        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, Func<string, string> selectResourceId, CancellationToken cancellationToken)
         {
             string leaseId = null;
             long currentIndex = 0;
@@ -67,7 +67,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 foreach (var item in ReadLines(offset, bytesToRead, reader))
                 {
                     currentIndex++;
-                    await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode), cancellationToken);
+                    var resource = ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode, selectResourceId);
+                    if (resource != null)
+                    {
+                        await outputChannel.Writer.WriteAsync(resource, cancellationToken);
+                    }
                 }
             }
             finally
@@ -140,12 +144,23 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
             return (line.ToString(), endOfLineLength); // output line is never null
         }
 
-        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode)
+        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode, Func<string, string> selectResourceId)
         {
             ImportResource importResource;
             try
             {
+                string selectedId = selectResourceId?.Invoke(rawContent.Content);
+                if (selectResourceId != null && selectedId == null)
+                {
+                    return null;
+                }
+
                 importResource = _importResourceParser.Parse(rawContent.Index, offset, rawContent.Length, rawContent.Content, importMode);
+
+                if (selectResourceId != null && !string.Equals(selectedId, importResource.ResourceWrapper?.ResourceId, StringComparison.Ordinal))
+                {
+                    throw new FormatException("Resource id does not match the id found by the string parser.");
+                }
 
                 if (!string.IsNullOrEmpty(resourceType) && !resourceType.Equals(importResource.ResourceWrapper?.ResourceTypeName, StringComparison.Ordinal))
                 {
