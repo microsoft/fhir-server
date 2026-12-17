@@ -271,8 +271,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
 
         [Theory]
         [InlineData(HttpStatusCode.BadRequest, true)]
-        [InlineData(HttpStatusCode.Unauthorized, false)]
-        public async Task GivenStorageClientInitializerFailure_WhenOrchestratorExecutes_ThenOnlyBadRequestIsCustomerCaused(HttpStatusCode statusCode, bool expectedCustomerCaused)
+        [InlineData(HttpStatusCode.Unauthorized, true)]
+        public async Task GivenStorageClientInitializerFailure_WhenOrchestratorExecutes_ThenFailureIsCustomerCaused(HttpStatusCode statusCode, bool expectedCustomerCaused)
         {
             // Arrange
             var failure = new IntegrationDataStoreClientInitializerException("Storage account URI is not a valid Azure Storage endpoint", statusCode);

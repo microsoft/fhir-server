@@ -78,6 +78,6 @@ namespace Microsoft.Health.Fhir.Core.Extensions
             || exception is Features.Operations.JobConflictException
             || (exception is RequestNotValidException invalidRequest && invalidRequest.Message == Resources.TooManyParameters)
             || exception is InsufficientAccessException
-            || exception is Features.Operations.IntegrationDataStoreClientInitializerException { StatusCode: HttpStatusCode.BadRequest };
+            || exception is Features.Operations.IntegrationDataStoreClientInitializerException;
     }
 }
