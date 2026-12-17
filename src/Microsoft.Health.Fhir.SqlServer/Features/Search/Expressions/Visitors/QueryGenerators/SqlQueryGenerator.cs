@@ -906,8 +906,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 ? _tableExpressionCounter - 1
                 : FindRestrictingPredecessorTableExpressionIndex();
 
-            // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
-            // where all data is aggregated.
+            // After a union, join that predecessor CTE through the Resource table.
             if (_unionVisited && predecessorIndex > 0 && searchParamTableExpression.ChainLevel == 0)
             {
                 var cte = TableExpressionName(predecessorIndex);

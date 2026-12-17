@@ -1323,6 +1323,7 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         // Assert - each CTE must feed a later CTE (or the final select); an unreferenced CTE is a filter that was silently dropped.
         string generatedSql = _strBuilder.ToString();
         AssertEveryCteIsReferenced(generatedSql);
+        AssertEachFilterRestrictsThePreviousResult(generatedSql, expectInnerJoin: includeCategory);
     }
 
     [Theory]
@@ -1353,7 +1354,7 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         UnionExpression smartUnion = Expression.Union(UnionOperator.All, scopes);
         smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
 
-        var include = new IncludeExpression(["Observation"], subject, "Observation", "Patient", null, false, false, false);
+        var include = new IncludeExpression(["Observation"], subject, "Observation", "Patient", null, false, false, false, ["Observation", "Patient"]);
         SqlRootExpression sqlExpression = new(
             [
                 new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
@@ -1372,26 +1373,34 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         _fhirModel.GetSearchParamId(valueQuantityUrl).Returns((short)44);
         _fhirModel.GetSearchParamId(subjectUrl).Returns((short)45);
 
-        // Act - NumericRangeRewriter runs before IncludeRewriter adds the include limit and union entries.
-        var rewritten = (SqlRootExpression)sqlExpression.AcceptVisitor(NumericRangeRewriter.Instance, null);
-        rewritten = new SqlRootExpression(
-            [
-                .. rewritten.SearchParamTableExpressions,
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
-            ],
-            rewritten.ResourceTableExpressions);
-        _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], IncludeCount = 10, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
+        // Act - same rewriter order as SqlServerSearchService: NumericRangeRewriter, TopRewriter, then IncludeRewriter.
+        var searchOptions = new SearchOptions { Sort = [], IncludeCount = 10, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest };
+        var rewritten = (SqlRootExpression)sqlExpression
+            .AcceptVisitor(NumericRangeRewriter.Instance, null)
+            .AcceptVisitor(IncludeMatchSeedRewriter.Instance, null)
+            .AcceptVisitor(TopRewriter.Instance, searchOptions)
+            .AcceptVisitor(IncludeRewriter.Instance, null);
+        _queryGenerator.VisitSqlRoot(rewritten, searchOptions);
 
-        // Assert - the statement that fills @FilteredData must use every filter; the include statement is checked separately
-        // because its replayed scope CTEs are not all referenced.
+        // Assert - statement 1 fills @FilteredData and must use every filter.
         string generatedSql = _strBuilder.ToString();
-        string insertFilteredData = "INSERT INTO @FilteredData";
-        int insertIndex = generatedSql.IndexOf(insertFilteredData, StringComparison.Ordinal);
+        int insertIndex = generatedSql.IndexOf("INSERT INTO @FilteredData", StringComparison.Ordinal);
         Assert.True(insertIndex >= 0, generatedSql);
         int filterStatementEnd = generatedSql.IndexOf('\n', insertIndex);
-        AssertEveryCteIsReferenced(generatedSql.Substring(0, filterStatementEnd));
-        Assert.Contains("SELECT * FROM @FilteredData", generatedSql, StringComparison.Ordinal);
+        string filterStatement = generatedSql.Substring(0, filterStatementEnd);
+        AssertEveryCteIsReferenced(filterStatement);
+        AssertEachFilterRestrictsThePreviousResult(filterStatement, expectInnerJoin: true);
+
+        // Assert - statement 2 starts a new ;WITH, so the include must use the scope union CTE that is re-defined there.
+        string includeStatement = generatedSql.Substring(filterStatementEnd);
+        int withIndex = includeStatement.IndexOf(";WITH", StringComparison.Ordinal);
+        Assert.True(withIndex >= 0, generatedSql);
+        Match includeScope = Regex.Match(includeStatement, @"EXISTS \(SELECT \* FROM (cte\d+) WHERE \w+\.ReferenceResourceTypeId = T1");
+        Assert.True(includeScope.Success, $"The include does not check the SMART scope union:{Environment.NewLine}{generatedSql}");
+        string scopeUnionCte = includeScope.Groups[1].Value;
+        Match scopeUnionDefinition = Regex.Match(includeStatement, $@"\b{scopeUnionCte} AS\s*\(\s*SELECT \* FROM cte\d+");
+        Assert.True(scopeUnionDefinition.Success && scopeUnionDefinition.Index > withIndex && scopeUnionDefinition.Index < includeScope.Index, $"{scopeUnionCte} is not re-defined in the include statement:{Environment.NewLine}{generatedSql}");
+        Assert.Contains("SELECT * FROM @FilteredData", includeStatement, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1403,12 +1412,13 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
     [InlineData(2, true, false)]
     public void GivenSmartScopeUnionAndSearchWithBoundedDateRange_WhenDateTimeBoundedRangeRewrittenAndSqlGenerated_ThenEveryFilterRestrictsTheResult(
         int scopeLegs,
-        bool includeStatus,
+        bool includeStatusAndCategory,
         bool countOnly)
     {
         // Arrange - system/Observation.rs?category=vital-signs (optionally plus system/Observation.rs?status=final) with
-        // Observation?code=8867-4&date=ge2024-01-01&date=lt2024-02-01 (optionally &status=final, which crosses the INNER JOIN
-        // threshold of more than five table expressions). No numeric filter is involved; the date range is split into Normal + Concatenation.
+        // Observation?code=8867-4&date=ge2024-01-01&date=lt2024-02-01 (optionally &status=final&category=vital-signs, which
+        // makes six table expressions and crosses the INNER JOIN threshold of more than five). No numeric filter is involved;
+        // the date range is split into Normal + Concatenation.
         var codeUrl = new Uri("http://hl7.org/fhir/SearchParameter/clinical-code");
         var statusUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-status");
         var categoryUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-category");
@@ -1432,9 +1442,10 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
             new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(code, Expression.StringEquals(FieldName.TokenCode, null, "8867-4", false)), SearchParamTableExpressionKind.Normal),
         ];
-        if (includeStatus)
+        if (includeStatusAndCategory)
         {
             tableExpressions.Add(new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(status, Expression.StringEquals(FieldName.TokenCode, null, "final", false)), SearchParamTableExpressionKind.Normal));
+            tableExpressions.Add(new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.SearchParameter(category, Expression.StringEquals(FieldName.TokenCode, null, "vital-signs", false)), SearchParamTableExpressionKind.Normal));
         }
 
         tableExpressions.Add(new SearchParamTableExpression(
@@ -1458,7 +1469,9 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
 
         // Assert - the date range was split, and no filter was silently dropped.
         Assert.Contains(rewritten.SearchParamTableExpressions, t => t.Kind == SearchParamTableExpressionKind.Concatenation);
-        AssertEveryCteIsReferenced(_strBuilder.ToString());
+        string generatedSql = _strBuilder.ToString();
+        AssertEveryCteIsReferenced(generatedSql);
+        AssertEachFilterRestrictsThePreviousResult(generatedSql, expectInnerJoin: includeStatusAndCategory);
     }
 
     [Fact]
@@ -1665,7 +1678,9 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         _queryGenerator.VisitSqlRoot(rewritten, new SearchOptions { Sort = [], CountOnly = countOnly, MaxItemCount = 10, ResourceVersionTypes = ResourceVersionType.Latest });
 
         // Assert
-        AssertEveryCteIsReferenced(_strBuilder.ToString());
+        string generatedSql = _strBuilder.ToString();
+        AssertEveryCteIsReferenced(generatedSql);
+        AssertEachFilterRestrictsThePreviousResult(generatedSql, expectInnerJoin: true);
     }
 
     [Fact]
@@ -2153,6 +2168,70 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             int references = Regex.Matches(generatedSql, $@"\b{cte}\b").Count;
             Assert.True(references > 1, $"{cte} is never referenced:{Environment.NewLine}{generatedSql}");
         }
+    }
+
+    /// <summary>
+    /// Checks that, after the last SMART scope union (or compartment intersection), each filter CTE restricts the CTE right
+    /// before it. A Concatenation CTE re-reads the previous CTE and adds a second branch, which must restrict the same input
+    /// as that previous CTE. Also checks that the filters use INNER JOIN or EXISTS as expected.
+    /// </summary>
+    private static void AssertEachFilterRestrictsThePreviousResult(string generatedSql, bool expectInnerJoin)
+    {
+        int hashIndex = generatedSql.IndexOf("/* HASH", StringComparison.Ordinal);
+        string sql = hashIndex >= 0 ? generatedSql.Substring(0, hashIndex) : generatedSql;
+
+        MatchCollection definitions = Regex.Matches(sql, @"\b(cte\d+) AS\s*\(");
+        var names = new List<string>();
+        var bodies = new List<string>();
+        for (int i = 0; i < definitions.Count; i++)
+        {
+            int start = definitions[i].Index + definitions[i].Length;
+            int end = i + 1 < definitions.Count ? definitions[i + 1].Index : sql.Length;
+            names.Add(definitions[i].Groups[1].Value);
+            bodies.Add(sql.Substring(start, end - start));
+        }
+
+        int startIndex = -1;
+        for (int i = 0; i < bodies.Count; i++)
+        {
+            if (Regex.IsMatch(bodies[i], @"^\s*SELECT \* FROM cte\d+(\s*UNION ALL\s*SELECT \* FROM cte\d+)*\s*\)") ||
+                Regex.IsMatch(bodies[i], @"^\s*SELECT cte\d+\.T1, cte\d+\.Sid1\s+FROM"))
+            {
+                startIndex = i;
+            }
+        }
+
+        Assert.True(startIndex >= 0, $"No SMART scope union or compartment intersection CTE found:{Environment.NewLine}{generatedSql}");
+
+        var predecessors = new Dictionary<int, string>();
+        int filterCount = 0;
+        for (int i = startIndex + 1; i < bodies.Count; i++)
+        {
+            bool isConcatenation = Regex.IsMatch(bodies[i], $@"^\s*SELECT \* FROM {names[i - 1]}\s+UNION ALL\s+SELECT ResourceTypeId AS T1");
+            if (!isConcatenation && !Regex.IsMatch(bodies[i], @"^\s*SELECT ResourceTypeId AS T1"))
+            {
+                break; // Past the filters (for example the Top CTE).
+            }
+
+            string expected = isConcatenation ? predecessors[i - 1] : names[i - 1];
+            predecessors[i] = expected;
+
+            var joinReferences = Regex.Matches(bodies[i], @"JOIN (?:(cte\d+)|\(SELECT DISTINCT T1, Sid1 FROM (cte\d+)\) predecessor) ON ResourceTypeId")
+                .Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value)
+                .ToList();
+            var existsReferences = Regex.Matches(bodies[i], @"EXISTS \(SELECT \* FROM (cte\d+) WHERE ResourceTypeId")
+                .Select(m => m.Groups[1].Value)
+                .ToList();
+
+            List<string> references = expectInnerJoin ? joinReferences : existsReferences;
+            List<string> otherModeReferences = expectInnerJoin ? existsReferences : joinReferences;
+            Assert.True(references.Count > 0, $"{names[i]} does not restrict {expected} with {(expectInnerJoin ? "JOIN" : "EXISTS")}:{Environment.NewLine}{generatedSql}");
+            Assert.True(otherModeReferences.Count == 0, $"{names[i]} mixes JOIN and EXISTS:{Environment.NewLine}{generatedSql}");
+            Assert.All(references, r => Assert.True(r == expected, $"{names[i]} restricts {r} instead of {expected}:{Environment.NewLine}{generatedSql}"));
+            filterCount++;
+        }
+
+        Assert.True(filterCount > 0, $"No filter CTE follows {names[startIndex]}:{Environment.NewLine}{generatedSql}");
     }
 
     private static MultiaryExpression CreateSmartScopeAnd(Expression predicate)
