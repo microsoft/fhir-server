@@ -33,7 +33,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
             Model = model;
             _searchParameterTypeMap = searchParameterTypeMap;
             _rowComparer = rowComparer;
-            _isConvertSearchValueOverridden = GetType().GetMethod(nameof(ConvertSearchValue), BindingFlags.Instance | BindingFlags.NonPublic).DeclaringType != typeof(MergeSearchParameterRowGenerator<TSearchValue, TRow>);
+            _isConvertSearchValueOverridden = GetType().GetMethod(nameof(ConvertSearchValue), BindingFlags.Instance | BindingFlags.NonPublic).DeclaringType != typeof(SearchParameterRowGenerator<TSearchValue, TRow>);
         }
 
         protected SqlServerFhirModel Model { get; }
@@ -42,25 +42,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
         {
             EnsureInitialized();
 
-            var resultsForDedupping = new HashSet<TRow>(_rowComparer);
-
             foreach (var merge in resources.Where(_ => !_.ResourceWrapper.IsHistory)) // only current
             {
-                if (merge.ResourceWrapper.SearchIndices == null)
-                {
-                    continue;
-                }
-
-                resultsForDedupping.Clear();
                 var typeId = Model.GetResourceTypeId(merge.ResourceWrapper.ResourceTypeName);
+                var resourceMetadata = new ResourceMetadata(
+                        merge.ResourceWrapper.CompartmentIndices,
+                        merge.ResourceWrapper.SearchIndices?.ToLookup(e => _searchParameterTypeMap.GetSearchValueType(e)),
+                        merge.ResourceWrapper.LastModifiedClaims);
 
-                foreach (SearchIndexEntry v in merge.ResourceWrapper.SearchIndices)
+                var resultsForDedupping = new HashSet<TRow>(_rowComparer);
+
+                foreach (SearchIndexEntry v in resourceMetadata.GetSearchIndexEntriesByType(typeof(TSearchValue)))
                 {
-                    if (_searchParameterTypeMap.GetSearchValueType(v) != typeof(TSearchValue))
-                    {
-                        continue;
-                    }
-
                     short searchParamId = Model.GetSearchParamId(v.SearchParameter.Url);
 
                     if (!_isConvertSearchValueOverridden)

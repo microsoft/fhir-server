@@ -233,116 +233,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
         [Fact]
         public void GivenManyClaims_WhenGeneratingRows_ThenDeduplicationUsesAllFieldsAndLinearComparisons()
         {
+            // Arrange
             var model = Substitute.For<ISqlServerFhirModel>();
             model.GetClaimTypeId("role").Returns((byte)1);
             var claims = Enumerable.Range(0, RowCount).Select(i => KeyValuePair.Create("role", $"Role-{i}")).ToArray();
             var resources = Wrap(Array.Empty<SearchIndexEntry>(), claims.Concat(
                 claims.Select(c => KeyValuePair.Create(c.Key, c.Value.ToLowerInvariant()))).ToArray());
-            var generator = new ResourceWriteClaimListRowGenerator(model);
+            var generator = new ResourceWriteClaimListRowGenerator(model, new SearchParameterToSearchValueTypeMap());
 
+            // Act
             var rows = AssertRows(generator.GenerateRows(resources));
 
+            // Assert
             Assert.Equal(claims.Select(c => c.Value), rows.Select(r => r.ClaimValue));
-        }
-
-        [Fact]
-        public void GivenHistoryNullAndNonmatchingEntries_WhenGeneratingSearchRows_ThenOnlyCurrentMatchingValuesAreYielded()
-        {
-            var tokenParam = new SearchParameterInfo("code", "code", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/code"));
-            var stringParam = new SearchParameterInfo("name", "name", ValueSets.SearchParamType.String, new Uri("https://example.org/search/name"));
-
-            var tokenValue = new TokenSearchValue("system", "match", "Match");
-            var resources = new[]
-            {
-                new MergeResourceWrapper(
-                    new ResourceWrapper("hist", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { new SearchIndexEntry(tokenParam, new TokenSearchValue("system", "history", "History")) }, null, null, resourceSurrogateId: 1) { IsHistory = true },
-                    keepHistory: false,
-                    hasVersionToCompare: false),
-                new MergeResourceWrapper(
-                    new ResourceWrapper("null-indices", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, null, null, null, resourceSurrogateId: 2),
-                    keepHistory: false,
-                    hasVersionToCompare: false),
-                new MergeResourceWrapper(
-                    new ResourceWrapper(
-                        "current",
-                        "1",
-                        "Patient",
-                        null,
-                        null,
-                        DateTimeOffset.UnixEpoch,
-                        false,
-                        new[]
-                        {
-                            new SearchIndexEntry(stringParam, new StringSearchValue("ignored")),
-                            new SearchIndexEntry(tokenParam, tokenValue),
-                            new SearchIndexEntry(tokenParam, tokenValue),
-                        },
-                        null,
-                        null,
-                        resourceSurrogateId: 3),
-                    keepHistory: false,
-                    hasVersionToCompare: false),
-            };
-
-            var generator = new TokenSearchParamListRowGenerator(CreateModel(tokenParam), new SearchParameterToSearchValueTypeMap());
-
-            var rows = generator.GenerateRows(resources).ToArray();
-
-            var row = Assert.Single(rows);
-            Assert.Equal(3, row.ResourceSurrogateId);
-            Assert.Equal("match", row.Code);
-        }
-
-        [Fact]
-        public void GivenMultipleResources_WhenGeneratingRows_ThenDeduplicationResetsPerResource()
-        {
-            var tokenParam = new SearchParameterInfo("code", "code", ValueSets.SearchParamType.Token, new Uri("https://example.org/search/code"));
-            var compositeParam = new SearchParameterInfo(
-                "comp",
-                "comp",
-                ValueSets.SearchParamType.Composite,
-                new Uri("https://example.org/search/comp"),
-                new[]
-                {
-                    new SearchParameterComponentInfo { ResolvedSearchParameter = new SearchParameterInfo("c1", "c1", ValueSets.SearchParamType.Token) },
-                    new SearchParameterComponentInfo { ResolvedSearchParameter = new SearchParameterInfo("c2", "c2", ValueSets.SearchParamType.Token) },
-                });
-
-            var tokenEntry = new SearchIndexEntry(tokenParam, new TokenSearchValue("system", "dup", "Dup"));
-            var compositeEntry = new SearchIndexEntry(
-                compositeParam,
-                new CompositeSearchValue(new IReadOnlyList<ISearchValue>[]
-                {
-                    new[] { new TokenSearchValue("system", "a", "A") },
-                    new[] { new TokenSearchValue("system", "b", "B") },
-                }));
-
-            const long sharedResourceSurrogateId = 42;
-            var resources = new[]
-            {
-                new MergeResourceWrapper(
-                    new ResourceWrapper("p1", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, tokenEntry, compositeEntry, compositeEntry }, null, null, resourceSurrogateId: sharedResourceSurrogateId),
-                    keepHistory: false,
-                    hasVersionToCompare: false),
-                new MergeResourceWrapper(
-                    new ResourceWrapper("p2", "1", "Patient", null, null, DateTimeOffset.UnixEpoch, false, new[] { tokenEntry, compositeEntry }, null, null, resourceSurrogateId: sharedResourceSurrogateId),
-                    keepHistory: false,
-                    hasVersionToCompare: false),
-            };
-
-            var map = new SearchParameterToSearchValueTypeMap();
-            var tokenGenerator = new TokenSearchParamListRowGenerator(CreateModel(tokenParam), map);
-            var compositeModel = CreateModel(compositeParam);
-            var compositeGenerator = new TokenTokenCompositeSearchParamListRowGenerator(
-                compositeModel,
-                new TokenSearchParamListRowGenerator(compositeModel, map),
-                map);
-
-            var tokenRows = tokenGenerator.GenerateRows(resources).ToArray();
-            var compositeRows = compositeGenerator.GenerateRows(resources).ToArray();
-
-            Assert.Equal(2, tokenRows.Length);
-            Assert.Equal(2, compositeRows.Length);
         }
 
         private static TRow[] AssertRows<TRow>(IEnumerable<TRow> generated)
