@@ -26,37 +26,23 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests
         }
 
         [Theory]
-        [InlineData("Patient", true)]
-        [InlineData("patient", true)]
-        [InlineData("OBSERVATION", true)]
-        [InlineData("Bundle", true)]
-        [InlineData("HumanName", false)]
-        [InlineData("CodeableConcept", false)]
-        [InlineData("NotAResource", false)]
-        [InlineData("", false)]
-        public void GivenName_WhenCheckingIsKnownResourceIgnoringCase_ThenReturnsExpectedResult(string name, bool expected)
+        [InlineData("Patient", true, true)]
+        [InlineData("Patient", false, true)]
+        [InlineData("patient", true, true)]
+        [InlineData("patient", false, false)]
+        [InlineData("Observation", false, true)]
+        [InlineData("OBSERVATION", true, true)]
+        [InlineData("OBSERVATION", false, false)]
+        [InlineData("Bundle", true, true)]
+        [InlineData("HumanName", true, false)]
+        [InlineData("CodeableConcept", true, false)]
+        [InlineData("NotAResource", true, false)]
+        [InlineData("NotAResource", false, false)]
+        [InlineData("", true, false)]
+        [InlineData("", false, false)]
+        public void GivenName_WhenCheckingIsKnownResource_ThenReturnsExpectedResult(string name, bool ignoreCase, bool expected)
         {
-            // Act
-            bool result = _provider.IsKnownResource(name, ignoreCase: true);
-
-            // Assert
-            Assert.Equal(expected, result);
-        }
-
-        [Theory]
-        [InlineData("Patient", true)]
-        [InlineData("Observation", true)]
-        [InlineData("patient", false)]
-        [InlineData("OBSERVATION", false)]
-        [InlineData("NotAResource", false)]
-        [InlineData("", false)]
-        public void GivenName_WhenCheckingIsKnownResourceCaseSensitively_ThenReturnsExpectedResult(string name, bool expected)
-        {
-            // Act
-            bool result = _provider.IsKnownResource(name, ignoreCase: false);
-
-            // Assert
-            Assert.Equal(expected, result);
+            Assert.Equal(expected, _provider.IsKnownResource(name, ignoreCase));
         }
 
         [Theory]
@@ -64,14 +50,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests
         [InlineData(false)]
         public void GivenNullName_WhenCheckingIsKnownResource_ThenThrowsArgumentNullException(bool ignoreCase)
         {
-            // Act & Assert
             Assert.Throws<ArgumentNullException>(() => _provider.IsKnownResource(null, ignoreCase));
         }
 
         [Fact]
         public void GivenClrType_WhenGettingFhirTypeNameForType_ThenReturnsExpectedName()
         {
-            // Act & Assert
             Assert.Equal("Patient", _provider.GetFhirTypeNameForType(typeof(Patient)));
             Assert.Equal("HumanName", _provider.GetFhirTypeNameForType(typeof(HumanName)));
             Assert.Null(_provider.GetFhirTypeNameForType(typeof(VersionSpecificModelInfoProviderTests)));
@@ -80,7 +64,6 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests
         [Fact]
         public void GivenFhirTypeName_WhenGettingTypeForFhirType_ThenReturnsExpectedClrType()
         {
-            // Act & Assert
             Assert.Equal(typeof(Patient), _provider.GetTypeForFhirType("Patient"));
             Assert.Equal(typeof(Patient), _provider.GetTypeForFhirType("patient"));
             Assert.Equal(typeof(HumanName), _provider.GetTypeForFhirType("HumanName"));
