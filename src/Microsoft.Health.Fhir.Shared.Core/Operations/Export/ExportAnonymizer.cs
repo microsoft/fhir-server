@@ -21,12 +21,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             _engine = engine;
         }
 
-        /// <summary>
-        /// Anonymizes the resource with the customer's anonymization configuration.
-        /// </summary>
-        /// <param name="resourceElement">The resource to anonymize.</param>
-        /// <returns>The anonymized resource.</returns>
-        /// <exception cref="FailedToAnonymizeResourceException">A configuration rule cannot be applied, for example an unsupported method. The failure is customer caused.</exception>
         public ResourceElement Anonymize(ResourceElement resourceElement)
         {
             EnsureArg.IsNotNull(resourceElement, nameof(resourceElement));
@@ -37,7 +31,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
             catch (AnonymizerConfigurationException ex)
             {
-                // Covers AnonymizerRuleNotApplicableException. Other anonymizer failures depend on the stored resource or the engine and stay service failures.
+                // The customer's configuration has a rule that cannot be applied, e.g. an unsupported method.
                 throw new FailedToAnonymizeResourceException(ex.Message, ex, isCustomerCaused: true);
             }
         }

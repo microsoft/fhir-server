@@ -25,19 +25,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
         }
 
         public AnonymizationConfigurationFetchException(string message, Exception exception)
-            : this(message, exception, isCustomerCaused: false)
+            : base(message, exception)
         {
-        }
-
-        /// <summary>
-        /// Initializes a new instance of the <see cref="AnonymizationConfigurationFetchException"/> class.
-        /// </summary>
-        /// <param name="message">The failure message.</param>
-        /// <param name="isCustomerCaused">Whether the customer's configuration or resources caused the failure.</param>
-        public AnonymizationConfigurationFetchException(string message, bool isCustomerCaused)
-            : this(message)
-        {
-            IsCustomerCaused = isCustomerCaused;
+            Issues.Add(new Models.OperationOutcomeIssue(
+                OperationOutcomeConstants.IssueSeverity.Error,
+                OperationOutcomeConstants.IssueType.Exception,
+                message));
         }
 
         /// <summary>
@@ -45,20 +38,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
         /// </summary>
         /// <param name="message">The failure message.</param>
         /// <param name="exception">The underlying exception.</param>
-        /// <param name="isCustomerCaused">Whether the customer's configuration or resources caused the failure.</param>
+        /// <param name="isCustomerCaused">Whether the customer caused the failure.</param>
         public AnonymizationConfigurationFetchException(string message, Exception exception, bool isCustomerCaused)
-            : base(message, exception)
+            : this(message, exception)
         {
-            Issues.Add(new Models.OperationOutcomeIssue(
-                OperationOutcomeConstants.IssueSeverity.Error,
-                OperationOutcomeConstants.IssueType.Exception,
-                message));
             IsCustomerCaused = isCustomerCaused;
         }
 
         /// <summary>
-        /// Gets whether the customer's configuration or resources caused the failure, for example an oversized
-        /// configuration, an ETag mismatch or a denied registry. Unknown and transient failures are not customer caused.
+        /// Gets whether the customer caused the failure.
         /// </summary>
         public bool IsCustomerCaused { get; }
     }

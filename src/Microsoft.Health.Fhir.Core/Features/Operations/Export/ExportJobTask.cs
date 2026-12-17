@@ -297,22 +297,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
             catch (FailedToParseAnonymizationConfigurationException ex)
             {
-                // The customer supplied the configuration, so a parse or validation failure is customer caused.
-                _logger.LogWarning(ex, "[JobId:{JobId}] Failed to parse anonymization configuration. The job will be marked as failed.", _exportJobRecord.Id);
+                _logger.LogError(ex, "[JobId:{JobId}] Failed to parse anonymization configuration. The job will be marked as failed.", _exportJobRecord.Id);
 
                 _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest, isCustomerCaused: true);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
             }
             catch (FailedToAnonymizeResourceException ex)
             {
-                if (ex.IsCustomerCaused)
-                {
-                    _logger.LogWarning(ex, "[JobId:{JobId}] Failed to anonymize resource due to a customer-caused error. The job will be marked as failed.", _exportJobRecord.Id);
-                }
-                else
-                {
-                    _logger.LogError(ex, "[JobId:{JobId}] Failed to anonymize resource. The job will be marked as failed.", _exportJobRecord.Id);
-                }
+                _logger.LogError(ex, "[JobId:{JobId}] Failed to anonymize resource. The job will be marked as failed.", _exportJobRecord.Id);
 
                 _exportJobRecord.FailureDetails = new JobFailureDetails(string.Format(Core.Resources.FailedToAnonymizeResource, ex.Message), HttpStatusCode.BadRequest, isCustomerCaused: ex.IsCustomerCaused);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
@@ -326,14 +318,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
             catch (AnonymizationConfigurationFetchException ex)
             {
-                if (ex.IsCustomerCaused)
-                {
-                    _logger.LogWarning(ex, "[JobId:{JobId}] Failed to fetch anonymization configuration file due to a customer-caused error. The job will be marked as failed.", _exportJobRecord.Id);
-                }
-                else
-                {
-                    _logger.LogError(ex, "[JobId:{JobId}] Failed to fetch anonymization configuration file. The job will be marked as failed.", _exportJobRecord.Id);
-                }
+                _logger.LogError(ex, "[JobId:{JobId}] Failed to fetch anonymization configuration file. The job will be marked as failed.", _exportJobRecord.Id);
 
                 _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest, isCustomerCaused: ex.IsCustomerCaused);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
@@ -913,7 +898,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 }
                 catch (FailedToAnonymizeResourceException)
                 {
-                    // The anonymizer has already classified the failure.
                     throw;
                 }
                 catch (Exception ex)

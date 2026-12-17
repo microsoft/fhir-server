@@ -10,7 +10,6 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Anonymizer.Core;
-using Microsoft.Health.Fhir.Core.Features.Operations.ConvertData.Models;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
@@ -44,24 +43,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 {
                     throw new AnonymizationConfigurationNotFoundException(ex.Message, ex);
                 }
-                catch (AnonymizationConfigurationFetchException ex)
-                {
-                    // The artifact provider has already classified the failure.
-                    LogFetchFailure(ex, ex.IsCustomerCaused, exportJobRecord);
-                    throw;
-                }
-                catch (Exception ex) when (ex is ContainerRegistryNotAuthorizedException
-                    || ex is ContainerRegistryNotFoundException
-                    || ex is Microsoft.Health.Fhir.TemplateManagement.Exceptions.ImageNotFoundException)
-                {
-                    // The customer's registry denied access or does not exist.
-                    LogFetchFailure(ex, isCustomerCaused: true, exportJobRecord);
-                    throw new AnonymizationConfigurationFetchException(ex.Message, ex, isCustomerCaused: true);
-                }
                 catch (Exception ex)
                 {
-                    LogFetchFailure(ex, isCustomerCaused: false, exportJobRecord);
-                    throw new AnonymizationConfigurationFetchException(ex.Message, ex);
+                    _logger.LogError(ex, "Failed to fetch Anonymization configuration file: {ConfigLocation}", exportJobRecord.AnonymizationConfigurationLocation);
+                    throw new AnonymizationConfigurationFetchException(ex.Message, ex, ex is AnonymizationConfigurationFetchException { IsCustomerCaused: true });
                 }
 
                 using (StreamReader reader = new StreamReader(stream))
@@ -76,23 +61,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                     }
                     catch (Exception ex)
                     {
-                        // The input is only the customer's configuration, so any parse or validation failure is customer caused.
-                        _logger.LogWarning(ex, "Failed to parse configuration file: {Message}", ex.Message);
+                        _logger.LogError(ex, "Failed to parse configuration file: {Message}", ex.Message);
                         throw new FailedToParseAnonymizationConfigurationException(ex.Message, ex);
                     }
                 }
-            }
-        }
-
-        private void LogFetchFailure(Exception ex, bool isCustomerCaused, ExportJobRecord exportJobRecord)
-        {
-            if (isCustomerCaused)
-            {
-                _logger.LogWarning(ex, "Failed to fetch Anonymization configuration file due to a customer-caused error: {ConfigLocation}", exportJobRecord.AnonymizationConfigurationLocation);
-            }
-            else
-            {
-                _logger.LogError(ex, "Failed to fetch Anonymization configuration file: {ConfigLocation}", exportJobRecord.AnonymizationConfigurationLocation);
             }
         }
     }

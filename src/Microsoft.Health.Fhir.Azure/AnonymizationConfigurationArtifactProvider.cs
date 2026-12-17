@@ -112,7 +112,7 @@ namespace Microsoft.Health.Fhir.Azure
                 {
                     if (CheckConfigurationCollectionIsTooLarge(acrImage.Blobs[i].Content.LongLength))
                     {
-                        throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationCollectionTooLarge, isCustomerCaused: true);
+                        throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationCollectionTooLarge);
                     }
 
                     using var str = new MemoryStream(acrImage.Blobs[i].Content);
@@ -126,7 +126,7 @@ namespace Microsoft.Health.Fhir.Azure
                         configFound = true;
                         if (CheckConfigurationIsTooLarge(value.LongLength))
                         {
-                            throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationTooLarge, isCustomerCaused: true);
+                            throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationTooLarge);
                         }
 
                         using (var config = new MemoryStream(value))
@@ -156,55 +156,46 @@ namespace Microsoft.Health.Fhir.Azure
 
             BlobServiceClient blobClient = Connect();
             BlobContainerClient container = blobClient.GetBlobContainerClient(AnonymizationContainer);
-            try
+            if (!await container.ExistsAsync(cancellationToken))
             {
-                if (!await container.ExistsAsync(cancellationToken))
+                throw new FileNotFoundException(message: Resources.AnonymizationContainerNotFound);
+            }
+
+            BlobClient blob = container.GetBlobClient(configName);
+            if (await blob.ExistsAsync(cancellationToken))
+            {
+                var blobProperties = await blob.GetPropertiesAsync(cancellationToken: cancellationToken);
+
+                if (CheckConfigurationIsTooLarge(size: blobProperties.Value.ContentLength))
                 {
-                    throw new FileNotFoundException(message: Resources.AnonymizationContainerNotFound);
+                    throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationTooLarge);
                 }
 
-                BlobClient blob = container.GetBlobClient(configName);
-                if (await blob.ExistsAsync(cancellationToken))
+                if (string.IsNullOrEmpty(eTag))
                 {
-                    var blobProperties = await blob.GetPropertiesAsync(cancellationToken: cancellationToken);
-
-                    if (CheckConfigurationIsTooLarge(size: blobProperties.Value.ContentLength))
-                    {
-                        throw new AnonymizationConfigurationFetchException(Resources.AnonymizationConfigurationTooLarge, isCustomerCaused: true);
-                    }
-
-                    if (string.IsNullOrEmpty(eTag))
-                    {
-                        await blob.DownloadToAsync(targetStream, cancellationToken);
-                    }
-                    else
-                    {
-                        var blobDownloadToOptions = new BlobDownloadToOptions();
-                        blobDownloadToOptions.Conditions = new BlobRequestConditions();
-                        blobDownloadToOptions.Conditions.IfMatch = new ETag(eTag);
-                        await blob.DownloadToAsync(targetStream, blobDownloadToOptions, cancellationToken);
-                    }
+                    await blob.DownloadToAsync(targetStream, cancellationToken);
                 }
                 else
                 {
-                    throw new FileNotFoundException(message: string.Format(CultureInfo.InvariantCulture, Resources.AnonymizationConfigurationNotFound, configName));
+                    var blobDownloadToOptions = new BlobDownloadToOptions();
+                    blobDownloadToOptions.Conditions = new BlobRequestConditions();
+                    blobDownloadToOptions.Conditions.IfMatch = new ETag(eTag);
+                    try
+                    {
+                        await blob.DownloadToAsync(targetStream, blobDownloadToOptions, cancellationToken);
+                    }
+                    catch (RequestFailedException ex)
+                    {
+                        // 412: the configuration no longer matches the ETag the customer supplied.
+                        throw new AnonymizationConfigurationFetchException(ex.Message, ex, isCustomerCaused: ex.Status == (int)HttpStatusCode.PreconditionFailed);
+                    }
                 }
             }
-            catch (RequestFailedException ex)
+            else
             {
-                // The configuration lives in the customer's storage account, so rejected requests are customer caused.
-                // Throttling, timeouts and server errors stay service failures.
-                throw new AnonymizationConfigurationFetchException(ex.Message, ex, IsCustomerStorageError(ex.Status));
+                throw new FileNotFoundException(message: string.Format(CultureInfo.InvariantCulture, Resources.AnonymizationConfigurationNotFound, configName));
             }
         }
-
-        private static bool IsCustomerStorageError(int status) =>
-            status == (int)HttpStatusCode.BadRequest
-            || status == (int)HttpStatusCode.Unauthorized
-            || status == (int)HttpStatusCode.Forbidden
-            || status == (int)HttpStatusCode.NotFound
-            || status == (int)HttpStatusCode.Conflict
-            || status == (int)HttpStatusCode.PreconditionFailed;
 
         private static string AddDoubleQuotesIfMissing(string eTag)
         {

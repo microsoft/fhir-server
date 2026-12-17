@@ -218,48 +218,48 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
         }
 
         [Theory]
-        [InlineData(400, true)]
-        [InlineData(403, true)]
         [InlineData(412, true)]
-        [InlineData(429, false)]
         [InlineData(500, false)]
-        [InlineData(503, false)]
-        public async Task GivenStorageRejectsConfigurationRequest_WhenFetchingFromBlob_ThenCustomerCausedMatchesStatus(int status, bool expectedCustomerCaused)
-        {
-            // Arrange
-            var container = Substitute.For<BlobContainerClient>();
-            container.ExistsAsync(Arg.Any<CancellationToken>())
-                .Returns<Task<Response<bool>>>(_ => throw new RequestFailedException(status, "Storage request failed."));
-            using var provider = CreateBlobProvider(container);
-            using var stream = new MemoryStream();
-
-            // Act
-            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(CreateBlobJobRecord(), stream, CancellationToken.None));
-
-            // Assert
-            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
-            Assert.IsType<RequestFailedException>(exception.InnerException);
-        }
-
-        [Fact]
-        public async Task GivenConfigurationLargerThanLimit_WhenFetchingFromBlob_ThenFailureIsCustomerCaused()
+        public async Task GivenETagDownloadFails_WhenFetchingFromBlob_ThenOnlyPreconditionFailureIsCustomerCaused(int status, bool expectedCustomerCaused)
         {
             // Arrange
             var blob = Substitute.For<BlobClient>();
             blob.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
             blob.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>())
-                .Returns(Response.FromValue(BlobsModelFactory.BlobProperties(contentLength: (1024 * 1024) + 1), Substitute.For<Response>()));
+                .Returns(Response.FromValue(BlobsModelFactory.BlobProperties(contentLength: 10), Substitute.For<Response>()));
+            blob.DownloadToAsync(Arg.Any<Stream>(), Arg.Any<BlobDownloadToOptions>(), Arg.Any<CancellationToken>())
+                .Returns<Task<Response>>(_ => throw new RequestFailedException(status, "Download failed."));
             var container = Substitute.For<BlobContainerClient>();
             container.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
             container.GetBlobClient(Arg.Any<string>()).Returns(blob);
-            using var provider = CreateBlobProvider(container);
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
+            clientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobServiceClient);
+
+            var jobRecord = new ExportJobRecord(
+                new Uri("https://localhost/$export"),
+                ExportJobType.All,
+                "Dummy",
+                resourceType: null,
+                filters: null,
+                "hash",
+                rollingFileSizeInMB: 1,
+                anonymizationConfigurationLocation: "config.json",
+                anonymizationConfigurationFileETag: "etag");
+
+            using var provider = new AnonymizationConfigurationArtifactProvider(
+                clientInitializer,
+                Substitute.For<IContainerRegistryTokenProvider>(),
+                Options.Create(new ExportJobConfiguration()),
+                new NullLogger<AnonymizationConfigurationArtifactProvider>());
             using var stream = new MemoryStream();
 
             // Act
-            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(CreateBlobJobRecord(), stream, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(jobRecord, stream, CancellationToken.None));
 
             // Assert
-            Assert.True(exception.IsCustomerCaused);
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
         }
 
         [Fact]
@@ -344,34 +344,6 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
             {
                 await Assert.ThrowsAsync<FileNotFoundException>(() => _provider.FetchAsync(jobRecord, stream, CancellationToken.None));
             }
-        }
-
-        private static AnonymizationConfigurationArtifactProvider CreateBlobProvider(BlobContainerClient container)
-        {
-            var blobServiceClient = Substitute.For<BlobServiceClient>();
-            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
-            var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
-            clientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobServiceClient);
-
-            return new AnonymizationConfigurationArtifactProvider(
-                clientInitializer,
-                Substitute.For<IContainerRegistryTokenProvider>(),
-                Options.Create(new ExportJobConfiguration()),
-                new NullLogger<AnonymizationConfigurationArtifactProvider>());
-        }
-
-        private static ExportJobRecord CreateBlobJobRecord()
-        {
-            return new ExportJobRecord(
-                new Uri("https://localhost/$export"),
-                ExportJobType.All,
-                "Dummy",
-                resourceType: null,
-                filters: null,
-                "hash",
-                rollingFileSizeInMB: 1,
-                anonymizationConfigurationCollectionReference: null,
-                anonymizationConfigurationLocation: "config.json");
         }
 
         private static async Task PushConfigurationAsync(string repository, string tag, string configContent)
