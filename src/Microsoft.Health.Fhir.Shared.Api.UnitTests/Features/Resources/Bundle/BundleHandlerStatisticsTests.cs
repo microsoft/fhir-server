@@ -104,6 +104,35 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.Equal(1, statisticsAsJson["clientCancellations"].Value<int>());
         }
 
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest)]
+        [InlineData(HttpStatusCode.Unauthorized)]
+        [InlineData(HttpStatusCode.Forbidden)]
+        [InlineData(HttpStatusCode.NotFound)]
+        [InlineData(HttpStatusCode.FailedDependency)]
+        public void GivenANonTimeoutClientError_WhenFlaggedAsServiceTimeout_ThenItStaysACustomerError(HttpStatusCode httpStatusCode)
+        {
+            var bundleStatistics = new BundleHandlerStatistics(
+                Hl7.Fhir.Model.Bundle.BundleType.Batch,
+                BundleProcessingLogic.Sequential,
+                optimizedQuerySet: false,
+                numberOfResources: 2,
+                generatedIdentifiers: 0,
+                resolvedReferences: 0,
+                complexity: BundleComplexity.Low);
+
+            // Once the bundle passes the limit, every entry is flagged; only the HTTP 408 may become a service timeout.
+            bundleStatistics.RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb.PUT, "Patient", 0, HttpStatusCode.RequestTimeout, TimeSpan.Zero, isConditionalOperation: false, isServiceTimeout: true);
+            bundleStatistics.RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb.PUT, "Patient", 1, httpStatusCode, TimeSpan.Zero, isConditionalOperation: false, isServiceTimeout: true);
+
+            JObject statisticsAsJson = JObject.Parse(bundleStatistics.GetStatisticsAsJson());
+
+            Assert.Equal(1, statisticsAsJson["errors"].Value<int>());
+            Assert.Equal(1, statisticsAsJson["serviceTimeouts"].Value<int>());
+            Assert.Equal(1, statisticsAsJson["customerErrors"].Value<int>());
+            Assert.Equal(0, statisticsAsJson["clientCancellations"].Value<int>());
+        }
+
         [Fact]
         public void GivenResourceSizesAndSearchIndexValues_WhenGettingStatistics_ThenBucketsAndTopEntriesAreLogged()
         {

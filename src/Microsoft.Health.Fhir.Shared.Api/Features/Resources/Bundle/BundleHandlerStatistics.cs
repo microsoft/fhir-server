@@ -97,6 +97,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 .Select(g => new { resourceType = g.Key, count = g.Count() })
                 .ToArray();
 
+            // Only HTTP 408 entries can be service timeouts (see RegisterNewEntry). Timeouts are classified per bundle by
+            // BundleTimeoutClassifier: once the bundle passes MaxExecutionTimeInSeconds without the client cancelling it, or the
+            // service starts shutting down, every later HTTP 408 in the same bundle counts as a service timeout. Other 4xx
+            // statuses (400, 401, 403, 404, 424, ...) always stay customer errors.
             int serviceTimeouts = _entries.Count(e => e.IsServiceTimeout);
             int clientCancellations = _entries.Count(e => e.HttpStatusCode == (int)HttpStatusCode.RequestTimeout && !e.IsServiceTimeout);
             int failedRequests = _entries.Count(e => e.HttpStatusCode >= 500 || e.IsServiceTimeout);
@@ -173,25 +177,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         /// <param name="httpStatusCode">The final status code of the entry.</param>
         /// <param name="elapsedTime">The time spent processing the entry.</param>
         /// <param name="isConditionalOperation">Whether the entry is a conditional operation.</param>
-        public void RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb httpVerb, string resourceType, int index, HttpStatusCode httpStatusCode, TimeSpan elapsedTime, bool isConditionalOperation)
-        {
-            RegisterNewEntry(httpVerb, resourceType, index, httpStatusCode, elapsedTime, isConditionalOperation, isServiceTimeout: false);
-        }
-
-        /// <summary>
-        /// Registers the outcome of a bundle entry.
-        /// </summary>
-        /// <param name="httpVerb">The HTTP verb of the entry.</param>
-        /// <param name="resourceType">The resource type of the entry.</param>
-        /// <param name="index">The position of the entry in the bundle.</param>
-        /// <param name="httpStatusCode">The final status code of the entry.</param>
-        /// <param name="elapsedTime">The time spent processing the entry.</param>
-        /// <param name="isConditionalOperation">Whether the entry is a conditional operation.</param>
         /// <param name="isServiceTimeout">
         /// Whether the entry returned HTTP 408 because of the service rather than the client.
         /// Service timeouts are counted as errors, not customer errors. Ignored for other status codes.
         /// </param>
-        public void RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb httpVerb, string resourceType, int index, HttpStatusCode httpStatusCode, TimeSpan elapsedTime, bool isConditionalOperation, bool isServiceTimeout)
+        public void RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb httpVerb, string resourceType, int index, HttpStatusCode httpStatusCode, TimeSpan elapsedTime, bool isConditionalOperation, bool isServiceTimeout = false)
         {
             _entries.Add(new BundleHandlerStatisticEntry()
             {

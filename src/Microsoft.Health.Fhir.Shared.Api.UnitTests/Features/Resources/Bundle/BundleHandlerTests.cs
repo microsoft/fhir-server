@@ -75,6 +75,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         private readonly DefaultHttpContext _httpContext;
         private DefaultFhirRequestContext _fhirRequestContext;
         private readonly IProvideProfilesForValidation _profilesResolver;
+        private readonly IHostApplicationLifetime _hostApplicationLifetime = Substitute.For<IHostApplicationLifetime>();
 
         public BundleHandlerTests()
         {
@@ -1573,11 +1574,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
 
             using var applicationStopping = new CancellationTokenSource();
             await applicationStopping.CancelAsync();
-            IHostApplicationLifetime applicationLifetime = Substitute.For<IHostApplicationLifetime>();
-            applicationLifetime.ApplicationStopping.Returns(applicationStopping.Token);
-            IServiceProvider requestServices = Substitute.For<IServiceProvider>();
-            requestServices.GetService(typeof(IHostApplicationLifetime)).Returns(applicationLifetime);
-            _httpContext.RequestServices = requestServices;
+            _hostApplicationLifetime.ApplicationStopping.Returns(applicationStopping.Token);
 
             using var cancellationTokenSource = new CancellationTokenSource();
 
@@ -1604,6 +1601,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         public async Task GivenAParallelTransaction_WhenASiblingFailsInternally_ThenCancelledEntriesAreCountedAsServiceTimeouts()
         {
             const int numberOfEntries = 2;
+            bool? siblingCancelled = null;
 
             _bundleConfiguration.TransactionDefaultProcessingLogic = BundleProcessingLogic.Parallel;
             _bundleConfiguration.SupportsBundleOrchestrator = true;
@@ -1627,7 +1625,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                         }
 
                         allEntriesRunning.TrySetResult();
-                        await WaitForCancellationAndReturnRequestTimeoutAsync(context);
+                        siblingCancelled = await WaitForCancellationAndReturnRequestTimeoutAsync(context);
                     };
                 });
 
@@ -1635,6 +1633,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             BundleHandler bundleHandler = CreateBundleHandler(logger);
 
             await Assert.ThrowsAsync<FhirTransactionFailedException>(() => bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), default));
+
+            // The sibling must be cancelled by the service after the failure, not time out on its own.
+            Assert.True(siblingCancelled, "The sibling entry did not observe the service-initiated cancellation.");
 
             JObject statistics = JObject.Parse(logger.Messages.Single(m => m.Contains("\"bundleStatistics\"", StringComparison.Ordinal)));
             Assert.Equal(numberOfEntries, statistics["errors"].Value<int>());
@@ -2134,6 +2135,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                 _mediator,
                 _router,
                 _bundleMetricHandler,
+                _hostApplicationLifetime,
                 logger ?? NullLogger<BundleHandler>.Instance);
         }
 

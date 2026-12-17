@@ -163,31 +163,6 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         }
 
         /// <summary>
-        /// Determines whether a bundle entry timed out because of the service, rather than being cancelled by the client.
-        /// An HTTP 408 entry is a service timeout when the service is shutting down, or when the client did not cancel the
-        /// bundle before the max bundle execution time.
-        /// </summary>
-        /// <param name="httpStatusCode">The final status code of the entry.</param>
-        /// <param name="bundleElapsedTime">The time elapsed since the bundle started processing.</param>
-        /// <param name="bundleConfiguration">The bundle configuration.</param>
-        /// <param name="cancellationToken">The bundle cancellation token.</param>
-        /// <param name="applicationStoppingToken">Token that is cancelled when the service starts shutting down.</param>
-        /// <returns><c>true</c> if the entry returned HTTP 408 and the client did not cancel it.</returns>
-        public static bool IsServiceTimeout(HttpStatusCode httpStatusCode, TimeSpan bundleElapsedTime, BundleConfiguration bundleConfiguration, CancellationToken cancellationToken, CancellationToken applicationStoppingToken = default)
-        {
-            EnsureArg.IsNotNull(bundleConfiguration, nameof(bundleConfiguration));
-
-            if (httpStatusCode != HttpStatusCode.RequestTimeout)
-            {
-                return false;
-            }
-
-            // During shutdown (for example, a rollout or scale-in), in-flight requests are aborted by the service, not the client.
-            return applicationStoppingToken.IsCancellationRequested
-                || !HasCancellationHappenedBeforeMaxExecutionTime(bundleElapsedTime, bundleConfiguration, cancellationToken);
-        }
-
-        /// <summary>
         /// Determines whether a transaction entry failed. An entry fails when its status isn't successful, or when its
         /// <c>response.outcome</c> has an error or fatal issue. A successful entry whose outcome has only information or warning
         /// issues, for example when the client sent <c>Prefer: return=OperationOutcome</c>, doesn't fail the transaction.

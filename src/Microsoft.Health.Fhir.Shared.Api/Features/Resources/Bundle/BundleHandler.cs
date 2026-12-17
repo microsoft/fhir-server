@@ -23,7 +23,6 @@ using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Http.Headers;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -164,6 +163,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             IMediator mediator,
             IRouter router,
             IBundleMetricHandler metricHandler,
+            IHostApplicationLifetime hostApplicationLifetime,
             ILogger<BundleHandler> logger)
             : this()
         {
@@ -189,6 +189,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             _modelInfoProvider = EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             _searchParameterOperations = EnsureArg.IsNotNull(searchParameterOperations, nameof(searchParameterOperations));
             _metricHandler = EnsureArg.IsNotNull(metricHandler, nameof(metricHandler));
+            _applicationStoppingToken = EnsureArg.IsNotNull(hostApplicationLifetime, nameof(hostApplicationLifetime)).ApplicationStopping;
 
             // Not all versions support the same enum values, so do the dictionary creation in the version specific partial.
             _requests = _verbExecutionOrder.ToDictionary(verb => verb, _ => new List<BundleHandlerInternalOperationExecutionContext>());
@@ -196,7 +197,6 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             _outerHttpContext = httpContextAccessor.HttpContext;
             _httpAuthenticationFeature = _outerHttpContext.Features.Get<IHttpAuthenticationFeature>();
             _requestServices = _outerHttpContext.RequestServices;
-            _applicationStoppingToken = _requestServices?.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
             _originalRequestBase = _outerHttpContext.Request.PathBase;
             _emptyRequestsOrder = new List<int>();
             _referenceIdDictionary = new ConcurrentDictionary<string, (string resourceId, string resourceType)>();

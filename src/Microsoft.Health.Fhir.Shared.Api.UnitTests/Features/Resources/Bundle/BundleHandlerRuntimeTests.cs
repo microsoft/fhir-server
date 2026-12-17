@@ -161,24 +161,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.False(result);
         }
 
-        [Theory]
-        [InlineData(HttpStatusCode.RequestTimeout, false, 1, 5, false, true)] // Timed out without client cancellation.
-        [InlineData(HttpStatusCode.RequestTimeout, true, 180, 100, false, true)] // Cancelled after the max execution time.
-        [InlineData(HttpStatusCode.RequestTimeout, true, 4, 5, false, false)] // Client cancelled before the max execution time.
-        [InlineData(HttpStatusCode.RequestTimeout, true, 4, 5, true, true)] // Aborted by service shutdown before the max execution time.
-        [InlineData(HttpStatusCode.BadRequest, false, 180, 100, true, false)] // Not a timeout.
-        public void GivenAnEntryStatus_WhenCheckingForServiceTimeout_ThenOnlyTimeoutsNotCausedByTheClientAreServiceTimeouts(HttpStatusCode httpStatusCode, bool isCancelled, int bundleElapsedTime, int maxExecutionTime, bool isApplicationStopping, bool expected)
-        {
-            var result = BundleHandlerRuntime.IsServiceTimeout(
-                httpStatusCode,
-                TimeSpan.FromSeconds(bundleElapsedTime),
-                new BundleConfiguration { MaxExecutionTimeInSeconds = maxExecutionTime },
-                new CancellationToken(canceled: isCancelled),
-                new CancellationToken(canceled: isApplicationStopping));
-
-            Assert.Equal(expected, result);
-        }
-
         [Fact]
         public async Task GetPrioritizedClientException_WhenMultipleExceptionsHappened_ThenPrioritizeExceptionsWithClientErrors()
         {
