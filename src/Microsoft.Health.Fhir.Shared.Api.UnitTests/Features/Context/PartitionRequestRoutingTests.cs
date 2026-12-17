@@ -48,28 +48,20 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
 {
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Web)]
-    public class PartitionRequestRoutingTests
+    public class PartitionRequestRoutingTests : IClassFixture<PartitionRequestRoutingTests.HostFixture>
     {
         private const string AuthenticationScheme = "PartitionTest";
+        private readonly HostFixture _fixture;
 
-        [Fact]
-        public async Task GivenPartitionRoute_WhenRequestingPatients_ThenPathsAreUnchangedAndPartitionIsARouteValue()
+        public PartitionRequestRoutingTests(HostFixture fixture)
         {
-            using var host = CreateHost(2, pathBase: "/fhir");
-            using var client = host.GetTestClient();
-
-            using var response = await client.GetAsync(new Uri("/fhir/partition/partition-a/Patient", UriKind.Relative));
-
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal("/partition/partition-a/Patient", Assert.Single(response.Headers.GetValues("X-Test-Path")));
-            Assert.Equal("/fhir", Assert.Single(response.Headers.GetValues("X-Test-PathBase")));
-            Assert.Equal("partition-a", Assert.Single(response.Headers.GetValues("X-Test-Route-Partition")));
+            _fixture = fixture;
         }
 
         [Fact]
         public async Task GivenProductionControllers_WhenPartitionsAreConfigured_ThenNamedRoutesAndAuthenticationRemainValid()
         {
-            using var host = CreateHost(2, securityEnabled: true, productionControllers: true);
+            var host = _fixture.GetHost(2, securityEnabled: true, productionControllers: true);
             using var client = host.GetTestClient();
             var links = host.Services.GetRequiredService<LinkGenerator>();
             var endpoints = host.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>().ToArray();
@@ -94,7 +86,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(2, "/partition/partition-a/Patient/_search", "http://localhost/partition/partition-a/")]
         public async Task GivenPostSearch_WhenRoutingRequest_ThenSearchTransformationPrecedesPartitionRouting(int partitionCount, string path, string baseUri)
         {
-            using var host = CreateHost(partitionCount);
+            var host = _fixture.GetHost(partitionCount);
             using var client = host.GetTestClient();
             using var content = new FormUrlEncodedContent(new[] { new KeyValuePair<string, string>("name", "Alice") });
 
@@ -110,7 +102,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(0, "/metadata", "http://localhost/")]
         public async Task GivenAbsoluteActionRoute_WhenRequestingMetadata_ThenControllerPrefixIsNotDuplicated(int partitionCount, string path, string baseUri)
         {
-            using var host = CreateHost(partitionCount);
+            var host = _fixture.GetHost(partitionCount);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -126,7 +118,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(1, "/fhir/partition/partition-a/Patient", "http://localhost/fhir/partition/partition-a/")]
         public async Task GivenPartitionRoute_WhenGeneratingResourceAndPagingLinks_ThenLinksRetainTheSelectedBase(int partitionCount, string path, string baseUri)
         {
-            using var host = CreateHost(partitionCount, pathBase: "/fhir");
+            var host = _fixture.GetHost(partitionCount, pathBase: "/fhir");
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -141,7 +133,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [Fact]
         public async Task GivenPartitionRequest_WhenResolvingNamedRoutes_ThenOnlyPartitionRoutesIncludeThePartition()
         {
-            using var host = CreateHost(2);
+            var host = _fixture.GetHost(2);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri("/partition/partition-a/Patient", UriKind.Relative));
@@ -156,7 +148,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/partition/partition-a")]
         public async Task GivenPartitionRoot_WhenPostingBundle_ThenRootActionIsMatched(string path)
         {
-            using var host = CreateHost(2);
+            var host = _fixture.GetHost(2);
             using var client = host.GetTestClient();
 
             using var response = await client.PostAsync(new Uri(path, UriKind.Relative), content: null);
@@ -170,7 +162,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(2)]
         public async Task GivenSecurityEnabled_WhenCredentialsAreMissingOrInvalid_ThenPartitionIdsCannotBeDistinguished(int partitionCount)
         {
-            using var host = CreateHost(partitionCount, securityEnabled: true);
+            var host = _fixture.GetHost(partitionCount, securityEnabled: true);
             using var client = host.GetTestClient();
 
             foreach (string path in new[] { "/partition/partition-a/Patient", "/partition/partition-b/Patient", "/partition/unknown/Patient", "/partition/PARTITION-A/Patient" })
@@ -203,7 +195,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(2, "/partition/unknown/Patient", HttpStatusCode.NotFound, null)]
         public async Task GivenAuthenticatedRequest_WhenResolvingPartition_ThenConfiguredPartitionIsRequired(int partitionCount, string path, HttpStatusCode status, string partitionId)
         {
-            using var host = CreateHost(partitionCount, securityEnabled: true);
+            var host = _fixture.GetHost(partitionCount, securityEnabled: true);
             using var client = host.GetTestClient();
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(path, UriKind.Relative));
             request.Headers.Add("Authorization", "Bearer valid");
@@ -222,7 +214,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/partition/PARTITION-A/Patient")]
         public async Task GivenAuthenticatedRequest_WhenPartitionIdIsUnrecognized_ThenResponseContainsOperationOutcome(string path)
         {
-            using var host = CreateHost(2, securityEnabled: true);
+            var host = _fixture.GetHost(2, securityEnabled: true);
             using var client = host.GetTestClient();
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(path, UriKind.Relative));
             request.Headers.Add("Authorization", "Bearer valid");
@@ -273,7 +265,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(2, "/partition/partition-a/Patient?name=Alice", "http://localhost/partition/partition-a/", "partition-a")]
         public async Task GivenConfiguredPartitions_WhenRequestingPatients_ThenRouteAndBaseUriArePartitionAware(int partitionCount, string path, string baseUri, string partitionId)
         {
-            using var host = CreateHost(partitionCount);
+            var host = _fixture.GetHost(partitionCount);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -300,7 +292,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/partition/partition-b/Patient", "partition-b")]
         public async Task GivenPartitionControllerEndpoints_WhenRoutingBundleEntry_ThenPartitionRouteIsMatched(string path, string partitionId)
         {
-            using var host = CreateHost(2);
+            var host = _fixture.GetHost(2);
             using var scope = host.Services.CreateScope();
             var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
             context.Request.Method = HttpMethods.Get;
@@ -338,7 +330,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/")]
         public async Task GivenMultiplePartitions_WhenPartitionIsMissingOrUnknown_ThenRequestIsRejected(string path)
         {
-            using var host = CreateHost(2);
+            var host = _fixture.GetHost(2);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -353,7 +345,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/partition/PARTITION-A/Patient")]
         public async Task GivenOnePartition_WhenExplicitPartitionIsMissingOrUnknown_ThenRequestIsRejected(string path)
         {
-            using var host = CreateHost(1);
+            var host = _fixture.GetHost(1);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -369,7 +361,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("partition")]
         public async Task GivenPartitionNamedAfterRoute_WhenRequestingPartition_ThenPartitionIsSelected(string partitionId)
         {
-            using var host = CreateHost(2, partitionId);
+            var host = _fixture.GetHost(2, partitionId);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri($"/partition/{partitionId}/Patient", UriKind.Relative));
@@ -382,7 +374,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [Fact]
         public async Task GivenExistingPathBase_WhenRequestingPartition_ThenBothPrefixesArePreserved()
         {
-            using var host = CreateHost(2, pathBase: "/fhir");
+            var host = _fixture.GetHost(2, pathBase: "/fhir");
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri("/fhir/partition/partition-a/Patient", UriKind.Relative));
@@ -391,6 +383,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
             Assert.Equal("http://localhost/fhir/partition/partition-a/", await response.Content.ReadAsStringAsync());
             Assert.Equal("http://localhost/fhir/partition/partition-a/Patient", Assert.Single(response.Headers.GetValues("X-Test-Link")));
             Assert.Equal("http://localhost/fhir/partition/partition-a/Patient", Assert.Single(response.Headers.GetValues("X-Test-Uri")));
+            Assert.Equal("/partition/partition-a/Patient", Assert.Single(response.Headers.GetValues("X-Test-Path")));
+            Assert.Equal("/fhir", Assert.Single(response.Headers.GetValues("X-Test-PathBase")));
+            Assert.Equal("partition-a", Assert.Single(response.Headers.GetValues("X-Test-Route-Partition")));
         }
 
         [Theory]
@@ -402,7 +397,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData(2, "/health/check/")]
         public async Task GivenConfiguredPartitions_WhenRequestingHealthCheckWithoutPartition_ThenHealthCheckIsAccessible(int partitionCount, string path)
         {
-            using var host = CreateHost(partitionCount);
+            var host = _fixture.GetHost(partitionCount);
             using var client = host.GetTestClient();
 
             using var response = await client.GetAsync(new Uri(path, UriKind.Relative));
@@ -416,7 +411,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [MemberData(nameof(ServiceAuthenticationRequests))]
         public async Task GivenConfiguredPartitions_WhenRequestingServiceAuthentication_ThenNoPartitionIsSelected(int partitionCount, string path, string method)
         {
-            using var host = CreateHost(partitionCount, securityEnabled: true);
+            var host = _fixture.GetHost(partitionCount, securityEnabled: true);
             using var client = host.GetTestClient();
             foreach (string credentials in new[] { null, "Bearer valid" })
             {
@@ -441,7 +436,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("AadSmartOnFhirProxy", "/AadSmartOnFhirProxy/callback/redirect")]
         public async Task GivenPartitionIdMatchingAuthenticationPrefix_WhenRequestingServiceAuthentication_ThenPathIsNotTreatedAsPartitionPrefix(string partitionId, string path)
         {
-            using var host = CreateHost(2, partitionId);
+            var host = _fixture.GetHost(2, partitionId);
             using var client = host.GetTestClient();
             using var request = new HttpRequestMessage(path == "/connect/token" ? HttpMethod.Post : HttpMethod.Get, new Uri(path, UriKind.Relative));
 
@@ -455,7 +450,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [Fact]
         public async Task GivenExistingPathBase_WhenRequestingServiceAuthentication_ThenServiceBaseUriIsPreserved()
         {
-            using var host = CreateHost(2, pathBase: "/fhir");
+            var host = _fixture.GetHost(2, pathBase: "/fhir");
             using var client = host.GetTestClient();
 
             using var response = await client.PostAsync(new Uri("/fhir/connect/token", UriKind.Relative), content: null);
@@ -472,7 +467,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
         [InlineData("/partition/partition-a/.well-known/smart-configuration", "GET")]
         public async Task GivenServiceWideEndpoint_WhenUsingPartitionPrefix_ThenServiceOperationIsNotExecuted(string path, string method)
         {
-            using var host = CreateHost(2);
+            var host = _fixture.GetHost(2);
             using var client = host.GetTestClient();
 
             using var request = new HttpRequestMessage(new HttpMethod(method), new Uri(path, UriKind.Relative));
@@ -595,6 +590,31 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
                         return Task.CompletedTask;
                     });
                 })).Start();
+        }
+
+        public sealed class HostFixture : IDisposable
+        {
+            private readonly Dictionary<(int PartitionCount, string FirstPartitionId, string PathBase, bool SecurityEnabled, bool ProductionControllers), IHost> _hosts = new();
+
+            public IHost GetHost(int partitionCount, string firstPartitionId = "partition-a", string pathBase = null, bool securityEnabled = false, bool productionControllers = false)
+            {
+                var key = (partitionCount, firstPartitionId, pathBase, securityEnabled, productionControllers);
+                if (!_hosts.TryGetValue(key, out var host))
+                {
+                    host = CreateHost(partitionCount, firstPartitionId, pathBase, securityEnabled, productionControllers);
+                    _hosts.Add(key, host);
+                }
+
+                return host;
+            }
+
+            public void Dispose()
+            {
+                foreach (var host in _hosts.Values)
+                {
+                    host.Dispose();
+                }
+            }
         }
 
         private sealed class PartitionControllerFeatureProvider : IApplicationFeatureProvider<ControllerFeature>
