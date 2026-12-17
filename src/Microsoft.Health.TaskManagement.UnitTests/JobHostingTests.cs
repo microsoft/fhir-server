@@ -10,6 +10,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.Health.Extensions.DependencyInjection;
+using Microsoft.Health.Fhir.Api.Features.BackgroundJobService;
+using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Messages.Search;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
@@ -40,6 +46,210 @@ namespace Microsoft.Health.JobManagement.UnitTests
                 new TestJobMetricFactory(),
                 _logger,
                 null));
+        }
+
+        [Fact]
+        public async Task GivenReindexHosting_WhenOrchestratorWaits_ThenProcessingCanStart()
+        {
+            // Arrange
+            var processingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOrchestrator = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var jobs = new ConcurrentQueue<JobInfo>(new[]
+            {
+                new JobInfo { Definition = JsonConvert.SerializeObject(new { TypeId = (int)JobType.ReindexOrchestrator }) },
+                new JobInfo { Definition = JsonConvert.SerializeObject(new { TypeId = (int)JobType.ReindexProcessing }) },
+            });
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync((byte)QueueType.Reindex, Arg.Any<string>(), Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ => Task.FromResult(jobs.TryDequeue(out var job) ? job : null));
+            var factory = new TestJobFactory(info => new TestJob(async _ =>
+            {
+                if (info.GetJobTypeId() == (int)JobType.ReindexOrchestrator)
+                {
+                    await releaseOrchestrator.Task;
+                }
+                else
+                {
+                    processingStarted.TrySetResult();
+                }
+
+                return "done";
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, _unpartitioned);
+            var scope = Substitute.For<IScoped<JobHosting>>();
+            scope.Value.Returns(host);
+            var hostFactory = Substitute.For<IScopeProvider<JobHosting>>();
+            hostFactory.Invoke().Returns(scope);
+            var service = new HostingBackgroundService(
+                hostFactory,
+                Options.Create(new TaskHostingConfiguration { PollingFrequencyInSeconds = 0 }),
+                Options.Create(new OperationsConfiguration { Reindex = new ReindexJobConfiguration { Enabled = true, MaxRunningTaskCount = 1 } }),
+                Substitute.For<ILogger<HostingBackgroundService>>());
+
+            // Act
+            await service.HandleAsync(new SearchParametersInitializedNotification(), CancellationToken.None);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                await processingStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            finally
+            {
+                releaseOrchestrator.TrySetResult();
+                await service.StopAsync(CancellationToken.None);
+                service.Dispose();
+            }
+
+            // Assert
+            Assert.True(processingStarted.Task.IsCompletedSuccessfully);
+        }
+
+        [Fact]
+        public async Task GivenOrchestratorsInMultiplePartitions_WhenTheyWaitForProcessing_ThenProcessingCanUseTheSlot()
+        {
+            // Arrange
+            var partitions = new TestJobPartitionProvider("a", "b");
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var orchestratorsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var processingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOrchestrators = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseProcessing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var queues = new Dictionary<string, ConcurrentQueue<JobInfo>>
+            {
+                ["a"] = new ConcurrentQueue<JobInfo>(new[] { new JobInfo { Definition = "orchestrator" }, new JobInfo { Definition = "processing" } }),
+                ["b"] = new ConcurrentQueue<JobInfo>(new[] { new JobInfo { Definition = "orchestrator" } }),
+            };
+            int runningOrchestrators = 0;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ => Task.FromResult(queues[partitions.Current].TryDequeue(out var job) ? job : null));
+            var factory = new TestJobFactory(info => new TestJob(async _ =>
+            {
+                if (info.Definition == "orchestrator")
+                {
+                    if (Interlocked.Increment(ref runningOrchestrators) == 2)
+                    {
+                        orchestratorsStarted.TrySetResult();
+                    }
+
+                    await releaseOrchestrators.Task;
+                }
+                else
+                {
+                    processingStarted.TrySetResult();
+                    await releaseProcessing.Task;
+                }
+
+                return "done";
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
+            {
+                PollingFrequencyInSeconds = 0,
+                IsSlotExempt = job => job.Definition == "orchestrator",
+            };
+
+            // Act
+            Task running = host.ExecuteAsync(0, 1, "test", cancellation);
+            try
+            {
+                await Task.WhenAll(orchestratorsStarted.Task, processingStarted.Task).WaitAsync(TimeSpan.FromSeconds(3));
+                releaseProcessing.TrySetResult();
+                cancellation.Cancel();
+                await Task.Delay(100);
+                Assert.False(running.IsCompleted);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                releaseOrchestrators.TrySetResult();
+                releaseProcessing.TrySetResult();
+                await running;
+            }
+
+            // Assert
+            Assert.Equal(2, runningOrchestrators);
+            Assert.True(processingStarted.Task.IsCompletedSuccessfully);
+        }
+
+        [Fact]
+        public async Task GivenAnExemptJobCompletes_WhenProcessingOccupiesTheSlot_ThenAnotherProcessingJobWaits()
+        {
+            // Arrange
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var firstProcessingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondProcessingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var orchestratorCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOrchestrator = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirstProcessing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var jobs = new ConcurrentQueue<JobInfo>(new[]
+            {
+                new JobInfo { Id = 1, Definition = "orchestrator" },
+                new JobInfo { Id = 2, Definition = "processing" },
+                new JobInfo { Id = 3, Definition = "processing" },
+            });
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ => Task.FromResult(jobs.TryDequeue(out var job) ? job : null));
+            queue.CompleteJobAsync(Arg.Any<JobInfo>(), true, Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    if (call.Arg<JobInfo>().Id == 1)
+                    {
+                        orchestratorCompleted.TrySetResult();
+                    }
+
+                    return Task.CompletedTask;
+                });
+            var factory = new TestJobFactory(info => new TestJob(async _ =>
+            {
+                if (info.Id == 1)
+                {
+                    await releaseOrchestrator.Task;
+                }
+                else if (info.Id == 2)
+                {
+                    firstProcessingStarted.TrySetResult();
+                    await releaseFirstProcessing.Task;
+                }
+                else
+                {
+                    secondProcessingStarted.TrySetResult();
+                }
+
+                return "done";
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, _unpartitioned)
+            {
+                PollingFrequencyInSeconds = 0,
+                IsSlotExempt = job => job.Definition == "orchestrator",
+            };
+
+            // Act
+            Task running = host.ExecuteAsync(0, 1, "test", cancellation);
+            try
+            {
+                await firstProcessingStarted.Task.WaitAsync(TimeSpan.FromSeconds(3000));
+                releaseOrchestrator.TrySetResult();
+                await orchestratorCompleted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await Task.Delay(100);
+                Assert.False(secondProcessingStarted.Task.IsCompleted);
+
+                releaseFirstProcessing.TrySetResult();
+                await secondProcessingStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            finally
+            {
+                cancellation.Cancel();
+                releaseOrchestrator.TrySetResult();
+                releaseFirstProcessing.TrySetResult();
+                await running;
+            }
+
+            // Assert
+            Assert.True(secondProcessingStarted.Task.IsCompletedSuccessfully);
         }
 
         [Fact]
@@ -179,7 +389,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
         public async Task GivenConcurrentSlots_WhenRecoveryIsDue_ThenEachPartitionSharesItsOwnRecoveryBudget()
         {
             var partitions = new TestJobPartitionProvider("a", "b");
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(1000));
             var initialPollsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseInitialPolls = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int initialPolls = 0;
@@ -212,8 +422,6 @@ namespace Microsoft.Health.JobManagement.UnitTests
                         {
                             initialPollsStarted.TrySetResult();
                         }
-
-                        await releaseInitialPolls.Task.WaitAsync(call.Arg<CancellationToken>());
                     }
 
                     return new JobInfo();
@@ -225,7 +433,11 @@ namespace Microsoft.Health.JobManagement.UnitTests
                     cancellation.Cancel();
                 }
 
-                return Task.FromResult("done");
+                return Task.Run(async () =>
+                    {
+                        await releaseInitialPolls.Task.WaitAsync(cancellation.Token);
+                        return "done";
+                    });
             }));
             var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, partitions)
             {
@@ -236,9 +448,9 @@ namespace Microsoft.Health.JobManagement.UnitTests
             Task running = host.ExecuteAsync(0, 2, "test", cancellation);
             try
             {
-                await initialPollsStarted.Task.WaitAsync(cancellation.Token);
-                await Task.Delay(TimeSpan.FromMilliseconds(1100), cancellation.Token);
-                releaseInitialPolls.TrySetResult();
+                await initialPollsStarted.Task.WaitAsync(cancellation.Token); // Wait for both partitions to start their initial polls
+                await Task.Delay(TimeSpan.FromMilliseconds(1100), cancellation.Token); // Wait for the recovery interval to elapse so that both partitions can check for timed out jobs
+                releaseInitialPolls.TrySetResult(); // Release the initial polls so that the recovery checks can complete and the test can finish
                 await running;
             }
             finally
@@ -589,6 +801,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             JobHosting jobHosting = new JobHosting(queueClient, factory, metricFactory, _logger, _unpartitioned);
             jobHosting.PollingFrequencyInSeconds = 0;
             jobHosting.JobHeartbeatTimeoutThresholdInSeconds = 1;
+            jobHosting.TimeoutJobRecoveryInterval = TimeSpan.FromSeconds(1);
 
             CancellationTokenSource tokenSource = new CancellationTokenSource();
 

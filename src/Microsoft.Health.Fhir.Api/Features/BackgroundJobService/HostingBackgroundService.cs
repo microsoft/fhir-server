@@ -107,6 +107,11 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
             host.PollingFrequencyInSeconds = _hostingConfiguration.PollingFrequencyInSeconds ?? host.PollingFrequencyInSeconds;
             host.JobHeartbeatIntervalInSeconds = _hostingConfiguration.TaskHeartbeatIntervalInSeconds ?? host.JobHeartbeatIntervalInSeconds;
             host.JobHeartbeatTimeoutThresholdInSeconds = _hostingConfiguration.TaskHeartbeatTimeoutThresholdInSeconds ?? host.JobHeartbeatTimeoutThresholdInSeconds;
+            if (queueConfig.Queue == QueueType.Reindex)
+            {
+                host.IsSlotExempt = job => job.GetJobTypeId() == (int)JobType.ReindexOrchestrator;
+            }
+
             await host.ExecuteAsync((byte)queueConfig.Queue, runningJobCount, Environment.MachineName, cancellationTokenSource);
         }
     }
