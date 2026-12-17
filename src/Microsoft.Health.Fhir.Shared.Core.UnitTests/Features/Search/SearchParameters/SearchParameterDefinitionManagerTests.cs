@@ -14,6 +14,7 @@ using Hl7.Fhir.Model;
 using Hl7.Fhir.Rest;
 using Hl7.Fhir.Serialization;
 using Medino;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
@@ -1427,6 +1428,140 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             await mediator.DidNotReceive().PublishAsync(
                 Arg.Any<Messages.Search.SearchParametersInitializedNotification>(),
                 Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenDataStoreSearchParameters_WhenInitialized_ThenStartProgressAndCompletionLogsAreEmittedWithElapsedTime()
+        {
+            var validParam = new SearchParameter()
+            {
+                Id = "custom-patient-log-test",
+                Url = "http://example.org/fhir/SearchParameter/custom-patient-log-test",
+                Type = Hl7.Fhir.Model.SearchParamType.String,
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?>() { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?>() { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Expression = "Patient.name",
+                Name = "custom-patient-log-test",
+                Code = "custom-patient-log-test",
+            };
+
+            var invalidParam = new SearchParameter()
+            {
+                Id = "custom-patient-invalid-log-test",
+                Url = "http://example.org/fhir/SearchParameter/custom-patient-invalid-log-test",
+                Type = Hl7.Fhir.Model.SearchParamType.String,
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?>() { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?>() { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Expression = null,
+                Name = "custom-patient-invalid-log-test",
+                Code = "custom-patient-invalid-log-test",
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == null), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(validParam, "page-2"));
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == "page-2"), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(invalidParam, null));
+
+            var logger = new CapturingLogger<SearchParameterDefinitionManager>();
+
+            var statusDataStore = Substitute.For<ISearchParameterStatusDataStore>();
+            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var definitionManager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                Substitute.For<IMediator>(),
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                statusDataStore.CreateMockScopeProvider(),
+                fhirDataStore.CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()))
+            {
+                LoadProgressLogInterval = TimeSpan.Zero,
+            };
+
+            await definitionManager.EnsureInitializedAsync(CancellationToken.None);
+
+            Assert.Contains(logger.Entries, l => l.Level == LogLevel.Information &&
+                l.Message.Contains("LoadSearchParamsFromDataStore: Starting loading search parameters from data store.", StringComparison.Ordinal));
+            Assert.Contains(logger.Entries, l => l.Level == LogLevel.Information &&
+                l.Message.Contains("LoadSearchParamsFromDataStore: In progress.", StringComparison.Ordinal) &&
+                l.Message.Contains("ElapsedMilliseconds=", StringComparison.Ordinal));
+            Assert.Contains(logger.Entries, l => l.Level == LogLevel.Information &&
+                l.Message.Contains("LoadSearchParamsFromDataStore: Total search parameters loaded = 1", StringComparison.Ordinal) &&
+                l.Message.Contains("Failed=1", StringComparison.Ordinal) &&
+                l.Message.Contains("Pages=2", StringComparison.Ordinal) &&
+                l.Message.Contains("ElapsedMilliseconds=", StringComparison.Ordinal));
+            Assert.DoesNotContain(logger.Entries, l => l.Message.Contains("Aborted loading search parameters", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task GivenDataStoreLoadAborts_WhenInitialized_ThenAbortedWarningLogIsEmitted()
+        {
+            var validParam = new SearchParameter()
+            {
+                Id = "custom-patient-abort-test",
+                Url = "http://example.org/fhir/SearchParameter/custom-patient-abort-test",
+                Type = Hl7.Fhir.Model.SearchParamType.String,
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?>() { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?>() { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Expression = "Patient.name",
+                Name = "custom-patient-abort-test",
+                Code = "custom-patient-abort-test",
+            };
+
+            var searchService = Substitute.For<ISearchService>();
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == null), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(validParam, "page-2"));
+            searchService.SearchAsync(Arg.Is<SearchOptions>(o => o.ContinuationToken == "page-2"), Arg.Any<CancellationToken>())
+                .Returns<SearchResult>(_ => throw new OperationCanceledException("Simulated cancellation"));
+
+            var logger = new CapturingLogger<SearchParameterDefinitionManager>();
+
+            var statusDataStore = Substitute.For<ISearchParameterStatusDataStore>();
+            var fhirDataStore = Substitute.For<IFhirDataStore>();
+            var definitionManager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                Substitute.For<IMediator>(),
+                searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                statusDataStore.CreateMockScopeProvider(),
+                fhirDataStore.CreateMockScopeProvider(),
+                logger,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => definitionManager.EnsureInitializedAsync(CancellationToken.None));
+
+            Assert.Contains(logger.Entries, l => l.Level == LogLevel.Warning &&
+                l.Message.Contains("LoadSearchParamsFromDataStore: Aborted loading search parameters.", StringComparison.Ordinal) &&
+                l.Message.Contains("Loaded=1", StringComparison.Ordinal) &&
+                l.Message.Contains("Pages=1", StringComparison.Ordinal) &&
+                l.Message.Contains("ElapsedMilliseconds=", StringComparison.Ordinal));
+            Assert.DoesNotContain(logger.Entries, l => l.Message.Contains("Total search parameters loaded", StringComparison.Ordinal));
+        }
+
+        private sealed class CapturingLogger<T> : ILogger<T>
+        {
+            public List<(LogLevel Level, string Message)> Entries { get; } = new();
+
+            public IDisposable BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+            {
+                Entries.Add((logLevel, formatter(state, exception)));
+            }
         }
     }
 }

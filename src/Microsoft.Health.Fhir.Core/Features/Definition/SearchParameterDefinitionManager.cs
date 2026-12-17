@@ -7,6 +7,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -102,6 +103,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         // TypeLookup: Resource type -> code -> ordered queue of definition URLs.
         internal ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> TypeLookup { get; set; }
+
+        internal TimeSpan LoadProgressLogInterval { get; set; } = TimeSpan.FromSeconds(5);
 
         public IEnumerable<SearchParameterInfo> AllSearchParameters => UrlLookup.Values;
 
@@ -402,49 +405,86 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             using IScoped<ISearchParameterStatusDataStore> statusDataStore = _searchParameterStatusDataStoreFactory.Invoke();
             using IScoped<IFhirDataStore> fhirDataStore = _fhirDataStoreFactory.Invoke();
 
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            long progressIntervalMs = (long)LoadProgressLogInterval.TotalMilliseconds;
+            long nextProgressLogElapsedMs = progressIntervalMs;
             string continuationToken = null;
             int totalLoaded = 0;
+            int totalFailed = 0;
+            int pages = 0;
+            bool completed = false;
             var composites = new List<ITypedElement>();
 
-            do
+            _logger.LogInformation("LoadSearchParamsFromDataStore: Starting loading search parameters from data store.");
+
+            try
             {
-                var searchOptions = new SearchOptions();
-                searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
-                searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
-                searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
-                searchOptions.MaxItemCount = 10;
-                searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
-                if (continuationToken != null)
+                do
                 {
-                    searchOptions.ContinuationToken = continuationToken;
-                }
-
-                var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
-                continuationToken = result?.ContinuationToken;
-
-                if (result?.Results != null)
-                {
-                    foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
+                    var searchOptions = new SearchOptions();
+                    searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
+                    searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
+                    searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
+                    searchOptions.MaxItemCount = 10;
+                    searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
+                    if (continuationToken != null)
                     {
-                        if (string.Equals(searchParam.Children("type").FirstOrDefault()?.Value as string, "composite", StringComparison.OrdinalIgnoreCase))
+                        searchOptions.ContinuationToken = continuationToken;
+                    }
+
+                    var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
+                    continuationToken = result?.ContinuationToken;
+
+                    if (result?.Results != null)
+                    {
+                        pages++;
+
+                        foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
                         {
-                            composites.Add(searchParam);
-                        }
-                        else
-                        {
-                            LoadSearchParameter(searchParam);
+                            if (string.Equals(searchParam.Children("type").FirstOrDefault()?.Value as string, "composite", StringComparison.OrdinalIgnoreCase))
+                            {
+                                composites.Add(searchParam);
+                            }
+                            else
+                            {
+                                LoadSearchParameter(searchParam);
+                            }
+
+                            LogProgressIfNeeded();
                         }
                     }
                 }
-            }
-            while (continuationToken != null);
+                while (continuationToken != null);
 
-            foreach (ITypedElement composite in composites)
+                foreach (ITypedElement composite in composites)
+                {
+                    LoadSearchParameter(composite);
+                    LogProgressIfNeeded();
+                }
+
+                completed = true;
+            }
+            finally
             {
-                LoadSearchParameter(composite);
+                if (completed)
+                {
+                    _logger.LogInformation(
+                        "LoadSearchParamsFromDataStore: Total search parameters loaded = {Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                        totalLoaded,
+                        totalFailed,
+                        pages,
+                        stopwatch.ElapsedMilliseconds);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "LoadSearchParamsFromDataStore: Aborted loading search parameters. Loaded={Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                        totalLoaded,
+                        totalFailed,
+                        pages,
+                        stopwatch.ElapsedMilliseconds);
+                }
             }
-
-            _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
 
             void LoadSearchParameter(ITypedElement searchParam)
             {
@@ -462,6 +502,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 }
                 catch (FhirException ex)
                 {
+                    totalFailed++;
                     var issueDetails = new StringBuilder();
                     foreach (OperationOutcomeIssue issue in ex.Issues)
                     {
@@ -472,7 +513,24 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 }
                 catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
                 {
+                    totalFailed++;
                     _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
+                }
+            }
+
+            void LogProgressIfNeeded()
+            {
+                long elapsedMs = stopwatch.ElapsedMilliseconds;
+                if (progressIntervalMs >= 0 && elapsedMs >= nextProgressLogElapsedMs)
+                {
+                    _logger.LogInformation(
+                        "LoadSearchParamsFromDataStore: In progress. Loaded={Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                        totalLoaded,
+                        totalFailed,
+                        pages,
+                        elapsedMs);
+
+                    nextProgressLogElapsedMs = elapsedMs + progressIntervalMs;
                 }
             }
         }

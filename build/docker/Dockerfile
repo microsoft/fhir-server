@@ -87,7 +87,7 @@ RUN dotnet publish /repo/src/Microsoft.Health.Fhir.${FHIR_VERSION}.Web/Microsoft
     ln -s "Microsoft.Health.Fhir.${FHIR_VERSION}.Web.dll" "/build/Microsoft.Health.Fhir.Web.dll"
 
 # Implicitly uses the target platform for the runtime image.
-FROM mcr.microsoft.com/dotnet/aspnet:11.0.1-azurelinux4.0-distroless-extra@sha256:f609e4de34a0de52dc83bc2b63abbd1dc3f092e8c17d4d1233eaad789c8b529e AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:11.0.1-azurelinux4.0-distroless-extra@sha256:7ff055961de19de6607a5bf9b206801a58012fff960dad00ac9b1cc4b0426206 AS runtime
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://+:8080
