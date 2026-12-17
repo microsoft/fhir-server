@@ -123,6 +123,196 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
             Assert.Equal(result, _comparer.CompareExpression(expression1, expression2, baseTypeExpression));
         }
 
+        [Fact]
+        public void GivenExpressions_WhenComparingRepeatedly_ThenEveryCallReturnsTheSameResult()
+        {
+            var cases = new (string X, string Y, int Result)[]
+            {
+                ("Patient.name", "Patient.name", 0),
+                ("Patient.name", "Patient.name | Patient.gender", -1),
+                ("Patient.name | Patient.gender", "Patient.name", 1),
+                ("Patient.name", "Patient.gender", int.MinValue),
+                ("Patient.name | Patient.name | Patient.gender", "Patient.name | Patient.gender", 1),
+                ("Patient.name | Patient.gender", "Patient.name | Patient.name | Patient.gender", -1),
+                ("Patient.name | Patient.name", "Patient.name | Patient.gender", 0),
+                ("Patient.name | Patient.gender", "Patient.name | Patient.name", int.MinValue),
+                ("Patient.name | Patient.name | Patient.gender", "Patient.name | Patient.name | Patient.gender", 0),
+            };
+
+            for (int round = 0; round < 3; round++)
+            {
+                foreach (var (x, y, result) in cases)
+                {
+                    Assert.Equal(result, _comparer.CompareExpression(x, y));
+                }
+            }
+        }
+
+        [Fact]
+        public void GivenRepeatedShortExpressions_WhenComparing_ThenParsedExpressionsAreReusedFromCache()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+            const string exprA = "Patient.name";
+            const string exprB = "Patient.name | Patient.gender";
+
+            Assert.Equal(-1, comparer.CompareExpression(exprA, exprB));
+            Assert.Equal(2, comparer.ExpressionParseCount);
+            Assert.Equal(2, comparer.CachedExpressionCount);
+            Assert.Equal(exprA.Length + exprB.Length, comparer.CachedTotalCharacters);
+            Assert.True(comparer.IsExpressionCached(exprA));
+            Assert.True(comparer.IsExpressionCached(exprB));
+
+            Assert.Equal(1, comparer.CompareExpression(exprB, exprA));
+            Assert.Equal(0, comparer.CompareExpression(exprA, exprA));
+            Assert.Equal(2, comparer.ExpressionParseCount);
+        }
+
+        [Fact]
+        public void GivenIdenticalInvalidExpressions_WhenComparing_ThenEveryCallThrowsAndLogsAnError()
+        {
+            var logger = Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>();
+            var comparer = new SearchParameterComparer(logger);
+
+            Assert.ThrowsAny<Exception>(() => comparer.CompareExpression("Patient..invalid", "Patient..invalid"));
+            Assert.ThrowsAny<Exception>(() => comparer.CompareExpression("Patient..invalid", "Patient..invalid"));
+
+            Assert.Equal(2, CountLogCalls(logger, LogLevel.Error));
+            Assert.Equal(0, comparer.CachedExpressionCount);
+            Assert.Equal(0, comparer.CachedTotalCharacters);
+        }
+
+        [Fact]
+        public void GivenMoreThanMaxCachedExpressionsSequentially_WhenComparing_ThenOldestEntriesAreEvictedAndCountStaysBounded()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+            const int overflow = 10;
+            int total = SearchParameterComparer.MaxCachedExpressions + overflow;
+
+            for (int i = 0; i < total; i++)
+            {
+                string expr = $"Patient.extension('http://example.org/ext-{i}').value";
+                Assert.Equal(0, comparer.CompareExpression(expr, expr));
+            }
+
+            Assert.Equal(SearchParameterComparer.MaxCachedExpressions, comparer.CachedExpressionCount);
+            Assert.True(comparer.CachedTotalCharacters <= SearchParameterComparer.MaxCachedTotalCharacters);
+
+            // Oldest entries were evicted FIFO; newest entries remain cached.
+            Assert.False(comparer.IsExpressionCached("Patient.extension('http://example.org/ext-0').value"));
+            Assert.False(comparer.IsExpressionCached($"Patient.extension('http://example.org/ext-{overflow - 1}').value"));
+            Assert.True(comparer.IsExpressionCached($"Patient.extension('http://example.org/ext-{overflow}').value"));
+            Assert.True(comparer.IsExpressionCached($"Patient.extension('http://example.org/ext-{total - 1}').value"));
+        }
+
+        [Fact]
+        public void GivenExpressionsExceedingTotalCharacterBudget_WhenComparing_ThenOldestEntriesAreEvictedWithinBudget()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+            const string prefix = "Patient.extension('";
+            const string suffix = "').value";
+            const int expressionLength = 3000;
+            int padLength = expressionLength - prefix.Length - suffix.Length - 4;
+
+            // 200 * 3000 = 600,000 chars > MaxCachedTotalCharacters (524,288), while well below MaxCachedExpressions (4096).
+            const int total = 200;
+            string firstExpression = null;
+            string lastExpression = null;
+
+            for (int i = 0; i < total; i++)
+            {
+                string expr = $"{prefix}{i:D4}{new string('a', padLength)}{suffix}";
+                Assert.Equal(expressionLength, expr.Length);
+                firstExpression ??= expr;
+                lastExpression = expr;
+
+                Assert.Equal(0, comparer.CompareExpression(expr, expr));
+            }
+
+            int maxFitting = SearchParameterComparer.MaxCachedTotalCharacters / expressionLength;
+            Assert.Equal(maxFitting, comparer.CachedExpressionCount);
+            Assert.Equal((long)maxFitting * expressionLength, comparer.CachedTotalCharacters);
+            Assert.True(comparer.CachedTotalCharacters <= SearchParameterComparer.MaxCachedTotalCharacters);
+            Assert.False(comparer.IsExpressionCached(firstExpression));
+            Assert.True(comparer.IsExpressionCached(lastExpression));
+        }
+
+        [Fact]
+        public void GivenManyUniqueExpressionsAcrossThreads_WhenComparingConcurrently_ThenResultsAreConsistent()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+
+            // Exceed the 4096-entry cache capacity across concurrent threads to exercise FIFO eviction under concurrency.
+            System.Threading.Tasks.Parallel.For(0, 5000, i =>
+            {
+                string exprA = $"Patient.extension('http://example.org/ext-{i}').value";
+                string exprB = $"Patient.extension('http://example.org/ext-{i}').value | Patient.name";
+                Assert.Equal(0, comparer.CompareExpression(exprA, exprA));
+                Assert.Equal(-1, comparer.CompareExpression(exprA, exprB));
+                Assert.Equal(1, comparer.CompareExpression(exprB, exprA));
+            });
+
+            Assert.True(comparer.CachedExpressionCount <= SearchParameterComparer.MaxCachedExpressions);
+            Assert.True(comparer.CachedTotalCharacters <= SearchParameterComparer.MaxCachedTotalCharacters);
+        }
+
+        [Fact]
+        public void GivenExpressionsAtAndExceedingCacheLengthLimit_WhenComparing_ThenOversizedExpressionIsNotCached()
+        {
+            var comparer = new SearchParameterComparer(Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>());
+            const string prefix = "Patient.extension('";
+            const string suffix = "').value";
+            string exactLimit = $"{prefix}{new string('a', SearchParameterComparer.MaxCachedExpressionLength - prefix.Length - suffix.Length)}{suffix}";
+            string overLimit = $"{prefix}{new string('b', SearchParameterComparer.MaxCachedExpressionLength + 1 - prefix.Length - suffix.Length)}{suffix}";
+
+            Assert.Equal(SearchParameterComparer.MaxCachedExpressionLength, exactLimit.Length);
+            Assert.Equal(SearchParameterComparer.MaxCachedExpressionLength + 1, overLimit.Length);
+
+            // An expression of length MaxCachedExpressionLength + 1 (4097) is evaluated correctly and never cached.
+            Assert.Equal(0, comparer.CompareExpression(overLimit, overLimit));
+            Assert.Equal(0, comparer.CompareExpression(overLimit, overLimit));
+            Assert.False(comparer.IsExpressionCached(overLimit));
+            Assert.Equal(0, comparer.CachedExpressionCount);
+            Assert.Equal(0, comparer.CachedTotalCharacters);
+            Assert.Equal(4, comparer.ExpressionParseCount);
+
+            // An expression of exact length MaxCachedExpressionLength (4096) is cached and reused.
+            Assert.Equal(0, comparer.CompareExpression(exactLimit, exactLimit));
+            Assert.Equal(0, comparer.CompareExpression(exactLimit, exactLimit));
+            Assert.True(comparer.IsExpressionCached(exactLimit));
+            Assert.Equal(1, comparer.CachedExpressionCount);
+            Assert.Equal(exactLimit.Length, comparer.CachedTotalCharacters);
+            Assert.Equal(5, comparer.ExpressionParseCount);
+
+            // Also verify multi-clause oversized expressions (> 4096 chars) produce accurate comparison results without caching.
+            string longBase = string.Join(" | ", Enumerable.Range(0, 120).Select(i => $"Patient.extension('http://example.org/long-expression-segment-{i}').value"));
+            string longSuperset = longBase + " | Patient.name";
+            string longDisjoint = string.Join(" | ", Enumerable.Range(120, 120).Select(i => $"Patient.extension('http://example.org/long-expression-segment-{i}').value"));
+
+            Assert.True(longBase.Length > SearchParameterComparer.MaxCachedExpressionLength);
+            Assert.Equal(0, comparer.CompareExpression(longBase, longBase));
+            Assert.Equal(-1, comparer.CompareExpression(longBase, longSuperset));
+            Assert.Equal(1, comparer.CompareExpression(longSuperset, longBase));
+            Assert.Equal(int.MinValue, comparer.CompareExpression(longBase, longDisjoint));
+            Assert.False(comparer.IsExpressionCached(longBase));
+            Assert.False(comparer.IsExpressionCached(longSuperset));
+            Assert.False(comparer.IsExpressionCached(longDisjoint));
+            Assert.Equal(1, comparer.CachedExpressionCount);
+        }
+
+        [Fact]
+        public void GivenInformationLogging_WhenComparingExpressions_ThenNoInformationLogIsWritten()
+        {
+            var logger = Substitute.For<ILogger<ISearchParameterComparer<SearchParameterInfo>>>();
+            logger.IsEnabled(Arg.Is<LogLevel>(l => l >= LogLevel.Information)).Returns(true);
+            var comparer = new SearchParameterComparer(logger);
+
+            comparer.CompareExpression("Patient.name | Patient.gender", "Patient.name");
+            comparer.CompareExpression("Patient.name", "Patient.name");
+
+            Assert.Equal(0, CountLogCalls(logger, LogLevel.Information));
+            Assert.Equal(0, CountLogCalls(logger, LogLevel.Debug));
+        }
+
         [Theory]
         [MemberData(nameof(GetCompareSearchParameterData))]
         public void GivenSearchParameters_WhenComparing_ThenCorrectResultShouldBeReturn(
@@ -1143,6 +1333,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Search.SearchPara
             {
                 yield return d;
             }
+        }
+
+        private static int CountLogCalls(ILogger logger, LogLevel level)
+        {
+            return logger.ReceivedCalls()
+                .Count(c => c.GetMethodInfo().Name == nameof(ILogger.Log) && (LogLevel)c.GetArguments()[0] == level);
         }
 
         private void DebugOutput(string message)

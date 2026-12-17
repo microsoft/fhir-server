@@ -7,6 +7,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -102,6 +103,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
         // TypeLookup: Resource type -> code -> ordered queue of definition URLs.
         internal ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> TypeLookup { get; set; }
+
+        internal TimeSpan LoadProgressLogInterval { get; set; } = TimeSpan.FromSeconds(5);
 
         public IEnumerable<SearchParameterInfo> AllSearchParameters => UrlLookup.Values;
 
@@ -381,61 +384,110 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             using IScoped<ISearchParameterStatusDataStore> statusDataStore = _searchParameterStatusDataStoreFactory.Invoke();
             using IScoped<IFhirDataStore> fhirDataStore = _fhirDataStoreFactory.Invoke();
 
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            long progressIntervalMs = (long)LoadProgressLogInterval.TotalMilliseconds;
+            long nextProgressLogElapsedMs = progressIntervalMs;
             string continuationToken = null;
             int totalLoaded = 0;
+            int totalFailed = 0;
+            int pages = 0;
+            bool completed = false;
 
-            do
+            _logger.LogInformation("LoadSearchParamsFromDataStore: Starting loading search parameters from data store.");
+
+            try
             {
-                var searchOptions = new SearchOptions();
-                searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
-                searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
-                searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
-                searchOptions.MaxItemCount = 10;
-                searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
-                if (continuationToken != null)
+                do
                 {
-                    searchOptions.ContinuationToken = continuationToken;
-                }
-
-                var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
-                continuationToken = result?.ContinuationToken;
-
-                if (result?.Results != null)
-                {
-                    foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
+                    var searchOptions = new SearchOptions();
+                    searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
+                    searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
+                    searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
+                    searchOptions.MaxItemCount = 10;
+                    searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
+                    if (continuationToken != null)
                     {
-                        try
-                        {
-                            SearchParameterDefinitionBuilder.Build(
-                                new List<ITypedElement>() { searchParam },
-                                UrlLookup,
-                                TypeLookup,
-                                _modelInfoProvider,
-                                _searchParameterComparer,
-                                _logger);
+                        searchOptions.ContinuationToken = continuationToken;
+                    }
 
-                            totalLoaded++;
-                        }
-                        catch (FhirException ex)
+                    var result = await search.Value.SearchAsync(searchOptions, cancellationToken);
+                    continuationToken = result?.ContinuationToken;
+
+                    if (result?.Results != null)
+                    {
+                        pages++;
+
+                        foreach (var searchParam in result.Results.Select(_ => _.Resource.RawResource.ToITypedElement(_modelInfoProvider)))
                         {
-                            var issueDetails = new StringBuilder();
-                            foreach (OperationOutcomeIssue issue in ex.Issues)
+                            try
                             {
-                                issueDetails.Append(issue.Diagnostics).Append("; ");
+                                SearchParameterDefinitionBuilder.Build(
+                                    new List<ITypedElement>() { searchParam },
+                                    UrlLookup,
+                                    TypeLookup,
+                                    _modelInfoProvider,
+                                    _searchParameterComparer,
+                                    _logger);
+
+                                totalLoaded++;
+                            }
+                            catch (FhirException ex)
+                            {
+                                totalFailed++;
+                                var issueDetails = new StringBuilder();
+                                foreach (OperationOutcomeIssue issue in ex.Issues)
+                                {
+                                    issueDetails.Append(issue.Diagnostics).Append("; ");
+                                }
+
+                                _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
+                            }
+                            catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
+                            {
+                                totalFailed++;
+                                _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
                             }
 
-                            _logger.LogWarning(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store. Issues: {Issues}", searchParam.GetStringScalar("url"), issueDetails.ToString());
-                        }
-                        catch (Exception ex) when (!(ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException))
-                        {
-                            _logger.LogError(ex, "LoadSearchParamsFromDataStore: Error loading search parameter {Url} from data store.", searchParam.GetStringScalar("url"));
+                            long elapsedMs = stopwatch.ElapsedMilliseconds;
+                            if (progressIntervalMs >= 0 && elapsedMs >= nextProgressLogElapsedMs)
+                            {
+                                _logger.LogInformation(
+                                    "LoadSearchParamsFromDataStore: In progress. Loaded={Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                                    totalLoaded,
+                                    totalFailed,
+                                    pages,
+                                    elapsedMs);
+
+                                nextProgressLogElapsedMs = elapsedMs + progressIntervalMs;
+                            }
                         }
                     }
                 }
-            }
-            while (continuationToken != null);
+                while (continuationToken != null);
 
-            _logger.LogInformation($"LoadSearchParamsFromDataStore: Total search parameters loaded = {totalLoaded}");
+                completed = true;
+            }
+            finally
+            {
+                if (completed)
+                {
+                    _logger.LogInformation(
+                        "LoadSearchParamsFromDataStore: Total search parameters loaded = {Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                        totalLoaded,
+                        totalFailed,
+                        pages,
+                        stopwatch.ElapsedMilliseconds);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "LoadSearchParamsFromDataStore: Aborted loading search parameters. Loaded={Loaded}, Failed={Failed}, Pages={Pages}, ElapsedMilliseconds={ElapsedMilliseconds}",
+                        totalLoaded,
+                        totalFailed,
+                        pages,
+                        stopwatch.ElapsedMilliseconds);
+                }
+            }
         }
 
         private bool TryGetFromTypeLookup(string resourceType, string code, out SearchParameterInfo searchParameter)
