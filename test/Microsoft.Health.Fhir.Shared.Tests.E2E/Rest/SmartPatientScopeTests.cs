@@ -376,6 +376,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
         [HttpIntegrationFixtureArgumentSets(DataStore.SqlServer, Format.Json)]
         public async Task GivenObservationWithDotSegmentPerformerReference_WhenSearchingWithoutSmartScopes_ThenItIsFoundByTheResolvedPatient()
         {
+            Assert.SkipWhen(!_fixture.IsUsingInProcTestServer, "Requires in-proc development identity provider to issue SMART scopes.");
             var writer = _fixture.TestFhirClient.CreateClientForClientApplication(TestApplications.AdminUser);
             var resources = new List<Resource>();
 
