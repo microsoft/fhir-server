@@ -840,6 +840,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         [InlineData(HttpStatusCode.Forbidden, true)]
         [InlineData(HttpStatusCode.BadRequest, true)]
         [InlineData(HttpStatusCode.NotFound, true)]
+        [InlineData(HttpStatusCode.Conflict, true)]
         [InlineData(HttpStatusCode.PreconditionFailed, false)]
         [InlineData(HttpStatusCode.InternalServerError, false)]
         public async Task GivenDestinationConnectionFailure_WhenExportProcessingExecutes_ThenFailureClassificationIsPreserved(HttpStatusCode statusCode, bool isCustomerCaused)

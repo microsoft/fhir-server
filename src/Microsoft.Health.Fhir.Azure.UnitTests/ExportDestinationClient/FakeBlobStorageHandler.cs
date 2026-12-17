@@ -54,6 +54,11 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
         public bool FailGetPropertiesTransport { get; set; }
 
         /// <summary>
+        /// Gets or sets a value indicating whether every request fails DNS resolution, as if the storage account does not exist.
+        /// </summary>
+        public bool FailNameResolution { get; set; }
+
+        /// <summary>
         /// Gets the If-Match header of every commit request, in order, or null when a request had none.
         /// </summary>
         public List<string> CommitIfMatchHeaders { get; } = new List<string>();
@@ -101,6 +106,11 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (FailNameResolution)
+            {
+                throw new HttpRequestException(HttpRequestError.NameResolutionError, "Name or service not known (fakeaccount.blob.core.windows.net:443)");
+            }
+
             return Task.FromResult(Send(request, cancellationToken));
         }
 
