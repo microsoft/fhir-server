@@ -19,6 +19,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
 {
     internal class FhirJsonInputFormatter : TextInputFormatter
     {
+        /// <summary>
+        /// <see cref="HttpContext.Items"/> key for a bundle entry resource that is bound instead of the request body.
+        /// </summary>
+        internal static readonly object BundleEntryResourceKey = new object();
+
         private readonly FhirJsonParser _parser;
         private readonly IArrayPool<char> _charPool;
 
@@ -54,6 +59,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Formatters
         {
             EnsureArg.IsNotNull(context, nameof(context));
             EnsureArg.IsNotNull(encoding, nameof(encoding));
+
+            if (context.HttpContext.Items.TryGetValue(BundleEntryResourceKey, out object bundleEntryResource) && bundleEntryResource is Resource entryResource)
+            {
+                // Handlers modify the bound resource, so each attempt (including a 429 retry) gets its own copy.
+                return await InputFormatterResult.SuccessAsync((Resource)entryResource.DeepCopy());
+            }
 
             var request = context.HttpContext.Request;
 

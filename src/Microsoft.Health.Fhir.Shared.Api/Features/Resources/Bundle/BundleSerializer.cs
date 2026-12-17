@@ -8,14 +8,19 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
+using EnsureThat;
+using Hl7.Fhir.Serialization;
 using Hl7.Fhir.Utility;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Shared.Core.Features.Search;
 
 namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 {
     public class BundleSerializer
     {
+        private readonly FhirJsonSerializer _fhirJsonSerializer;
+
         private readonly JsonWriterOptions _writerOptions = new JsonWriterOptions
         {
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -27,19 +32,65 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             Indented = true,
         };
 
-        public BundleSerializer()
+        /// <summary>
+        /// Initializes a new instance of the <see cref="BundleSerializer"/> class.
+        /// </summary>
+        /// <param name="fhirJsonSerializer">The serializer for entry resources that are not raw and for response outcomes.</param>
+        public BundleSerializer(FhirJsonSerializer fhirJsonSerializer)
         {
+            _fhirJsonSerializer = EnsureArg.IsNotNull(fhirJsonSerializer, nameof(fhirJsonSerializer));
+        }
+
+        /// <summary>
+        /// Determines whether <paramref name="bundle"/> can be written by <see cref="Serialize"/> without losing any element.
+        /// </summary>
+        /// <param name="bundle">The bundle to check.</param>
+        /// <returns>True when every entry is raw, or when a batch/transaction response only contains raw entries and regular entries without extra elements.</returns>
+        public static bool CanSerialize(Hl7.Fhir.Model.Bundle bundle)
+        {
+            EnsureArg.IsNotNull(bundle, nameof(bundle));
+
+            if (bundle.Entry.All(x => x is RawBundleEntryComponent { ResourceElement: not null }))
+            {
+                return true;
+            }
+
+            if (bundle.Type is not (Hl7.Fhir.Model.Bundle.BundleType.BatchResponse or Hl7.Fhir.Model.Bundle.BundleType.TransactionResponse))
+            {
+                return false;
+            }
+
+            if (bundle.Meta != null || bundle.Identifier != null || bundle.Timestamp != null || bundle.Signature != null)
+            {
+                return false;
+            }
+
+            if (bundle.ImplicitRules != null || bundle.Language != null || bundle.Link.Count > 0)
+            {
+                return false;
+            }
+
+            return bundle.Entry.All(CanWriteBatchOrTransactionEntry);
         }
 
         public async Task Serialize(Hl7.Fhir.Model.Bundle bundle, Stream outputStream, bool pretty = false)
         {
+            if (!CanSerialize(bundle))
+            {
+                throw new ArgumentException("BundleSerializer can only be used when all Entry elements are of type RawBundleEntryComponent, or for batch/transaction responses without unsupported elements.", nameof(bundle));
+            }
+
             await using Utf8JsonWriter writer = new Utf8JsonWriter(outputStream, pretty ? _indentedWriterOptions : _writerOptions);
             await using StreamWriter streamWriter = new StreamWriter(outputStream, leaveOpen: true);
 
             writer.WriteStartObject();
 
             writer.WriteString("resourceType", bundle.TypeName);
-            writer.WriteString("id", bundle.Id);
+
+            if (bundle.Id != null)
+            {
+                writer.WriteString("id", bundle.Id);
+            }
 
             SerializeMetadata();
 
@@ -94,60 +145,76 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     writer.WriteStartArray("entry");
                     foreach (var entry in bundle.Entry)
                     {
-                        if (!(entry is RawBundleEntryComponent rawBundleEntry))
-                        {
-                            throw new ArgumentException("BundleSerializer can only be used when all Entry elements are of type RawBundleEntryComponent.", nameof(bundle));
-                        }
+                        RawResourceElement resourceElement = (entry as RawBundleEntryComponent)?.ResourceElement;
 
                         bool wroteFullUrl = false;
                         writer.WriteStartObject();
 
-                        if (!string.IsNullOrEmpty(rawBundleEntry.FullUrl))
+                        if (!string.IsNullOrEmpty(entry.FullUrl))
                         {
-                            writer.WriteString("fullUrl", rawBundleEntry.FullUrl);
-                            await writer.FlushAsync();
-                            await streamWriter.WriteAsync(",");
+                            writer.WriteString("fullUrl", entry.FullUrl);
                             wroteFullUrl = true;
                         }
 
-                        await writer.FlushAsync();
-                        await streamWriter.WriteAsync("\"resource\":");
-                        await streamWriter.FlushAsync();
-
-                        await rawBundleEntry.ResourceElement.SerializeToStreamAsUtf8Json(outputStream);
-
-                        if (!wroteFullUrl && (rawBundleEntry?.Search?.Mode != null || rawBundleEntry.Request != null || rawBundleEntry.Response != null))
+                        if (resourceElement != null)
                         {
-                            // If fullUrl was written, the Utf8JsonWriter knows it needs to write a comma before the next property since a comma is needed, and will do so.
-                            // If fullUrl wasn't written, since we are writing resource in a separate writer, we need to add this comma manually.
-                            await streamWriter.WriteAsync(",");
+                            await writer.FlushAsync();
+
+                            if (wroteFullUrl)
+                            {
+                                await streamWriter.WriteAsync(",");
+                            }
+
+                            await streamWriter.WriteAsync("\"resource\":");
                             await streamWriter.FlushAsync();
+
+                            await resourceElement.SerializeToStreamAsUtf8Json(outputStream);
+
+                            if (!wroteFullUrl && (entry.Search?.Mode != null || entry.Request != null || entry.Response != null))
+                            {
+                                // If fullUrl was written, the Utf8JsonWriter knows it needs to write a comma before the next property since a comma is needed, and will do so.
+                                // If fullUrl wasn't written, since we are writing resource in a separate writer, we need to add this comma manually.
+                                await streamWriter.WriteAsync(",");
+                                await streamWriter.FlushAsync();
+                            }
+                        }
+                        else if (entry.Resource != null)
+                        {
+                            writer.WritePropertyName("resource");
+                            writer.WriteRawValue(await _fhirJsonSerializer.SerializeToStringAsync(entry.Resource), skipInputValidation: true);
                         }
 
-                        if (rawBundleEntry?.Search?.Mode != null)
+                        if (entry.Search?.Mode != null)
                         {
                             writer.WriteStartObject("search");
-                            writer.WriteString("mode", rawBundleEntry.Search?.Mode?.GetLiteral());
+                            writer.WriteString("mode", entry.Search.Mode.Value.GetLiteral());
                             writer.WriteEndObject();
                         }
 
-                        if (rawBundleEntry.Request != null)
+                        if (entry.Request != null)
                         {
                             writer.WriteStartObject("request");
 
-                            writer.WriteString("method", rawBundleEntry.Request.Method.GetLiteral());
-                            writer.WriteString("url", rawBundleEntry.Request.Url);
+                            writer.WriteString("method", entry.Request.Method.GetLiteral());
+                            writer.WriteString("url", entry.Request.Url);
 
                             writer.WriteEndObject();
                         }
 
-                        if (rawBundleEntry.Response != null)
+                        if (entry.Response != null)
                         {
                             writer.WriteStartObject("response");
 
-                            writer.WriteString("status", rawBundleEntry.Response.Status);
-                            writer.WriteString("etag", rawBundleEntry.Response.Etag);
-                            writer.WriteString("lastModified", rawBundleEntry.Response.LastModified?.ToInstantString());
+                            WriteStringIfNotNull("status", entry.Response.Status);
+                            WriteStringIfNotNull("location", entry.Response.Location);
+                            WriteStringIfNotNull("etag", entry.Response.Etag);
+                            WriteStringIfNotNull("lastModified", entry.Response.LastModified?.ToInstantString());
+
+                            if (entry.Response.Outcome != null)
+                            {
+                                writer.WritePropertyName("outcome");
+                                writer.WriteRawValue(await _fhirJsonSerializer.SerializeToStringAsync(entry.Response.Outcome), skipInputValidation: true);
+                            }
 
                             writer.WriteEndObject();
                         }
@@ -158,6 +225,36 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     writer.WriteEndArray();
                 }
             }
+
+            void WriteStringIfNotNull(string propertyName, string value)
+            {
+                if (value != null)
+                {
+                    writer.WriteString(propertyName, value);
+                }
+            }
+        }
+
+        private static bool CanWriteBatchOrTransactionEntry(Hl7.Fhir.Model.Bundle.EntryComponent entry)
+        {
+            if (entry == null || entry.Search != null || entry.Request != null || entry.ElementId != null)
+            {
+                return false;
+            }
+
+            if (entry.Link.Count > 0 || entry.Extension.Count > 0 || entry.ModifierExtension.Count > 0)
+            {
+                return false;
+            }
+
+            if (entry is RawBundleEntryComponent rawEntry && (rawEntry.ResourceElement == null || rawEntry.Resource != null))
+            {
+                return false;
+            }
+
+            Hl7.Fhir.Model.Bundle.ResponseComponent response = entry.Response;
+            return response == null ||
+                (response.Extension.Count == 0 && response.ModifierExtension.Count == 0 && response.ElementId == null);
         }
     }
 }

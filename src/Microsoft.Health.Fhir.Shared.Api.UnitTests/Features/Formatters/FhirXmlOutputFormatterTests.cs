@@ -157,6 +157,40 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Formatters
             return result;
         }
 
+        [Theory]
+        [InlineData(null)]
+        [InlineData("?_elements=identifier")]
+        [InlineData("?_summary=true")]
+        public async Task GivenABatchResponseWithARawEntry_WhenWritingXml_ThenOutputMatchesThePocoBundle(string query)
+        {
+            var observation = (Observation)Resources[0].DeepCopy();
+            observation.VersionId = "1";
+            observation.Meta.LastUpdated = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+            observation.Status = ObservationStatus.Final;
+            observation.Code = new CodeableConcept { Text = "heart rate" };
+            observation.Identifier.Add(new Identifier("http://example.org", "obs-1"));
+            string json = new FhirJsonSerializer().SerializeToString(observation);
+            Assert.True(Microsoft.Health.Fhir.Api.Features.Resources.Bundle.RawBundleEntryResourceReader.TryCreate(Encoding.UTF8.GetBytes(json), json, out RawResourceElement element));
+
+            var response = new ResponseComponent { Status = "201" };
+            var rawBundle = new Hl7.Fhir.Model.Bundle { Type = BundleType.BatchResponse, Entry = { new RawBundleEntryComponent(element) { Response = response } } };
+            var pocoBundle = new Hl7.Fhir.Model.Bundle { Type = BundleType.BatchResponse, Entry = { new EntryComponent { Resource = observation, Response = response } } };
+
+            Assert.Equal(await WriteXml(pocoBundle, query), await WriteXml(rawBundle, query));
+
+            static async System.Threading.Tasks.Task<string> WriteXml(Hl7.Fhir.Model.Bundle bundle, string query)
+            {
+                using var writer = new StringWriter(new StringBuilder());
+                var httpContext = new DefaultHttpContext();
+                httpContext.Request.QueryString = new QueryString(query);
+                httpContext.Response.Body = new MemoryStream();
+                var formatter = new FhirXmlOutputFormatter(new FhirXmlSerializer(), Deserializers.ResourceDeserializer, ModelInfoProvider.Instance);
+
+                await formatter.WriteResponseBodyAsync(new OutputFormatterWriteContext(httpContext, (_, _) => writer, typeof(Hl7.Fhir.Model.Bundle), bundle), Encoding.UTF8);
+                return writer.ToString();
+            }
+        }
+
         private static async Task Run(
             bool bundle,
             bool raw,

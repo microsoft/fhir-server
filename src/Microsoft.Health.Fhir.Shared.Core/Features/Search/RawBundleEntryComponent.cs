@@ -25,6 +25,15 @@ namespace Microsoft.Health.Fhir.Shared.Core.Features.Search
             _isDeleted = resourceWrapper.IsDeleted;
         }
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="RawBundleEntryComponent"/> class for a resource that is already serialized.
+        /// </summary>
+        /// <param name="resourceElement">The raw resource.</param>
+        public RawBundleEntryComponent(RawResourceElement resourceElement)
+        {
+            ResourceElement = EnsureArg.IsNotNull(resourceElement, nameof(resourceElement));
+        }
+
         public RawResourceElement ResourceElement { get; set; }
 
         public override IDeepCopyable DeepCopy()

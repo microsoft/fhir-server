@@ -33,10 +33,8 @@ using Microsoft.Health.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Api.Features.Bundle;
 using Microsoft.Health.Fhir.Api.Features.ContentTypes;
 using Microsoft.Health.Fhir.Api.Features.Exceptions;
-using Microsoft.Health.Fhir.Api.Features.Headers;
-#if !STU3
 using Microsoft.Health.Fhir.Api.Features.Formatters;
-#endif
+using Microsoft.Health.Fhir.Api.Features.Headers;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -55,6 +53,7 @@ using Microsoft.Health.Fhir.Core.Logging.Metrics;
 using Microsoft.Health.Fhir.Core.Messages.Bundle;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.Registration;
+using Microsoft.Health.Fhir.Shared.Core.Features.Search;
 using Microsoft.Health.Fhir.ValueSets;
 using static Hl7.Fhir.Model.Bundle;
 using Task = System.Threading.Tasks.Task;
@@ -630,7 +629,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     apiCallResults[status].Add(new BundleSubCallMetricData()
                     {
                         FhirOperation = "Bundle Sub Call",
-                        ResourceType = entry.Resource?.TypeName,
+                        ResourceType = (entry as RawBundleEntryComponent)?.ResourceElement?.InstanceType ?? entry.Resource?.TypeName,
                     });
                 }
             }
@@ -773,10 +772,22 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 
                 if (entry.Resource != null)
                 {
-                    var memoryStream = new MemoryStream(await _fhirJsonSerializer.SerializeToBytesAsync(entry.Resource));
-                    memoryStream.Seek(0, SeekOrigin.Begin);
-                    httpContext.Request.Body = memoryStream;
-                    resourceSizeInBytes = memoryStream.Length;
+                    if (UnrecognizedCodeDetector.HasUnrecognizedCode(entry.Resource))
+                    {
+                        // The strict parser rejects this entry with the same error as a single request.
+                        var memoryStream = new MemoryStream(await _fhirJsonSerializer.SerializeToBytesAsync(entry.Resource));
+                        memoryStream.Seek(0, SeekOrigin.Begin);
+                        httpContext.Request.Body = memoryStream;
+                        resourceSizeInBytes = memoryStream.Length;
+                    }
+                    else
+                    {
+                        // Snapshot now, as serializing here did, so later changes to the bundle cannot reach the entry.
+                        httpContext.Items[FhirJsonInputFormatter.BundleEntryResourceKey] = entry.Resource.DeepCopy();
+
+                        // Complexity and statistics are computed before execution and need the size the body would have had.
+                        resourceSizeInBytes = ResourceJsonSize.Measure(entry.Resource);
+                    }
                 }
             }
 
@@ -985,21 +996,30 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         private static EntryComponent CreateEntryComponent(FhirJsonParser fhirJsonParser, HttpContext httpContext)
         {
             httpContext.Response.Body.Seek(0, SeekOrigin.Begin);
+            ReadOnlySpan<byte> utf8Body = httpContext.Response.Body is MemoryStream bodyStream && bodyStream.TryGetBuffer(out ArraySegment<byte> bodyBuffer)
+                ? bodyBuffer.AsSpan(0, (int)bodyStream.Length)
+                : ReadOnlySpan<byte>.Empty;
             using var reader = new StreamReader(httpContext.Response.Body);
             string bodyContent = reader.ReadToEnd();
 
             ResponseHeaders responseHeaders = httpContext.Response.GetTypedHeaders();
 
-            var entryComponent = new EntryComponent
+            var response = new ResponseComponent
             {
-                Response = new ResponseComponent
-                {
-                    Status = httpContext.Response.StatusCode.ToString(),
-                    Location = responseHeaders.Location?.OriginalString,
-                    Etag = responseHeaders.ETag?.ToString(),
-                    LastModified = responseHeaders.LastModified,
-                },
+                Status = httpContext.Response.StatusCode.ToString(),
+                Location = responseHeaders.Location?.OriginalString,
+                Etag = responseHeaders.ETag?.ToString(),
+                LastModified = responseHeaders.LastModified,
             };
+
+            // An indented sub-response would change the bundle's bytes, so it is re-serialized as before.
+            if (!httpContext.GetPrettyOrDefault() &&
+                RawBundleEntryResourceReader.TryCreate(utf8Body, bodyContent, out RawResourceElement rawResourceElement))
+            {
+                return new RawBundleEntryComponent(rawResourceElement) { Response = response };
+            }
+
+            var entryComponent = new EntryComponent { Response = response };
 
             if (!string.IsNullOrWhiteSpace(bodyContent))
             {

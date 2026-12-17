@@ -106,6 +106,28 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
         }
 
         [Fact]
+        public void GivenParallelBundle_WhenEntriesHaveNoBodyButAMeasuredSize_ReturnsComplexityIncludingPayloadCost()
+        {
+            const long mebibyte = 1024L * 1024L;
+            var requests = CreateRequests(96, HTTPVerb.POST, resourceSizeInBytes: mebibyte, payloadOperationCount: 2);
+
+            BundleComplexity complexity = CalculateComplexity(BundleProcessingLogic.Parallel, requests);
+
+            Assert.Equal(BundleComplexity.Medium, complexity);
+        }
+
+        [Fact]
+        public void GivenParallelBundle_WhenEntriesHaveABodyAndAMeasuredSize_UsesTheBodyLength()
+        {
+            const long mebibyte = 1024L * 1024L;
+            var requests = CreateRequests(96, HTTPVerb.POST, bodyLength: 1, resourceSizeInBytes: mebibyte, payloadOperationCount: 2);
+
+            BundleComplexity complexity = CalculateComplexity(BundleProcessingLogic.Parallel, requests);
+
+            Assert.Equal(BundleComplexity.Low, complexity);
+        }
+
+        [Fact]
         public void GivenParallelBundle_WhenValueSetOperationIsPresent_ReturnsMediumComplexity()
         {
             var requests = CreateRequests(1, HTTPVerb.POST, resourceType: KnownResourceTypes.ValueSet);
@@ -176,7 +198,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             bool setContentLength = true,
             int profileOperationCount = 0,
             string action = null,
-            bool conditional = false)
+            bool conditional = false,
+            long resourceSizeInBytes = 0)
         {
             var requests = new Dictionary<HTTPVerb, List<BundleHandlerInternalOperationExecutionContext>>();
 
@@ -215,7 +238,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                     routeContext,
                     i,
                     persistedId: null,
-                    isConditionalOperation: i < conditionalOperationCount || conditional));
+                    isConditionalOperation: i < conditionalOperationCount || conditional,
+                    resourceSizeInBytes: i < payloadOperationCount ? resourceSizeInBytes : 0));
             }
 
             return requests;
