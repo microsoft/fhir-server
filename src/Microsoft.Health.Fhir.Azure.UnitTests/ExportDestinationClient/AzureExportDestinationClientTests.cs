@@ -406,9 +406,17 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.ExportDestinationClient
             Assert.Empty(_exportDestinationClient.Commit());
         }
 
-        private async Task<FakeBlobStorageHandler> ConnectToFakeStorageAsync()
+        [Fact]
+        public async Task GivenStorageAccountDoesNotExist_WhenConnecting_ThenNotFoundIsReturned()
         {
-            var storage = new FakeBlobStorageHandler();
+            var exception = await Assert.ThrowsAsync<DestinationConnectionException>(() => ConnectToFakeStorageAsync(failNameResolution: true));
+
+            Assert.Equal(HttpStatusCode.NotFound, exception.StatusCode);
+        }
+
+        private async Task<FakeBlobStorageHandler> ConnectToFakeStorageAsync(bool failNameResolution = false)
+        {
+            var storage = new FakeBlobStorageHandler { FailNameResolution = failNameResolution };
             var options = new BlobClientOptions
             {
                 Transport = new HttpClientTransport(new HttpClient(storage)),

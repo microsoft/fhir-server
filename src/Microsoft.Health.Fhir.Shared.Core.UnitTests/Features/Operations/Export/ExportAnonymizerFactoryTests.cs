@@ -102,6 +102,22 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Export
             _ = await Assert.ThrowsAsync<AnonymizationConfigurationNotFoundException>(() => factory.CreateAnonymizerAsync(exportJobRecord, CancellationToken.None));
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenClassifiedFetchFailure_WhenCreatingAnonymizer_ThenClassificationShouldBePreserved(bool isCustomerCaused)
+        {
+            IArtifactProvider client = Substitute.For<IArtifactProvider>();
+            client.FetchAsync(Arg.Any<ExportJobRecord>(), Arg.Any<Stream>(), Arg.Any<CancellationToken>())
+                .Returns<Task>(_ => throw new AnonymizationConfigurationFetchException("Fetch failed.", new InvalidOperationException(), isCustomerCaused));
+
+            ExportAnonymizerFactory factory = new ExportAnonymizerFactory(client, Substitute.For<ILogger<ExportJobTask>>());
+            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => factory.CreateAnonymizerAsync(exportJobRecord, CancellationToken.None));
+
+            Assert.Equal(isCustomerCaused, exception.IsCustomerCaused);
+            Assert.Equal("Fetch failed.", exception.Message);
+        }
+
         private static ExportJobRecord CreateDummyExportJobRecord()
         {
             return new ExportJobRecord(

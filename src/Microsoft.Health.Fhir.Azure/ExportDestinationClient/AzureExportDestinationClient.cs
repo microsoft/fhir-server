@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
@@ -103,7 +104,7 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
                 var innerException = (RequestFailedException)ex.InnerExceptions[0];
 
                 // If storage account is not found
-                if (ex.InnerExceptions[0].Message.Contains("No such host is known", StringComparison.OrdinalIgnoreCase))
+                if (innerException.InnerException is HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError })
                 {
                     _logger.LogWarning(ex, "The Storage account not found");
                     throw new DestinationConnectionException(Resources.StorageAccountNotFound, HttpStatusCode.NotFound);

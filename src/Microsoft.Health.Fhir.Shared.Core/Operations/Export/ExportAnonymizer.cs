@@ -5,6 +5,7 @@
 
 using EnsureThat;
 using Microsoft.Health.Fhir.Anonymizer.Core;
+using Microsoft.Health.Fhir.Anonymizer.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
@@ -24,7 +25,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         {
             EnsureArg.IsNotNull(resourceElement, nameof(resourceElement));
 
-            return new ResourceElement(_engine.AnonymizeElement(resourceElement.Instance));
+            try
+            {
+                return new ResourceElement(_engine.AnonymizeElement(resourceElement.Instance));
+            }
+            catch (AnonymizerConfigurationException ex)
+            {
+                // The customer's configuration has a rule that cannot be applied, e.g. an unsupported method.
+                throw new FailedToAnonymizeResourceException(ex.Message, ex, isCustomerCaused: true);
+            }
         }
     }
 }
