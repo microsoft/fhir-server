@@ -46,7 +46,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Failed to fetch Anonymization configuration file: {ConfigLocation}", exportJobRecord.AnonymizationConfigurationLocation);
-                    throw new AnonymizationConfigurationFetchException(ex.Message, ex);
+                    throw new AnonymizationConfigurationFetchException(ex.Message, ex, ex is AnonymizationConfigurationFetchException { IsCustomerCaused: true });
                 }
 
                 using (StreamReader reader = new StreamReader(stream))

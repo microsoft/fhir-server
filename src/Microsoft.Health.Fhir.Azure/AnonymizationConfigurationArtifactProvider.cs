@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IdentityModel.Tokens.Jwt;
 using System.IO;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
@@ -185,7 +186,8 @@ namespace Microsoft.Health.Fhir.Azure
                     }
                     catch (RequestFailedException ex)
                     {
-                        throw new AnonymizationConfigurationFetchException(ex.Message, ex);
+                        // 412: the configuration no longer matches the ETag the customer supplied.
+                        throw new AnonymizationConfigurationFetchException(ex.Message, ex, isCustomerCaused: ex.Status == (int)HttpStatusCode.PreconditionFailed);
                     }
                 }
             }

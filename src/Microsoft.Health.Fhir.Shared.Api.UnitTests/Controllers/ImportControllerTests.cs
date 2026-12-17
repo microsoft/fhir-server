@@ -353,6 +353,38 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
             Assert.Equal(Resources.ImportStorageAccountNotConfigured, exception.Message);
         }
 
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("$root")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        [InlineData("ab")]
+        [InlineData("errors\n")]
+        public async Task GivenAnImportRequest_WhenErrorContainerNameIsInvalid_ThenRequestNotValidExceptionShouldBeThrown(string errorContainerName)
+        {
+            var importRequest = GetValidBulkImportRequestConfiguration();
+            importRequest.ErrorContainerName = errorContainerName;
+            var controller = GetController(new ImportJobConfiguration { Enabled = true });
+
+            var exception = await Assert.ThrowsAsync<RequestNotValidException>(() => controller.Import(importRequest.ToParameters()));
+
+            Assert.Equal(Resources.InvalidImportErrorContainerName, exception.Message);
+            await _mediator.DidNotReceive().SendAsync(Arg.Any<CreateImportRequest>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenAnImportRequest_WhenErrorContainerNameIsTooLong_ThenRequestNotValidExceptionShouldBeThrown()
+        {
+            var importRequest = GetValidBulkImportRequestConfiguration();
+            importRequest.ErrorContainerName = new string('a', 64);
+            var controller = GetController(new ImportJobConfiguration { Enabled = true });
+
+            var exception = await Assert.ThrowsAsync<RequestNotValidException>(() => controller.Import(importRequest.ToParameters()));
+
+            Assert.Equal(Resources.InvalidImportErrorContainerName, exception.Message);
+        }
+
         [Fact]
         public async Task GivenAnImportRequest_WhenImportDisabledAndIntegrationStoreIsNotConfigured_ThenOperationNotEnabledShouldBeThrown()
         {

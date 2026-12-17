@@ -35,7 +35,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         /// <summary>
         /// Initializes a new instance of the <see cref="BundleSerializer"/> class.
         /// </summary>
-        /// <param name="fhirJsonSerializer">The serializer for FHIR search metadata fragments.</param>
+        /// <param name="fhirJsonSerializer">The serializer for entry resources that are not raw and for response outcomes.</param>
         public BundleSerializer(FhirJsonSerializer fhirJsonSerializer)
         {
             _fhirJsonSerializer = EnsureArg.IsNotNull(fhirJsonSerializer, nameof(fhirJsonSerializer));
@@ -147,14 +147,6 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     {
                         RawResourceElement resourceElement = (entry as RawBundleEntryComponent)?.ResourceElement;
 
-                        // Ordinary results carry only a plain mode, written directly as before so non-semantic responses keep their bytes and cost.
-                        // Other metadata, such as a semantic score, is serialized by the SDK without materializing the resource.
-                        Hl7.Fhir.Model.Bundle.SearchComponent search = entry.Search;
-                        bool plainModeOnly = HasOnlyPlainMode(search);
-                        string searchJson = search == null || plainModeOnly ? null : await _fhirJsonSerializer.SerializeToStringAsync(search);
-
-                        // The SDK omits empty search components when serializing a bundle.
-                        bool hasSearch = plainModeOnly || (searchJson != null && searchJson != "{}");
                         bool wroteFullUrl = false;
                         writer.WriteStartObject();
 
@@ -178,7 +170,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 
                             await resourceElement.SerializeToStreamAsUtf8Json(outputStream);
 
-                            if (!wroteFullUrl && (hasSearch || entry.Request != null || entry.Response != null))
+                            if (!wroteFullUrl && (entry.Search?.Mode != null || entry.Request != null || entry.Response != null))
                             {
                                 // If fullUrl was written, the Utf8JsonWriter knows it needs to write a comma before the next property since a comma is needed, and will do so.
                                 // If fullUrl wasn't written, since we are writing resource in a separate writer, we need to add this comma manually.
@@ -192,16 +184,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                             writer.WriteRawValue(await _fhirJsonSerializer.SerializeToStringAsync(entry.Resource), skipInputValidation: true);
                         }
 
-                        if (plainModeOnly)
+                        if (entry.Search?.Mode != null)
                         {
                             writer.WriteStartObject("search");
-                            writer.WriteString("mode", search.Mode.Value.GetLiteral());
+                            writer.WriteString("mode", entry.Search.Mode.Value.GetLiteral());
                             writer.WriteEndObject();
-                        }
-                        else if (hasSearch)
-                        {
-                            writer.WritePropertyName("search");
-                            writer.WriteRawValue(searchJson, skipInputValidation: true);
                         }
 
                         if (entry.Request != null)
@@ -268,17 +255,6 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             Hl7.Fhir.Model.Bundle.ResponseComponent response = entry.Response;
             return response == null ||
                 (response.Extension.Count == 0 && response.ModifierExtension.Count == 0 && response.ElementId == null);
-        }
-
-        private static bool HasOnlyPlainMode(Hl7.Fhir.Model.Bundle.SearchComponent search)
-        {
-            return search?.ModeElement?.Value != null &&
-                search.ModeElement.ElementId == null &&
-                !search.ModeElement.Extension.Any() &&
-                search.ScoreElement == null &&
-                search.ElementId == null &&
-                !search.Extension.Any() &&
-                !search.ModifierExtension.Any();
         }
     }
 }

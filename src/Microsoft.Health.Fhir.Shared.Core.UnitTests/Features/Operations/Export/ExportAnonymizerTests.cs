@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Fhir.Anonymizer.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
@@ -179,6 +180,33 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             ResourceElement resourceElement = anonymizer.Anonymize(new ResourceElement(condition.ToTypedElement()));
             Condition anonymizedResource = resourceElement.Instance.ToPoco<Condition>();
             Assert.InRange((anonymizedResource.Onset as Age).Value.GetValueOrDefault(), 20, 20);
+        }
+
+        [Fact]
+        public async Task GivenUnsupportedAnonymizationMethod_WhenAnonymizeResource_ThenCustomerCausedFailureShouldBeThrown()
+        {
+            // Arrange: validation only warns about unknown methods, so the rule fails when it is applied.
+            string configurationContent =
+            @"
+            {
+              ""fhirPathRules"": [
+                {
+                  ""path"": ""Patient.name"",
+                  ""method"": ""unknownmethod""
+                }
+              ]
+            }";
+
+            Patient patient = new Patient();
+            patient.Name.Add(HumanName.ForFamily("Test"));
+            IAnonymizer anonymizer = await CreateAnonymizerFromConfigContent(configurationContent);
+
+            // Act
+            var exception = Assert.Throws<FailedToAnonymizeResourceException>(() => anonymizer.Anonymize(new ResourceElement(patient.ToTypedElement())));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            Assert.IsType<AnonymizerConfigurationException>(exception.InnerException);
         }
 
         private async Task<IAnonymizer> CreateAnonymizerFromConfigContent(string configuration)
