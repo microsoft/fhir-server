@@ -161,7 +161,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 13L });
             var localQueue = Substitute.For<IQueueClient>();
             localQueue.NumberOfShards.Returns(numberOfShards);
-            localQueue.GetCurrentShardIdAsync(Arg.Any<CancellationToken>()).Returns(shardId);
+            localQueue.ShardId.Returns(shardId);
             string[] processingDefinitions = null;
             localQueue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
                 .Returns(call =>
@@ -218,7 +218,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L });
             var localQueue = Substitute.For<IQueueClient>();
             localQueue.NumberOfShards.Returns((byte)2);
-            localQueue.GetCurrentShardIdAsync(Arg.Any<CancellationToken>()).Returns(0);
+            localQueue.ShardId.Returns(0);
             var remoteQueue = Substitute.For<IQueueClient>();
             localQueue.ForShard(1).Returns(remoteQueue);
             remoteQueue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())

@@ -111,7 +111,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 await ValidateResourcesAsync(inputData, cancellationToken);
                 _logger.LogJobInformation(jobInfo, "Input resources validated.");
 
-                if (await queueClient.GetCurrentShardIdAsync(cancellationToken) == 0)
+                if (queueClient.ShardId == 0)
                 {
                     for (int shardId = 1; shardId < queueClient.NumberOfShards; shardId++)
                     {

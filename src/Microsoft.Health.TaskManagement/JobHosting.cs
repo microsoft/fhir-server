@@ -72,19 +72,13 @@ namespace Microsoft.Health.JobManagement
                 }
 
                 var shardQueue = shardedQueueClient.ForShard(shardId);
-                int databaseShardId = await shardQueue.GetCurrentShardIdAsync(cancellationTokenSource.Token);
-                if (databaseShardId != shardId)
-                {
-                    throw new InvalidOperationException($"Queue client for shard {shardId} connected to shard {databaseShardId}.");
-                }
-
                 shardWorkers.Add(ExecuteQueueAsync(
                     queueType,
                     (short)workersPerShard[shardId],
                     $"{workerName}-{shardId}",
                     cancellationTokenSource,
                     shardQueue,
-                    databaseShardId,
+                    shardId,
                     fixedWorkerTarget: numberOfShards > 1));
             }
 

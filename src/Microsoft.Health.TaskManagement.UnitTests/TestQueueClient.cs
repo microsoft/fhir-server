@@ -20,6 +20,8 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
         public byte NumberOfShards => 1;
 
+        public int ShardId => 0;
+
         public Action DequeueFaultAction { get; set; }
 
         public Action HeartbeatFaultAction { get; set; }
@@ -48,8 +50,6 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             return this;
         }
-
-        public Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken) => Task.FromResult(0);
 
         public Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)
         {

@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -33,8 +32,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlRetryService _centralSqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
-        private readonly SemaphoreSlim _shardIdLock = new SemaphoreSlim(1, 1);
-        private int? _currentShardId;
 
         public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
@@ -51,13 +48,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
-        private SqlQueueClient(SqlQueueClient source, ISqlRetryService sqlRetryService)
+        private SqlQueueClient(SqlQueueClient source, ISqlRetryService sqlRetryService, int shardId)
         {
             _schemaInformation = source._schemaInformation;
             _sqlRetryService = sqlRetryService;
             _centralSqlRetryService = source._centralSqlRetryService;
             _logger = source._logger;
+            ShardId = shardId;
         }
+
+        public int ShardId { get; }
 
         public byte NumberOfShards
         {
@@ -92,7 +92,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
             if (shardId == 0)
             {
-                return _sqlRetryService == _centralSqlRetryService ? this : new SqlQueueClient(this, _centralSqlRetryService);
+                return _sqlRetryService == _centralSqlRetryService ? this : new SqlQueueClient(this, _centralSqlRetryService, 0);
             }
 
             if (_centralSqlRetryService is not SqlRetryService retryService)
@@ -100,44 +100,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 throw new InvalidOperationException("Shard routing requires SqlRetryService.");
             }
 
-            return new SqlQueueClient(this, retryService.ForShard(shardId));
-        }
-
-        public async Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken)
-        {
-            await _shardIdLock.WaitAsync(cancellationToken);
-            try
-            {
-                if (_currentShardId.HasValue)
-                {
-                    return _currentShardId.Value;
-                }
-
-                string databaseName = null;
-                await _sqlRetryService.ExecuteSql(
-                    (connection, token, sqlException) =>
-                    {
-                        databaseName = connection.Database;
-                        return Task.CompletedTask;
-                    },
-                    _logger,
-                    cancellationToken,
-                    isReadOnly: true);
-
-                if (string.IsNullOrEmpty(databaseName))
-                {
-                    throw new InvalidOperationException("The queue database name could not be determined.");
-                }
-
-                _currentShardId = databaseName.Length >= 4 && databaseName[^4] == '_' && int.TryParse(databaseName.AsSpan(databaseName.Length - 3), NumberStyles.None, CultureInfo.InvariantCulture, out int shardId)
-                    ? shardId
-                    : 0;
-                return _currentShardId.Value;
-            }
-            finally
-            {
-                _shardIdLock.Release();
-            }
+            return new SqlQueueClient(this, retryService.ForShard(shardId), shardId);
         }
 
         public async Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)

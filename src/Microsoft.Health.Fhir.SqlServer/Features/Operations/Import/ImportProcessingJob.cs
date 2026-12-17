@@ -103,7 +103,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.
                 IImportErrorStore importErrorStore;
-                var shardId = await queueClient.GetCurrentShardIdAsync(cancellationToken);
+                var shardId = queueClient.ShardId;
                 int numberOfShards = queueClient.NumberOfShards;
                 var isSharded = queueClient.IsShardedQueue(jobInfo.QueueType) && numberOfShards > 1;
                 string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id, shardId, isSharded);

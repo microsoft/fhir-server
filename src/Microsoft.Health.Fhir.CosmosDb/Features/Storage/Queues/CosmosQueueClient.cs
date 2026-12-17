@@ -56,6 +56,8 @@ public class CosmosQueueClient : IQueueClient
 
     public byte NumberOfShards => 1;
 
+    public int ShardId => 0;
+
     public bool IsShardedQueue(byte queueType) => false;
 
     public IQueueClient ForShard(int shardId)
@@ -63,8 +65,6 @@ public class CosmosQueueClient : IQueueClient
         ArgumentOutOfRangeException.ThrowIfNotEqual(shardId, 0);
         return this;
     }
-
-    public Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken) => Task.FromResult(0);
 
     public bool IsInitialized() => true;
 

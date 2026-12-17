@@ -18,6 +18,11 @@ namespace Microsoft.Health.JobManagement
         byte NumberOfShards { get; }
 
         /// <summary>
+        /// Gets the shard ID selected for this queue client.
+        /// </summary>
+        int ShardId { get; }
+
+        /// <summary>
         /// Determines whether the specified queue is hosted independently on each shard.
         /// </summary>
         bool IsShardedQueue(byte queueType);
@@ -26,11 +31,6 @@ namespace Microsoft.Health.JobManagement
         /// Gets the queue client connected to the specified shard.
         /// </summary>
         IQueueClient ForShard(int shardId);
-
-        /// <summary>
-        /// Gets the shard ID associated with this queue client's current database.
-        /// </summary>
-        Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken);
 
         /// <summary>
         /// Ensure the client initialized.
