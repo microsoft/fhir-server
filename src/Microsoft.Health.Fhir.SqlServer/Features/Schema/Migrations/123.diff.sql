@@ -12,3 +12,8 @@ IF object_id('sys.dm_database_replica_states') IS NOT NULL -- DMV exists only in
 
 SELECT LastCommitTime = @LastCommitTime
 GO
+IF DATABASE_PRINCIPAL_ID('fhir_georeplication_reader') IS NULL
+  CREATE ROLE fhir_georeplication_reader AUTHORIZATION dbo
+GO
+GRANT EXECUTE ON dbo.GetGeoReplicationLastCommit TO fhir_georeplication_reader
+GO

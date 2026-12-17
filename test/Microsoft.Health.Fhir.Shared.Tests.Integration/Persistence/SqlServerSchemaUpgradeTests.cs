@@ -150,6 +150,34 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             }
         }
 
+        [Fact]
+        public async Task GivenSchema_WhenGeoReplicationReaderRoleIsChecked_ThenRoleHasOnlyExecuteOnGetGeoReplicationLastCommit()
+        {
+            // Arrange
+            using var conn = new SqlConnection(_fixture.TestConnectionString);
+            await conn.OpenAsync();
+            const string query = @"
+SELECT P.permission_name, P.state_desc, ObjectName = object_name(P.major_id)
+  FROM sys.database_permissions P
+       JOIN sys.database_principals R ON R.principal_id = P.grantee_principal_id
+  WHERE R.name = 'fhir_georeplication_reader' AND R.type = 'R'";
+
+            // Act
+            var permissions = new List<(string Permission, string State, string ObjectName)>();
+            using (var cmd = new SqlCommand(query, conn))
+            using (var reader = await cmd.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    permissions.Add((reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)));
+                }
+            }
+
+            // Assert
+            var permission = Assert.Single(permissions);
+            Assert.Equal(("EXECUTE", "GRANT", "GetGeoReplicationLastCommit"), permission);
+        }
+
         private async Task<(SqlServerFhirStorageTestHelper testHelper, SchemaUpgradeRunner upgradeRunner)> SetupTestHelperAndCreateDatabase(string databaseName, int maxSchemaVersion)
         {
             var initialConnectionString = EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString);
