@@ -7,8 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Medino;
@@ -28,7 +26,6 @@ using Microsoft.Health.Fhir.Core.Features.Persistence.Orchestration;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
-using Microsoft.Health.Fhir.Core.Features.Search.SemanticSearch;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
@@ -38,7 +35,6 @@ using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.Tests.Common;
-using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
 using Microsoft.Health.SqlServer.Features.Client;
@@ -158,7 +154,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         // Note: GetJsonValue tests require instance creation which has complex dependencies
         // This method is indirectly tested through integration tests (UpdateTests, FhirPathPatchTests)
 
-        private static ResourceWrapper CreateResourceWrapper(string rawResourceData, long resourceSurrogateId = 0)
+        private static ResourceWrapper CreateResourceWrapper(string rawResourceData)
         {
             return new ResourceWrapper(
                 "123",
@@ -171,8 +167,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 null,
                 null,
                 null,
-                null,
-                resourceSurrogateId);
+                null);
         }
 
         private static string InvokeRemoveTrailingZerosFromMillisecondsForAGivenDate(DateTimeOffset date)
@@ -447,9 +442,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         [Fact]
         public void GivenNoVectorIndexer_WhenGeneratingVectorSearchParameters_ThenNoRowsAreReturned()
         {
-            var sqlRetryService = Substitute.For<ISqlRetryService>();
-            SqlServerFhirModel model = GetModel(CreateSqlServerFhirDataStore(sqlRetryService));
-            var generator = new VectorSearchParamListRowGenerator(model, Substitute.For<ICompressedRawResourceConverter>());
+            var generator = new VectorSearchParamListRowGenerator();
 
             var rows = generator.GenerateRows(Array.Empty<MergeResourceWrapper>());
 
@@ -457,147 +450,81 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         }
 
         [Fact]
-        public void GivenBulkReindex_WhenCreatingCommand_ThenExistingProcedureIsUsed()
+        public async Task GivenHeartbeatBlockedByItsOwnTransaction_WhenMergeCompletes_ThenMergeDoesNotWaitForTheHeartbeat()
         {
-            // Arrange and Act
-            using SqlCommand command = SqlServerFhirDataStore.CreateBulkUpdateSearchParameterIndicesCommand(resourceCount: 1);
-
-            // Assert
-            Assert.Equal("dbo.UpdateResourceSearchParams", command.CommandText);
-        }
-
-        [Fact]
-        public void GivenEvaluatedVectorResourceAndSchema119_WhenCheckingVectorReindex_ThenVectorTvpsAreEnabled()
-        {
-            // Arrange
-            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\"}");
-            resource.UpdateVectorSearchIndices(Array.Empty<VectorSearchIndexEntry>());
-
-            // Act
-            bool schema118Result = SqlServerFhirDataStore.ShouldUpdateVectorSearchIndices(new[] { resource }, currentSchemaVersion: 118);
-            bool schema119Result = SqlServerFhirDataStore.ShouldUpdateVectorSearchIndices(new[] { resource }, currentSchemaVersion: 119);
-            bool unevaluatedResult = SqlServerFhirDataStore.ShouldUpdateVectorSearchIndices(
-                new[] { CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"456\"}") },
-                currentSchemaVersion: 119);
-
-            // Assert
-            Assert.False(schema118Result);
-            Assert.True(schema119Result);
-            Assert.False(unevaluatedResult);
-        }
-
-        [Fact]
-        public void GivenVectorPassages_WhenGeneratingRows_ThenTextIsCompressedAndOnlyDuplicatePrimaryKeysAreRemoved()
-        {
-            // Arrange
+            // Arrange - in a sequential transaction bundle, dbo.MergeResources leaves this transaction's dbo.Transactions row
+            // locked until the bundle commits, so an in-flight heartbeat UPDATE on that row cannot finish until then.
             var sqlRetryService = Substitute.For<ISqlRetryService>();
-            SqlServerFhirModel model = GetModel(CreateSqlServerFhirDataStore(sqlRetryService));
-            var searchParameterUri = new Uri("https://example.org/fhir/SearchParameter/patient-semantic-text");
-            typeof(SqlServerFhirModel)
-                .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
-                .SetValue(model, new Dictionary<Uri, short> { { searchParameterUri, 11 } });
+            var heartbeatStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bundleLockReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetupMergeCommands(
+                sqlRetryService,
+                heartbeat: async () =>
+                {
+                    try
+                    {
+                        heartbeatStarted.TrySetResult();
+                        await bundleLockReleased.Task;
+                    }
+                    finally
+                    {
+                        heartbeatFinished.TrySetResult();
+                    }
+                },
+                merge: () => heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService);
+            SetSearchParamIds(dataStore);
 
-            var searchParameter = new SearchParameterInfo(
-                "PatientSemanticText",
-                "semantic-text",
-                SearchParamType.Special,
-                searchParameterUri,
-                expression: "Patient.text.div",
-                baseResourceTypes: new[] { "Patient" },
-                vectorConfig: new VectorSearchParameterConfig());
-            const string unicodePassage = "Résumé 東京";
-            ResourceWrapper firstResource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\"}", resourceSurrogateId: 41);
-            firstResource.UpdateVectorSearchIndices(
-                new[]
-                {
-                    new VectorSearchIndexEntry(
-                        searchParameter,
-                        embeddingModelId: 7,
-                        new[]
-                        {
-                            CreateChunk(0, unicodePassage, 0.25f),
-                            CreateChunk(1, string.Empty, 0.5f),
-                        }),
-                    new VectorSearchIndexEntry(
-                        searchParameter,
-                        embeddingModelId: 7,
-                        new[] { CreateChunk(0, "duplicate key with different payload", 0.75f) }),
-                    new VectorSearchIndexEntry(
-                        searchParameter,
-                        embeddingModelId: 8,
-                        new[] { CreateChunk(0, unicodePassage, 0.75f) }),
-                });
-            ResourceWrapper secondResource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"456\"}", resourceSurrogateId: 42);
-            secondResource.UpdateVectorSearchIndices(
-                new[]
-                {
-                    new VectorSearchIndexEntry(
-                        searchParameter,
-                        embeddingModelId: 7,
-                        new[] { CreateChunk(0, "second resource", 1.0f) }),
-                });
-            var converter = new CompressedRawResourceConverter();
-            var generator = new VectorSearchParamListRowGenerator(model, converter);
-            var passages = new List<(long ResourceSurrogateId, short ChunkOrdinal, short EmbeddingModelId, byte[] Hash, string Text)>();
-
-            // Act
-            foreach (var row in generator.GenerateRows(
-                new[]
-                {
-                    new MergeResourceWrapper(firstResource, false, false),
-                    new MergeResourceWrapper(secondResource, false, false),
-                }))
+            try
             {
-                passages.Add((
-                    row.ResourceSurrogateId,
-                    row.ChunkOrdinal,
-                    row.EmbeddingModelId,
-                    row.SourceTextHash,
-                    converter.ReadCompressedRawResource(row.SourceTextCompressed)));
-            }
+                // Act
+                Task<MergeOutcome> merge = dataStore.MergeAsync(new[] { CreateVersionedResourceOperation() }, MergeOptions.Default, CancellationToken.None);
+                await heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                MergeOutcome outcome = await merge.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Assert
-            Assert.Collection(
-                passages,
-                passage =>
-                {
-                    Assert.Equal((41, (short)0, (short)7), (passage.ResourceSurrogateId, passage.ChunkOrdinal, passage.EmbeddingModelId));
-                    Assert.Equal(unicodePassage, passage.Text);
-                    Assert.Equal(SHA256.HashData(Encoding.UTF8.GetBytes(unicodePassage)), passage.Hash);
-                },
-                passage =>
-                {
-                    Assert.Equal((41, (short)1, (short)7), (passage.ResourceSurrogateId, passage.ChunkOrdinal, passage.EmbeddingModelId));
-                    Assert.Equal(string.Empty, passage.Text);
-                    Assert.Equal(SHA256.HashData(Array.Empty<byte>()), passage.Hash);
-                },
-                passage =>
-                {
-                    Assert.Equal((41, (short)0, (short)8), (passage.ResourceSurrogateId, passage.ChunkOrdinal, passage.EmbeddingModelId));
-                    Assert.Equal(unicodePassage, passage.Text);
-                    Assert.Equal(SHA256.HashData(Encoding.UTF8.GetBytes(unicodePassage)), passage.Hash);
-                },
-                passage =>
-                {
-                    Assert.Equal((42, (short)0, (short)7), (passage.ResourceSurrogateId, passage.ChunkOrdinal, passage.EmbeddingModelId));
-                    Assert.Equal("second resource", passage.Text);
-                });
+                // Assert - the bundle must be able to continue, and later release its lock, while the heartbeat is still blocked.
+                Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+                Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+                Assert.False(heartbeatFinished.Task.IsCompleted);
+            }
+            finally
+            {
+                bundleLockReleased.TrySetResult();
+                await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task GivenHeartbeatSqlFailure_WhenMerging_ThenMergeCompletesAndOnlyUnrequestedFailuresAreLogged(bool failDuringShutdown)
+        [Fact]
+        public async Task GivenHeartbeatSqlFailure_WhenMerging_ThenMergeCompletesAndFailureIsLogged()
         {
-            // Arrange
+            // Arrange - the heartbeat runs from a timer callback that nothing awaits, so SqlStoreClient must handle its
+            // failures; an exception escaping that callback would crash the process.
             var sqlRetryService = Substitute.For<ISqlRetryService>();
-            var logger = new RecordingLogger<SqlServerFhirDataStore>();
-            var heartbeatFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var heartbeatStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var storeClientLogger = new RecordingLogger<SqlStoreClient>();
             SqlException heartbeatException = SqlExceptionFactory.GetSqlException(-2, "Execution Timeout Expired.");
-            CancellationToken mergeToken = default;
-            bool mergeCompleted = false;
+            SetupMergeCommands(
+                sqlRetryService,
+                heartbeat: () => throw heartbeatException,
+                merge: () => storeClientLogger.WarningLogged.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, storeClientLogger: storeClientLogger);
+            SetSearchParamIds(dataStore);
 
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(new[] { CreateVersionedResourceOperation() }, MergeOptions.Default, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert - a heartbeat is best effort: its failure never fails the write.
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+            (Exception exception, string message) = storeClientLogger.Warnings[0];
+            Assert.Same(heartbeatException, exception);
+            Assert.Equal("Error from SQL database on MergeResourcesPutTransactionHeartbeatAsync", message);
+        }
+
+        // Routes the SQL commands of a single-resource merge: the transaction begins, the heartbeat and merge run the given
+        // actions, and reading existing resources returns none.
+        private static void SetupMergeCommands(ISqlRetryService sqlRetryService, Func<Task> heartbeat, Func<Task> merge)
+        {
             sqlRetryService.ExecuteReaderAsync(
                 Arg.Any<SqlCommand>(),
                 Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
@@ -618,7 +545,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 .Returns(async call =>
                 {
                     SqlCommand command = call.Arg<SqlCommand>();
-                    CancellationToken cancellationToken = call.Arg<CancellationToken>();
                     switch (command.CommandText)
                     {
                         case "dbo.MergeResourcesBeginTransaction":
@@ -626,32 +552,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                             command.Parameters["@SequenceRangeFirstValue"].Value = 0;
                             break;
                         case "dbo.MergeResourcesCommitTransaction":
-                            cancellationToken.ThrowIfCancellationRequested();
                             break;
                         case "dbo.MergeResourcesPutTransactionHeartbeat":
-                            using (cancellationToken.Register(() => heartbeatStopped.TrySetResult()))
-                            {
-                                if (failDuringShutdown)
-                                {
-                                    heartbeatFailed.TrySetResult();
-                                    await heartbeatStopped.Task;
-                                }
-
-                                throw heartbeatException;
-                            }
-
+                            await heartbeat();
+                            break;
                         case "dbo.MergeResources":
-                            mergeToken = cancellationToken;
-
-                            // Production heartbeats time out under SQL pressure while the merge itself succeeds.
-                            await (failDuringShutdown ? heartbeatFailed.Task : logger.WarningLogged.Task).WaitAsync(TimeSpan.FromSeconds(20));
-                            mergeCompleted = true;
+                            await merge();
                             break;
                         default:
                             throw new InvalidOperationException($"Unexpected SQL command: {command.CommandText}");
                     }
                 });
-            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, logger: logger);
+        }
+
+        private static void SetSearchParamIds(SqlServerFhirDataStore dataStore)
+        {
             typeof(SqlServerFhirModel)
                 .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
                 .SetValue(GetModel(dataStore), new Dictionary<Uri, short>
@@ -659,41 +574,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                     { SearchParameterNames.IdUri, 1 },
                     { SearchParameterNames.LastUpdatedUri, 2 },
                 });
-            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2023-01-01T00:00:00Z\"}}");
-            var operation = new ResourceWrapperOperation(resource, true, false, null, false, false, null);
-
-            // Act
-            MergeOutcome outcome = await dataStore.MergeAsync(new[] { operation }, MergeOptions.Default, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
-
-            // Assert - a heartbeat is best effort: its failure never fails or cancels the write.
-            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
-            Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
-            Assert.True(mergeCompleted);
-            Assert.False(mergeToken.IsCancellationRequested);
-
-            if (failDuringShutdown)
-            {
-                Assert.True(heartbeatStopped.Task.IsCompleted);
-                Assert.Empty(logger.Warnings);
-            }
-            else
-            {
-                (Exception exception, string message) = Assert.Single(logger.Warnings);
-                Assert.Same(heartbeatException, exception);
-                Assert.Equal("Error from SQL database on MergeResourcesPutTransactionHeartbeatAsync", message);
-            }
         }
 
-        private static VectorSearchChunk CreateChunk(int ordinal, string text, float embedding)
+        private static ResourceWrapperOperation CreateVersionedResourceOperation()
         {
-            return new VectorSearchChunk(
-                ordinal,
-                text,
-                SHA256.HashData(Encoding.UTF8.GetBytes(text)),
-                new[] { embedding });
+            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2023-01-01T00:00:00Z\"}}");
+            return new ResourceWrapperOperation(resource, true, false, null, false, false, null);
         }
 
-        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, ILogger<SqlServerFhirDataStore> logger = null)
+        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, ILogger<SqlStoreClient> storeClientLogger = null)
         {
             sqlTransactionHandler ??= new SqlTransactionHandler();
 
@@ -740,7 +629,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 .GetField("_highestInitializedVersion", BindingFlags.NonPublic | BindingFlags.Instance)
                 .SetValue(model, schemaInfo.Current);
 
-            var storeClient = new SqlStoreClient(sqlRetryService, NullLogger<SqlStoreClient>.Instance, schemaInfo);
+            var storeClient = new SqlStoreClient(sqlRetryService, storeClientLogger ?? NullLogger<SqlStoreClient>.Instance, schemaInfo);
 
             CoreFeatureConfiguration coreFeatureConfiguration = new CoreFeatureConfiguration();
             BundleConfiguration bundleConfiguration = new BundleConfiguration();
@@ -765,13 +654,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 sqlConnectionWrapperFactory,
                 sqlTransactionHandler,
                 Substitute.For<ICompressedRawResourceConverter>(),
-                logger ?? NullLogger<SqlServerFhirDataStore>.Instance,
+                NullLogger<SqlServerFhirDataStore>.Instance,
                 schemaInfo,
                 modelInfoProvider,
                 Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
                 Substitute.For<IImportErrorSerializer>(),
-                storeClient,
-                Substitute.For<IResourceWrapperFactory>());
+                storeClient);
 
             return dataStore;
         }

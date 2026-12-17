@@ -114,6 +114,7 @@ namespace Microsoft.Health.Fhir.Api.Controllers
         {
             CheckIfExportIsEnabled();
             ValidatePathTraversalForExportParameter(containerName);
+            ValidateContainerName(containerName);
             ValidateForAnonymizedExport(containerName, anonymizationConfigCollectionReference, anonymizationConfigLocation, anonymizationConfigFileETag);
             (bool includeHistory, bool includeDeleted) = ValidateAndParseIncludeAssociatedData(includeAssociatedData, typeFilter);
 
@@ -153,6 +154,7 @@ namespace Microsoft.Health.Fhir.Api.Controllers
         {
             CheckIfExportIsEnabled();
             ValidatePathTraversalForExportParameter(containerName);
+            ValidateContainerName(containerName);
             ValidateForAnonymizedExport(containerName, anonymizationConfigCollectionReference, anonymizationConfigLocation, anonymizationConfigFileETag);
 
             // Export by ResourceType is supported only for Patient resource type.
@@ -196,6 +198,7 @@ namespace Microsoft.Health.Fhir.Api.Controllers
         {
             CheckIfExportIsEnabled();
             ValidatePathTraversalForExportParameter(containerName);
+            ValidateContainerName(containerName);
             ValidateForAnonymizedExport(containerName, anonymizationConfigCollectionReference, anonymizationConfigLocation, anonymizationConfigFileETag);
 
             // Export by ResourceTypeId is supported only for Group resource type.
@@ -362,6 +365,19 @@ namespace Microsoft.Health.Fhir.Api.Controllers
             if (Array.Exists(segments, static segment => segment == ".."))
             {
                 throw new RequestNotValidException(string.Format(Resources.ExportParameterPathTraversalNotAllowed, parameterValue));
+            }
+        }
+
+        private static void ValidateContainerName(string containerName)
+        {
+            if (string.IsNullOrWhiteSpace(containerName))
+            {
+                return;
+            }
+
+            if (!ExportContainerNameValidator.IsValid(containerName))
+            {
+                throw new RequestNotValidException(Resources.InvalidExportContainerName);
             }
         }
 

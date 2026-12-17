@@ -20,6 +20,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 
 namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 {
@@ -43,7 +44,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _logger = logger;
         }
 
-        public Stream DownloadResource(Uri resourceUri, long startOffset, CancellationToken cancellationToken)
+        public async Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(resourceUri, nameof(resourceUri));
 
@@ -52,13 +53,22 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 return InMemoryTestDataSource.GetStream(startOffset);
             }
 
-            return new AzureBlobSourceStream(async () => await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri), startOffset, _logger);
+            cancellationToken.ThrowIfCancellationRequested();
+            BlobClient client = await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri);
+            var options = new BlobOpenReadOptions(allowModifications: true) { Position = startOffset };
+            return await client.OpenReadAsync(options, cancellationToken);
         }
 
         public async Task<Uri> PrepareResourceAsync(string containerId, string fileName, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNullOrEmpty(containerId, nameof(containerId));
             EnsureArg.IsNotNullOrEmpty(fileName, nameof(fileName));
+
+            if (!ExportContainerNameValidator.IsValid(containerId))
+            {
+                _logger.LogWarning("Rejected import errors to an invalid or reserved container name.");
+                throw new IntegrationDataStoreException(Resources.InvalidImportErrorContainerName, HttpStatusCode.BadRequest);
+            }
 
             try
             {
@@ -71,7 +81,13 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     try
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
-                                        await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+
+                                        // Never write import diagnostics to a publicly readable container.
+                                        if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken))
+                                        {
+                                            _logger.LogWarning("Rejected import errors to a container that allows public access.");
+                                            throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
+                                        }
 
                                         BlobClient blob = blobContainer.GetBlobClient(fileName);
                                         return blob.Uri;

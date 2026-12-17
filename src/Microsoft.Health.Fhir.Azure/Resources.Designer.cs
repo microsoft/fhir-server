@@ -176,5 +176,41 @@ namespace Microsoft.Health.Fhir.Azure {
                 return ResourceManager.GetString("StorageAccountNotFound", resourceCulture);
             }
         }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The export container allows public access. Use a container with public access disabled..
+        /// </summary>
+        internal static string ExportContainerAllowsPublicAccess {
+            get {
+                return ResourceManager.GetString("ExportContainerAllowsPublicAccess", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The export container name is not valid..
+        /// </summary>
+        internal static string InvalidExportContainerName {
+            get {
+                return ResourceManager.GetString("InvalidExportContainerName", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The import error container name is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number..
+        /// </summary>
+        internal static string InvalidImportErrorContainerName {
+            get {
+                return ResourceManager.GetString("InvalidImportErrorContainerName", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The import error container allows public access. Use a container with public access disabled..
+        /// </summary>
+        internal static string ImportErrorContainerAllowsPublicAccess {
+            get {
+                return ResourceManager.GetString("ImportErrorContainerAllowsPublicAccess", resourceCulture);
+            }
+        }
     }
 }

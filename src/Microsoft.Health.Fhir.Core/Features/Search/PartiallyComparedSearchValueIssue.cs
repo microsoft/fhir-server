@@ -9,7 +9,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 {
     /// <summary>
     /// Identifies the search warnings for valid values that the data store compares only in part
-    /// (<see cref="LongUriSearchValueIssue"/> and <see cref="LongReferenceIdIssue"/>).
+    /// (<see cref="LongUriSearchValueIssue"/>, <see cref="LongReferenceIdIssue"/>, and <see cref="TruncatedSearchValueIssue"/>).
     /// These are documented limitations, not invalid search parameters, so operations that reject
     /// searches with issues (for example bulk delete) still run and return them as warnings.
     /// </summary>
@@ -21,6 +21,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// <param name="issue">The issue to check.</param>
         /// <returns><c>true</c> if the issue is one of these warnings; otherwise <c>false</c>.</returns>
         public static bool IsMatch(OperationOutcomeIssue issue)
-            => LongUriSearchValueIssue.IsMatch(issue) || LongReferenceIdIssue.IsMatch(issue);
+            => LongUriSearchValueIssue.IsMatch(issue) || LongReferenceIdIssue.IsMatch(issue) || TruncatedSearchValueIssue.IsMatch(issue);
     }
 }

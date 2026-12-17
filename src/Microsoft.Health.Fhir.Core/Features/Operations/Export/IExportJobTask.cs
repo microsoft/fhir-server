@@ -19,6 +19,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <summary>
+        /// Gets or sets a value indicating whether the task skips publishing <see cref="ExportTaskMetricsNotification"/> when it completes.
+        /// The processing job sets this when it publishes a single notification for several tasks that share one job record.
+        /// </summary>
+        bool SuppressMetricsNotification
+        {
+            get; set;
+        }
+
+        /// <summary>
         /// Executes the export job task.
         /// </summary>
         /// <param name="exportJobRecord">The export job record.</param>

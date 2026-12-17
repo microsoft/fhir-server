@@ -5,6 +5,7 @@
 
 using System;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
@@ -67,6 +68,41 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
             Assert.Contains(VLatest.TokenSearchParam.Code.Metadata.Name, sql);
             Assert.NotEmpty(sql);
             Assert.True(context.Parameters.HasParametersToHash);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenTokenCodeEqualsExpression_WhenVisited_ThenBinaryResidualIsEmittedOnlyWhenRequired(bool requiresBinaryMatch)
+        {
+            var expression = new StringExpression(StringOperator.Equals, FieldName.TokenCode, null, "ss", ignoreCase: false, requiresBinaryMatch);
+            var context = CreateContext();
+
+            TokenQueryGenerator.Instance.VisitString(expression, context);
+
+            var sql = context.StringBuilder.ToString();
+
+            Assert.Equal(
+                requiresBinaryMatch,
+                Regex.IsMatch(sql, $@"{VLatest.TokenSearchParam.Code.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+"));
+            Assert.Equal(
+                requiresBinaryMatch,
+                Regex.IsMatch(sql, $@"LEN\(\w*\.?{VLatest.TokenSearchParam.Code.Metadata.Name}\s*\+\s*'x'\)\s*=\s*LEN\(@\w+\s*\+\s*'x'\)"));
+        }
+
+        [Fact]
+        public void GivenTokenCodeRequiringBinaryMatchLongerThanCodeColumn_WhenVisited_ThenOverflowAlsoGetsBinaryResidual()
+        {
+            var expression = new StringExpression(StringOperator.Equals, FieldName.TokenCode, null, new string('s', 300), ignoreCase: false, requiresBinaryMatch: true);
+            var context = CreateContext();
+
+            TokenQueryGenerator.Instance.VisitString(expression, context);
+
+            var sql = context.StringBuilder.ToString();
+
+            Assert.Matches($@"{VLatest.TokenSearchParam.Code.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+", sql);
+            Assert.Matches($@"{VLatest.TokenSearchParam.CodeOverflow.Metadata.Name}\s+COLLATE\s+Latin1_General_100_BIN2\s*=\s*@\w+", sql);
+            Assert.Matches($@"LEN\(\w*\.?{VLatest.TokenSearchParam.CodeOverflow.Metadata.Name}\s*\+\s*'x'\)\s*=\s*LEN\(@\w+\s*\+\s*'x'\)", sql);
         }
 
         [Fact]
