@@ -19,7 +19,6 @@ using Microsoft.Health.Fhir.ValueSets;
 using CoreSearchIndexEntry = Microsoft.Health.Fhir.Core.Features.Search.SearchIndexEntry;
 using CoreSearchParamInfo = Microsoft.Health.Fhir.Core.Models.SearchParameterInfo;
 using CoreValues = Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
-using IgnixaSearchDef = Ignixa.Search.Definition;
 using IgnixaSearchValues = Ignixa.Search.Indexing.SearchValues;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search
@@ -57,11 +56,10 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             List<IElementToSearchValueConverter> converters = FhirServerParityConverters.Create(
                 schemaContext.Schema,
                 referenceParser,
-                elementResolver,
                 codeSystemResolver);
 
             _ignixaSearchIndexer = new ElementSearchIndexer(
-                new IgnixaSearchDef.SupportedSearchParameterDefinitionManager(_definitionAdapter),
+                _definitionAdapter,
                 new FhirElementToSearchValueConverterManager(converters),
                 elementResolver,
                 loggerFactory.CreateLogger<ElementSearchIndexer>());
@@ -117,8 +115,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             {
                 if (string.Equals(param.Code, Core.Features.Search.SearchParameterNames.Id, StringComparison.Ordinal))
                 {
-                    IReadOnlyList<IElement> idChildren = resource.Children("id");
-                    string id = idChildren.Count > 0 ? idChildren[0]?.Value?.ToString() : null;
+                    string id = resource.FirstChild("id")?.Value?.ToString();
                     if (!string.IsNullOrWhiteSpace(id))
                     {
                         var entry = new CoreSearchIndexEntry(param, new CoreValues.TokenSearchValue(null, id, null));
@@ -130,12 +127,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                 }
                 else if (string.Equals(param.Code, Core.Features.Search.SearchParameterNames.LastUpdated, StringComparison.Ordinal))
                 {
-                    IReadOnlyList<IElement> metaChildren = resource.Children("meta");
-                    IElement meta = metaChildren.Count > 0 ? metaChildren[0] : null;
-                    IReadOnlyList<IElement> lastUpdatedChildren = meta?.Children("lastUpdated");
-                    string lastUpdated = lastUpdatedChildren != null && lastUpdatedChildren.Count > 0
-                        ? lastUpdatedChildren[0]?.Value?.ToString()
-                        : null;
+                    string lastUpdated = resource.FirstChild("meta")?.FirstChild("lastUpdated")?.Value?.ToString();
                     if (!string.IsNullOrWhiteSpace(lastUpdated))
                     {
                         var entry = new CoreSearchIndexEntry(
@@ -179,9 +171,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
                 case IgnixaSearchValues.TokenSearchValue t:
                     return new CoreValues.TokenSearchValue(t.System, t.Code, t.Text);
-
-                case IgnixaSearchValues.OfTypeTokenSearchValue ot:
-                    return new CoreValues.TokenSearchValue(ot.TypeSystem, ot.IdentifierValue, null);
 
                 case IgnixaSearchValues.UriSearchValue u:
                     return new CoreValues.UriSearchValue(u.ToString(), u.IsCanonical);

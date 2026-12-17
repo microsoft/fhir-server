@@ -3,13 +3,9 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
 using Ignixa.Abstractions;
 using Ignixa.FhirPath.Evaluation;
-using Ignixa.Search.Indexing;
 using Ignixa.Search.Indexing.Converters;
 using Ignixa.Search.Indexing.SearchValues;
 using IgnixaSearchValues = Ignixa.Search.Indexing.SearchValues;
@@ -25,64 +21,43 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
     {
         public static List<IElementToSearchValueConverter> Create(
             IFhirSchemaProvider schemaProvider,
-            ReferenceSearchValueParser referenceParser,
-            global::Ignixa.Search.Indexing.IReferenceToElementResolver elementResolver,
+            IReferenceSearchValueParser referenceParser,
             Core.Features.Search.ICodeSystemResolver codeSystemResolver)
         {
             var ignixaCodeSystemResolver = new FhirServerCodeSystemResolverAdapter(codeSystemResolver);
 
-            var overrides = new Dictionary<Type, IElementToSearchValueConverter>
-            {
-                [typeof(BooleanToTokenSearchValueConverter)] = new FhirServerBooleanToTokenConverter(),
-                [typeof(ContactPointToTokenSearchValueConverter)] = new FhirServerContactPointToTokenConverter(),
-                [typeof(QuantityToQuantitySearchValueConverter)] = new FhirServerQuantityToQuantityConverter(),
-                [typeof(RangeToQuantitySearchValueConverter)] = new FhirServerRangeToQuantityConverter(),
-            };
-
-            object[] argOverrides =
-            {
-                schemaProvider,
-                referenceParser,
-                elementResolver,
-                ignixaCodeSystemResolver,
-                schemaProvider.Version,
-            };
-
-            var converters = new List<IElementToSearchValueConverter>();
-            foreach (Type type in typeof(ElementSearchIndexer).Assembly.ExportedTypes)
-            {
-                if (!typeof(IElementToSearchValueConverter).IsAssignableFrom(type) || type.IsAbstract || type.IsGenericType)
-                {
-                    continue;
-                }
-
-                if (overrides.TryGetValue(type, out IElementToSearchValueConverter custom))
-                {
-                    converters.Add(custom);
-                }
-                else
-                {
-                    converters.Add((IElementToSearchValueConverter)CreateConverterInstance(type, argOverrides));
-                }
-            }
-
-            return converters;
-        }
-
-        private static object CreateConverterInstance(Type type, object[] argOverrides)
-        {
-            ConstructorInfo constructor = type.GetConstructors().OrderBy(c => c.GetParameters().Length).First();
-            ParameterInfo[] parameters = constructor.GetParameters();
-            var args = new object[parameters.Length];
-
-            for (int i = 0; i < parameters.Length; i++)
-            {
-                Type paramType = parameters[i].ParameterType;
-                object match = argOverrides.FirstOrDefault(a => paramType.IsAssignableFrom(a.GetType()));
-                args[i] = match ?? CreateConverterInstance(paramType, argOverrides);
-            }
-
-            return Activator.CreateInstance(type, args);
+            return
+            [
+                new AddressToStringSearchValueConverter(),
+                new FhirServerBooleanToTokenConverter(),
+                new CanonicalToUriSearchValueConverter(),
+                new CodeableConceptToTokenSearchValueConverter(),
+                new CodeableReferenceToReferenceSearchValueConverter(referenceParser),
+                new CodeableReferenceToTokenSearchValueConverter(),
+                new CodeToTokenSearchValueConverter(ignixaCodeSystemResolver),
+                new CodingToTokenSearchValueConverter(),
+                new FhirServerContactPointToTokenConverter(),
+                new DateToDateTimeSearchValueConverter(),
+                new DecimalToNumberSearchValueConverter(),
+                new HumanNameToStringSearchValueConverter(),
+                new IdentifierToTokenSearchValueConverter(),
+                new IdToTokenSearchValueConverter(),
+                new InstantToDateTimeSearchValueConverter(),
+                new IntegerToNumberSearchValueConverter(),
+                new MarkdownToStringSearchValueConverter(),
+                new MoneyToQuantitySearchValueConverter(schemaProvider.Version),
+                new OidToUriSearchValueConverter(),
+                new PeriodToDateTimeSearchValueConverter(),
+                new FhirServerQuantityToQuantityConverter(),
+                new RangeToNumberSearchValueConverter(),
+                new FhirServerRangeToQuantityConverter(),
+                new ResourceReferenceToReferenceSearchValueConverter(referenceParser),
+                new StringToStringSearchValueConverter(),
+                new StringToTokenSearchValueConverter(),
+                new TimingToDateTimeSearchValueConverter(),
+                new UriToReferenceSearchValueConverter(referenceParser),
+                new UriToUriSearchValueConverter(),
+            ];
         }
 
         private sealed class FhirServerCodeSystemResolverAdapter : global::Ignixa.Search.Indexing.ICodeSystemResolver
@@ -170,10 +145,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
             protected override IEnumerable<IgnixaSearchValues.ISearchValue> Convert(IElement value)
             {
-                IReadOnlyList<IElement> highChildren = value.Children("high");
-                IReadOnlyList<IElement> lowChildren = value.Children("low");
-                IElement highValue = highChildren.Count > 0 ? highChildren[0] : null;
-                IElement lowValue = lowChildren.Count > 0 ? lowChildren[0] : null;
+                IElement highValue = value.FirstChild("high");
+                IElement lowValue = value.FirstChild("low");
                 decimal? low = lowValue != null ? (decimal?)lowValue.Scalar("value") : null;
                 decimal? high = highValue != null ? (decimal?)highValue.Scalar("value") : null;
 

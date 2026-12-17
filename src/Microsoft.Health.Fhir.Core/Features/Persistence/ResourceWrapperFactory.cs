@@ -140,27 +140,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         }
 
         /// <summary>
-        /// Adds a warning to the response of an HTTP request for each search parameter whose reference has a resource id longer
-        /// than the maximum resource id length, because such ids are indexed truncated.
-        /// Background jobs count these references in their own results instead, because their request context is shared by
-        /// concurrent writes and isn't returned to a client.
-        /// </summary>
-        /// <param name="fhirRequestContext">The current FHIR request context, if available.</param>
-        /// <param name="searchIndices">The extracted search indices for the resource.</param>
-        internal static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
-        {
-            if (fhirRequestContext == null || fhirRequestContext.IsBackgroundTask || fhirRequestContext.BundleIssues == null)
-            {
-                return;
-            }
-
-            foreach ((SearchIndexEntry entry, _, int maxResourceIdLength) in LongReferenceIdIssue.GetOverlongReferences(searchIndices))
-            {
-                LongReferenceIdIssue.TryAdd(fhirRequestContext.BundleIssues, entry.SearchParameter.Code, maxResourceIdLength);
-            }
-        }
-
-        /// <summary>
         /// Marks the minimum and maximum sortable search values for each search parameter in <paramref name="searchIndices"/>.
         /// </summary>
         /// <param name="searchIndices">The extracted search indices for a resource.</param>
@@ -215,6 +194,25 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
             foreach (KeyValuePair<Uri, ISupportSortSearchValue> kvp in maxValues)
             {
                 kvp.Value.IsMax = true;
+            }
+        }
+
+        /// <summary>
+        /// Adds a warning to the response of an HTTP request for each search parameter whose reference has a resource id longer
+        /// than the maximum resource id length, because such ids are indexed truncated.
+        /// Background jobs count these references in their own results instead, because their request context is shared by
+        /// concurrent writes and isn't returned to a client.
+        /// </summary>
+        private static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        {
+            if (fhirRequestContext == null || fhirRequestContext.IsBackgroundTask || fhirRequestContext.BundleIssues == null)
+            {
+                return;
+            }
+
+            foreach ((SearchIndexEntry entry, _, int maxResourceIdLength) in LongReferenceIdIssue.GetOverlongReferences(searchIndices))
+            {
+                LongReferenceIdIssue.TryAdd(fhirRequestContext.BundleIssues, entry.SearchParameter.Code, maxResourceIdLength);
             }
         }
     }

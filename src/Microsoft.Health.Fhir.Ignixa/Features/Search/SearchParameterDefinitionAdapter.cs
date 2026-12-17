@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using Ignixa.Abstractions;
-using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.ValueSets;
 using CoreSearchParamInfo = Microsoft.Health.Fhir.Core.Models.SearchParameterInfo;
@@ -20,9 +19,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 {
     /// <summary>
     /// Adapts fhir-server's <see cref="ISupportedSearchParameterDefinitionManager"/> to
-    /// <c>Ignixa.Search</c>'s <see cref="IgnixaSearchDef.ISearchParameterDefinitionManager"/>.
+    /// <c>Ignixa.Search</c>'s <see cref="IgnixaSearchDef.ISupportedSearchParameterDefinitionManager"/>.
     /// </summary>
-    internal sealed class SearchParameterDefinitionAdapter : IgnixaSearchDef.ISearchParameterDefinitionManager
+    internal sealed class SearchParameterDefinitionAdapter : IgnixaSearchDef.ISupportedSearchParameterDefinitionManager
     {
         private readonly ISupportedSearchParameterDefinitionManager _inner;
 
@@ -37,11 +36,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             _inner = inner;
         }
 
-        public IEnumerable<IgnixaSearchModels.SearchParameterInfo> AllSearchParameters =>
-            _inner.GetSearchParametersRequiringReindexing().Select(Convert);
+        IEnumerable<IgnixaSearchModels.SearchParameterInfo> IgnixaSearchDef.ISearchParameterDefinitionManager.AllSearchParameters
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-        public IReadOnlyDictionary<string, string> SearchParameterHashMap =>
-            new Dictionary<string, string>();
+        IReadOnlyDictionary<string, string> IgnixaSearchDef.ISearchParameterDefinitionManager.SearchParameterHashMap
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
         public CoreSearchParamInfo ResolveCoreParameter(IgnixaSearchModels.SearchParameterInfo ignixaParam)
         {
@@ -51,90 +50,36 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
         }
 
         public IEnumerable<IgnixaSearchModels.SearchParameterInfo> GetSearchParameters(string resourceType)
-        {
-            foreach (CoreSearchParamInfo param in _inner.GetSearchParameters(resourceType))
-            {
-                yield return Convert(param);
-            }
-        }
+            => _inner.GetSearchParameters(resourceType).Select(Convert).Where(p => p.IsSupported);
 
-        public bool TryGetSearchParameters(string resourceType, out IEnumerable<IgnixaSearchModels.SearchParameterInfo> searchParameters)
-        {
-            IEnumerable<CoreSearchParamInfo> coreParams;
-            try
-            {
-                coreParams = _inner.GetSearchParameters(resourceType);
-            }
-            catch (ResourceNotSupportedException)
-            {
-                searchParameters = Enumerable.Empty<IgnixaSearchModels.SearchParameterInfo>();
-                return false;
-            }
+        IEnumerable<IgnixaSearchModels.SearchParameterInfo> IgnixaSearchDef.ISupportedSearchParameterDefinitionManager.GetSearchParametersRequiringReindexing()
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-            searchParameters = coreParams.Select(Convert).ToList();
-            return true;
-        }
+        bool IgnixaSearchDef.ISearchParameterDefinitionManager.TryGetSearchParameters(string resourceType, out IEnumerable<IgnixaSearchModels.SearchParameterInfo> searchParameters)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-        public IgnixaSearchModels.SearchParameterInfo GetSearchParameter(string resourceType, string name)
-        {
-            if (TryGetSearchParameter(resourceType, name, out IgnixaSearchModels.SearchParameterInfo param))
-            {
-                return param;
-            }
+        IgnixaSearchModels.SearchParameterInfo IgnixaSearchDef.ISearchParameterDefinitionManager.GetSearchParameter(string resourceType, string name)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-            throw new KeyNotFoundException($"Search parameter '{name}' for resource type '{resourceType}' was not found.");
-        }
+        bool IgnixaSearchDef.ISearchParameterDefinitionManager.TryGetSearchParameter(string resourceType, string name, out IgnixaSearchModels.SearchParameterInfo value)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-        public bool TryGetSearchParameter(string resourceType, string name, out IgnixaSearchModels.SearchParameterInfo value)
-        {
-            foreach (CoreSearchParamInfo param in _inner.GetSearchParameters(resourceType))
-            {
-                if (string.Equals(param.Code, name, StringComparison.Ordinal))
-                {
-                    value = Convert(param);
-                    return true;
-                }
-            }
+        IgnixaSearchModels.SearchParameterInfo IgnixaSearchDef.ISearchParameterDefinitionManager.GetSearchParameter(Uri definitionUri)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-            value = null;
-            return false;
-        }
+        bool IgnixaSearchDef.ISearchParameterDefinitionManager.TryGetSearchParameter(Uri definitionUri, out IgnixaSearchModels.SearchParameterInfo value)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-        public IgnixaSearchModels.SearchParameterInfo GetSearchParameter(Uri definitionUri)
-        {
-            if (TryGetSearchParameter(definitionUri, out IgnixaSearchModels.SearchParameterInfo param))
-            {
-                return param;
-            }
+        string IgnixaSearchDef.ISearchParameterDefinitionManager.GetSearchParameterHashForResourceType(string resourceType)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-            throw new KeyNotFoundException($"Search parameter '{definitionUri}' was not found.");
-        }
+        void IgnixaSearchDef.ISearchParameterDefinitionManager.UpdateSearchParameterHashMap(Dictionary<string, string> updatedSearchParamMap)
+            => throw new NotSupportedException("Only GetSearchParameters(resourceType) is used by ElementSearchIndexer.");
 
-        public bool TryGetSearchParameter(Uri definitionUri, out IgnixaSearchModels.SearchParameterInfo value)
-        {
-            foreach (KeyValuePair<CoreSearchParamInfo, IgnixaSearchModels.SearchParameterInfo> pair in _toIgnixa)
-            {
-                if (pair.Key.Url == definitionUri)
-                {
-                    value = pair.Value;
-                    return true;
-                }
-            }
-
-            value = null;
-            return false;
-        }
-
-        public string GetSearchParameterHashForResourceType(string resourceType) => string.Empty;
-
-        public void UpdateSearchParameterHashMap(Dictionary<string, string> updatedSearchParamMap)
-        {
-        }
-
-        public void AddNewSearchParameters(IReadOnlyCollection<IElement> searchParameters, bool calculateHash = true)
+        void IgnixaSearchDef.ISearchParameterDefinitionManager.AddNewSearchParameters(IReadOnlyCollection<IElement> searchParameters, bool calculateHash)
             => throw new NotSupportedException("Dynamic search parameter registration is managed by fhir-server.");
 
-        public void DeleteSearchParameter(string url, bool calculateHash = true)
+        void IgnixaSearchDef.ISearchParameterDefinitionManager.DeleteSearchParameter(string url, bool calculateHash)
             => throw new NotSupportedException("Dynamic search parameter deletion is managed by fhir-server.");
 
         private IgnixaSearchModels.SearchParameterInfo Convert(CoreSearchParamInfo core)

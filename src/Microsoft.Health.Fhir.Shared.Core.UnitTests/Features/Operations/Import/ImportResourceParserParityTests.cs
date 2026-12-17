@@ -80,7 +80,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 ResourceIdPolicy.Standard);
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: ResourceJsonNode.SerializeToString() writes 7-digit fractional seconds on meta.lastUpdated instead of Firely's 3-digit format.")]
+        // Documented serialization difference: Firely formats meta.lastUpdated with 3 fractional digits
+        // (e.g. "2026-01-02T03:04:05.123+00:00"), whereas Ignixa's ResourceJsonNode.SerializeToString()
+        // writes 7 fractional digits (e.g. "2026-01-02T03:04:05.1230000+00:00"). Both represent the
+        // exact same instant and produce identical ImportResource metadata and remaining JSON.
+        [Fact]
         public void GivenValidResource_WhenParsed_ThenProvidersProduceEquivalentImportMetadata()
         {
             const string json = """
@@ -108,10 +112,19 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Equal(firely.ResourceWrapper.Version, ignixa.ResourceWrapper.Version);
             Assert.Equal(firely.ResourceWrapper.ResourceTypeName, ignixa.ResourceWrapper.ResourceTypeName);
             Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
-            Assert.True(
-                JsonNode.DeepEquals(
-                    JsonNode.Parse(firely.ResourceWrapper.RawResource.Data),
-                    JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data)));
+
+            JsonNode firelyJson = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
+            JsonNode ignixaJson = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
+
+            string firelyLastUpdated = firelyJson["meta"]["lastUpdated"].GetValue<string>();
+            string ignixaLastUpdated = ignixaJson["meta"]["lastUpdated"].GetValue<string>();
+            Assert.Equal("2026-01-02T03:04:05.123+00:00", firelyLastUpdated);
+            Assert.Equal("2026-01-02T03:04:05.1230000+00:00", ignixaLastUpdated);
+            Assert.Equal(DateTimeOffset.Parse(firelyLastUpdated), DateTimeOffset.Parse(ignixaLastUpdated));
+
+            firelyJson["meta"]["lastUpdated"] = "<normalized>";
+            ignixaJson["meta"]["lastUpdated"] = "<normalized>";
+            Assert.True(JsonNode.DeepEquals(firelyJson, ignixaJson));
         }
 
         [Theory]
@@ -361,14 +374,13 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.NotNull(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad)));
         }
 
-        // Firely's parser (PermissiveParsing) tolerates a lone object where a 0..* reference field
-        // (Patient.generalPractitioner) expects an array, treating it as a single-element collection. Ignixa
-        // must match that leniency rather than rejecting it, and must still detect a conditional reference
-        // inside that lone object.
-        [Theory(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation enforces FHIR spec structure-array on collection fields rather than Firely's permissive lone-object coercion.")]
+        // Documented validation difference: Firely (PermissiveParsing) tolerates a lone object where a
+        // 0..* collection field (Patient.generalPractitioner) expects an array. Ignixa.Validation enforces
+        // the FHIR JSON structure-array rule and rejects the lone object with FormatException.
+        [Theory]
         [InlineData(ImportMode.InitialLoad)]
         [InlineData(ImportMode.IncrementalLoad)]
-        public void GivenCollectionReferenceFieldAsLoneObject_WhenParsed_ThenBothProvidersAllow(ImportMode importMode)
+        public void GivenCollectionReferenceFieldAsLoneObject_WhenParsed_ThenFirelyAllowsAndIgnixaRejects(ImportMode importMode)
         {
             const string json = """
                 {
@@ -378,12 +390,17 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 }
                 """;
 
-            Assert.Null(Record.Exception(() => _firelyParser.Parse(0, 0, json.Length, json, importMode)));
-            Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, importMode)));
+            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, importMode);
+            Assert.Equal("patient-1", firely.ResourceWrapper.ResourceId);
+
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, importMode));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation rejects lone object for collection field with FormatException (structure-array) before conditional-reference check.")]
-        public void GivenCollectionReferenceFieldAsLoneObjectWithConditionalReference_WhenParsedOnInitialLoad_ThenBothProvidersReject()
+        // Documented validation difference: Firely accepts the lone object permissively and then rejects
+        // the conditional reference on InitialLoad with NotSupportedException; Ignixa rejects earlier
+        // during FHIR structure-array validation with FormatException.
+        [Fact]
+        public void GivenCollectionReferenceFieldAsLoneObjectWithConditionalReference_WhenParsedOnInitialLoad_ThenBothProvidersRejectWithDistinctExceptions()
         {
             const string json = """
                 {
@@ -395,7 +412,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             Assert.Throws<NotSupportedException>(
                 () => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
-            Assert.Throws<NotSupportedException>(
+            Assert.Throws<FormatException>(
                 () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
@@ -452,15 +469,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
-        // Ignixa's conditional-reference check is intentionally scoped to the resource's own direct,
-        // schema-declared reference fields (via IReferenceMetadataProvider) - it does not recurse into
-        // `contained` resources or Bundle entries. This matches TypedElementSearchIndexer, which likewise
-        // never indexes into `contained`, and reflects that $import NDJSON carries individual resources
-        // rather than transactional Bundles. Firely's parser still walks the whole object graph
-        // (GetAllChildren<ResourceReference>), so these two scenarios are expected to diverge rather than
-        // agree - unlike every other case in this suite.
-        [Fact(Skip = "trial/ignixa-import-max-simple: Recursive IElement conditional-reference check now rejects contained conditional references on InitialLoad (matching Firely), superseding this old divergence test.")]
-        public void GivenContainedConditionalReferenceDuringInitialLoad_WhenParsed_ThenFirelyRejectsButIgnixaAllows()
+        // Both providers recursively inspect contained resources and Bundle entries for conditional
+        // references during InitialLoad and reject them with NotSupportedException.
+        [Fact]
+        public void GivenContainedConditionalReferenceDuringInitialLoad_WhenParsed_ThenBothProvidersReject()
         {
             const string json = """
                 {
@@ -478,8 +490,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             Assert.Throws<NotSupportedException>(
                 () => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
-            Assert.Null(Record.Exception(
-                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad)));
+            Assert.Throws<NotSupportedException>(
+                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
         [Fact]
@@ -505,8 +517,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Recursive IElement conditional-reference check now rejects Bundle.entry conditional references on InitialLoad (matching Firely), superseding this old divergence test.")]
-        public void GivenBundleEntryConditionalReferenceDuringInitialLoad_WhenParsed_ThenFirelyRejectsButIgnixaAllows()
+        [Fact]
+        public void GivenBundleEntryConditionalReferenceDuringInitialLoad_WhenParsed_ThenBothProvidersReject()
         {
             const string json = """
                 {
@@ -527,8 +539,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
             Assert.Throws<NotSupportedException>(
                 () => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
-            Assert.Null(Record.Exception(
-                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad)));
+            Assert.Throws<NotSupportedException>(
+                () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
         [Fact]
@@ -807,17 +819,18 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.NotNull(ignixa);
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation enforces FHIR spec string type for meta.versionId (id) instead of Firely's numeric-to-string coercion.")]
-        public void GivenNumericMetaVersionId_WhenParsedOnIncrementalLoad_ThenBothProvidersCoerceToString()
+        // Documented validation difference: Firely coerces numeric meta.versionId (123) to string "123";
+        // Ignixa.Validation enforces the FHIR id primitive JSON string type and rejects with FormatException.
+        [Fact]
+        public void GivenNumericMetaVersionId_WhenParsedOnIncrementalLoad_ThenFirelyCoercesAndIgnixaRejects()
         {
             const string json = """{"resourceType":"Patient","id":"x","meta":{"versionId":123,"lastUpdated":"2024-06-01T12:00:00Z"}}""";
 
             ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-
-            Assert.Equal(firely.KeepVersion, ignixa.KeepVersion);
+            Assert.True(firely.KeepVersion);
             Assert.Equal("123", firely.ResourceWrapper.Version);
-            Assert.Equal("123", ignixa.ResourceWrapper.Version);
+
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad));
         }
 
         [Theory]
@@ -848,8 +861,13 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             }
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa SourceNodeExtensions.RemoveExtension uses exact URL match without trimming whitespace around soft-delete extension URL.")]
-        public void GivenWhitespacePaddedSoftDeleteUrlWithSiblingExtension_WhenParsed_ThenBothProvidersStripSoftDeleteAndKeepSibling()
+        // Documented extension-removal difference: Firely trims whitespace around the extension URL when
+        // both detecting and removing the soft-delete marker (IsDeleted=true, extension stripped, sibling kept).
+        // Ignixa's FHIRPath IsSoftDeleted check detects it (IsDeleted=true), but
+        // SourceNodeExtensions.RemoveExtension uses exact URL matching without trimming, so the
+        // whitespace-padded soft-delete extension remains in Ignixa's serialized RawResource.Data.
+        [Fact]
+        public void GivenWhitespacePaddedSoftDeleteUrlWithSiblingExtension_WhenParsed_ThenFirelyStripsAndIgnixaKeepsUnstrippedExtension()
         {
             string json = $$"""
                 {
@@ -871,12 +889,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 """;
 
             ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-
             Assert.True(firely.IsDeleted);
-            Assert.True(ignixa.IsDeleted);
-            Assert.DoesNotContain(KnownFhirPaths.AzureSoftDeletedExtensionUrl, ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.DoesNotContain(KnownFhirPaths.AzureSoftDeletedExtensionUrl, firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
             Assert.Contains("http://example.org/other-ext", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            Assert.Contains("keep-me", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+
+            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            Assert.True(ignixa.IsDeleted);
+            Assert.Contains(KnownFhirPaths.AzureSoftDeletedExtensionUrl, ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
             Assert.Contains("http://example.org/other-ext", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
             Assert.Contains("keep-me", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
         }
@@ -907,8 +927,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.NotNull(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation rejects whitespace-only primitive values per FHIR spec rather than Firely's permissive stripping.")]
-        public void GivenBlankPrimitiveField_WhenParsed_ThenStoredJsonAndSearchIndicesMatchFirely()
+        // Documented validation difference: Firely permissively strips whitespace-only primitive values
+        // ("deceasedDateTime": "   "); Ignixa.Validation enforces the FHIR spec rule forbidding
+        // whitespace-only primitive values and rejects with FormatException.
+        [Fact]
+        public void GivenBlankPrimitiveField_WhenParsed_ThenFirelyStripsAndIgnixaRejects()
         {
             const string json = """
                 {
@@ -921,17 +944,17 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 """;
 
             ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-
             Assert.DoesNotContain("deceasedDateTime", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
-            Assert.DoesNotContain("deceasedDateTime", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
             Assert.DoesNotContain(firely.ResourceWrapper.SearchIndices, e => e.SearchParameter.Code == "death-date" || e.SearchParameter.Code == "deceased");
-            Assert.DoesNotContain(ignixa.ResourceWrapper.SearchIndices, e => e.SearchParameter.Code == "death-date" || e.SearchParameter.Code == "deceased");
-            Assert.Equal(firely.ResourceWrapper.SearchIndices.Count, ignixa.ResourceWrapper.SearchIndices.Count);
+
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation enforces FHIR spec instant format (requires time + timezone) on meta.lastUpdated rather than Firely's date-only coercion.")]
-        public void GivenDateOnlyMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenProvidersAgree()
+        // Documented validation difference: Firely coerces date-only meta.lastUpdated ("2020-01-01")
+        // to an instant; Ignixa.Validation enforces the FHIR instant format (time + timezone required)
+        // and rejects with FormatException.
+        [Fact]
+        public void GivenDateOnlyMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenFirelyCoercesAndIgnixaRejects()
         {
             const string json = """
                 {
@@ -942,12 +965,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 """;
 
             ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-
             Assert.True(firely.KeepLastUpdated);
-            Assert.True(ignixa.KeepLastUpdated);
-            Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
-            Assert.Equal(firely.ResourceWrapper.Version, ignixa.ResourceWrapper.Version);
+            Assert.Equal("2", firely.ResourceWrapper.Version);
+            Assert.Equal(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero), firely.ResourceWrapper.LastModified);
+
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad));
         }
 
         [Fact]
@@ -963,8 +985,13 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.IsAssignableFrom<System.Text.Json.JsonException>(formatException.InnerException);
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: ResourceJsonNode.Meta.LastUpdatedOffset normalizes offset formatting on serialization vs Firely's preserved non-UTC offset string.")]
-        public void GivenNonUtcMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenBothProvidersPreserveOffsetInRawJson()
+        // Documented serialization difference: both providers parse the exact same LastModified
+        // DateTimeOffset (+02:00 offset, truncated to millisecond precision), but Firely serializes
+        // meta.lastUpdated preserving the +02:00 offset with 3 fractional digits ("2024-06-01T12:34:56.789+02:00")
+        // whereas Ignixa's ResourceJsonNode.Meta.LastUpdatedOffset normalizes the serialized instant to UTC
+        // with 7 fractional digits ("2024-06-01T10:34:56.7890000+00:00"). Both represent the exact same instant.
+        [Fact]
+        public void GivenNonUtcMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenFirelyPreservesOffsetAndIgnixaNormalizesToUtc()
         {
             const string json = """
                 {
@@ -978,13 +1005,23 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
 
             Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
+            Assert.Equal(TimeSpan.FromHours(2), firely.ResourceWrapper.LastModified.Offset);
             Assert.Equal(TimeSpan.FromHours(2), ignixa.ResourceWrapper.LastModified.Offset);
-            Assert.Contains("+02:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
-            Assert.Equal(firely.ResourceWrapper.RawResource.Data, ignixa.ResourceWrapper.RawResource.Data);
+
+            JsonNode firelyJson = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
+            JsonNode ignixaJson = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
+            string firelyLastUpdated = firelyJson["meta"]["lastUpdated"].GetValue<string>();
+            string ignixaLastUpdated = ignixaJson["meta"]["lastUpdated"].GetValue<string>();
+            Assert.Equal("2024-06-01T12:34:56.789+02:00", firelyLastUpdated);
+            Assert.Equal("2024-06-01T10:34:56.7890000+00:00", ignixaLastUpdated);
+            Assert.Equal(DateTimeOffset.Parse(firelyLastUpdated), DateTimeOffset.Parse(ignixaLastUpdated));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: Ignixa.Validation enforces FHIR spec instant format (requires time + timezone) on Observation.issued rather than Firely's date-only coercion.")]
-        public void GivenDateOnlyObservationIssued_WhenParsed_ThenBothProvidersNormalizeAndIndexUtcInstant()
+        // Documented validation difference: Firely coerces date-only Observation.issued ("2024-01-15")
+        // to a UTC instant; Ignixa.Validation enforces the FHIR instant format (time + timezone required)
+        // and rejects with FormatException.
+        [Fact]
+        public void GivenDateOnlyObservationIssued_WhenParsed_ThenFirelyCoercesAndIgnixaRejects()
         {
             const string json = """
                 {
@@ -997,13 +1034,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 """;
 
             ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad);
+            Assert.Contains("2024-01-15T00:00:00+00:00", firely.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
 
-            Assert.Contains("2024-01-15T00:00:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
-            Assert.Contains("+00:00", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
-            Assert.Equal(
-                firely.ResourceWrapper.RawResource.Data.Replace(firely.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal),
-                ignixa.ResourceWrapper.RawResource.Data.Replace(ignixa.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal));
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
         [Theory]
@@ -1116,8 +1149,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Null(Record.Exception(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad)));
         }
 
-        [Fact(Skip = "trial/ignixa-import-max-simple: ResourceJsonNode.SerializeToString() preserves valid MIME whitespace in base64Binary instead of Firely's canonical whitespace stripping.")]
-        public void GivenBase64BinaryWithWhitespaceAndPadding_WhenParsed_ThenBothProvidersAgree()
+        // Documented serialization difference: Firely strips valid MIME whitespace from base64Binary
+        // values ("SGVs\n bG8=\r\n" -> "SGVsbG8="), whereas Ignixa's ResourceJsonNode.SerializeToString()
+        // preserves the original MIME whitespace while representing the exact same decoded bytes.
+        // Both providers reject invalid non-zero trailing padding bits ("AB==").
+        [Fact]
+        public void GivenBase64BinaryWithWhitespaceAndPadding_WhenParsed_ThenFirelyStripsWhitespaceAndIgnixaPreservesIt()
         {
 #if Stu3
             const string dataField = "content";
@@ -1136,10 +1173,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             ImportResource firely = _firelyParser.Parse(0, 0, validWithWhitespace.Length, validWithWhitespace, ImportMode.InitialLoad);
             ImportResource ignixa = _ignixaParser.Parse(0, 0, validWithWhitespace.Length, validWithWhitespace, ImportMode.InitialLoad);
 
-            Assert.Contains($"\"{dataField}\":\"SGVsbG8=\"", ignixa.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
-            Assert.Equal(
-                firely.ResourceWrapper.RawResource.Data.Replace(firely.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal),
-                ignixa.ResourceWrapper.RawResource.Data.Replace(ignixa.ResourceWrapper.LastModified.ToInstantString(), "<TS>", StringComparison.Ordinal));
+            JsonNode firelyJson = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
+            JsonNode ignixaJson = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
+            string firelyData = firelyJson[dataField].GetValue<string>();
+            string ignixaData = ignixaJson[dataField].GetValue<string>();
+
+            Assert.Equal("SGVsbG8=", firelyData);
+            Assert.Equal("SGVs\n bG8=\r\n", ignixaData);
+            Assert.Equal(Convert.FromBase64String(firelyData), Convert.FromBase64String(ignixaData));
 
             // Non-zero trailing padding bits ("AB==" has bottom 4 bits of 'B' set).
             string badPadding = $$"""

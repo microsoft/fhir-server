@@ -90,7 +90,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             ResourceJsonNode resource = ParseResourceJson(rawResource);
 
             string resourceType = GetResourceType(resource);
-            if (string.IsNullOrEmpty(resourceType) || !_schemaContext.IsConcreteResourceType(resourceType))
+            if (!_schemaContext.IsConcreteResourceType(resourceType))
             {
                 throw new FormatException($"Unknown or missing FHIR resourceType '{resourceType ?? string.Empty}'.");
             }
@@ -153,12 +153,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             ResourceWrapperFactory.ExtractMinAndMaxValues(searchIndices);
 
             IFhirRequestContext fhirRequestContext = _fhirRequestContextAccessor.RequestContext;
-            if (!isDeleted && fhirRequestContext.ExecutingBatchOrTransaction)
-            {
-                fhirRequestContext.Properties[ResourceWrapperFactory.SearchIndexValuesPropertyName] = searchIndices.Count;
-            }
-
-            ResourceWrapperFactory.AddLongReferenceIdIssues(fhirRequestContext, searchIndices);
 
             var resourceWrapper = new ResourceWrapper(
                 resource.Id,
@@ -209,31 +203,26 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             }
 
             ValidationResult result = validationSchema.Validate(element, ImportValidationSettings);
-            if (!result.IsValid)
+            if (result.IsValid)
             {
-                string rootIdPath = $"{resourceType}.id";
-                string firstError = null;
-                foreach (ValidationIssue issue in result.Issues)
+                return;
+            }
+
+            string rootIdPath = $"{resourceType}.id";
+            foreach (ValidationIssue issue in result.Issues)
+            {
+                if (issue.Severity is not (IssueSeverity.Error or IssueSeverity.Fatal))
                 {
-                    if (issue.Severity is not (IssueSeverity.Error or IssueSeverity.Fatal))
-                    {
-                        continue;
-                    }
-
-                    // Root resource id is already validated by ImportResourceIdValidator using ResourceIdPolicy (e.g. UseLongResourceIds).
-                    if (string.Equals(issue.Path, rootIdPath, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    firstError = $"{issue.Path}: {issue.Message}";
-                    break;
+                    continue;
                 }
 
-                if (firstError is not null)
+                // Root resource id is already validated by ImportResourceIdValidator using ResourceIdPolicy (e.g. UseLongResourceIds).
+                if (string.Equals(issue.Path, rootIdPath, StringComparison.Ordinal))
                 {
-                    throw new FormatException($"FHIR resource validation failed for '{resourceType}': {firstError}");
+                    continue;
                 }
+
+                throw new FormatException($"FHIR resource validation failed for '{resourceType}': {issue.Path}: {issue.Message}");
             }
         }
 

@@ -48,14 +48,7 @@ namespace Microsoft.Health.Fhir.Ignixa
         /// Gets the cached <see cref="ValidationSchema"/> for the specified FHIR resource type, or <c>null</c> if none exists.
         /// </summary>
         internal ValidationSchema GetValidationSchema(string resourceType)
-        {
-            if (string.IsNullOrEmpty(resourceType))
-            {
-                return null;
-            }
-
-            return _validationSchemaResolver.GetSchema($"http://hl7.org/fhir/StructureDefinition/{resourceType}");
-        }
+            => _validationSchemaResolver.GetSchema($"http://hl7.org/fhir/StructureDefinition/{resourceType}");
 
         /// <summary>
         /// Returns <c>true</c> when <paramref name="resourceType"/> is a supported concrete FHIR resource type in the active schema.
