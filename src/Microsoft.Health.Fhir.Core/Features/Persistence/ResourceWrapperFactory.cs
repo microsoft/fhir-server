@@ -145,9 +145,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         /// Background jobs count these references in their own results instead, because their request context is shared by
         /// concurrent writes and isn't returned to a client.
         /// </summary>
-        /// <param name="fhirRequestContext">The current FHIR request context, if available.</param>
-        /// <param name="searchIndices">The extracted search indices for the resource.</param>
-        internal static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        private static void AddLongReferenceIdIssues(IFhirRequestContext fhirRequestContext, IReadOnlyCollection<SearchIndexEntry> searchIndices)
         {
             if (fhirRequestContext == null || fhirRequestContext.IsBackgroundTask || fhirRequestContext.BundleIssues == null)
             {

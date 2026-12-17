@@ -188,12 +188,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             ResourceWrapperFactory.ExtractMinAndMaxValues(searchIndices);
 
             IFhirRequestContext fhirRequestContext = _fhirRequestContextAccessor.RequestContext;
-            if (!isDeleted && fhirRequestContext.ExecutingBatchOrTransaction)
-            {
-                fhirRequestContext.Properties[ResourceWrapperFactory.SearchIndexValuesPropertyName] = searchIndices.Count;
-            }
-
-            ResourceWrapperFactory.AddLongReferenceIdIssues(fhirRequestContext, searchIndices);
 
             var resourceWrapper = new ResourceWrapper(
                 resourceId,
