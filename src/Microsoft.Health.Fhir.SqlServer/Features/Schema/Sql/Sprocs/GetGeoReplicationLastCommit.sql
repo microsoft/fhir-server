@@ -1,4 +1,4 @@
---DROP PROCEDURE dbo.GetGeoReplicationLastCommit
+﻿--DROP PROCEDURE dbo.GetGeoReplicationLastCommit
 GO
 CREATE PROCEDURE dbo.GetGeoReplicationLastCommit
 WITH EXECUTE AS 'dbo' -- required for sys.dm_database_replica_states access
