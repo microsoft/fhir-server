@@ -33,6 +33,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly ISqlRetryService _sqlRetryService;
         private readonly ISqlRetryService _centralSqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
+        private readonly SemaphoreSlim _shardIdLock = new SemaphoreSlim(1, 1);
+        private int? _currentShardId;
 
         public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
@@ -103,33 +105,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         public async Task<int> GetCurrentShardIdAsync(CancellationToken cancellationToken)
         {
-            string databaseName = null;
-            using var command = new SqlCommand("SELECT DB_NAME()");
-            await _sqlRetryService.ExecuteSql(
-                command,
-                async (cmd, token) => databaseName = (string)await cmd.ExecuteScalarAsync(token),
-                _logger,
-                "Failed to get current queue database name.",
-                cancellationToken,
-                isReadOnly: true);
-
-            if (databaseName == null)
+            await _shardIdLock.WaitAsync(cancellationToken);
+            try
             {
-                throw new InvalidOperationException("The queue database name could not be determined.");
-            }
-
-            if (databaseName.Length >= 4 && databaseName[^4] == '_' &&
-                int.TryParse(databaseName.AsSpan(databaseName.Length - 3), NumberStyles.None, CultureInfo.InvariantCulture, out int shardId))
-            {
-                if (shardId >= NumberOfShards)
+                if (_currentShardId.HasValue)
                 {
-                    throw new InvalidOperationException($"Database {databaseName} identifies shard {shardId}, outside configured shard count {NumberOfShards}.");
+                    return _currentShardId.Value;
                 }
 
-                return shardId;
-            }
+                string databaseName = null;
+                await _sqlRetryService.ExecuteSql(
+                    (connection, token, sqlException) =>
+                    {
+                        databaseName = connection.Database;
+                        return Task.CompletedTask;
+                    },
+                    _logger,
+                    cancellationToken,
+                    isReadOnly: true);
 
-            return 0;
+                if (string.IsNullOrEmpty(databaseName))
+                {
+                    throw new InvalidOperationException("The queue database name could not be determined.");
+                }
+
+                _currentShardId = databaseName.Length >= 4 && databaseName[^4] == '_' && int.TryParse(databaseName.AsSpan(databaseName.Length - 3), NumberStyles.None, CultureInfo.InvariantCulture, out int shardId)
+                    ? shardId
+                    : 0;
+                return _currentShardId.Value;
+            }
+            finally
+            {
+                _shardIdLock.Release();
+            }
         }
 
         public async Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)
