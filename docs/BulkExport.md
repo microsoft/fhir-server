@@ -6,6 +6,14 @@ This feature allows data from the FHIR server to be exported. More details can b
 
 SMART system scopes are authorized for export creation, status, and cancellation by default. To temporarily restore the prior behavior without SMART export scope authorization, set `FhirServer:CoreFeatures:EnableSmartExportScopeAuthorization` to `false`. For containerized deployments, use `FhirServer__CoreFeatures__EnableSmartExportScopeAuthorization=false`.
 
+## Group export and referenced resources
+
+By default, `GET [base]/Group/[id]/$export` exports the Group's Patients and resources in their Patient compartments. Omitting `_type` does not cause the server to follow references to resources outside those compartments.
+
+For example, if `Patient/A` and `Patient/B` both reference `Practitioner/P` through `generalPractitioner`, the default export can contain both references in the Patient records without containing a `Practitioner/P` record. There is no Practitioner record to deduplicate in that case.
+
+Explicit includes are separate from the default export behavior and are subject to the [type filter rules](#type-filters).
+
 ## Type filters
 
 Existing `_include` and `_revinclude` behavior inside `_typeFilter`, including modifier forms, is retained for compatibility. SMART exports omit included resources that the caller is not authorized to export and complete with the permitted resources. Authorized inclusions and non-SMART exports are unchanged. This restriction also applies with `Prefer: handling=lenient` and when `EnableSmartExportScopeAuthorization` is disabled.
