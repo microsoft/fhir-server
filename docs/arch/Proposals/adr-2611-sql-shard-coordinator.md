@@ -76,7 +76,8 @@ graph TD
 - **Placement uses only the resource's own references.** The primary patient comes from `ResourceWrapper.CompartmentIndices`
   (built by `CompartmentIndexer.Extract`, `CompartmentIndexer.cs:28`). Placement never follows a chain of references or
   looks up other resources, so load order does not matter. A resource whose patient link is indirect, or appears only in a
-  later version, is hashed and reached through a pointer (below). It is never misplaced.
+  later version, is hashed and reached through a pointer (below). It is never misplaced. The one proposed exception is
+  identifier placement (below), which adds a single index seek and stays order-independent.
 - **Placement and compartment membership use the same rule.** Membership in a patient compartment is defined only by a
   direct, local `Patient/{id}` reference in a compartment parameter. The existing SQL compartment rewriter applies the same
   test. A resource with no such reference (encounter-only, Specimen-only, contained, absolute or foreign URL) is hashed by
@@ -133,6 +134,41 @@ CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
   therefore writes the pointer `(B, Patient, A, bucket(A))` on B's shard, like any other secondary. A itself is still placed
   by `hash(A)`.
 
+#### Patient identifiers as an additional placement key (proposed)
+
+Some sources reference the patient only by a business identifier, such as an MRN, as a logical reference:
+`"subject": {"identifier": {"system": "...", "value": "..."}}` with no `reference`. Conditional references
+(`Patient?identifier=...`) are not affected, because the server resolves them to `Patient/{id}` before the write. Under the
+rules above, logical references give no placement key, so these resources are hashed by `(type, id)` and spread across
+every shard, and `subject:identifier=` searches broadcast. If a large share of a customer's data uses them, that broadcast
+cost grows with it.
+
+The proposal is to use the identifier **in addition to** the id, not instead of it:
+
+- **The id stays the primary key.** Patients are still placed by `hash(Patient.id)`. Direct `Patient/{id}` references,
+  reads by id, compartment membership and pointers are unchanged, and a direct reference always wins over an identifier.
+- **Identifier index.** For identifier systems the account configures (for example its MRN system), each Patient write
+  records `PatientIdentifier(System, Value, PatientId, PatientBucket)` on the shard of `hash(system|value)`. A version that
+  adds an identifier writes the row before the Patient; a version that removes one deletes it after, so the index never
+  misses a current identifier.
+- **Placing a resource with only an identifier reference** to a configured system takes one seek on that shard:
+  - If the identifier maps to exactly one Patient, the resource goes to that patient's bucket and is co-located with it.
+  - If the Patient has not arrived yet, or the identifier maps to more than one Patient, the resource goes to the
+    identifier's own bucket, `hash(system|value)`. All resources for that identifier still land together, so order never
+    scatters them.
+  - When the Patient arrives later, the re-home job (below) moves the identifier-bucket resources to the patient's bucket.
+    Co-location then catches up in the background; correctness never depends on arrival order.
+- **Search.** `subject:identifier=system|value` (and `patient:identifier`) goes to the identifier's shard and, if the index
+  names a Patient, that patient's shard: at most two shards instead of a broadcast. Identifiers without a system, or with a
+  system the account did not configure, keep today's hashed placement and broadcast.
+- **Compartment semantics are unchanged.** FHIR defines compartment membership only by references, so these resources stay
+  out of the patient compartment, matching single-database behavior. Co-location makes them cheap to reach, but whether
+  `$everything` or compartment search should include them is a separate decision (open question 11).
+
+This adds one index seek to each identifier-only write, one index row per configured identifier per Patient, and more
+re-home work when Patients arrive after their data. It is not implemented in the spike, and the test dataset did not
+measure identifier-only references.
+
 #### Changing patients and re-homing
 
 - **A resource updated to a different patient** stays on its home shard. The coordinator adds a pointer for the new patient
@@ -140,7 +176,8 @@ CompartmentPointer(PatientId, ResourceTypeId, ResourceId, HomeBucket)
 - **Patient merges** (`Patient/$merge`, `Patient.link`) are expected to be the main source of re-assignment. They can
   repoint many resources at once, so until they are re-homed, queries for the surviving patient touch two shards.
 - **Re-home job.** A background job reuses the bucket-move machinery (section 7) to move resources whose primary patient
-  no longer matches their bucket. It updates `ResourceLocator` and removes the pointer once the move completes. This runs
+  no longer matches their bucket, and, with identifier placement, resources parked in an identifier bucket whose Patient
+  has since arrived. It updates `ResourceLocator` and removes the pointer once the move completes. This runs
   outside the write path and limits how far data drifts.
 
 ### 2. Shared state: catalog vs. shard
@@ -791,6 +828,9 @@ Next steps.
 9. Should the 10,000-id inner-first cap for chains and `_has` be raised toward the roughly one million ids that a
    coordinator can move per hop in about a second? Raising it trades memory and latency for fewer `400` responses.
 10. Above what pointer fan-out should a patient-scoped search broadcast to all shards instead of following its pointers?
+11. How much customer data references patients only by identifier (logical references), and with which identifier systems?
+    This decides whether to build identifier placement (section 1), which systems to configure by default, and whether
+    `$everything` should optionally include identifier-referenced resources.
 
 ### Next steps
 1. **Spike (done; see Full-size experiment results).** Built on 2–3 local shards, then validated on 2 and 10 Hyperscale
