@@ -70,7 +70,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                     V = MapVersion,
                     C = Shards.Select(s => new ShardPayload { I = s.ShardId, T = s.Token }).ToList(),
                     R = Completion == null ? null : Matches.Select(m => new MatchPayload { I = m.ShardId, T = m.Token, N = m.Count }).ToList(),
-                    P = Completion == null ? null : new CursorPayload { K = Completion.Include, S = Completion.Step, T = Completion.Token },
+                    P = Completion == null
+                        ? null
+                        : new CursorPayload
+                        {
+                            K = Completion.Include,
+                            S = Completion.Step,
+                            T = Completion.Token,
+                            Q = Completion.Shards?.Select(s => new ShardPayload { I = s.ShardId, T = s.Token }).ToList(),
+                        },
                     F = Full ? true : null,
                 },
                 SerializerOptions);
@@ -117,11 +125,20 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 return false;
             }
 
+            List<ShardPayload> positions = payload.P?.Q;
+            if (positions != null && (positions.Count == 0 || positions.Any(q => q == null) || positions.Select(q => q.I).Distinct().Count() != positions.Count))
+            {
+                return false;
+            }
+
+            CompletionCursor completion = payload.P == null
+                ? null
+                : new CompletionCursor(payload.P.K, payload.P.S, payload.P.T, positions?.Select(q => new ShardedContinuationToken.ShardToken(q.I, q.T)).ToList());
             token = new ShardedIncludesContinuationToken(
                 payload.V,
                 shards.Select(c => new ShardedContinuationToken.ShardToken(c.I, c.T)).ToList(),
                 matches.Select(m => new MatchPage(m.I, m.T, m.N)).ToList(),
-                payload.P == null ? null : new CompletionCursor(payload.P.K, payload.P.S, payload.P.T),
+                completion,
                 payload.F == true);
             return true;
         }
@@ -133,11 +150,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         /// <summary>
         /// A position in the included resources on other shards than their matches: the include, the step within it (a shard,
-        /// or a shard and referenced type), and the step's position (a continuation token or an offset).
+        /// or a shard and referenced type), and the step's position (a continuation token or an offset). A reverse include read
+        /// from its routed shards in parallel instead has <paramref name="Shards"/>: the position of each shard it has left to
+        /// read, with a <c>null</c> token for a shard not read yet.
         /// </summary>
-        internal sealed record CompletionCursor(int Include, int Step, string Token)
+        internal sealed record CompletionCursor(int Include, int Step, string Token, IReadOnlyList<ShardedContinuationToken.ShardToken> Shards = null)
         {
             public static CompletionCursor Start { get; } = new(0, 0, null);
+
+            public bool Equals(CompletionCursor other)
+                => other != null
+                    && Include == other.Include
+                    && Step == other.Step
+                    && string.Equals(Token, other.Token, StringComparison.Ordinal)
+                    && (Shards == null ? other.Shards == null : other.Shards != null && Shards.SequenceEqual(other.Shards));
+
+            public override int GetHashCode() => HashCode.Combine(Include, Step, Token, Shards?.Count);
         }
 
         private sealed class Payload
@@ -191,6 +219,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             [JsonPropertyName("t")]
             public string T { get; set; }
+
+            [JsonPropertyName("q")]
+            [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2227:Collection properties should be read only", Justification = "Deserialized by System.Text.Json.")]
+            public List<ShardPayload> Q { get; set; }
         }
     }
 }

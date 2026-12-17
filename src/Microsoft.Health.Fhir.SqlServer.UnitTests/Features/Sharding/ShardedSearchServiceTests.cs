@@ -1199,6 +1199,89 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         }
 
         [Fact]
+        public async Task GivenARevIncludeReachingSeveralShards_WhenEveryIncludesPageIsRead_ThenEachPageReadsThemOnceInParallelAndEachResumesFromItsOwnPosition()
+        {
+            string patientId = PatientOnShard(1);
+            string[] onShard0 = Enumerable.Range(0, 3).Select(i => $"zero-{i}").ToArray();
+            string[] onShard2 = Enumerable.Range(0, 4).Select(i => $"two-{i}").ToArray();
+            ServeRevIncludeOfPatient(patientId, Array.Empty<string>(), onShard2);
+            ServeObservationsOfPatient(0, patientId, onShard0, 40);
+
+            SearchResult first = await _service.SearchAsync(IncludesSearch(PatientWithObservations(patientId), 2), CancellationToken.None);
+
+            // Both shards are read in the same round, each for the capacity and one more; shard 0's extra resource shows one is left.
+            Assert.All(new short[] { 0, 2 }, s => Assert.Equal(3, Assert.Single(ObservationSearches(s)).MaxItemCount));
+            Assert.Equal(new[] { "Observation/zero-0", "Observation/zero-1" }, first.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
+            Assert.True(ShardedIncludesContinuationToken.TryParse(first.IncludesContinuationToken, out ShardedIncludesContinuationToken token));
+            Assert.Equal(new short[] { 0, 2 }, token.Completion.Shards.Select(s => s.ShardId));
+            Assert.Equal(41, SqlContinuationToken.FromString(token.Completion.Shards[0].Token).ResourceSurrogateId);
+            Assert.Null(token.Completion.Shards[1].Token);
+
+            (List<List<string>> pages, _) = await ReadAllIncludesPagesAsync(PatientWithObservations(patientId), includeCount: 2);
+
+            Assert.Equal(new[] { 2, 2, 2, 1 }, pages.Select(p => p.Count));
+            Assert.Equal(onShard0.Concat(onShard2).Select(id => $"Observation/{id}"), pages.SelectMany(p => p));
+
+            // Every page read each shard it had left once, and no page probed for more: the extra resource read showed it.
+            Assert.Equal(1 + 2, ObservationSearches(0).Count());
+            Assert.Equal(1 + 4, ObservationSearches(2).Count());
+            Assert.NotEmpty(_requestContext.BundleIssues);
+            Assert.All(_requestContext.BundleIssues, issue => Assert.Equal(Core.Resources.TruncatedIncludeMessageForIncludes, issue.Diagnostics));
+        }
+
+        [Fact]
+        public async Task GivenARevIncludeOfMatchesOnSeveralShards_WhenAShardHoldsAResourceReferencingItsOwnMatch_ThenOnlyTheResourcesReferencingOtherShardsMatchesAreAdded()
+        {
+            string onShard0 = PatientOnShard(0);
+            string onShard2 = PatientOnShard(2);
+            _shards[0].OnSearch = options => SearchedType(options) switch
+            {
+                KnownResourceTypes.Patient => new SearchResult(new List<SearchResultEntry> { new(Wrapper(KnownResourceTypes.Patient, onShard0, 1)) }, null, null, options.UnsupportedSearchParams),
+                KnownResourceTypes.Observation => new SearchResult(new List<SearchResultEntry> { new(Wrapper(KnownResourceTypes.Observation, "both", 30)), new(Wrapper(KnownResourceTypes.Observation, "other", 31)) }, null, null, options.UnsupportedSearchParams),
+                _ => new SearchResult(new List<SearchResultEntry>(), null, null, options.UnsupportedSearchParams),
+            };
+            _shards[2].OnSearch = options => new SearchResult(
+                SearchedType(options) == KnownResourceTypes.Patient ? new List<SearchResultEntry> { new(Wrapper(KnownResourceTypes.Patient, onShard2, 2)) } : new List<SearchResultEntry>(),
+                null,
+                null,
+                options.UnsupportedSearchParams);
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 30, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, onShard0)));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 30, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, onShard2)));
+            _shards[0].ReferenceTargets.Add((KnownResourceTypes.Observation, 31, SubjectParameter.Url, new ShardResourceKey(KnownResourceTypes.Patient, onShard2)));
+            Expression search = Expression.And(
+                Types(KnownResourceTypes.Patient),
+                Expression.Include(new[] { KnownResourceTypes.Patient }, SubjectParameter, KnownResourceTypes.Observation, KnownResourceTypes.Patient, null, wildCard: false, reversed: true, iterate: false));
+
+            // An iterative include keeps the shards' own includes, so the coordinator adds only the resources on other shards.
+            SearchOptions options = IncludesSearch(search, 10);
+            options.ContainsIterativeInclude = true;
+
+            SearchResult result = await _service.SearchAsync(options, CancellationToken.None);
+
+            // Shard 0's own include returns the Observation that also references its own match, so only the other one is added.
+            Assert.Equal(new[] { "Observation/other" }, result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(Key));
+            Assert.Contains($"getReferences:0:{KnownResourceTypes.Observation}", _log);
+            Assert.Null(result.IncludesContinuationToken);
+        }
+
+        [Fact]
+        public void GivenAnIncludesTokenWithAPositionPerShard_WhenRoundTripped_ThenThePositionsAreKeptAndEmptyOrRepeatedShardsAreRejected()
+        {
+            var matches = new[] { new ShardedIncludesContinuationToken.MatchPage(1, null, 1) };
+            var positions = new[] { new ShardedContinuationToken.ShardToken(0, "zero"), new ShardedContinuationToken.ShardToken(2, null) };
+            var token = new ShardedIncludesContinuationToken(4, null, matches, new ShardedIncludesContinuationToken.CompletionCursor(1, 0, "zero", positions));
+
+            Assert.True(ShardedIncludesContinuationToken.TryParse(token.ToJson(), out ShardedIncludesContinuationToken parsed));
+            Assert.Equal(token.Completion, parsed.Completion);
+            Assert.Equal(positions, parsed.Completion.Shards);
+
+            var empty = new ShardedIncludesContinuationToken(4, null, matches, new ShardedIncludesContinuationToken.CompletionCursor(1, 0, null, Array.Empty<ShardedContinuationToken.ShardToken>()));
+            Assert.False(ShardedIncludesContinuationToken.TryParse(empty.ToJson(), out _));
+            var repeated = new ShardedIncludesContinuationToken(4, null, matches, new ShardedIncludesContinuationToken.CompletionCursor(1, 0, "zero", new[] { positions[0], new ShardedContinuationToken.ShardToken(0, "again") }));
+            Assert.False(ShardedIncludesContinuationToken.TryParse(repeated.ToJson(), out _));
+        }
+
+        [Fact]
         public async Task GivenAnIncludesTokenFromAnotherShardMapVersion_WhenSearched_ThenTheTokenIsRejected()
         {
             string patientId = PatientOnShard(1);
@@ -1277,10 +1360,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
         /// </summary>
         private void ServeRevIncludeOfPatient(string patientId, string[] local, string[] remote)
         {
-            foreach (string id in remote)
-            {
-                _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, id, BucketOnShard(2)));
-            }
+            ServeObservationsOfPatient(2, patientId, remote, 20);
 
             _shards[1].OnSearch = options =>
             {
@@ -1306,25 +1386,39 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
                 return new SearchResult(entries, null, null, options.UnsupportedSearchParams);
             };
 
-            _shards[2].OnSearch = options =>
-            {
-                if (SearchedType(options) != KnownResourceTypes.Observation)
-                {
-                    return new SearchResult(new List<SearchResultEntry>(), null, null, options.UnsupportedSearchParams);
-                }
-
-                int offset = options.ContinuationToken == null ? 0 : int.Parse(options.ContinuationToken, System.Globalization.CultureInfo.InvariantCulture);
-                var page = remote.Skip(offset).Take(options.MaxItemCount).Select((id, i) => new SearchResultEntry(Wrapper(KnownResourceTypes.Observation, id, 20 + offset + i))).ToList();
-                string next = offset + page.Count < remote.Length ? (offset + page.Count).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
-                return new SearchResult(page, next, null, options.UnsupportedSearchParams);
-            };
-
             static SearchResult Included(string[] ids, int offset, SearchOptions options)
             {
                 var page = ids.Skip(offset).Take(options.IncludeCount).Select((id, i) => new SearchResultEntry(Wrapper(KnownResourceTypes.Observation, id, 10 + offset + i), SearchEntryMode.Include)).ToList();
                 string next = offset + page.Count < ids.Length ? (offset + page.Count).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
                 return new SearchResult(page, null, null, options.UnsupportedSearchParams, null, next);
             }
+        }
+
+        /// <summary>
+        /// Makes <paramref name="shardId"/> hold Observations of a patient on shard 1, reached through the patient's pointers, which
+        /// its reverse include searches return like the database: in surrogate id order after the continuation token, a page at a time.
+        /// </summary>
+        private void ServeObservationsOfPatient(short shardId, string patientId, string[] ids, long firstSurrogateId)
+        {
+            foreach (string id in ids)
+            {
+                _shards[1].Pointers.Add(new CompartmentPointerEntry(patientId, KnownResourceTypes.Observation, id, BucketOnShard(shardId)));
+            }
+
+            _shards[shardId].OnSearch = options =>
+            {
+                if (SearchedType(options) != KnownResourceTypes.Observation)
+                {
+                    return new SearchResult(new List<SearchResultEntry>(), null, null, options.UnsupportedSearchParams);
+                }
+
+                SqlContinuationToken token = SqlContinuationToken.FromString(options.ContinuationToken);
+                long after = token?.ResourceSurrogateId ?? long.MinValue;
+                List<ResourceWrapper> rows = ids.Select((id, i) => Wrapper(KnownResourceTypes.Observation, id, firstSurrogateId + i)).Where(r => r.ResourceSurrogateId > after).ToList();
+                List<ResourceWrapper> page = rows.Take(options.MaxItemCount).ToList();
+                string next = rows.Count > page.Count ? new SqlContinuationToken(new object[] { TypeId(KnownResourceTypes.Observation), page[^1].ResourceSurrogateId }).ToJson() : null;
+                return new SearchResult(page.Select(r => new SearchResultEntry(r)).ToList(), next, null, options.UnsupportedSearchParams);
+            };
         }
 
         private static string Key(SearchResultEntry entry) => $"{entry.Resource.ResourceTypeName}/{entry.Resource.ResourceId}";
@@ -1441,6 +1535,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         private short[] SearchedShards()
             => _shards.Where(s => s.Value.Searches.Count > 0).Select(s => s.Key).OrderBy(s => s).ToArray();
+
+        private IEnumerable<SearchOptions> ObservationSearches(short shardId)
+            => _shards[shardId].Searches.Where(o => SearchedType(o) == KnownResourceTypes.Observation);
 
         private short[] OuterSearchedShards()
             => _shards.Where(s => s.Value.Searches.Any(o => !o.OnlyIds)).Select(s => s.Key).OrderBy(s => s).ToArray();

@@ -1,4 +1,4 @@
-// -------------------------------------------------------------------------------------------------
+﻿// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -627,12 +627,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// </summary>
         /// <remarks>
         /// The enumeration has a fixed order, so <c>$includes</c> pages can resume it: first the targets of every forward include,
-        /// ordered by type and id, then each reverse include in turn, reading the routed shards in ascending id with each shard's
-        /// own continuation token. A resource a shard's own include returns (a forward target on a shard holding a match that
-        /// references it, or a referencing resource on the shard of a match it references) is left out, because the shards' own
-        /// includes, and their <c>$includes</c> pages, return it. In <paramref name="full"/> mode the shards searched without
-        /// their own includes, so every included resource is enumerated. Wildcard reverse includes are read in one step. When the
-        /// capacity is reached, the rest is probed for one more resource, so a cursor is returned only when a resource is left.
+        /// ordered by type and id, then each reverse include in turn. A reverse include reads its routed shards in parallel, each
+        /// for the remaining capacity and one more, and takes their resources in ascending shard id, each shard in its own order;
+        /// the cursor keeps each shard's position, so every referencing resource is read once. A resource a shard's own include
+        /// returns (a forward target on a shard holding a match that references it, or a referencing resource on the shard of a
+        /// match it references) is left out, because the shards' own includes, and their <c>$includes</c> pages, return it. In
+        /// <paramref name="full"/> mode the shards searched without their own includes, so every included resource is enumerated.
+        /// Wildcard reverse includes are read in one step. When the capacity is reached without the extra resources read showing
+        /// that one is left, the rest is probed for one more resource, so a cursor is returned only when a resource is left.
         /// </remarks>
         /// <returns>The included resources, and the cursor to resume from, or <c>null</c> when none are left.</returns>
         private async Task<(List<SearchResultEntry> Entries, ShardedIncludesContinuationToken.CompletionCursor Next)> EnumerateCrossShardIncludesAsync(
@@ -646,13 +648,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             bool full,
             CancellationToken cancellationToken)
         {
-            (List<SearchResultEntry> entries, ShardedIncludesContinuationToken.CompletionCursor next) = await EnumerateIncludesFromAsync(
+            (List<SearchResultEntry> entries, ShardedIncludesContinuationToken.CompletionCursor next, bool knownMore) = await EnumerateIncludesFromAsync(
                 searchOptions, includes, matches, cursor, Math.Max(capacity, 0), map, seen, full, false, cancellationToken);
 
-            if (next != null)
+            if (next != null && !knownMore)
             {
                 // A cursor that leads only to resources already returned would give an empty $includes page.
-                (List<SearchResultEntry> probe, _) = await EnumerateIncludesFromAsync(
+                (List<SearchResultEntry> probe, _, _) = await EnumerateIncludesFromAsync(
                     searchOptions, includes, matches, next, 1, map, new HashSet<ShardResourceKey>(seen), full, true, cancellationToken);
                 if (probe.Count == 0)
                 {
@@ -663,7 +665,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             return (entries, next);
         }
 
-        private async Task<(List<SearchResultEntry> Entries, ShardedIncludesContinuationToken.CompletionCursor Next)> EnumerateIncludesFromAsync(
+        /// <returns>
+        /// The included resources, the cursor to resume from (or <c>null</c> when none are left), and whether an included resource
+        /// is known to be left past the cursor, so it needn't be probed.
+        /// </returns>
+        private async Task<(List<SearchResultEntry> Entries, ShardedIncludesContinuationToken.CompletionCursor Next, bool KnownMore)> EnumerateIncludesFromAsync(
             SearchOptions searchOptions,
             IReadOnlyList<IncludeExpression> includes,
             IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
@@ -683,23 +689,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             var entries = new List<SearchResultEntry>();
             for (int part = cursor.Include; part < parts; part++)
             {
-                (int step, string token) = part == cursor.Include ? (cursor.Step, cursor.Token) : (0, null);
+                ShardedIncludesContinuationToken.CompletionCursor start = part == cursor.Include ? cursor : new ShardedIncludesContinuationToken.CompletionCursor(part, 0, null);
                 if (capacity - entries.Count <= 0)
                 {
-                    return (entries, new ShardedIncludesContinuationToken.CompletionCursor(part, step, token));
+                    return (entries, start, false);
                 }
 
-                (int Step, string Token)? next = part < offset
-                    ? await EnumerateForwardIncludesAsync(forward, matches, token, capacity, map, seen, entries, full, cancellationToken)
-                    : await EnumerateReverseIncludeAsync(searchOptions, reverse[part - offset], matches, step, token, capacity, map, seen, entries, full, probing, cancellationToken);
+                IncludePosition? next = part < offset
+                    ? await EnumerateForwardIncludesAsync(forward, matches, start.Token, capacity, map, seen, entries, full, cancellationToken)
+                    : await EnumerateReverseIncludeAsync(searchOptions, reverse[part - offset], matches, start, capacity, map, seen, entries, full, probing, cancellationToken);
 
                 if (next != null)
                 {
-                    return (entries, new ShardedIncludesContinuationToken.CompletionCursor(part, next.Value.Step, next.Value.Token));
+                    return (entries, new ShardedIncludesContinuationToken.CompletionCursor(part, next.Value.Step, next.Value.Token, next.Value.Shards), next.Value.KnownMore);
                 }
             }
 
-            return (entries, null);
+            return (entries, null, false);
         }
 
         /// <summary>
@@ -707,7 +713,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// <paramref name="full"/> mode), ordered by type and id, after the key <paramref name="after"/>.
         /// </summary>
         /// <returns>The position to resume from, or <c>null</c> when every target was read.</returns>
-        private async Task<(int Step, string Token)?> EnumerateForwardIncludesAsync(
+        private async Task<IncludePosition?> EnumerateForwardIncludesAsync(
             IReadOnlyList<IncludeExpression> includes,
             IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
             string after,
@@ -718,26 +724,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             bool full,
             CancellationToken cancellationToken)
         {
+            // Every include's references are read from every source shard in one parallel round.
+            List<(IncludeExpression Include, (short ShardId, string ResourceType, Uri[] ParameterUrls, long[] SurrogateIds) Source)> sources = includes
+                .SelectMany(include => GetIncludeSources(include, matches).Select(source => (include, source)))
+                .ToList();
+            IReadOnlyList<ShardResourceKey>[] targets = await Task.WhenAll(sources.Select(s =>
+                _stores.GetShard(s.Source.ShardId).GetReferenceTargetsAsync(s.Source.ResourceType, s.Source.SurrogateIds, s.Source.ParameterUrls, cancellationToken)));
+
+            ShardResourceKey? start = ParseKey(after);
             var sourceShards = new Dictionary<ShardResourceKey, HashSet<short>>();
-            foreach (IncludeExpression include in includes)
+            for (int i = 0; i < sources.Count; i++)
             {
-                List<(short ShardId, string ResourceType, Uri[] ParameterUrls, long[] SurrogateIds)> sources = GetIncludeSources(include, matches);
-                IReadOnlyList<ShardResourceKey>[] targets = await Task.WhenAll(sources.Select(s =>
-                    _stores.GetShard(s.ShardId).GetReferenceTargetsAsync(s.ResourceType, s.SurrogateIds, s.ParameterUrls, cancellationToken)));
-
-                for (int i = 0; i < sources.Count; i++)
+                IncludeExpression include = sources[i].Include;
+                foreach (ShardResourceKey target in targets[i].Where(t => (include.WildCard || IsTargetType(include, t.ResourceType))
+                    && IsAllowedByScope(include, t.ResourceType)
+                    && (full || !_dataStore.IsCopiedToShards(t.ResourceType))
+                    && (start == null || CompareKeys(t, start.Value) > 0)
+                    && !seen.Contains(t)))
                 {
-                    foreach (ShardResourceKey target in targets[i].Where(t => (include.WildCard || IsTargetType(include, t.ResourceType))
-                        && IsAllowedByScope(include, t.ResourceType)
-                        && (full || !_dataStore.IsCopiedToShards(t.ResourceType))))
+                    if (!sourceShards.TryGetValue(target, out HashSet<short> shards))
                     {
-                        if (!sourceShards.TryGetValue(target, out HashSet<short> shards))
-                        {
-                            sourceShards[target] = shards = new HashSet<short>();
-                        }
-
-                        shards.Add(sources[i].ShardId);
+                        sourceShards[target] = shards = new HashSet<short>();
                     }
+
+                    shards.Add(sources[i].Source.ShardId);
                 }
             }
 
@@ -760,10 +770,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
         /// <summary>
         /// Adds the resources of <paramref name="keys"/> after the key <paramref name="after"/>, ordered by type and id, until
-        /// <paramref name="capacity"/> entries are reached. Resources can be missing or deleted, so they are skipped.
+        /// <paramref name="capacity"/> entries are reached. Resources can be missing or deleted, so they are skipped. Each read
+        /// asks for one key more than fits, so a resource left past the capacity is usually known without another read.
         /// </summary>
         /// <returns>The position to resume from, or <c>null</c> when every key was read.</returns>
-        private async Task<(int Step, string Token)?> ReadKeysInOrderAsync(
+        private async Task<IncludePosition?> ReadKeysInOrderAsync(
             IEnumerable<ShardResourceKey> keys,
             string after,
             int capacity,
@@ -779,40 +790,63 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 .ToList();
 
             int position = 0;
-            while (position < ordered.Count && entries.Count < capacity)
+            bool knownMore = false;
+            while (position < ordered.Count && !knownMore && entries.Count < capacity)
             {
-                int count = Math.Min(capacity - entries.Count, ordered.Count - position);
-                List<ResourceKey> take = ordered
-                    .GetRange(position, count)
-                    .Select(k => new ResourceKey(k.ResourceType, k.ResourceId))
-                    .ToList();
-                position += count;
-
-                foreach (ResourceWrapper resource in (await _dataStore.GetAsync(take, cancellationToken))
-                    .OrderBy(r => new ShardResourceKey(r.ResourceTypeName, r.ResourceId), Comparer<ShardResourceKey>.Create(CompareKeys)))
+                int count = Math.Min(capacity - entries.Count + 1, ordered.Count - position);
+                List<ShardResourceKey> chunk = ordered.GetRange(position, count);
+                var found = new Dictionary<ShardResourceKey, ResourceWrapper>();
+                foreach (ResourceWrapper resource in await _dataStore.GetAsync(chunk.Select(k => new ResourceKey(k.ResourceType, k.ResourceId)).ToList(), cancellationToken))
                 {
-                    if (!resource.IsDeleted && seen.Add(new ShardResourceKey(resource.ResourceTypeName, resource.ResourceId)))
+                    if (!resource.IsDeleted)
                     {
+                        found.TryAdd(new ShardResourceKey(resource.ResourceTypeName, resource.ResourceId), resource);
+                    }
+                }
+
+                foreach (ShardResourceKey key in chunk)
+                {
+                    if (found.TryGetValue(key, out ResourceWrapper resource) && !seen.Contains(key))
+                    {
+                        if (entries.Count >= capacity)
+                        {
+                            knownMore = true;
+                            break;
+                        }
+
+                        seen.Add(key);
                         entries.Add(new SearchResultEntry(resource, ValueSets.SearchEntryMode.Include));
                     }
+
+                    position++;
                 }
             }
 
-            return position < ordered.Count ? (0, FormatKey(ordered[position - 1])) : null;
+            if (position >= ordered.Count)
+            {
+                return null;
+            }
+
+            return new IncludePosition(0, position == 0 ? after : FormatKey(ordered[position - 1]), null, knownMore);
         }
 
         /// <summary>
         /// Adds the resources that reference the page's matches through a reverse include on other shards than those matches (every
-        /// one in <paramref name="full"/> mode), reading the routed shards in ascending id from shard <paramref name="step"/> at its
-        /// continuation token <paramref name="token"/>.
+        /// one in <paramref name="full"/> mode), reading every routed shard left in <paramref name="cursor"/> in parallel.
         /// </summary>
+        /// <remarks>
+        /// Each round asks every shard left for the remaining capacity and one more, filters out on each shard in the same task the
+        /// resources its own include returned, then takes the resources in ascending shard id, each shard in its own order, up to
+        /// the capacity. A shard whose resources were all filtered out or already returned can leave the capacity unfilled, so a
+        /// round runs again only then. The cursor keeps each shard's position: the shard's continuation token once its page is
+        /// taken, or the position of the last resource taken from it.
+        /// </remarks>
         /// <returns>The position to resume from, or <c>null</c> when every referencing resource was read.</returns>
-        private async Task<(int Step, string Token)?> EnumerateReverseIncludeAsync(
+        private async Task<IncludePosition?> EnumerateReverseIncludeAsync(
             SearchOptions searchOptions,
             IncludeExpression include,
             IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
-            int step,
-            string token,
+            ShardedIncludesContinuationToken.CompletionCursor cursor,
             int capacity,
             ShardMapSnapshot map,
             HashSet<ShardResourceKey> seen,
@@ -825,10 +859,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             {
                 if (full)
                 {
-                    return await EnumerateWildcardRevIncludeAsync(include, matches, token, capacity, map, seen, entries, probing, cancellationToken);
+                    return await EnumerateWildcardRevIncludeAsync(include, matches, cursor.Token, capacity, map, seen, entries, probing, cancellationToken);
                 }
 
-                if (step == 0 && token == null)
+                if (cursor.Step == 0 && cursor.Token == null)
                 {
                     // A wildcard reverse include has no stable order to resume, so it is read in one step and marked partial past the limit.
                     (IReadOnlyList<ResourceWrapper> resources, bool more) = await FindWildcardRevIncludedAsync(include, matches, capacity - entries.Count, map, full, cancellationToken);
@@ -864,61 +898,105 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             }
 
             ShardSearchPlan plan = await PlanAsync(options.Expression, map, cancellationToken);
-            foreach (short shardId in plan.Shards.Where(s => s >= step).OrderBy(s => s))
-            {
-                string shardToken = shardId == step ? token : null;
-                if (capacity - entries.Count <= 0)
-                {
-                    return (shardId, shardToken);
-                }
+            IReadOnlyList<ShardedContinuationToken.ShardToken> positions = cursor.Shards != null
+                ? cursor.Shards.Where(s => plan.Shards.Contains(s.ShardId)).ToList()
+                : plan.Shards.Where(s => s >= cursor.Step).Select(s => new ShardedContinuationToken.ShardToken(s, s == cursor.Step ? cursor.Token : null)).ToList();
 
-                // The shard's own include returned the resources that reference its own matches, unless the shards searched without them.
-                HashSet<ShardResourceKey> localKeys = full
-                    ? new HashSet<ShardResourceKey>()
-                    : targets.Where(t => t.ShardId == shardId).Select(t => new ShardResourceKey(t.Resource.ResourceTypeName, t.Resource.ResourceId)).ToHashSet();
+            // The shard's own include returned the resources that reference its own matches, unless the shards searched without them.
+            var pending = new List<(ShardedContinuationToken.ShardToken Position, SearchOptions Options, HashSet<ShardResourceKey> LocalKeys)>();
+            foreach (ShardedContinuationToken.ShardToken position in positions.OrderBy(p => p.ShardId))
+            {
                 SearchOptions shardOptions = full
                     ? options.Clone()
-                    : CreateRevIncludeOptions(searchOptions, include, targets.Where(t => t.ShardId != shardId).Select(t => t.Resource));
-                if (shardOptions == null)
+                    : CreateRevIncludeOptions(searchOptions, include, targets.Where(t => t.ShardId != position.ShardId).Select(t => t.Resource));
+                if (shardOptions != null)
                 {
-                    continue;
+                    HashSet<ShardResourceKey> localKeys = full
+                        ? new HashSet<ShardResourceKey>()
+                        : targets.Where(t => t.ShardId == position.ShardId).Select(t => new ShardResourceKey(t.Resource.ResourceTypeName, t.Resource.ResourceId)).ToHashSet();
+                    pending.Add((position, shardOptions, localKeys));
                 }
-
-                IShardStore store = _stores.GetShard(shardId);
-                do
-                {
-                    shardOptions.MaxItemCount = capacity - entries.Count;
-                    shardOptions.ContinuationToken = shardToken;
-                    SearchResult result = await store.SearchAsync(shardOptions, cancellationToken);
-                    List<ResourceWrapper> found = result.Results.Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match).Select(e => e.Resource).ToList();
-
-                    if (localKeys.Count > 0 && found.Count > 0)
-                    {
-                        HashSet<long> own = (await store.GetReferencesAsync(include.SourceResourceType, found.Select(r => r.ResourceSurrogateId).ToList(), new[] { include.ReferenceSearchParameter.Url }, cancellationToken))
-                            .Where(r => localKeys.Contains(r.Target))
-                            .Select(r => r.SurrogateId)
-                            .ToHashSet();
-                        found.RemoveAll(r => own.Contains(r.ResourceSurrogateId));
-                    }
-
-                    foreach (ResourceWrapper resource in found)
-                    {
-                        if (seen.Add(new ShardResourceKey(resource.ResourceTypeName, resource.ResourceId)))
-                        {
-                            entries.Add(new SearchResultEntry(resource, ValueSets.SearchEntryMode.Include));
-                        }
-                    }
-
-                    shardToken = result.ContinuationToken;
-                    if (shardToken != null && capacity - entries.Count <= 0)
-                    {
-                        return (shardId, shardToken);
-                    }
-                }
-                while (shardToken != null);
             }
 
-            return null;
+            short typeId = _model.GetResourceTypeId(include.SourceResourceType);
+            Uri[] parameterUrls = { include.ReferenceSearchParameter.Url };
+            bool knownMore = false;
+            while (pending.Count > 0 && !knownMore)
+            {
+                int remaining = capacity - entries.Count;
+                if (remaining <= 0)
+                {
+                    break;
+                }
+
+                var queries = pending.Select(p => new ShardQuery(p.Position, p.Options)).ToList();
+                (List<ResourceWrapper> Rows, HashSet<long> Own, string Next)[] pages = await FanOutAsync(
+                    queries,
+                    async (store, query, ct) =>
+                    {
+                        (_, SearchOptions shardOptions, HashSet<ShardResourceKey> localKeys) = pending.First(p => p.Position.ShardId == query.Shard.ShardId);
+                        SearchOptions pageOptions = shardOptions.Clone();
+                        pageOptions.MaxItemCount = remaining + 1;
+                        pageOptions.ContinuationToken = query.Shard.Token;
+                        SearchResult result = await store.SearchAsync(pageOptions, ct);
+                        List<ResourceWrapper> rows = result.Results.Where(e => e.SearchEntryMode == ValueSets.SearchEntryMode.Match).Select(e => e.Resource).ToList();
+
+                        var own = new HashSet<long>();
+                        if (localKeys.Count > 0 && rows.Count > 0)
+                        {
+                            own = (await store.GetReferencesAsync(include.SourceResourceType, rows.Select(r => r.ResourceSurrogateId).ToList(), parameterUrls, ct))
+                                .Where(r => localKeys.Contains(r.Target))
+                                .Select(r => r.SurrogateId)
+                                .ToHashSet();
+                        }
+
+                        return (rows, own, result.ContinuationToken);
+                    },
+                    cancellationToken);
+
+                var next = new List<(ShardedContinuationToken.ShardToken Position, SearchOptions Options, HashSet<ShardResourceKey> LocalKeys)>();
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    (List<ResourceWrapper> rows, HashSet<long> own, string shardNext) = pages[i];
+                    int examined = 0;
+                    foreach (ResourceWrapper resource in rows)
+                    {
+                        var key = new ShardResourceKey(resource.ResourceTypeName, resource.ResourceId);
+                        if (!own.Contains(resource.ResourceSurrogateId) && !seen.Contains(key))
+                        {
+                            if (entries.Count >= capacity)
+                            {
+                                knownMore = true;
+                                break;
+                            }
+
+                            seen.Add(key);
+                            entries.Add(new SearchResultEntry(resource, ValueSets.SearchEntryMode.Include));
+                        }
+
+                        examined++;
+                    }
+
+                    string token = examined == rows.Count
+                        ? shardNext
+                        : examined > 0
+                            ? new SqlContinuationToken(new object[] { typeId, rows[examined - 1].ResourceSurrogateId }).ToJson()
+                            : pending[i].Position.Token;
+                    if (examined < rows.Count || token != null)
+                    {
+                        next.Add((new ShardedContinuationToken.ShardToken(pending[i].Position.ShardId, token), pending[i].Options, pending[i].LocalKeys));
+                    }
+                }
+
+                pending = next;
+            }
+
+            if (pending.Count == 0)
+            {
+                return null;
+            }
+
+            return new IncludePosition(pending[0].Position.ShardId, pending[0].Position.Token, pending.Select(p => p.Position).ToList(), knownMore);
         }
 
         /// <summary>
@@ -1167,7 +1245,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
         /// order is stable across <c>$includes</c> pages. Past that limit the rest is not returned and the bundle is marked partial.
         /// </remarks>
         /// <returns>The position to resume from, or <c>null</c> when every referencing resource was read.</returns>
-        private async Task<(int Step, string Token)?> EnumerateWildcardRevIncludeAsync(
+        private async Task<IncludePosition?> EnumerateWildcardRevIncludeAsync(
             IncludeExpression include,
             IReadOnlyList<(short ShardId, ResourceWrapper Resource)> matches,
             string after,
@@ -1186,7 +1264,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
 
             (IReadOnlyList<ShardResourceKey> keys, bool shardLimited) = await FindWildcardRevIncludedKeysAsync(include, matches, MaxWildcardRevIncludeKeys, map, true, cancellationToken);
             bool capped = shardLimited || keys.Count > MaxWildcardRevIncludeKeys;
-            (int Step, string Token)? next = await ReadKeysInOrderAsync(
+            IncludePosition? next = await ReadKeysInOrderAsync(
                 capped ? keys.OrderBy(k => k, Comparer<ShardResourceKey>.Create(CompareKeys)).Take(MaxWildcardRevIncludeKeys) : keys,
                 after,
                 capacity,
@@ -1981,7 +2059,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
                 do
                 {
                     List<SearchResultEntry> added;
-                    (added, cursor) = await EnumerateIncludesFromAsync(searchOptions, includes, batch, cursor, IncludesCountBatchSize, map, seen, true, true, cancellationToken);
+                    (added, cursor, _) = await EnumerateIncludesFromAsync(searchOptions, includes, batch, cursor, IncludesCountBatchSize, map, seen, true, true, cancellationToken);
                     included.UnionWith(added.Select(e => new ShardResourceKey(e.Resource.ResourceTypeName, e.Resource.ResourceId)));
                 }
                 while (cursor != null);
@@ -2262,6 +2340,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Sharding
             => token == null ? null : new ShardedContinuationToken(map.MapVersion, new[] { new ShardedContinuationToken.ShardToken(shardId, token) }).ToJson();
 
         private readonly record struct ShardQuery(ShardedContinuationToken.ShardToken Shard, SearchOptions Options);
+
+        /// <summary>
+        /// A position within one part of the include enumeration: the step and its token, each shard's position when the part reads
+        /// its shards in parallel, and whether a resource is known to be left past the position.
+        /// </summary>
+        private readonly record struct IncludePosition(int Step, string Token, IReadOnlyList<ShardedContinuationToken.ShardToken> Shards, bool KnownMore);
 
         private readonly record struct ShardEntry(short ShardId, int QueryIndex, int Position, short ResourceTypeId, long SurrogateId, bool HasSortValue, object SortValue, SearchResultEntry Entry);
 

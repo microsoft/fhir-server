@@ -259,7 +259,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Sharding
 
         public Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken)
         {
-            _log.Add($"get:{ShardId}");
+            lock (_log)
+            {
+                _log.Add($"get:{ShardId}");
+            }
+
             IReadOnlyList<ResourceWrapper> found = keys
                 .Select(k => Resources.GetValueOrDefault(new ShardResourceKey(k.ResourceType, k.Id)))
                 .Where(r => r != null)
