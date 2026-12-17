@@ -153,6 +153,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
                 bool isRetryable = ex.IsSqlTransientException() || ex.IsRetriable() || ex.IsExecutionTimeout();
                 throw Failure(result, ex, isRetryable, isCustomerCaused: false);
             }
+            catch (Microsoft.Health.Fhir.Core.Exceptions.CustomerManagedKeyException ex)
+            {
+                result.Issues = ex.Issues.ToArray();
+                bool isRetryable = ex.InnerException is SqlException sqlException &&
+                    (sqlException.IsSqlTransientException() || sqlException.IsRetriable() || sqlException.IsExecutionTimeout());
+                throw Failure(result, ex, isRetryable, isCustomerCaused: true);
+            }
         }
 
         private static async Task<FhirPackageInstallInspection> InstallOrVerifyAsync(
