@@ -292,6 +292,22 @@ other shards:
 - **Reverse includes** run a routed search for resources that reference the matches, through patient shards plus pointer
   shards.
 
+**Completion favors latency over compute.** Every step runs on all relevant shards in parallel and over-fetches, so that
+the number of sequential round trips does not grow with the number of shards:
+- **Reverse includes.** One parallel round queries every routed shard for the remaining include capacity + 1. Each shard
+  runs the search and its own-target reference check in the same task. Results merge in a deterministic order (shard,
+  then `(typeId, sid)`). The page keeps up to the capacity, and the extra row shows that more exist. Another round runs
+  only for shards whose rows were all filtered out or duplicates while capacity remains.
+- **Forward includes.** One parallel round reads target keys for every (include parameter, source shard) pair. Targets
+  that are on the source shard, already returned, or before the cursor are dropped before the locator lookup. This is
+  followed by at most one locator read and one fetch of capacity + 1.
+- **No probe.** The extra-resource probe runs only when the capacity + 1 reads could not show whether more exist.
+- **Cost.** The over-fetch reads up to `S × (C + 1)` rows per reverse include per round, where S is the number of routed
+  shards and C is the remaining capacity. That is up to S times the rows of a sequential walk, in exchange for one round
+  trip instead of about 2·S plus a probe. Unused rows are read again when paging resumes.
+- **Status.** Implemented after the full-size runs, so the full-size include and revinclude numbers below measured the
+  earlier sequential walk. They need to be re-measured.
+
 Completion stops when the include count is reached and the response carries the standard truncated-include warning and
 `related` link. Pages fetched through that `$includes` continuation token **must** complete across shards in the same way,
 including targets reached only through pointers (for example, foreign-subject references). Otherwise a truncated include
@@ -333,8 +349,10 @@ database averages about 10 s across 10 shards. Earlier measurements matched this
 - **Per-shard timeouts** that return a clear partial-failure `OperationOutcome` instead of waiting for the slowest shard.
 - The spike's pass/fail criterion is broadcast p50/p99 against the F^N prediction, using production-shaped queries.
 
-**Include paging** (`IncludesContinuationToken`) wraps the inner token as `{shardOrdinal, innerToken}` and walks the shards
-in order.
+**Include paging.** The `$includes` continuation token carries one position per routed shard that still has results:
+that shard's SQL continuation token, or its `(typeId, last examined sid)` when a page ended partway through that shard's
+rows. A shard with no entry has finished. Each page resumes every shard from its own position in parallel. Tokens with no
+positions, null positions or a repeated shard are rejected as invalid.
 
 **Read by ID / vread / history.** Route through the locator. Instance history (`_history` on one resource) runs on one shard.
 Type-level and system-level `_history` are broadcast and merged on `(sid, shard)`.
@@ -720,7 +738,8 @@ The fixes below raised sharded throughput by 8–51% on Sweep A and by 29–75% 
 - **Severe (7–36×):** `_revinclude` onto Coverage (36×), Observation `_include` of subject (32×), secondary-patient
   compartment search (23×), Coverage by subscriber (14×), external-reference search (11×) and `Group?member` (8×). These
   combine a broadcast with pointer follow-ups or cross-shard include completion. At c512 the worst of them still time out
-  or fail for 14–99% of calls.
+  or fail for 14–99% of calls. These runs measured the sequential include walk. Include completion now runs in parallel
+  (section 4) and these cases need to be re-measured.
 
 **Why.** Two effects explain most of the gap:
 1. **Broadcast fixed cost.** A cross-patient search runs on 10 databases instead of one. Total index work is similar, but
@@ -854,4 +873,6 @@ Next steps.
    `ObservationBySubjectCodeDate` plan.
 9. Address skew: tune `ShardMaxPoolSize` (suggested starting point 40–50 for 8 pods on 8-vCore shards) and shard MAXDOP
    (2–4), and evaluate hedged reads.
-10. Build online bucket moves and the re-home job (section 7), the main remaining engineering risk.
+10. Re-run the severe include and revinclude cases with parallel include completion, and report the over-fetch cost
+    (rows read per page) alongside the latency.
+11. Build online bucket moves and the re-home job (section 7), the main remaining engineering risk.
