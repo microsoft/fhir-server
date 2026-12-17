@@ -226,6 +226,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [InlineData("[12345]", 12345L, null, null)]
         [InlineData("[103,12345]", 12345L, (short)103, null)]
         [InlineData("[\"sort\",103,12345]", 12345L, (short)103, "sort")]
+        [InlineData("[\"sort\",12345]", 12345L, null, "sort")]
+        [InlineData("[null,12345]", 12345L, null, null)]
+        [InlineData("[\"not-a-date\",12345]", 12345L, null, "not-a-date")]
         public void GivenVariousJsonFormats_WhenFromString_ThenParsesCorrectly(
             string json,
             long expectedSurrogateId,
@@ -317,6 +320,20 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Null(token.SortValue);
             Assert.Equal((short)103, token.ResourceTypeId);
             Assert.Equal(12345L, token.ResourceSurrogateId);
+        }
+
+        [Theory]
+        [InlineData("[]")]
+        [InlineData("[null]")]
+        [InlineData("[\"x\"]")]
+        [InlineData("[true]")]
+        [InlineData("[[1]]")]
+        [InlineData("[{}]")]
+        [InlineData("[-1]")]
+        [InlineData("[1,-1]")]
+        public void GivenATokenThatIsNotAnIssuedShape_WhenFromString_ThenReturnsNull(string json)
+        {
+            Assert.Null(ContinuationToken.FromString(json));
         }
     }
 }
