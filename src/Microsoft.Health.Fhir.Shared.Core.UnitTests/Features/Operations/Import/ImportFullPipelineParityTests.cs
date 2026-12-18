@@ -189,6 +189,22 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public void GivenPatient_WhenImported_ThenLastUpdatedIndexIsAnInstant(ImportMode mode)
+        {
+            const string json = """{"resourceType":"Patient","id":"patient","meta":{"versionId":"2","lastUpdated":"2024-06-01T12:34:56.120999+05:30"}}""";
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                ResourceWrapper wrapper = parser.Parse(0, 0, json.Length, json, mode).ResourceWrapper;
+                SearchIndexEntry entry = Assert.Single(wrapper.SearchIndices, e => e.SearchParameter.Code == KnownQueryParameterNames.LastUpdated);
+                DateTimeSearchValue value = Assert.IsType<DateTimeSearchValue>(entry.Value);
+                Assert.Equal(wrapper.LastModified, value.Start);
+                Assert.Equal(value.Start, value.End);
+            }
+        }
+
         [Fact]
         public void GivenAllEmbeddedVersionSamples_WhenParsedForImport_ThenFirelyAndIgnixaMatchExactly()
         {

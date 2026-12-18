@@ -314,15 +314,27 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 {
                     WriteKnownPropertyName("\"resourceType\":", start);
                     WriteString(resourceType);
+                    TryGetMember(node, dedup, "meta", out JsonElement metaElement);
+                    bool hasIdCompanion = TryGetMember(node, dedup, "_id", out _);
+
+                    // SQL import reads the first versionId and lastUpdated, including those inside _id extensions.
+                    bool metaBeforeId = _lastUpdatedOverride is not null && hasIdCompanion;
+                    if (metaBeforeId)
+                    {
+                        WriteJsonMeta(start, metaElement, editVersion: true);
+                    }
+
                     bool hasId = TryGetMember(node, dedup, "id", out JsonElement idElement);
-                    if (hasId || TryGetMember(node, dedup, "_id", out _))
+                    if (hasId || hasIdCompanion)
                     {
                         bool hasIdBinding = children.TryGetValue("id", out ChildBinding idBinding);
                         WriteJsonProperty(node, dedup, type, start, "id", companion: false, "id", hasIdBinding, idBinding, hasId ? idElement : default);
                     }
 
-                    bool hasMeta = TryGetMember(node, dedup, "meta", out JsonElement metaElement);
-                    WriteJsonMeta(start, hasMeta ? metaElement : default, editVersion: true);
+                    if (!metaBeforeId)
+                    {
+                        WriteJsonMeta(start, metaElement, editVersion: true);
+                    }
                 }
 
                 isImportMetaOverride = editVersion && _lastUpdatedOverride is not null;
@@ -547,6 +559,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                     {
                         bool normalizeInstant = parent.Info.Name == "Meta" && elementName == "lastUpdated";
                         bool metadataOnly = rootMeta && elementName is "versionId" or "lastUpdated";
+                        bool omitCompanion = metadataOnly && _lastUpdatedOverride is not null
+                            && (elementName == "lastUpdated" || _versionIdOverride is not null);
                         JsonElement companionElement = companion
                             ? value
                             : (TryGetMember(node, dedup, binding.CompanionName, out JsonElement foundCompanion) ? foundCompanion : default);
@@ -559,7 +573,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                             definition.IsCollection,
                             type.Info.Name,
                             normalizeInstant,
-                            metadataOnly);
+                            metadataOnly,
+                            omitCompanion);
                     }
 
                     return definition;

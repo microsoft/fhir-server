@@ -12,7 +12,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 {
@@ -175,24 +175,30 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
             throw new FormatException($"Invalid hex digit '{c}' in JSON string escape.");
         }
 
+        private static bool IsValidInstantSyntax(string text)
+        {
+            Match match = InstantPattern.Match(text);
+            return match.Success && ValidateCalendarAndTimezone(match);
+        }
+
         internal static bool TryParseInstant(string text, out DateTimeOffset parsed)
         {
             parsed = default;
-            if (text is null)
+            return text is not null && IsValidInstantSyntax(text) && TryConvertInstant(text, out parsed);
+        }
+
+        private static bool TryConvertInstant(string text, out DateTimeOffset parsed)
+        {
+            try
             {
+                parsed = ImportInstant.Parse(text);
+                return true;
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentOutOfRangeException or OverflowException)
+            {
+                parsed = default;
                 return false;
             }
-
-            Match match = InstantPattern.Match(text);
-            if (!match.Success || !ValidateCalendarAndTimezone(match))
-            {
-                return false;
-            }
-
-            DateTimeStyles styles = text.Contains('T', StringComparison.Ordinal)
-                ? DateTimeStyles.AssumeLocal
-                : DateTimeStyles.AssumeUniversal;
-            return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, styles, out parsed);
         }
 
         private static bool IsReadableTemporal(string type, string text, bool allowDateTimeInDate)
@@ -346,16 +352,22 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
 
                 if (normalizeInstant || type == "instant")
                 {
-                    if (!isString || !TryParseInstant(text, out DateTimeOffset parsed))
+                    if (isString && IsValidInstantSyntax(text))
                     {
-                        throw Invalid(normalizeInstant ? "Expected a FHIR instant or a full date" : "Invalid instant primitive", errorSegment, errorIndex);
+                        if (ImportInstant.IsCanonicalInstant(text))
+                        {
+                            WriteString(text);
+                            return;
+                        }
+
+                        if (TryConvertInstant(text, out DateTimeOffset parsed))
+                        {
+                            WriteString(ImportInstant.Format(parsed));
+                            return;
+                        }
                     }
 
-                    // Do not mark NormalizedDivergedFromInput for instant format normalization (e.g. "Z" vs "+00:00"
-                    // or ".000Z"): IgnixaDateTimeConverters.AppendInstant parses the raw text with identical
-                    // DateTimeOffset.Parse + DateTimeStyles rules, so search indexing matches without re-parsing.
-                    WriteString(parsed.ToInstantString());
-                    return;
+                    throw Invalid(normalizeInstant ? "Expected a FHIR instant or a full date" : "Invalid instant primitive", errorSegment, errorIndex);
                 }
 
                 switch (type)

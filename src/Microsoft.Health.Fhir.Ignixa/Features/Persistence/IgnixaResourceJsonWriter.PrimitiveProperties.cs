@@ -25,7 +25,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 bool collection,
                 string type,
                 bool normalizeInstant,
-                bool metadataOnly)
+                bool metadataOnly,
+                bool omitCompanion)
             {
                 if (collection)
                 {
@@ -44,7 +45,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Persistence
                 {
                     int start = _output.Length;
                     WriteKnownPropertyName(binding.QuotedCompanionName, objectStart);
-                    if (!WriteJsonComplexValue(metadata, _elementType, binding.CompanionName, -1))
+                    bool wroteMetadata = WriteJsonComplexValue(metadata, _elementType, binding.CompanionName, -1);
+                    if (!wroteMetadata || omitCompanion)
                     {
                         _output.Length = start;
                         NormalizedDivergedFromInput = true;

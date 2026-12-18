@@ -5,10 +5,10 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using Ignixa.Abstractions;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
 {
@@ -46,11 +46,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search.Converters
                 return;
             }
 
-            DateTimeStyles styles = stringValue.Contains('T', StringComparison.Ordinal)
-                ? DateTimeStyles.AssumeLocal
-                : DateTimeStyles.AssumeUniversal;
-            DateTimeOffset parsed = DateTimeOffset.Parse(stringValue, CultureInfo.InvariantCulture, styles);
-            results.Add(new DateTimeSearchValue(parsed));
+            results.Add(new DateTimeSearchValue(ImportInstant.Parse(stringValue)));
         }
 
         internal static void AppendPeriod(IElement value, List<ISearchValue> results)
