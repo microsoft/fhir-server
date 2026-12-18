@@ -6,9 +6,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -414,6 +416,73 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             await Assert.ThrowsAsync<ArgumentNullException>(() => client.PrepareResourceAsync("container", null, CancellationToken.None));
         }
 
+        [Theory]
+        [InlineData("$web")]
+        [InlineData("$logs")]
+        [InlineData("UPPER")]
+        [InlineData("a--b")]
+        public async Task GivenInvalidContainerName_WhenPreparingResource_ThenBadRequestIsThrownAndContainerIsNotCreated(string containerName)
+        {
+            // Arrange
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            _clientInitializer.GetAuthorizedClientAsync().Returns(blobServiceClient);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.PrepareResourceAsync(containerName, "file.ndjson", CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            blobServiceClient.DidNotReceive().GetBlobContainerClient(Arg.Any<string>());
+        }
+
+        [Theory]
+        [InlineData(PublicAccessType.Blob)]
+        [InlineData(PublicAccessType.BlobContainer)]
+        public async Task GivenExistingContainerWithPublicAccess_WhenPreparingResource_ThenBadRequestIsThrown(PublicAccessType publicAccess)
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: publicAccess);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            container.DidNotReceive().GetBlobClient(Arg.Any<string>());
+        }
+
+        [Fact]
+        public async Task GivenExistingPrivateContainer_WhenPreparingResource_ThenBlobUriIsReturned()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: PublicAccessType.None);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            Uri result = await client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenNewContainer_WhenPreparingResource_ThenPublicAccessIsNotQueried()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: null);
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            Uri result = await client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
+            await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
         [Fact]
         public async Task GivenNullUri_WhenUploadingBlock_ThenThrowsArgumentNullException()
         {
@@ -533,6 +602,32 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
                             {
                                 StorageAccountConnection = "UseDevelopmentStorage=true",
                             });
+        }
+
+        private BlobContainerClient SetupContainer(PublicAccessType? existingPublicAccess)
+        {
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            var container = Substitute.For<BlobContainerClient>();
+            var blob = Substitute.For<BlobClient>();
+            _clientInitializer.GetAuthorizedClientAsync().Returns(blobServiceClient);
+            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            container.GetBlobClient(Arg.Any<string>()).Returns(blob);
+            blob.Uri.Returns(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"));
+
+            if (existingPublicAccess.HasValue)
+            {
+                // CreateIfNotExistsAsync returns null when the container already exists.
+                container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Task.FromResult<Response<BlobContainerInfo>>(null));
+                BlobContainerProperties properties = BlobsModelFactory.BlobContainerProperties(lastModified: DateTimeOffset.UtcNow, eTag: new ETag("etag"), publicAccess: existingPublicAccess.Value);
+                container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(Response.FromValue(properties, Substitute.For<Response>()));
+            }
+            else
+            {
+                BlobContainerInfo info = BlobsModelFactory.BlobContainerInfo(new ETag("etag"), DateTimeOffset.UtcNow);
+                container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Response.FromValue(info, Substitute.For<Response>()));
+            }
+
+            return container;
         }
     }
 }

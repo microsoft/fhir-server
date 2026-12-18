@@ -20,6 +20,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations;
+using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 
 namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 {
@@ -63,6 +64,12 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             EnsureArg.IsNotNullOrEmpty(containerId, nameof(containerId));
             EnsureArg.IsNotNullOrEmpty(fileName, nameof(fileName));
 
+            if (!ExportContainerNameValidator.IsValid(containerId))
+            {
+                _logger.LogWarning("Rejected import errors to an invalid or reserved container name.");
+                throw new IntegrationDataStoreException(Resources.InvalidImportErrorContainerName, HttpStatusCode.BadRequest);
+            }
+
             try
             {
                 return await _integrationStoreRetryExceptionPolicyFactory
@@ -74,7 +81,13 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     try
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
-                                        await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+
+                                        // Never write import diagnostics to a publicly readable container.
+                                        if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken))
+                                        {
+                                            _logger.LogWarning("Rejected import errors to a container that allows public access.");
+                                            throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
+                                        }
 
                                         BlobClient blob = blobContainer.GetBlobClient(fileName);
                                         return blob.Uri;

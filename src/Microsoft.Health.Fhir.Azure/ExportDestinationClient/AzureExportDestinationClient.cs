@@ -84,17 +84,11 @@ namespace Microsoft.Health.Fhir.Azure.ExportDestinationClient
 
             try
             {
-                Response<BlobContainerInfo> created = await _blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
-
-                // A null response means the container already existed; never write export data into one that allows anonymous read.
-                if (created == null)
+                // Never write export data into a container that allows anonymous read.
+                if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(_blobContainer, cancellationToken))
                 {
-                    BlobContainerProperties properties = (await _blobContainer.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
-                    if (properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer)
-                    {
-                        _logger.LogWarning("Rejected export to a container that allows public access.");
-                        throw new DestinationConnectionException(Resources.ExportContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
-                    }
+                    _logger.LogWarning("Rejected export to a container that allows public access.");
+                    throw new DestinationConnectionException(Resources.ExportContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
                 }
             }
             catch (RequestFailedException se)

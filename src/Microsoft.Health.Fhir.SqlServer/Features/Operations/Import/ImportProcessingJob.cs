@@ -230,17 +230,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 var error = new ImportJobErrorResult() { ErrorMessage = ex.Message, HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
                 throw new JobExecutionException(ex.Message, error, ex, true);
             }
-            catch (IntegrationDataStoreException ex) when (ex.Message.Contains("The specified resource name contains invalid characters", StringComparison.OrdinalIgnoreCase))
+            catch (IntegrationDataStoreException ex) when (ex.StatusCode == HttpStatusCode.BadRequest && ex.InnerException is not RequestFailedException)
             {
-                _logger.LogJobError(ex, jobInfo, ex.Message);
-                var error = new ImportJobErrorResult() { ErrorMessage = "Error container name contains invalid characters. Only lowercase letters, numbers, and hyphens are allowed. The name must begin and end with a letter or a number. The name can't contain two consecutive hyphens.", HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
-                throw new JobExecutionException(error.ErrorMessage, error, ex, true);
-            }
-            catch (IntegrationDataStoreException ex) when (ex.Message.Contains("The specified resource name length is not within the permissible limits", StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogJobError(ex, jobInfo, ex.Message);
-                var error = new ImportJobErrorResult() { ErrorMessage = "The error container name must be between 3 and 63 characters long.", HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
-                throw new JobExecutionException(error.ErrorMessage, error, ex, true);
+                _logger.LogJobWarning(ex, jobInfo, "Invalid import storage request. Import processing operation failed.");
+                var error = new ImportJobErrorResult() { ErrorMessage = ex.Message, HttpStatusCode = HttpStatusCode.BadRequest, ErrorDetails = ex.ToString() };
+                throw new JobExecutionException(ex.Message, error, ex, true);
             }
             catch (JobExecutionException)
             {
