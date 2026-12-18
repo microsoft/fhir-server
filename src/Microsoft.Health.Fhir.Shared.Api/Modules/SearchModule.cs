@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using EnsureThat;
+using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.FhirPath;
 using Medino;
 using Microsoft.Extensions.DependencyInjection;
@@ -75,6 +76,8 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddSingleton<IBundleFactory, BundleFactory>();
 
             services.AddSingleton<IReferenceSearchValueParser, ReferenceSearchValueParser>();
+
+            services.AddGlobalCache<BuiltInSearchParameterCache, IReadOnlyList<ITypedElement>>(required: true);
 
             services
                 .RemoveServiceTypeExact<SearchParameterDefinitionManager, INotificationHandler<SearchParametersUpdatedNotification>>()

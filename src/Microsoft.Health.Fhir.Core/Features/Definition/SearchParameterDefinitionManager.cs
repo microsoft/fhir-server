@@ -59,7 +59,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             IScopeProvider<ISearchParameterStatusDataStore> searchParameterStatusDataStoreFactory,
             IScopeProvider<IFhirDataStore> fhirDataStoreFactory,
             ILogger<SearchParameterDefinitionManager> logger,
-            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration)
+            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
+            BuiltInSearchParameterCache builtInSearchParameterCache)
         {
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             EnsureArg.IsNotNull(mediator, nameof(mediator));
@@ -69,6 +70,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(fhirDataStoreFactory, nameof(fhirDataStoreFactory));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(coreFeatureConfiguration, nameof(coreFeatureConfiguration));
+            EnsureArg.IsNotNull(builtInSearchParameterCache, nameof(builtInSearchParameterCache));
 
             _modelInfoProvider = modelInfoProvider;
             _mediator = mediator;
@@ -81,14 +83,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             _fhirDataStoreFactory = fhirDataStoreFactory;
             _logger = logger;
 
-            var bundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters("search-parameters.json", _modelInfoProvider);
-            var msBundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters("ms-search-parameters.json", _modelInfoProvider);
-
-            var searchParamResources = bundle.Entries.Select(e => e.Resource).ToList();
-            searchParamResources.AddRange(msBundle.Entries.Select(e => e.Resource));
-
+            // The parsed resources are shared; the search parameter objects built from them are not, as they hold this database's statuses.
             SearchParameterDefinitionBuilder.Build(
-                searchParamResources,
+                builtInSearchParameterCache.Get(),
                 UrlLookup,
                 TypeLookup,
                 _modelInfoProvider,

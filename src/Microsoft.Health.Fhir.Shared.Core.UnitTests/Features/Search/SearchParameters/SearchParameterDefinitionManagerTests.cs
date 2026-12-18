@@ -92,7 +92,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 mockStatusDataStoreScopeProvider,
                 mockFhirDataStoreProvider,
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             _fhirRequestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
             _fhirRequestContextAccessor.RequestContext.Returns(_fhirRequestContext);
@@ -680,7 +681,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             await searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
 
@@ -884,7 +886,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             await searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
 
@@ -973,7 +976,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             await searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
 
@@ -1057,7 +1061,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             await searchParameterDefinitionManager.EnsureInitializedAsync(CancellationToken.None);
 
@@ -1127,7 +1132,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             var notification = new Messages.Storage.StorageInitializedNotification();
             await definitionManager.HandleAsync(notification, CancellationToken.None);
@@ -1171,7 +1177,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             // When SearchParameterDefinitionManagerInitialized is published, simulate a status-stage failure
             mediator.PublishAsync(
@@ -1193,6 +1200,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             await mediator.DidNotReceive().PublishAsync(
                 Arg.Any<Messages.Search.SearchParametersInitializedNotification>(),
                 Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public void GivenManagersSharingABuiltInSearchParameterCache_WhenOneChangesASearchParameter_ThenTheOtherIsUnaffected()
+        {
+            BuiltInSearchParameterCache cache = TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance);
+            SearchParameterDefinitionManager first = CreateManager();
+            SearchParameterDefinitionManager second = CreateManager();
+
+            first.GetSearchParameter(ResourceId).IsSearchable = false;
+
+            Assert.True(second.GetSearchParameter(ResourceId).IsSearchable);
+
+            SearchParameterDefinitionManager CreateManager() => new(
+                ModelInfoProvider.Instance,
+                _mediator,
+                _searchService.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(),
+                _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()),
+                cache);
         }
     }
 }
