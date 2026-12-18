@@ -170,6 +170,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
             {
                 throw;
             }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+            {
+                // SqlClient can surface a caller's cancellation as InvalidOperationException("Operation cancelled by user.").
+                _logger.LogJobInformation(jobInfo, $"The reindex job was cancelled by caller, Id={_jobInfo.Id}");
+                throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+            }
             catch (Exception ex)
             {
                 var msg = $"The reindex id={_jobInfo.Id} failed.";
