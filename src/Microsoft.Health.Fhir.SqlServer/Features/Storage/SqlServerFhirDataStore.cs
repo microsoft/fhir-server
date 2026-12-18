@@ -63,6 +63,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly IBundleOrchestrator _bundleOrchestrator;
         private readonly CoreFeatureConfiguration _coreFeatures;
         private readonly ISqlRetryService _sqlRetryService;
+        private readonly ISqlRetryService _centralSqlRetryService;
         private readonly SqlStoreClient _sqlStoreClient;
         private readonly SqlConnectionWrapperFactory _sqlConnectionWrapperFactory;
         private readonly SqlTransactionHandler _sqlTransactionHandler;
@@ -74,6 +75,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputLastUpdated;
         private static CachedParameter<SqlServerFhirDataStore> _ignoreInputVersion;
         private static CachedParameter<SqlServerFhirDataStore> _rawResourceDeduping;
+        private static CachedParameter<SqlServerFhirDataStore> _numberOfShards;
         private static readonly object _flagLocker = new object();
 
         public SqlServerFhirDataStore(
@@ -97,6 +99,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             _coreFeatures = EnsureArg.IsNotNull(coreFeatures?.Value, nameof(coreFeatures));
             _bundleOrchestrator = EnsureArg.IsNotNull(bundleOrchestrator, nameof(bundleOrchestrator));
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _centralSqlRetryService = _sqlRetryService;
             _sqlStoreClient = EnsureArg.IsNotNull(storeClient, nameof(storeClient));
             _sqlConnectionWrapperFactory = EnsureArg.IsNotNull(sqlConnectionWrapperFactory, nameof(sqlConnectionWrapperFactory));
             _sqlTransactionHandler = EnsureArg.IsNotNull(sqlTransactionHandler, nameof(sqlTransactionHandler));
@@ -132,11 +135,65 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     _rawResourceDeduping ??= new CachedParameter<SqlServerFhirDataStore>("MergeResources.RawResourceDeduping.IsEnabled", 1, _logger);
                 }
             }
+
+            if (_numberOfShards == null)
+            {
+                lock (_flagLocker)
+                {
+                    _numberOfShards ??= new CachedParameter<SqlServerFhirDataStore>("NumberOfShards", 1, _logger, throwOnFirstReadFailure: true);
+                }
+            }
+        }
+
+        private SqlServerFhirDataStore(SqlServerFhirDataStore source, ISqlRetryService shardRetryService)
+        {
+            _requestContextAccessor = source._requestContextAccessor;
+            _model = source._model;
+            _searchParameterTypeMap = source._searchParameterTypeMap;
+            _memoryStreamManager = source._memoryStreamManager;
+            _bundleOrchestrator = source._bundleOrchestrator;
+            _coreFeatures = source._coreFeatures;
+            _sqlRetryService = shardRetryService;
+            _centralSqlRetryService = source._centralSqlRetryService;
+            _sqlStoreClient = source._sqlStoreClient.WithRetryService(shardRetryService);
+            _sqlConnectionWrapperFactory = source._sqlConnectionWrapperFactory;
+            _sqlTransactionHandler = source._sqlTransactionHandler;
+            _compressedRawResourceConverter = source._compressedRawResourceConverter;
+            _logger = source._logger;
+            _schemaInformation = source._schemaInformation;
+            _modelInfoProvider = source._modelInfoProvider;
+            _importErrorSerializer = source._importErrorSerializer;
         }
 
         internal SqlStoreClient StoreClient => _sqlStoreClient;
 
         internal static TimeSpan MergeResourcesTransactionHeartbeatPeriod => TimeSpan.FromSeconds(10);
+
+        internal SqlServerFhirDataStore ForShard(int shardId)
+        {
+            if (shardId == 0)
+            {
+                return this;
+            }
+
+            if (_centralSqlRetryService is not SqlRetryService retryService)
+            {
+                throw new InvalidOperationException("Shard routing requires SqlRetryService.");
+            }
+
+            return new SqlServerFhirDataStore(this, retryService.ForShard(shardId));
+        }
+
+        internal byte GetNumberOfShards()
+        {
+            double number = _numberOfShards.GetValue(_centralSqlRetryService);
+            if (!double.IsFinite(number) || number < 1 || number > byte.MaxValue || number != Math.Truncate(number))
+            {
+                throw new InvalidOperationException("NumberOfShards must be an integer between 1 and 255.");
+            }
+
+            return (byte)number;
+        }
 
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
@@ -445,7 +502,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
 
                 long surrId;
-                if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_sqlRetryService))
+                if (!keepLastUpdated || _ignoreInputLastUpdated.IsEnabled(_centralSqlRetryService))
                 {
                     surrId = transactionId + index;
                     resource.LastModified = surrId.ToLastUpdated();
@@ -663,7 +720,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
                 else if (importMode == ImportMode.IncrementalLoad)
                 {
-                    if (_ignoreInputVersion.IsEnabled(_sqlRetryService))
+                    if (_ignoreInputVersion.IsEnabled(_centralSqlRetryService))
                     {
                         foreach (var resource in resources)
                         {
@@ -1278,7 +1335,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private bool ExistingRawResourceIsEqualToInput(RawResource input, RawResource existing, bool keepVersion)
         {
-            if (!_rawResourceDeduping.IsEnabled(_sqlRetryService))
+            if (!_rawResourceDeduping.IsEnabled(_centralSqlRetryService))
             {
                 return false;
             }

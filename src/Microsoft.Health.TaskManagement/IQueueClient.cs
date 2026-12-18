@@ -13,6 +13,26 @@ namespace Microsoft.Health.JobManagement
     public interface IQueueClient
     {
         /// <summary>
+        /// Gets the number of shards available to the client.
+        /// </summary>
+        byte NumberOfShards { get; }
+
+        /// <summary>
+        /// Gets the shard ID selected for this queue client.
+        /// </summary>
+        int ShardId { get; }
+
+        /// <summary>
+        /// Determines whether the specified queue is hosted independently on each shard.
+        /// </summary>
+        bool IsShardedQueue(byte queueType);
+
+        /// <summary>
+        /// Gets the queue client connected to the specified shard.
+        /// </summary>
+        IQueueClient ForShard(int shardId);
+
+        /// <summary>
         /// Ensure the client initialized.
         /// </summary>
         bool IsInitialized();
