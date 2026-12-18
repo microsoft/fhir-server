@@ -43,6 +43,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
     {
         private const int MaxSoftDeleteExtensionRemovals = 1000;
 
+        // Native JSON parsing alone misses structural errors that Firely rejects. Compatibility checks
+        // catch those errors without imposing full FHIR validation or overriding ResourceIdPolicy for the root id.
         private static readonly ValidationSettings ImportValidationSettings = new()
         {
             Depth = ValidationDepth.Compatibility,
@@ -102,6 +104,8 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             ValidateResource(initialElement, resourceType);
             CheckConditionalReferenceInResource(initialElement, importMode);
 
+            // Firely parses the supplied timestamp even on InitialLoad, which replaces it with server time
+            // and resets the version to 1. A malformed instant must still fail the import.
             DateTimeOffset? inputLastUpdated = resource.Meta.LastUpdated is string value ? ImportInstant.Parse(value) : null;
             bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || inputLastUpdated == null;
             DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : inputLastUpdated.Value;
@@ -127,6 +131,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             }
 
             // SQL reads the first textual versionId and lastUpdated, even inside valueMeta extensions.
+            // Put both fields first in meta and move meta ahead of any nested objects or arrays.
             if (meta.IndexOf("versionId") != 0 || meta.IndexOf("lastUpdated") != 1)
             {
                 meta.Remove("versionId", out JsonNode version);
@@ -146,6 +151,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 }
             }
 
+            // Native JSON preserves the input spelling of instants, but stored JSON must match Firely's serialization.
             _schemaContext.ImportInstants.Normalize(root, resourceType);
             resource.InvalidateCaches();
             IElement element = resource.ToElement(_schemaContext.Schema);
@@ -272,6 +278,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
 
         private static void CheckConditionalReferenceInResource(IElement root, ImportMode importMode)
         {
+            // Firely rejects conditional references only on InitialLoad, including those in Reference extensions.
             if (importMode == ImportMode.IncrementalLoad)
             {
                 return;

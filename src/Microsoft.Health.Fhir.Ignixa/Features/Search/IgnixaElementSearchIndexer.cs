@@ -20,6 +20,7 @@ using Microsoft.Health.Fhir.ValueSets;
 using CoreSearchIndexEntry = Microsoft.Health.Fhir.Core.Features.Search.SearchIndexEntry;
 using CoreSearchParamInfo = Microsoft.Health.Fhir.Core.Models.SearchParameterInfo;
 using CoreValues = Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using IgnixaSearchIndexEntry = Ignixa.Search.Indexing.SearchIndexEntry;
 using IgnixaSearchValues = Ignixa.Search.Indexing.SearchValues;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Search
@@ -52,7 +53,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
 
             var baseUriProvider = new FhirRequestBaseUriProvider(requestContextAccessor);
             var referenceParser = new ReferenceSearchValueParser(schemaContext.Schema, baseUriProvider);
-            var elementResolver = new global::Ignixa.Search.Indexing.LightweightReferenceToElementResolver(referenceParser, schemaContext.Schema);
+            var elementResolver = new LightweightReferenceToElementResolver(referenceParser, schemaContext.Schema);
 
             List<IElementToSearchValueConverter> converters = FhirServerParityConverters.Create(
                 schemaContext.Schema,
@@ -79,10 +80,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             // _lastUpdated in ResourceWrapper.SearchIndices (while skipping _type).
             AddIntrinsicEntries(resource, results, seen);
 
-            IReadOnlyCollection<global::Ignixa.Search.Indexing.SearchIndexEntry> ignixaEntries =
-                _ignixaSearchIndexer.Extract(resource);
+            IReadOnlyCollection<IgnixaSearchIndexEntry> ignixaEntries = _ignixaSearchIndexer.Extract(resource);
 
-            foreach (global::Ignixa.Search.Indexing.SearchIndexEntry entry in ignixaEntries)
+            foreach (IgnixaSearchIndexEntry entry in ignixaEntries)
             {
                 CoreSearchParamInfo coreParam = _definitionAdapter.ResolveCoreParameter(entry.SearchParameter);
                 if (coreParam == null)

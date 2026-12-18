@@ -29,7 +29,7 @@ namespace Microsoft.Health.Fhir.Core
     {
         // Cache known resource names once so IsKnownResource is an O(1) allocation-free lookup
         // instead of invoking Firely's ModelInfo.IsKnownResource (~30 us / ~4 KB per call).
-        private static readonly FrozenSet<string> KnownResourcesIgnoreCase = CreateKnownResourcesIgnoreCase();
+        private static readonly FrozenSet<string> KnownResourceTypesIgnoreCase = CreateKnownResourceTypesIgnoreCase();
 
         public VersionInfo SupportedVersion { get; } = new VersionInfo(ModelInfo.Version);
 
@@ -45,7 +45,7 @@ namespace Microsoft.Health.Fhir.Core
             if (ignoreCase)
             {
                 ArgumentNullException.ThrowIfNull(name);
-                return KnownResourcesIgnoreCase.Contains(name);
+                return KnownResourceTypesIgnoreCase.Contains(name);
             }
 
             var classMapping = ModelInfo.ModelInspector.FindClassMapping(name);
@@ -116,7 +116,7 @@ namespace Microsoft.Health.Fhir.Core
             }
         }
 
-        private static FrozenSet<string> CreateKnownResourcesIgnoreCase()
+        private static FrozenSet<string> CreateKnownResourceTypesIgnoreCase()
         {
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 

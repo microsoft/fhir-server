@@ -1341,12 +1341,12 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             {
                 foreach (KeyValuePair<string, JsonNode> kv in fo)
                 {
-                    if (!io.ContainsKey(kv.Key))
+                    if (!io.TryGetPropertyValue(kv.Key, out JsonNode value))
                     {
                         return $"{path}.{kv.Key}: Firely={kv.Value?.ToJsonString()}, Ignixa=<missing>";
                     }
 
-                    string d = FindFirstSemanticJsonDiff(kv.Value, io[kv.Key], $"{path}.{kv.Key}");
+                    string d = FindFirstSemanticJsonDiff(kv.Value, value, $"{path}.{kv.Key}");
                     if (d is not null)
                     {
                         return d;

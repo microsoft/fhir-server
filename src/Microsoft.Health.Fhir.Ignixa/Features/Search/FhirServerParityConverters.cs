@@ -6,6 +6,7 @@
 using System.Collections.Generic;
 using Ignixa.Abstractions;
 using Ignixa.FhirPath.Evaluation;
+using Ignixa.Search.Indexing;
 using Ignixa.Search.Indexing.Converters;
 using Ignixa.Search.Indexing.SearchValues;
 using IgnixaSearchValues = Ignixa.Search.Indexing.SearchValues;
@@ -60,7 +61,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             ];
         }
 
-        private sealed class FhirServerCodeSystemResolverAdapter : global::Ignixa.Search.Indexing.ICodeSystemResolver
+        private sealed class FhirServerCodeSystemResolverAdapter : ICodeSystemResolver
         {
             private readonly Core.Features.Search.ICodeSystemResolver _inner;
 
@@ -72,6 +73,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             public string ResolveSystem(string shortPath) => _inner.ResolveSystem(shortPath);
         }
 
+        // Firely indexes booleans as lowercase true/false tokens under the FHIR special-values system.
         private sealed class FhirServerBooleanToTokenConverter : FhirElementToSearchValueConverter<IgnixaSearchValues.TokenSearchValue>
         {
             private const string SpecialValuesSystem = "http://hl7.org/fhir/special-values";
@@ -95,6 +97,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
         }
 
+        // Firely skips blank values and uses ContactPoint.use, not ContactPoint.system, as the token system.
         private sealed class FhirServerContactPointToTokenConverter : FhirElementToSearchValueConverter<IgnixaSearchValues.TokenSearchValue>
         {
             public FhirServerContactPointToTokenConverter()
@@ -115,6 +118,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
         }
 
+        // Firely indexes the numeric value, system and code without substituting the display unit for a missing code.
         private sealed class FhirServerQuantityToQuantityConverter : FhirElementToSearchValueConverter<IgnixaSearchValues.QuantitySearchValue>
         {
             public FhirServerQuantityToQuantityConverter()
@@ -136,6 +140,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
             }
         }
 
+        // Firely preserves open bounds and takes the system and code from low when it has a value, otherwise from high.
         private sealed class FhirServerRangeToQuantityConverter : FhirElementToSearchValueConverter<IgnixaSearchValues.QuantitySearchValue>
         {
             public FhirServerRangeToQuantityConverter()
