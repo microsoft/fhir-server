@@ -12,6 +12,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
     /// Rewrites expressions over Quantity and Number values to take ranges into account.
     /// They will combine the results of the original expression with the results of the
     /// expressions over the low and high fields where the entry is not a single value.
+    /// Table expressions containing a SMART v2 scope union are instead replaced by the range form only
+    /// (see <see cref="RewrittenPredicateSubsumesOriginal"/>).
     /// </summary>
     internal class NumericRangeRewriter : ConcatenationRewriter
     {
@@ -21,6 +23,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             : base(new Scout())
         {
         }
+
+        /// <summary>
+        /// Current writers store single-value Number/Quantity rows with Low = High = SingleValue, so the range predicate also matches them.
+        /// Composite rows written before the composite bounds were populated may still have NULL bounds; this only affects
+        /// SMART scope unions, which already executed only the range form before this rewrite was simplified.
+        /// </summary>
+        protected override bool RewrittenPredicateSubsumesOriginal => true;
 
         public override Expression VisitBinary(BinaryExpression expression, object context)
         {
