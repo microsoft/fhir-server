@@ -147,7 +147,6 @@ namespace Microsoft.Health.Fhir.Web
             services.Add<JobHosting>()
                 .Scoped()
                 .AsSelf();
-            services.AddFactory<IScoped<JobHosting>>();
 
             services.RemoveServiceTypeExact<HostingBackgroundService, INotificationHandler<SearchParametersInitializedNotification>>()
                 .Add<HostingBackgroundService>()
@@ -281,7 +280,8 @@ namespace Microsoft.Health.Fhir.Web
                         };
 
                         builder.AddAttributes(resourceAttributes);
-                    });
+                    })
+                    .WithMetrics(metrics => metrics.AddSqlClientConnectionPoolInstrumentation());
                 services.Configure<AspNetCoreTraceInstrumentationOptions>(options =>
                     {
                         options.RecordException = true;

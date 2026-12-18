@@ -35,11 +35,34 @@ or query parameters.
 For compatibility, when the `patient` claim is absent, an existing `fhirUser`
 (or `extension_fhirUser`) identifying a Patient continues to select that patient's
 compartment. A Practitioner identity without a patient context is rejected for
-patient scopes, even when `ErrorOnMissingFhirUserClaim` is disabled. A valid
+patient scopes, even when `ErrorOnMissingFhirUserClaim` is disabled, unless the
+practitioner fallback described below is enabled. A valid
 `patient` claim takes precedence over `fhirUser` and does not require that identity
 claim to be present. Rejecting previously accepted practitioner fallback or invalid
 patient context is an intentional security-related behavior change. `user/` and
 `system/` scope behavior is unchanged.
+
+### Practitioner fallback for patient scopes
+
+Some identity providers return the launch patient only in the token response and
+cannot add it to the access token. The server then has no patient to bind a
+patient scope to. Deployments that must accept such tokens can set
+`FhirServer:CoreFeatures:EnableSmartPatientScopePractitionerFallback`
+to `true`. The default is `false`.
+
+When the setting is enabled, a token with patient scopes, a Practitioner-valued
+`fhirUser` (or `extension_fhirUser`) and no `patient` claim is authorized as if
+its scopes were user-level. Access is limited to the practitioner's compartment
+and to the resource types, permissions and search restrictions of the scopes.
+
+This grants more than the SMART specification intends for a patient scope: the
+application can read every patient in the practitioner's compartment, not only
+the patient selected at launch. Enable it only when that is acceptable.
+
+The setting changes nothing else. A valid `patient` claim still selects that
+patient's compartment, and a Patient-valued `fhirUser` still selects that patient.
+A duplicate or invalid `patient` claim, a missing `fhirUser`, and a `fhirUser` that
+is neither a Patient nor a Practitioner are still rejected.
 
 ## SMART compartment reference identity
 

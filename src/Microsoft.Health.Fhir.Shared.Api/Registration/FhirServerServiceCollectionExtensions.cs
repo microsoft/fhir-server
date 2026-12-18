@@ -31,6 +31,7 @@ using Microsoft.Health.Fhir.Api.Features.Operations.Import;
 using Microsoft.Health.Fhir.Api.Features.Routing;
 using Microsoft.Health.Fhir.Api.Features.Security;
 using Microsoft.Health.Fhir.Api.Features.Throttling;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Cors;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
@@ -92,6 +93,12 @@ namespace Microsoft.Extensions.DependencyInjection
             var fhirServerConfiguration = new FhirServerConfiguration();
 
             string dataStore = configurationRoot == null ? string.Empty : configurationRoot["DataStore"];
+            if (configurationRoot != null)
+            {
+                FhirSdkProviderConfiguration.Validate(
+                    configurationRoot.GetSection($"{FhirServerConfigurationSectionName}:CoreFeatures:FhirSdkProvider"));
+            }
+
             configurationRoot?.GetSection(FhirServerConfigurationSectionName).Bind(fhirServerConfiguration);
             configureAction?.Invoke(fhirServerConfiguration);
 
@@ -128,16 +135,37 @@ namespace Microsoft.Extensions.DependencyInjection
 
             if (string.Equals(configurationRoot?["ASPNETCORE_FORWARDEDHEADERS_ENABLED"], "true", StringComparison.OrdinalIgnoreCase))
             {
+                // Parsed eagerly so that invalid entries fail at startup.
+                var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ParseProxy).ToList();
+                var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ParseNetwork).ToList();
+                var allowedHosts = fhirServerConfiguration.ForwardedHeaders.AllowedHosts.Select(ParseAllowedHost).ToList();
+
                 services.Configure<ForwardedHeadersOptions>(options =>
                 {
                     // Default value for options.ForwardedHeaders is ForwardedHeaders.None.
                     options.ForwardedHeaders |= ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedPrefix;
 
-                    // Only loopback proxies are allowed by default.
-                    // Clear that restriction because forwarders are enabled by explicit
-                    // configuration.
-                    options.KnownNetworks.Clear();
+                    // Only loopback proxies are allowed by default. Replace that default with the
+                    // configured trusted forwarders. If neither list is configured, both stay empty
+                    // and any caller is trusted (legacy behavior; clients can forge X-Forwarded-* headers).
                     options.KnownProxies.Clear();
+                    foreach (IPAddress proxy in knownProxies)
+                    {
+                        options.KnownProxies.Add(proxy);
+                    }
+
+                    options.KnownIPNetworks.Clear();
+                    foreach (System.Net.IPNetwork network in knownNetworks)
+                    {
+                        options.KnownIPNetworks.Add(network);
+                    }
+
+                    // An empty list accepts any forwarded host from a trusted caller (legacy behavior).
+                    options.AllowedHosts.Clear();
+                    foreach (string host in allowedHosts)
+                    {
+                        options.AllowedHosts.Add(host);
+                    }
                 });
             }
 
@@ -198,6 +226,36 @@ namespace Microsoft.Extensions.DependencyInjection
             fhirServerBuilder.Services.AddSingleton<IBundleOrchestrator, BundleOrchestrator>();
 
             return fhirServerBuilder;
+        }
+
+        private static IPAddress ParseProxy(string value)
+        {
+            if (!IPAddress.TryParse(value, out IPAddress address))
+            {
+                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownProxies entry '{value}'. Expected an IP address.");
+            }
+
+            return address;
+        }
+
+        private static string ParseAllowedHost(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                throw new InvalidOperationException("Invalid FhirServer:ForwardedHeaders:AllowedHosts entry. Entries must not be blank.");
+            }
+
+            return value.Trim();
+        }
+
+        private static System.Net.IPNetwork ParseNetwork(string value)
+        {
+            if (!System.Net.IPNetwork.TryParse(value, out System.Net.IPNetwork network))
+            {
+                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownNetworks entry '{value}'. Expected CIDR notation, e.g. 10.0.0.0/8.");
+            }
+
+            return network;
         }
 
         /// <summary>

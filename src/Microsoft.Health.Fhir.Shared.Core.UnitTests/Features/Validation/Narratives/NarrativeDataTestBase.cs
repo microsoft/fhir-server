@@ -34,6 +34,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation.Narratives
                 "<div>\"><STYLE>@import\"javascript:alert('XSS')\";</ STYLE ></div>",
                 "<div>http://www.example.com/>\"><script>alert(\"XSS\")</script>&</div>",
                 "<div onmouseover=\"alert('gotcha');\">Hi!</div>",
+                "<div xmlns=\"http://www.w3.org/1999/xhtml\"><!--><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\">--><p>Summary</p></div>",
+                "<div xmlns=\"http://www.w3.org/1999/xhtml\"><![CDATA[><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\">]]><p>Summary</p></div>",
+                "<div><!---><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\">--><p>Summary</p></div>",
+                "<div><!-- Summary --!><img src=\"https://example.invalid/image.png\" onerror=\"alert(1)\"></div>",
+                "<div><img src=\"https://example.invalid/image.png\" src=\"https://example.invalid/duplicate.png\" onerror=\"alert(1)\"></div>",
+                "<div class=\"summary\" class=\"duplicate\"><script>alert(1)</script></div>",
             }.Select(x => new[] { x });
         }
     }

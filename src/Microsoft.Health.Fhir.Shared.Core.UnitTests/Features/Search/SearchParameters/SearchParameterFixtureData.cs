@@ -13,6 +13,8 @@ using Hl7.FhirPath;
 using Medino;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
@@ -39,10 +41,24 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
         static SearchParameterFixtureData()
         {
-            FhirPathCompiler.DefaultSymbolTable.AddFhirExtensions();
+            ElementNavFhirExtensions.PrepareFhirSymbolTableFunctions();
         }
 
         public static FhirPathCompiler Compiler { get; } = new FhirPathCompiler();
+
+        internal static RawResource CreateStoredSpecialParameter(string extensionUrl = "http://microsoft.com/fhir/StructureDefinition/vector-search-config") =>
+            new RawResource(
+                $$"""
+                {
+                  "resourceType":"SearchParameter","id":"legacy-vector","url":"https://example.org/SearchParameter/legacy-vector",
+                  "name":"LegacyVector","code":"legacy-vector","status":"active","description":"Search patient family names",
+                  "base":["Patient"],"type":"special","expression":"Patient.name.family",
+                  "extension":[{"url":"{{extensionUrl}}",
+                                "extension":[{"url":"extractionPolicy","valueCode":"concatenate"}]}]
+                }
+                """,
+                FhirResourceFormat.Json,
+                isMetaSet: false);
 
         public async Task<SearchParameterDefinitionManager> GetSearchDefinitionManagerAsync()
         {
@@ -106,7 +122,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 searchParameterComparer,
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
-                NullLogger<SearchParameterDefinitionManager>.Instance);
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
             await definitionManager.EnsureInitializedAsync(CancellationToken.None);
 
             var statusRegistry = new FilebasedSearchParameterStatusDataStore(
@@ -136,7 +153,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 searchParameterComparer,
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
-                NullLogger<SearchParameterDefinitionManager>.Instance);
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
             await definitionManager.EnsureInitializedAsync(CancellationToken.None);
 
             var statusRegistry = new FilebasedSearchParameterStatusDataStore(

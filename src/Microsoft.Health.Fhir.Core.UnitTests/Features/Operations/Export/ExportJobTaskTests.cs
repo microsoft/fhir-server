@@ -13,12 +13,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
 using Medino;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Core.Features.Context;
-using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -35,6 +35,7 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.ValueSets;
+using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
 using NSubstitute;
@@ -478,6 +479,31 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenSuppressMetricsNotification_WhenJobCompletes_ThenNotificationIsPublishedOnlyWhenNotSuppressed(bool suppress)
+        {
+            // Arrange
+            var mediator = Substitute.For<IMediator>();
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                _cancellationToken,
+                true)
+                .Returns(x => CreateSearchResult());
+
+            var exportJobTask = CreateExportJobTask(mediator: mediator);
+            exportJobTask.SuppressMetricsNotification = suppress;
+
+            // Act
+            await exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+
+            // Assert
+            Assert.Equal(OperationStatus.Completed, _exportJobRecord.Status);
+            await mediator.Received(suppress ? 0 : 1).PublishAsync(Arg.Any<ExportTaskMetricsNotification>(), Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
         [InlineData(false, false, true)]
         [InlineData(true, false, true)]
         [InlineData(false, true, true)]
@@ -748,6 +774,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         }
 
         [Fact]
+        public async Task GivenEachPageSearchRaisesTheSameIssue_WhenCommittedAfterEachPage_ThenTheIssueIsRecordedOnce()
+        {
+            SetupExportJobRecordAndOperationDataStore(CreateExportJobRecord(numberOfPagesPerCommit: 1));
+
+            int numberOfCalls = 0;
+            _searchService.SearchAsync(
+                null,
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                _cancellationToken,
+                true)
+                .Returns(x =>
+                {
+                    numberOfCalls++;
+                    _contextAccessor.RequestContext.BundleIssues.Add(new OperationOutcomeIssue("warning", "informational", "long uri warning"));
+                    return CreateSearchResult(
+                        new[] { CreateSearchResultEntry(numberOfCalls.ToString(CultureInfo.InvariantCulture), KnownResourceTypes.Patient) },
+                        continuationToken: numberOfCalls >= 3 ? null : "ct");
+                });
+
+            await _exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+
+            Assert.Equal(3, numberOfCalls);
+            Assert.Equal("long uri warning", Assert.Single(_exportJobRecord.Issues).Diagnostics);
+        }
+
+        [Fact]
         public async Task GivenNumberOfSearch_WhenExecuted_ThenItShouldCommitOneLastTime()
         {
             var exportJobRecordWithCommitPages = CreateExportJobRecord(
@@ -784,6 +836,230 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
             // All of the ids should be present since it should have committed one last time after all the results were exported.
             CheckAllSingleIdFiles(KnownResourceTypes.Patient, 3, 0, 1);
+        }
+
+        [Fact]
+        public async Task GivenTooManySqlParameters_WhenExportProcessingExecutes_ThenFailureIsCustomerCaused()
+        {
+            // Arrange
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns<Task<SearchResult>>(_ => throw new RequestNotValidException(Core.Resources.TooManyParameters));
+            var processingJob = CreateProcessingJob(_exportJobTask);
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(_exportJobRecord) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            var record = Assert.IsType<ExportJobRecord>(exception.Error);
+            Assert.Equal(HttpStatusCode.BadRequest, record.FailureDetails.FailureStatusCode);
+            Assert.Equal(Core.Resources.TooManyParameters, record.FailureDetails.FailureReason);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.Unauthorized, true)]
+        [InlineData(HttpStatusCode.Forbidden, true)]
+        [InlineData(HttpStatusCode.BadRequest, true)]
+        [InlineData(HttpStatusCode.NotFound, true)]
+        [InlineData(HttpStatusCode.PreconditionFailed, false)]
+        [InlineData(HttpStatusCode.InternalServerError, false)]
+        public async Task GivenDestinationConnectionFailure_WhenExportProcessingExecutes_ThenFailureClassificationIsPreserved(HttpStatusCode statusCode, bool isCustomerCaused)
+        {
+            // Arrange
+            var destinationClient = Substitute.For<IExportDestinationClient>();
+            destinationClient.ConnectAsync(Arg.Any<ExportJobConfiguration>(), Arg.Any<CancellationToken>(), Arg.Any<string>())
+                .Returns<Task>(_ => throw new DestinationConnectionException("Cannot connect to storage.", statusCode));
+            var processingJob = CreateProcessingJob(CreateExportJobTask(exportDestinationClient: destinationClient));
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(_exportJobRecord) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.Equal(isCustomerCaused, exception.IsCustomerCaused);
+            Assert.Equal(statusCode, Assert.IsType<ExportJobRecord>(exception.Error).FailureDetails.FailureStatusCode);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.BadRequest)]
+        [InlineData(HttpStatusCode.NotFound)]
+        [InlineData(HttpStatusCode.Unauthorized)]
+        [InlineData(HttpStatusCode.Forbidden)]
+        [InlineData(HttpStatusCode.PreconditionFailed)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        public async Task GivenDestinationCommitFailure_WhenExportProcessingExecutes_ThenFailureIsSystemCaused(HttpStatusCode statusCode)
+        {
+            // Arrange
+            _exportJobConfiguration.RetryDelayMilliseconds = 0;
+            var destinationClient = Substitute.For<IExportDestinationClient>();
+            destinationClient.Commit()
+                .Returns(_ => throw new DestinationConnectionException("Cannot commit exported data.", statusCode));
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns(CreateSearchResult());
+            var processingJob = CreateProcessingJob(CreateExportJobTask(exportDestinationClient: destinationClient));
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(_exportJobRecord) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.False(exception.IsCustomerCaused);
+            var failure = Assert.IsType<ExportJobRecord>(exception.Error).FailureDetails;
+            Assert.Equal(statusCode, failure.FailureStatusCode);
+            Assert.Equal("Cannot commit exported data.", failure.FailureReason);
+        }
+
+        [Fact]
+        public async Task GivenMissingAnonymizationConfiguration_WhenExportProcessingExecutes_ThenFailureIsCustomerCaused()
+        {
+            // Arrange
+            var record = CreateExportJobRecord(anonymizationConfigurationLocation: "missing-config");
+            var factory = Substitute.For<IAnonymizerFactory>();
+            factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>())
+                .Returns<Task<IAnonymizer>>(_ => throw new AnonymizationConfigurationNotFoundException("Configuration not found."));
+            var processingJob = CreateProcessingJob(CreateExportJobTask(anonymizerFactory: factory.CreateMockScopeProvider()));
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(record) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Equal(HttpStatusCode.BadRequest, Assert.IsType<ExportJobRecord>(exception.Error).FailureDetails.FailureStatusCode);
+        }
+
+        [Theory]
+        [MemberData(nameof(JobFailureTestData.ExportClassificationCases), MemberType = typeof(JobFailureTestData))]
+        public async Task GivenSearchFailure_WhenExportProcessingExecutes_ThenUnderlyingErrorsDetermineClassification(string scenario, bool expectedCustomerCaused)
+        {
+            // Arrange
+            var failure = JobFailureTestData.CreateException(scenario);
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns<Task<SearchResult>>(_ => throw failure);
+            var processingJob = CreateProcessingJob(_exportJobTask);
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(_exportJobRecord) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => processingJob.ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
+            var record = Assert.IsType<ExportJobRecord>(exception.Error);
+            Assert.Equal(OperationStatus.Failed, record.Status);
+            Assert.Equal(expectedCustomerCaused, record.FailureDetails.IsCustomerCaused);
+        }
+
+        [Theory]
+        [MemberData(nameof(JobFailureTestData.FailureStatusCases), MemberType = typeof(JobFailureTestData))]
+        public async Task GivenCustomerSearchFailure_WhenExportExecutes_ThenStatusMatchesApi(string scenario, HttpStatusCode expectedStatus)
+        {
+            // Arrange
+            var failure = JobFailureTestData.CreateException(scenario);
+            _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>(), true, ResourceVersionType.Latest)
+                .Returns<Task<SearchResult>>(_ => throw failure);
+
+            // Act
+            await _exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+
+            // Assert
+            Assert.Equal(expectedStatus, _exportJobRecord.FailureDetails.FailureStatusCode);
+        }
+
+        private ExportProcessingJob CreateProcessingJob(IExportJobTask exportJobTask)
+        {
+            return CreateProcessingJob(() => exportJobTask);
+        }
+
+        private ExportProcessingJob CreateProcessingJob(Func<IExportJobTask> exportJobTaskFactory)
+        {
+            return new ExportProcessingJob(
+                exportJobTaskFactory,
+                _searchService.CreateMockScopeProvider(),
+                Substitute.For<IQueueClient>(),
+                Substitute.For<IMediator>(),
+                NullLogger<ExportProcessingJob>.Instance);
+        }
+
+        [Fact]
+        public async Task GivenSqlExportRunsOutOfMemoryAfterCommittingAFile_WhenTheRangeIsSplitAndRetried_ThenStoredFilesMatchTheManifestWithoutDuplicates()
+        {
+            // Arrange
+            // Commit every non-empty file at each page change, so the failed attempt commits a file before it runs out of memory.
+            _exportJobConfiguration.RollingFileSizeInMB = 0;
+            var record = CreateExportJobRecord(exportJobType: ExportJobType.All, resourceType: KnownResourceTypes.Patient, maximumNumberOfResourcesPerQuery: 100);
+            record.StartSurrogateId = "100";
+            record.EndSurrogateId = "200";
+
+            int searchCount = 0;
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<CancellationToken>(),
+                true,
+                ResourceVersionType.Latest)
+                .Returns(x =>
+                {
+                    searchCount++;
+                    return searchCount switch
+                    {
+                        // Failed attempt: the first page is written and committed, the second page runs out of memory.
+                        1 => CreateSearchResult(
+                            new[] { CreateSearchResultEntry("1", KnownResourceTypes.Patient), CreateSearchResultEntry("2", KnownResourceTypes.Patient) },
+                            continuationToken: "ct"),
+                        2 => throw new OutOfMemoryException("Simulated OOM on the second page"),
+
+                        // Retry of the split sub-range: exports the whole range from the start.
+                        _ => CreateSearchResult(new[]
+                        {
+                            CreateSearchResultEntry("1", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("2", KnownResourceTypes.Patient),
+                            CreateSearchResultEntry("3", KnownResourceTypes.Patient),
+                        }),
+                    };
+                });
+
+            _searchService.GetSurrogateIdRanges(
+                Arg.Any<string>(),
+                Arg.Any<long>(),
+                Arg.Any<long>(),
+                Arg.Any<int>(),
+                Arg.Any<int>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()).Returns(new List<(long StartId, long EndId, int Count)> { (100, 200, 3) });
+
+            // Each attempt gets a new task and destination client, as in production; committed files are shared storage.
+            var storage = new Dictionary<string, System.Text.StringBuilder>();
+            var processingJob = CreateProcessingJob(() => CreateExportJobTask(exportDestinationClient: new InMemoryExportDestinationClient(storage)));
+
+            // Act
+            string result = await processingJob.ExecuteAsync(new JobInfo { Id = 1, Definition = JsonConvert.SerializeObject(record) }, _cancellationToken);
+
+            // Assert
+            var manifest = JsonConvert.DeserializeObject<ExportJobRecord>(result).Output;
+            ExportFileInfo file = Assert.Single(Assert.Single(manifest).Value);
+            Assert.Equal(PatientFileName, file.FileUri.OriginalString);
+            Assert.Equal(3, file.Count);
+
+            // The retry overwrote the file the failed attempt committed, so storage holds each resource once.
+            Assert.Equal(PatientFileName, Assert.Single(storage.Keys));
+            Assert.Equal("123", storage[PatientFileName].ToString());
         }
 
         [Fact]
@@ -1747,7 +2023,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>()).Returns(_ => Task.FromResult<IAnonymizer>(anonymizer));
             var inMemoryDestinationClient = new InMemoryExportDestinationClient();
 
-            var anonymizedExportJobTask = CreateExportJobTask(exportDestinationClient: inMemoryDestinationClient, anonymizerFactory: factory.CreateMockScope());
+            var anonymizedExportJobTask = CreateExportJobTask(exportDestinationClient: inMemoryDestinationClient, anonymizerFactory: factory.CreateMockScopeProvider());
 
             await anonymizedExportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
 
@@ -1755,6 +2031,114 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
 
             Assert.Equal("anonymized-resource", exportedValue);
             Assert.True(capturedSearch);
+        }
+
+        [Theory]
+        [InlineData(OperationStatus.Completed)]
+        [InlineData(OperationStatus.Failed)]
+        [InlineData(OperationStatus.Canceled)]
+        public async Task GivenAnonymizedExport_WhenAwaitingWork_ThenScopeLivesUntilWorkEnds(OperationStatus outcome)
+        {
+            // Arrange
+            SetupExportJobRecordAndOperationDataStore(CreateExportJobRecord(anonymizationConfigurationLocation: "config"));
+            SetupExportJobRecordAndOperationDataStore(_exportJobRecord, CancellationToken.None);
+            var factory = Substitute.For<IAnonymizerFactory, IDisposable>();
+            var anonymizer = Substitute.For<IAnonymizer>();
+            var creation = new TaskCompletionSource<IAnonymizer>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var searchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var search = new TaskCompletionSource<SearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool usedAnonymizer = false;
+            factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), _cancellationToken).Returns(creation.Task);
+            anonymizer.Anonymize(Arg.Any<ResourceElement>()).Returns(call =>
+            {
+                ((IDisposable)factory).DidNotReceive().Dispose();
+                usedAnonymizer = true;
+                return call.Arg<ResourceElement>();
+            });
+            _searchService.SearchAsync(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                _cancellationToken,
+                true).Returns(_ =>
+                {
+                    searchStarted.SetResult();
+                    return search.Task;
+                });
+            using var root = new ServiceCollection()
+                .AddScoped<IAnonymizerFactory>(_ => factory)
+                .BuildServiceProvider();
+            var job = CreateExportJobTask(anonymizerFactory: new ScopeProvider<IAnonymizerFactory>(root));
+
+            // Act
+            Task execution = job.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+            try
+            {
+                Assert.False(execution.IsCompleted);
+                ((IDisposable)factory).DidNotReceive().Dispose();
+                creation.SetResult(anonymizer);
+                await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                ((IDisposable)factory).DidNotReceive().Dispose();
+                if (outcome == OperationStatus.Canceled)
+                {
+                    _cancellationTokenSource.Cancel();
+                    search.SetCanceled(_cancellationToken);
+                }
+                else if (outcome == OperationStatus.Failed)
+                {
+                    search.SetException(new InvalidOperationException("Search failed."));
+                }
+                else
+                {
+                    search.SetResult(CreateSearchResult(new[] { CreateSearchResultEntry("1", "Patient") }));
+                }
+
+                await execution.WaitAsync(TimeSpan.FromSeconds(10));
+
+                // Assert
+                Assert.Equal(outcome, _exportJobRecord.Status);
+                Assert.Equal(outcome == OperationStatus.Completed, usedAnonymizer);
+                ((IDisposable)factory).Received(1).Dispose();
+            }
+            finally
+            {
+                creation.TrySetResult(anonymizer);
+                search.TrySetResult(CreateSearchResult());
+                await execution.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenAnonymizerCreationFails_WhenExecuted_ThenScopeIsDisposed(bool faultedTask)
+        {
+            // Arrange
+            ExportJobRecord record = CreateExportJobRecord(anonymizationConfigurationLocation: "config");
+            SetupExportJobRecordAndOperationDataStore(record);
+            var factory = Substitute.For<IAnonymizerFactory, IDisposable>();
+            var error = new AnonymizationConfigurationNotFoundException("config not found");
+            if (faultedTask)
+            {
+                factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), _cancellationToken)
+                    .Returns(Task.FromException<IAnonymizer>(error));
+            }
+            else
+            {
+                factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), _cancellationToken)
+                    .Returns<Task<IAnonymizer>>(_ => throw error);
+            }
+
+            using var root = new ServiceCollection()
+                .AddScoped<IAnonymizerFactory>(_ => factory)
+                .BuildServiceProvider();
+            var job = CreateExportJobTask(anonymizerFactory: new ScopeProvider<IAnonymizerFactory>(root));
+
+            // Act
+            await job.ExecuteAsync(record, _weakETag, _cancellationToken);
+
+            // Assert
+            Assert.Equal(OperationStatus.Failed, _lastExportJobOutcome.JobRecord.Status);
+            ((IDisposable)factory).Received(1).Dispose();
         }
 
         [Theory]
@@ -1772,7 +2156,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             IAnonymizerFactory factory = Substitute.For<IAnonymizerFactory>();
             factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>()).Returns<Task<IAnonymizer>>(_ => throw (Exception)Activator.CreateInstance(exceptionType, expectedErrorMessage));
 
-            var exportJobTask = CreateExportJobTask(anonymizerFactory: factory.CreateMockScope());
+            var exportJobTask = CreateExportJobTask(anonymizerFactory: factory.CreateMockScopeProvider());
 
             await exportJobTask.ExecuteAsync(exportJobRecordWithOneResource, _weakETag, _cancellationToken);
 
@@ -1809,7 +2193,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             IAnonymizerFactory factory = Substitute.For<IAnonymizerFactory>();
             factory.CreateAnonymizerAsync(Arg.Any<ExportJobRecord>(), Arg.Any<CancellationToken>()).Returns<Task<IAnonymizer>>(_ => Task.FromResult(anonymizer));
 
-            var exportJobTask = CreateExportJobTask(anonymizerFactory: factory.CreateMockScope());
+            var exportJobTask = CreateExportJobTask(anonymizerFactory: factory.CreateMockScopeProvider());
 
             await exportJobTask.ExecuteAsync(exportJobRecordWithOneResource, _weakETag, _cancellationToken);
 
@@ -2525,8 +2909,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
         private ExportJobTask CreateExportJobTask(
             ExportJobConfiguration exportJobConfiguration = null,
             IExportDestinationClient exportDestinationClient = null,
-            IScoped<IAnonymizerFactory> anonymizerFactory = null,
-            ILogger<ExportJobTask> logger = null)
+            IScopeProvider<IAnonymizerFactory> anonymizerFactory = null,
+            ILogger<ExportJobTask> logger = null,
+            IMediator mediator = null)
         {
             _resourceToByteArraySerializer.StringSerialize(Arg.Any<ResourceElement>()).Returns(x => x.ArgAt<ResourceElement>(0).Instance.Value.ToString());
             _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(x => new ResourceElement(ElementNode.FromElement(ElementNode.ForPrimitive(x.ArgAt<ResourceWrapper>(0).ResourceId))));
@@ -2534,15 +2919,15 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             _contextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
 
             return new ExportJobTask(
-                () => _fhirOperationDataStore.CreateMockScope(),
+                _fhirOperationDataStore.CreateMockScopeProvider(),
                 Options.Create(exportJobConfiguration == null ? _exportJobConfiguration : exportJobConfiguration),
-                () => _searchService.CreateMockScope(),
+                _searchService.CreateMockScopeProvider(),
                 _groupMemberExtractor,
                 _resourceToByteArraySerializer,
                 exportDestinationClient == null ? _inMemoryDestinationClient : exportDestinationClient,
                 _resourceDeserializer,
                 anonymizerFactory,
-                Substitute.For<IMediator>(),
+                mediator ?? Substitute.For<IMediator>(),
                 _contextAccessor,
                 logger ?? NullLogger<ExportJobTask>.Instance);
         }

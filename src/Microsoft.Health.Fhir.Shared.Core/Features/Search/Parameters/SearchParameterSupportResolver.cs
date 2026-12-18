@@ -33,7 +33,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         {
             EnsureArg.IsNotNull(parameterInfo, nameof(parameterInfo));
 
-            if (string.IsNullOrWhiteSpace(parameterInfo.Expression))
+            if (parameterInfo.IsLegacyVectorParameter || string.IsNullOrWhiteSpace(parameterInfo.Expression))
             {
                 return (false, false);
             }

@@ -6,10 +6,8 @@
 using System;
 using System.Collections.Generic;
 using EnsureThat;
-using Hl7.Fhir.FhirPath;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
-using Hl7.FhirPath;
 using Medino;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Formatters;
@@ -64,8 +62,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddSingleton(xmlParser);
             services.AddSingleton(xmlSerializer);
             services.AddSingleton<BundleSerializer>();
-
-            FhirPathCompiler.DefaultSymbolTable.AddFhirExtensions();
 
             ResourceElement SetMetadata(Resource resource, string versionId, DateTimeOffset lastModified)
             {
@@ -141,9 +137,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddSingleton<QueryLatencyOverEfficiencyFilterAttribute>();
             services.AddSingleton<QueryCacheFilterAttribute>();
 
-            // Support for resolve()
-            FhirPathCompiler.DefaultSymbolTable.AddFhirExtensions();
-
             services.Add<FhirJsonInputFormatter>()
                 .Singleton()
                 .AsSelf()
@@ -172,9 +165,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
 
             ModelExtensions.SetModelInfoProvider();
             services.Add(_ => ModelInfoProvider.Instance).Singleton().AsSelf().AsImplementedInterfaces();
-
-            // Register a factory to resolve a scope that returns all components that provide capabilities
-            services.AddFactory<IScoped<IEnumerable<IProvideCapability>>>();
 
             // Register pipeline behavior to intercept create/update requests and check presence of provenace header.
             services.Add<ProvenanceHeaderBehavior>()
@@ -215,7 +205,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddHealthChecks().AddCheck<StorageInitializedHealthCheck>(name: "StorageInitializedHealthCheck");
 
             services.AddLazy();
-            services.AddScoped();
 
             services.AddTransient(typeof(IScopeProvider<>), typeof(ScopeProvider<>));
 
@@ -225,7 +214,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
                 .AssignableTo<IInstantiateCapability>()
                 .Transient()
                 .AsService<IInstantiateCapability>();
-            services.AddFactory<IScoped<IEnumerable<IInstantiateCapability>>>();
         }
     }
 }

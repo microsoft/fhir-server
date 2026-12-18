@@ -38,7 +38,7 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// Gets or sets the preferred FHIR SDK at feature seams that support provider selection.
         /// Firely remains the default until the final migration cutover.
         /// </summary>
-        public FhirSdkProvider FhirSdkProvider { get; set; } = FhirSdkProvider.Firely;
+        public FhirSdkProviderConfiguration FhirSdkProvider { get; set; } = new();
 
         /// <summary>
         /// Gets or sets the maximum value for _count in search.
@@ -105,6 +105,12 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// Gets or sets a value indicating whether the server supports the $status operation for SearchParameters.
         /// </summary>
         public bool SupportsSelectableSearchParameters { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether built-in search parameters are classified by temporal type.
+        /// This setting is read when search parameter definitions are initialized.
+        /// </summary>
+        public bool EnableSearchParameterTemporalClassification { get; set; }
 
         /// <summary>
         /// Whether the service supports SQL read only replicas.
@@ -185,15 +191,6 @@ namespace Microsoft.Health.Fhir.Core.Configs
         public bool EnableSmartCompartmentDeviceRestriction { get; set; } = true;
 
         /// <summary>
-        /// Gets or sets a value indicating whether the $member-match operation is rejected for SMART
-        /// requests whenever fine-grained access control applies to the request. When true (the default),
-        /// requests with an active SMART scope context are forbidden from calling $member-match, after
-        /// the usual RBAC read authorization check. When false, the pre-existing behavior is restored and
-        /// $member-match is allowed for SMART requests, matching non-SMART behavior.
-        /// </summary>
-        public bool EnableSmartMemberMatchRestriction { get; set; } = true;
-
-        /// <summary>
         /// Gets or sets a value indicating whether the $bulk-delete operation is rejected for SMART
         /// requests whenever fine-grained access control applies to the request. When true (the default),
         /// requests with an active SMART scope context are forbidden from creating $bulk-delete jobs, after
@@ -215,6 +212,17 @@ namespace Microsoft.Health.Fhir.Core.Configs
         /// Gets or sets a value indicating whether SMART system scope authorization is enforced for Bulk Export.
         /// </summary>
         public bool EnableSmartExportScopeAuthorization { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether a patient-level SMART scope presented with a
+        /// Practitioner fhirUser and no patient claim is authorized with user-level semantics.
+        /// When false (the default), such a request is rejected, because the server cannot bind the
+        /// scope to a single patient. When true, the request is limited to the practitioner's
+        /// compartment and to the resource types, permissions and search restrictions of the scopes,
+        /// which grants more than the single patient the scope describes. Enable it only when the
+        /// identity provider cannot supply the patient launch context in the access token.
+        /// </summary>
+        public bool EnableSmartPatientScopePractitionerFallback { get; set; } = false;
 
         /// <summary>
         /// Gets or sets a value indicating the runtime state of the FHIR server.
