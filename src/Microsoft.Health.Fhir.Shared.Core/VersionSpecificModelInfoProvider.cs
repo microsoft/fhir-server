@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -31,6 +32,13 @@ namespace Microsoft.Health.Fhir.Core
         // re-runs assembly import on R4/R4B/R5. Cache it once.
         private static readonly ModelInspector CachedModelInspector = ModelInfo.ModelInspector;
 
+        private static readonly FrozenSet<string> KnownResourceTypes = CachedModelInspector.ClassMappings
+            .Where(mapping => mapping.IsResource)
+            .Select(mapping => mapping.Name)
+            .ToFrozenSet(StringComparer.Ordinal);
+
+        private static readonly FrozenSet<string> KnownResourceTypesIgnoreCase = KnownResourceTypes.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
         public VersionInfo SupportedVersion { get; } = new VersionInfo(ModelInfo.Version);
 
         public IStructureDefinitionSummaryProvider StructureDefinitionSummaryProvider { get; } = new PocoStructureDefinitionSummaryProvider();
@@ -40,15 +48,13 @@ namespace Microsoft.Health.Fhir.Core
             return CachedModelInspector.GetFhirTypeNameForType(type);
         }
 
+        /// <summary>
+        /// Checks whether the name identifies a resource type in this FHIR version.
+        /// </summary>
         public bool IsKnownResource(string name, bool ignoreCase = true)
         {
-            if (ignoreCase)
-            {
-                return CachedModelInspector.IsKnownResource(name);
-            }
-
-            var classMapping = CachedModelInspector.FindClassMapping(name);
-            return classMapping?.Name == name;
+            ArgumentNullException.ThrowIfNull(name);
+            return (ignoreCase ? KnownResourceTypesIgnoreCase : KnownResourceTypes).Contains(name);
         }
 
         public bool IsKnownCompartmentType(string compartmentType)
@@ -58,14 +64,14 @@ namespace Microsoft.Health.Fhir.Core
 
         public IReadOnlyCollection<string> GetResourceTypeNames()
         {
-            List<string> supportedResources = ModelInfo.SupportedResources;
+            List<string> supportedResourceTypes = ModelInfo.SupportedResources;
 
             if (Version == FhirSpecification.R5)
             {
-                supportedResources = supportedResources.Where(x => x != "CanonicalResource" && x != "MetadataResource" && x != "Citation").ToList();
+                supportedResourceTypes = supportedResourceTypes.Where(x => x != "CanonicalResource" && x != "MetadataResource" && x != "Citation").ToList();
             }
 
-            return supportedResources;
+            return supportedResourceTypes;
         }
 
         public IReadOnlyCollection<string> GetCompartmentTypeNames()

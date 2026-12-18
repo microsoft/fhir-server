@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Linq;
 using Hl7.Fhir.Model;
 using Microsoft.Health.Fhir.Core;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -25,6 +26,9 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests
             Assert.Same(ModelInfo.ModelInspector, ModelInfo.ModelInspector);
         }
 
+        /// <summary>
+        /// Verifies case handling and rejects non-resource FHIR types in both modes.
+        /// </summary>
         [Theory]
         [InlineData("Patient", true, true)]
         [InlineData("Patient", false, true)]
@@ -35,14 +39,44 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests
         [InlineData("OBSERVATION", false, false)]
         [InlineData("Bundle", true, true)]
         [InlineData("HumanName", true, false)]
+        [InlineData("HumanName", false, false)]
+        [InlineData("Address", true, false)]
+        [InlineData("Address", false, false)]
         [InlineData("CodeableConcept", true, false)]
+        [InlineData("CodeableConcept", false, false)]
+        [InlineData("string", true, false)]
+        [InlineData("string", false, false)]
         [InlineData("NotAResource", true, false)]
         [InlineData("NotAResource", false, false)]
         [InlineData("", true, false)]
         [InlineData("", false, false)]
         public void GivenName_WhenCheckingIsKnownResource_ThenReturnsExpectedResult(string name, bool ignoreCase, bool expected)
         {
-            Assert.Equal(expected, _provider.IsKnownResource(name, ignoreCase));
+            bool actual = _provider.IsKnownResource(name, ignoreCase);
+
+            Assert.Equal(expected, actual);
+        }
+
+        /// <summary>
+        /// Checks resource recognition against the current FHIR version's model.
+        /// </summary>
+        [Fact]
+        public void GivenVersionSpecificTypeNames_WhenCheckingIsKnownResource_ThenMatchesFirelyResourceClassification()
+        {
+            var typeNames = ModelInfo.SupportedResources
+                .Union(Enum.GetNames<ResourceType>())
+                .Union(ModelInfo.ModelInspector.ClassMappings.Select(mapping => mapping.Name));
+
+            foreach (string name in typeNames)
+            {
+                bool expected = ModelInfo.IsKnownResource(name);
+
+                bool exactMatch = _provider.IsKnownResource(name, ignoreCase: false);
+                bool defaultMatch = _provider.IsKnownResource(name.ToLowerInvariant());
+
+                Assert.Equal(expected, exactMatch);
+                Assert.Equal(expected, defaultMatch);
+            }
         }
 
         [Theory]
