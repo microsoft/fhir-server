@@ -20,12 +20,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Config
         private const string Section = "FhirServer:CoreFeatures:FhirSdkProvider";
 
         [Fact]
-        public void GivenDefaultConfiguration_WhenProviderRead_ThenFirelyIsSelected()
+        public void GivenDefaultConfiguration_WhenProviderRead_ThenImportUsesIgnixaAndOtherSeamsUseFirely()
         {
             var configuration = new CoreFeatureConfiguration();
 
             Assert.Equal(FhirSdkProvider.Firely, configuration.FhirSdkProvider.SystemDefault);
-            Assert.Equal(FhirSdkProvider.Firely, configuration.FhirSdkProvider.EffectiveImport);
+            Assert.Equal(FhirSdkProvider.Ignixa, configuration.FhirSdkProvider.EffectiveImport);
             Assert.Equal(FhirSdkProvider.Firely, configuration.FhirSdkProvider.EffectiveFhirPath);
         }
 
@@ -54,6 +54,18 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Config
             Assert.Equal(FhirSdkProvider.Firely, configuration.EffectiveFhirPath);
         }
 
+        [Fact]
+        public void GivenImportRollbackOverride_WhenBound_ThenImportUsesFirely()
+        {
+            FhirSdkProviderConfiguration configuration = Bind(new Dictionary<string, string>
+            {
+                [$"{Section}:Import"] = "Firely",
+            });
+
+            Assert.Equal(FhirSdkProvider.Firely, configuration.EffectiveImport);
+            Assert.Equal(FhirSdkProvider.Firely, configuration.EffectiveFhirPath);
+        }
+
         [Theory]
         [InlineData("Ignixa", "FhirPath", "Firely")]
         [InlineData("Firely", "FhirPath", "Ignixa")]
@@ -71,7 +83,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Config
             FhirSdkProvider expectedDefault = Enum.Parse<FhirSdkProvider>(systemDefault);
             FhirSdkProvider expectedSeam = Enum.Parse<FhirSdkProvider>(seamProvider);
             Assert.Equal(seam == "FhirPath" ? expectedSeam : expectedDefault, configuration.EffectiveFhirPath);
-            Assert.Equal(seam == "Import" ? expectedSeam : expectedDefault, configuration.EffectiveImport);
+            Assert.Equal(seam == "Import" ? expectedSeam : FhirSdkProvider.Ignixa, configuration.EffectiveImport);
         }
 
         [Fact]
