@@ -31,11 +31,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
         private DateTime _lastValidatorRefresh = DateTime.MinValue;
 
         public ProfileValidator(
+            IAsyncResourceResolver specificationResolver,
             IProvideProfilesForValidation profilesResolver,
             IOptions<ValidateOperationConfiguration> options,
             ILogger<ProfileValidator> logger,
             IModelInfoProvider modelInfoProvider)
         {
+            EnsureArg.IsNotNull(specificationResolver, nameof(specificationResolver));
             EnsureArg.IsNotNull(profilesResolver, nameof(profilesResolver));
             EnsureArg.IsNotNull(options?.Value, nameof(options));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -46,15 +48,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
 
             try
             {
-                int cacheDuration = options.Value.CacheDurationInSeconds <= 0 ? ValidateOperationConfiguration.DefaultCacheDurationInSeconds : options.Value.CacheDurationInSeconds;
                 _maxExpansionSize = options.Value.MaxExpansionSize <= 0 ? ValidateOperationConfiguration.DefaultMaxExpansionSize : options.Value.MaxExpansionSize;
 
                 _logger.LogInformation(
-                    "Creating ProfileValidator with: CacheDuration {CacheDurationInSeconds}; and MaxExpansionSize {MaxExpansionSize}.",
-                    cacheDuration,
+                    "Creating ProfileValidator with: MaxExpansionSize {MaxExpansionSize}.",
                     _maxExpansionSize);
 
-                _resolver = new MultiResolver(new CachedResolver(ZipSource.CreateValidationSource(), cacheDuration), profilesResolver);
+                _resolver = new MultiResolver(specificationResolver, profilesResolver);
             }
             catch (Exception)
             {

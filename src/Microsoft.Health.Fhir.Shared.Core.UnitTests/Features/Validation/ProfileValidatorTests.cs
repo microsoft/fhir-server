@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using Task = System.Threading.Tasks.Task;
 
 namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation;
 
@@ -26,6 +27,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation;
 [Trait(Traits.Category, Categories.Validate)]
 public class ProfileValidatorTests
 {
+    private readonly IAsyncResourceResolver _specificationResolver = new CachedResolver(ZipSource.CreateValidationSource());
     private readonly IProvideProfilesForValidation _profilesResolver;
     private readonly IOptions<ValidateOperationConfiguration> _options;
     private readonly ILogger<ProfileValidator> _logger;
@@ -52,7 +54,7 @@ public class ProfileValidatorTests
             "This test is only valid for R4 and R4B");
 
         // Arrange - cid-0 spec error only in R4 and R4B (fixed in R5+)
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationResolver, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
 
         // Act
         var internalValidator = validator.GetValidator();
@@ -70,7 +72,7 @@ public class ProfileValidatorTests
             "This test is only valid for STU3 and R5");
 
         // Arrange - cid-0 spec error does not apply to STU3 (no ChargeItemDefinition) or R5 (issue fixed)
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationResolver, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
 
         // Act
         var internalValidator = validator.GetValidator();
@@ -83,7 +85,7 @@ public class ProfileValidatorTests
     public void GivenABundleWithAnEntryThatHasNoResource_WhenValidating_ThenNoInternalLogicFailureIsReported()
     {
         // Arrange
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationResolver, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
         Bundle bundle = CreateTransactionBundleWithAResourcelessEntry();
 
         // Act
@@ -91,6 +93,23 @@ public class ProfileValidatorTests
 
         // Assert - ordinary validation issues are expected and fine, an internal failure is not.
         Assert.DoesNotContain(issues, IsCatastrophicFailure);
+    }
+
+    [Fact]
+    public async Task GivenTheSpecificationResolver_WhenTheValidatorResolvesACanonical_ThenTheSpecificationResolverIsUsed()
+    {
+        // Arrange
+        const string url = "http://example.org/fhir/StructureDefinition/only-in-specification-resolver";
+        var structureDefinition = new StructureDefinition { Url = url };
+        IAsyncResourceResolver specificationResolver = Substitute.For<IAsyncResourceResolver>();
+        specificationResolver.ResolveByCanonicalUriAsync(url).Returns(structureDefinition);
+        var validator = new ProfileValidator(specificationResolver, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+
+        // Act
+        Resource resolved = await validator.GetValidator().Settings.ResourceResolver.AsAsync().ResolveByCanonicalUriAsync(url);
+
+        // Assert
+        Assert.Same(structureDefinition, resolved);
     }
 
     private static bool IsCatastrophicFailure(OperationOutcomeIssue issue)
