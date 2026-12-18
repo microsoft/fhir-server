@@ -61,7 +61,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             original.Partition.Returns(partition);
             var accessor = new FhirRequestContextAccessor { RequestContext = original };
             var observedPartitions = new List<string>();
-            var job = new BulkDeleteProcessingJob(_deleter.CreateMockScopeFactory(), accessor, Substitute.For<IMediator>(), _searchService.CreateMockScopeFactory(), _queueClient);
+            var job = new BulkDeleteProcessingJob(_deleter.CreateMockScopeProvider(), accessor, Substitute.For<IMediator>(), _searchService.CreateMockScopeProvider(), _queueClient);
             var definition = new BulkDeleteDefinition(JobType.BulkDeleteProcessing, DeleteOperation.HardDelete, "Patient,Observation", new List<Tuple<string, string>>(), new List<string>(), "https://test.com", "https://test.com", "test");
             var info = new JobInfo { Id = 1, PartitionId = "a", Definition = JsonConvert.SerializeObject(definition) };
             _deleter.DeleteMultipleAsync(Arg.Any<ConditionalDeleteResourceRequest>(), Arg.Any<CancellationToken>(), Arg.Any<IList<string>>(), Arg.Any<Action<string, long>>())

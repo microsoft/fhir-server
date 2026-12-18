@@ -1083,7 +1083,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                     _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
                 };
             });
-            var jobHosting = new JobHosting(queueClient, factory, new TestJobMetricFactory(), _logger)
+            var jobHosting = new JobHosting(queueClient, factory, new TestJobMetricFactory(), _logger, Substitute.For<IJobPartitionProvider>())
             {
                 PollingFrequencyInSeconds = 0,
                 JobHeartbeatIntervalInSeconds = 60,
@@ -1153,7 +1153,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                 "cancellation" => throw new OperationCanceledException("Job cancelled."),
                 _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
             }));
-            var jobHosting = new JobHosting(queueClient, factory, new TestJobMetricFactory(), _logger)
+            var jobHosting = new JobHosting(queueClient, factory, new TestJobMetricFactory(), _logger, Substitute.For<IJobPartitionProvider>())
             {
                 JobHeartbeatIntervalInSeconds = 60,
             };
@@ -1199,7 +1199,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                 Interlocked.Increment(ref _disposeCount);
             }
         }
-      
+
         private sealed class TestJobPartitionProvider(params string[] partitionIds) : IJobPartitionProvider
         {
             private readonly AsyncLocal<string> _current = new AsyncLocal<string>();

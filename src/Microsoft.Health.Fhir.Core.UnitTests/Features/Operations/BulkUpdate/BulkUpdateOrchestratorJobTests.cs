@@ -107,7 +107,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
                     observedPartitions.Add(accessor.RequestContext.Partition?.Id);
                     return new[] { new JobInfo() };
                 });
-            var job = new BulkUpdateOrchestratorJob(_queueClient, accessor, _searchService.CreateMockScopeFactory(), Substitute.For<ILogger<BulkUpdateOrchestratorJob>>());
+            var job = new BulkUpdateOrchestratorJob(_queueClient, accessor, _searchService.CreateMockScopeProvider(), Substitute.For<ILogger<BulkUpdateOrchestratorJob>>());
 
             // Act
             await job.ExecuteAsync(jobInfo, CancellationToken.None);

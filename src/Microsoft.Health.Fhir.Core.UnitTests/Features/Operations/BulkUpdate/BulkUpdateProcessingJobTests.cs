@@ -77,7 +77,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
                     observedPartition = accessor.RequestContext.Partition?.Id;
                     return new BulkUpdateResult();
                 });
-            var job = new BulkUpdateProcessingJob(_queueClient, _updater.CreateMockScopeFactory(), accessor, _supportedProfilesStore, _mediator, Substitute.For<ILogger<BulkUpdateProcessingJob>>());
+            var job = new BulkUpdateProcessingJob(_queueClient, _updater.CreateMockScopeProvider(), accessor, _supportedProfilesStore, _mediator, Substitute.For<ILogger<BulkUpdateProcessingJob>>());
             var definition = new BulkUpdateDefinition(JobType.BulkUpdateProcessing, "Patient", null, "test", "test", "test", null, readNextPage: true);
             var jobInfo = new JobInfo { Id = 1, PartitionId = "alpha", Definition = JsonConvert.SerializeObject(definition) };
 
