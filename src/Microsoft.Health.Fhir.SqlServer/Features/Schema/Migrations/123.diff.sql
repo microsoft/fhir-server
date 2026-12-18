@@ -2,6 +2,7 @@ CREATE OR ALTER PROCEDURE dbo.GetGeoReplicationLastCommit
 WITH EXECUTE AS 'dbo' -- required for sys.dm_database_replica_states access
 AS
 -- Returns one row: LastCommitTime of the local replica. NULL if not geo-replicated.
+-- Runs as dbo and is granted to fhir_georeplication_reader: must stay parameterless and read-only.
 set nocount on
 DECLARE @LastCommitTime datetime2
 
