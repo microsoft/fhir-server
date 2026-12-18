@@ -130,8 +130,11 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 keepVersion = false;
             }
 
-            // SQL reads the first textual versionId and lastUpdated, even inside valueMeta extensions.
-            // Put both fields first in meta and move meta ahead of any nested objects or arrays.
+            // SqlServerFhirDataStore (GetJsonValue / SyncVersionIdAndLastUpdatedInMeta) updates RawResource.Data
+            // using plain substring IndexOf for the first "versionId":" and "lastUpdated":" without parsing JSON.
+            // Place versionId and lastUpdated first inside root meta, and move root meta ahead of any nested
+            // objects/arrays (e.g. _id, contained, Bundle.entry, meta.extension valueMeta) so SQL never rewrites
+            // a nested field instead of root meta.
             if (meta.IndexOf("versionId") != 0 || meta.IndexOf("lastUpdated") != 1)
             {
                 meta.Remove("versionId", out JsonNode version);
