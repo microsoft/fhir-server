@@ -15,7 +15,7 @@ jobs:
         Write-Host "##vso[task.logissue type=error]The PR pipeline cannot run from a fork because the AAD cleanup requires Key Vault secrets that fork builds cannot access."
         exit 1
 
-  - task: AzureKeyVault@1
+  - task: AzureKeyVault@2
     displayName: 'Azure Key Vault: resolute-oss-tenant-info'
     inputs:
       azureSubscription: $(ConnectedServiceName)

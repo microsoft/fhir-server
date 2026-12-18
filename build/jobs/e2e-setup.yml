@@ -10,13 +10,13 @@ steps:
     inputs:
       useGlobalJson: true
         
-  - task: AzureKeyVault@1
+  - task: AzureKeyVault@2
     displayName: 'Azure Key Vault: resolute-oss-tenant-info'
     inputs:
       azureSubscription: $(ConnectedServiceName)
       KeyVaultName: 'resolute-oss-tenant-info'
 
-  - task: AzureKeyVault@1
+  - task: AzureKeyVault@2
     displayName: 'Azure Key Vault: $(KeyVaultBaseName)-ts'
     inputs:
       azureSubscription: $(ConnectedServiceName)

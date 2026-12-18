@@ -67,20 +67,11 @@ steps:
       artifactType: 'container'
 
 - ${{ if eq(parameters.packageArtifacts, 'true') }}:
-  # https://eng.ms/docs/cloud-ai-platform/devdiv/one-engineering-system-1es/1es-docs/secure-supply-chain/ado-sbom-generator
-  - task: AzureArtifacts.manifest-generator-task.manifest-generator-task.ManifestGeneratorTask@0
-    displayName: 'SBOM Generation Task'
-    inputs:
-      BuildDropPath: '$(build.artifactStagingDirectory)'
-      BuildComponentPath: '$(Build.SourcesDirectory)'
-  - task: PublishBuildArtifacts@1
-    displayName: 'Publish SBOM Artifacts'
-    inputs:
-      pathToPublish: '$(build.artifactStagingDirectory)'
-      artifactName: 'deploy'
-      artifactType: 'container'
-
-- ${{ if eq(parameters.packageArtifacts, 'true') }}:
+  - bash: |
+      set -euo pipefail
+      mkdir -p "$AGENT_TEMPDIRECTORY/deploy-$SYSTEM_JOBID"
+      cp -a "$BUILD_ARTIFACTSTAGINGDIRECTORY/." "$AGENT_TEMPDIRECTORY/deploy-$SYSTEM_JOBID/"
+    displayName: 'Stage existing deploy artifacts'
   - template: package.yml
 
 - ${{ if eq(parameters.packageIntegrationTests, 'true') }}:
