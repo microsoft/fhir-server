@@ -12,7 +12,6 @@ using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
-using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Conformance;
 using Microsoft.Health.Fhir.Core.Features.Context;
@@ -191,31 +190,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Conformance
                 correlationId: Guid.NewGuid().ToString(),
                 requestHeaders: new Dictionary<string, StringValues>(),
                 responseHeaders: responseHeaders ?? new ReadOnlyHeaderDictionary());
-        }
-
-        /// <summary>
-        /// A request context accessor that uses a plain field (not AsyncLocal) to capture
-        /// the last value set, regardless of which async execution context wrote it.
-        /// This allows tests to observe writes made from within BackgroudLoop's context.
-        /// </summary>
-        private sealed class CapturingRequestContextAccessor : RequestContextAccessor<IFhirRequestContext>
-        {
-            private volatile IFhirRequestContext _current;
-
-            /// <summary>
-            /// Gets the last context that was set, regardless of execution context.
-            /// </summary>
-            public IFhirRequestContext LastSetContext { get; private set; }
-
-            public override IFhirRequestContext RequestContext
-            {
-                get => _current;
-                set
-                {
-                    _current = value;
-                    LastSetContext = value;
-                }
-            }
         }
 
         /// <summary>
