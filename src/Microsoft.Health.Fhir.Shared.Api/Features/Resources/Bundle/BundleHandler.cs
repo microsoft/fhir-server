@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Http.Headers;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
@@ -99,6 +100,12 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
         private readonly ILogger<BundleHandler> _logger;
         private readonly IBundleMetricHandler _metricHandler;
 
+        // Cancelled when the service starts shutting down, so aborted entries are not counted as client cancellations.
+        private readonly CancellationToken _applicationStoppingToken;
+
+        // Classifies HTTP 408 entries of the current bundle request as service timeouts or client cancellations.
+        private BundleTimeoutClassifier _timeoutClassifier;
+
         // Total number of requests in the bundle.
         private int _requestCount;
 
@@ -156,6 +163,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             IMediator mediator,
             IRouter router,
             IBundleMetricHandler metricHandler,
+            IHostApplicationLifetime hostApplicationLifetime,
             ILogger<BundleHandler> logger)
             : this()
         {
@@ -181,6 +189,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             _modelInfoProvider = EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             _searchParameterOperations = EnsureArg.IsNotNull(searchParameterOperations, nameof(searchParameterOperations));
             _metricHandler = EnsureArg.IsNotNull(metricHandler, nameof(metricHandler));
+            _applicationStoppingToken = EnsureArg.IsNotNull(hostApplicationLifetime, nameof(hostApplicationLifetime)).ApplicationStopping;
 
             // Not all versions support the same enum values, so do the dictionary creation in the version specific partial.
             _requests = _verbExecutionOrder.ToDictionary(verb => verb, _ => new List<BundleHandlerInternalOperationExecutionContext>());
@@ -224,6 +233,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
 
             _originalFhirRequestContext = _fhirRequestContextAccessor.RequestContext;
             Stopwatch stopwatch = Stopwatch.StartNew();
+
+            // Uses the request-wide stopwatch, so time spent on validation and reference resolution counts toward the max execution time.
+            _timeoutClassifier = new BundleTimeoutClassifier(stopwatch, _bundleConfiguration, cancellationToken, _applicationStoppingToken);
+            using CancellationTokenRegistration cancellationRegistration = cancellationToken.Register(_timeoutClassifier.RecordCancellation);
             try
             {
                 var bundleResource = request.Bundle.ToPoco<Hl7.Fhir.Model.Bundle>();
@@ -890,6 +903,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                                         watch,
                                         httpContext,
                                         isOperationCancelledByClientError: false, // For sequential bundles this value is always 'false', as client errors are handled sequentially.
+                                        _timeoutClassifier,
                                         cancellationToken);
 
                                     // For Batch bundles, we should include the 429 response for the throttled request and skip processing subsequent requests.
@@ -945,7 +959,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 }
 
                 HttpStatusCode httpStatusCode = GetFinalHttpStatusCode(entryComponent);
-                statistics.RegisterNewEntry(httpVerb, resourceContext.ResourceType, resourceContext.Index, httpStatusCode, watch.Elapsed, resourceContext.IsConditionalOperation);
+                bool isServiceTimeout = _timeoutClassifier.IsServiceTimeout(httpStatusCode);
+                statistics.RegisterNewEntry(httpVerb, resourceContext.ResourceType, resourceContext.Index, httpStatusCode, watch.Elapsed, resourceContext.IsConditionalOperation, isServiceTimeout);
 
                 if (_bundleType.Equals(BundleType.Transaction) && BundleHandlerRuntime.IsFailedTransactionEntry(entryComponent, httpStatusCode))
                 {
