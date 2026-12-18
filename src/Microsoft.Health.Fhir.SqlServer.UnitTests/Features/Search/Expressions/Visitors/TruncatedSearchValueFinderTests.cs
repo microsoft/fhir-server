@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
@@ -31,6 +32,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
         private static readonly SearchParameterInfo Subject = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"));
 
         private static readonly SearchParameterInfo CodeValueQuantity = new SearchParameterInfo("code-value-quantity", "code-value-quantity", SearchParamType.Composite, new Uri("http://hl7.org/fhir/SearchParameter/Observation-code-value-quantity"));
+
+        private static readonly SearchParameterInfo Probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability"));
 
         public static TheoryData<FieldName, SearchParameterInfo, int, bool> Boundaries => new TheoryData<FieldName, SearchParameterInfo, int, bool>
         {
@@ -110,6 +113,85 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
                 Assert.Equal(TruncatedSearchValueFinder.BaseUriComparedBytes, column.Metadata.MaxLength);
                 Assert.Equal("Latin1_General_100_CS_AS", column.Collation);
             }
+        }
+
+        [Theory]
+        [InlineData("1.5", false)]
+        [InlineData("1.000000000000000001", false)]
+        [InlineData("1.0000000000000000000", false)]
+        [InlineData("1.0000000000000000003", true)]
+        [InlineData("-0.00000000000000000005", true)]
+        public void GivenANumberOrQuantityValue_WhenVisited_ThenItIsFoundOnlyWhenItNeedsMoreDecimalPlacesThanTheIndex(string value, bool expected)
+        {
+            // Arrange: parsing keeps the scale, so trailing zeros are kept as written.
+            decimal number = decimal.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+            var parameters = new[]
+            {
+                (ValueQuantity, Expression.GreaterThanOrEqual(FieldName.Quantity, null, number)),
+                (Probability, Expression.LessThan(FieldName.Number, null, number)),
+            };
+
+            foreach ((SearchParameterInfo parameter, Expression valueExpression) in parameters)
+            {
+                // Act
+                IReadOnlyCollection<string> codes = Expression.SearchParameter(parameter, valueExpression).AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+                // Assert
+                if (expected)
+                {
+                    Assert.Equal(new[] { parameter.Code }, codes);
+                }
+                else
+                {
+                    Assert.Null(codes);
+                }
+            }
+        }
+
+        [Fact]
+        public void GivenAnEqualityRangeImpliedByA19DecimalPlaceValue_WhenVisited_ThenTheParameterIsFound()
+        {
+            // Arrange: "eq1.0000000000000000000" searches the range 1 +/- 0.00000000000000000005, whose bounds need 20 decimal places.
+            Expression expression = Expression.SearchParameter(
+                ValueQuantity,
+                Expression.And(
+                    Expression.GreaterThanOrEqual(FieldName.Quantity, null, 0.99999999999999999995m),
+                    Expression.LessThanOrEqual(FieldName.Quantity, null, 1.00000000000000000005m)));
+
+            // Act
+            IReadOnlyCollection<string> codes = expression.AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+            // Assert
+            Assert.Equal(new[] { ValueQuantity.Code }, codes);
+        }
+
+        [Fact]
+        public void GivenAPreciseQuantityInACompositeComponent_WhenVisited_ThenTheCompositeParameterIsFound()
+        {
+            // Arrange
+            Expression expression = Expression.SearchParameter(
+                CodeValueQuantity,
+                Expression.And(
+                    Expression.StringEquals(FieldName.TokenCode, 0, "code", false),
+                    Expression.GreaterThan(FieldName.Quantity, 1, 1.0000000000000000003m)));
+
+            // Act
+            IReadOnlyCollection<string> codes = expression.AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+            // Assert
+            Assert.Equal(new[] { "code-value-quantity" }, codes);
+        }
+
+        [Fact]
+        public void GivenTheNumberAndQuantityValueColumns_ThenTheyStoreTheIndexedDecimalPlaces()
+        {
+            // The decimal checks assume every number and quantity value column has the same scale.
+            foreach (var metadata in new[] { VLatest.QuantitySearchParam.SingleValue.Metadata, VLatest.QuantitySearchParam.LowValue.Metadata, VLatest.QuantitySearchParam.HighValue.Metadata, VLatest.NumberSearchParam.SingleValue.Metadata, VLatest.NumberSearchParam.LowValue.Metadata, VLatest.NumberSearchParam.HighValue.Metadata })
+            {
+                Assert.Equal(TruncatedSearchValueFinder.DecimalScale, metadata.Scale);
+            }
+
+            Assert.Equal(18, TruncatedSearchValueFinder.DecimalScale);
         }
 
         [Fact]
