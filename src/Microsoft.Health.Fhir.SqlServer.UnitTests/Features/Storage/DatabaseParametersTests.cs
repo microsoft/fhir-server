@@ -15,19 +15,29 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
     [Trait(Traits.Category, Categories.Caching)]
     public class DatabaseParametersTests
     {
-        private readonly DatabaseParameters _parameters = new(new Dictionary<string, double>
-        {
-            ["Threshold"] = 2500,
-            ["FlagOn"] = 1,
-            ["FlagOff"] = 0,
-            ["FlagOther"] = 2,
-        });
+        private readonly DatabaseParameters _parameters = new(
+            new Dictionary<string, double>
+            {
+                ["Threshold"] = 2500,
+                ["FlagOn"] = 1,
+                ["FlagOff"] = 0,
+                ["FlagOther"] = 2,
+            },
+            new Dictionary<string, string> { ["Text"] = "value" });
 
         [Fact]
         public void GivenAStoredNumber_WhenRead_ThenItIsReturnedInsteadOfTheDefault()
         {
             Assert.Equal(2500, _parameters.GetNumber("Threshold", 5000));
             Assert.Equal(5000, _parameters.GetNumber("Missing", 5000));
+        }
+
+        [Fact]
+        public void GivenAStoredText_WhenRead_ThenItIsReturnedAndMissingTextIsNull()
+        {
+            Assert.Equal("value", _parameters.GetString("Text"));
+            Assert.Null(_parameters.GetString("Threshold"));
+            Assert.Null(_parameters.GetString("Missing"));
         }
 
         [Theory]
@@ -44,9 +54,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         [Fact]
         public void GivenAnIdWithDifferentCaseOrTrailingSpaces_WhenRead_ThenItMatchesLikeTheSqlLookup()
         {
-            var parameters = new DatabaseParameters(new Dictionary<string, double> { ["mergeresources.flag "] = 0 });
+            var parameters = new DatabaseParameters(
+                new Dictionary<string, double> { ["mergeresources.flag "] = 0 },
+                new Dictionary<string, string> { ["eventlogconnectionstring "] = "value" });
 
             Assert.False(parameters.IsEnabled("MergeResources.Flag", defaultValue: true));
+            Assert.Equal("value", parameters.GetString("EventLogConnectionString"));
         }
 
         [Fact]
@@ -54,6 +67,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         {
             Assert.Equal(5000, DatabaseParameters.Empty.GetNumber("Threshold", 5000));
             Assert.True(DatabaseParameters.Empty.IsEnabled("FlagOff", defaultValue: true));
+            Assert.Null(DatabaseParameters.Empty.GetString("Text"));
         }
     }
 }

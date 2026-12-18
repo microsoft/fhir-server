@@ -24,20 +24,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
     {
         private readonly SecurityConfiguration _securityConfiguration;
         private readonly SmartIdentityProviderConfiguration _smartIdentityProviderConfiguration;
-        private readonly IOidcDiscoveryService _oidcDiscoveryService;
+        private readonly OidcEndpointsCache _oidcEndpoints;
 
         public GetSmartConfigurationHandler(
             IOptions<SecurityConfiguration> securityConfigurationOptions,
             IOptions<SmartIdentityProviderConfiguration> smartIdentityProviderConfiguration,
-            IOidcDiscoveryService oidcDiscoveryService)
+            OidcEndpointsCache oidcEndpoints)
         {
             EnsureArg.IsNotNull(securityConfigurationOptions?.Value, nameof(securityConfigurationOptions));
             EnsureArg.IsNotNull(smartIdentityProviderConfiguration?.Value, nameof(smartIdentityProviderConfiguration));
-            EnsureArg.IsNotNull(oidcDiscoveryService, nameof(oidcDiscoveryService));
+            EnsureArg.IsNotNull(oidcEndpoints, nameof(oidcEndpoints));
 
             _securityConfiguration = securityConfigurationOptions.Value;
             _smartIdentityProviderConfiguration = smartIdentityProviderConfiguration.Value;
-            _oidcDiscoveryService = oidcDiscoveryService;
+            _oidcEndpoints = oidcEndpoints;
         }
 
         public async Task<GetSmartConfigurationResponse> HandleAsync(GetSmartConfigurationRequest request, CancellationToken cancellationToken)
@@ -50,22 +50,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Conformance
                 {
                     string baseEndpoint = GetAuthority();
 
-                    Uri authorizationEndpoint;
-                    Uri tokenEndpoint;
-                    string issuer;
-                    string jwksUri;
+                    OidcEndpoints endpoints = await _oidcEndpoints.GetEndpointsAsync(baseEndpoint, cancellationToken);
+                    string issuer = endpoints.Issuer;
+                    string jwksUri = endpoints.JwksUri;
+                    Uri authorizationEndpoint = endpoints.AuthorizationEndpoint;
+                    Uri tokenEndpoint = endpoints.TokenEndpoint;
 
                     if (_securityConfiguration.EnableAadSmartOnFhirProxy)
                     {
+                        // The proxy replaces the authorization and token endpoints; issuer and jwks_uri still come from discovery.
                         authorizationEndpoint = new Uri(request.BaseUri, "AadSmartOnFhirProxy/authorize");
                         tokenEndpoint = new Uri(request.BaseUri, "AadSmartOnFhirProxy/token");
-
-                        // Still resolve issuer and jwks_uri from OIDC discovery
-                        (_, _, issuer, jwksUri) = await _oidcDiscoveryService.ResolveEndpointsAsync(baseEndpoint, cancellationToken);
-                    }
-                    else
-                    {
-                        (authorizationEndpoint, tokenEndpoint, issuer, jwksUri) = await _oidcDiscoveryService.ResolveEndpointsAsync(baseEndpoint, cancellationToken);
                     }
 
                     ICollection<string> capabilities = new List<string>(

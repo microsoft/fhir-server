@@ -38,8 +38,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
         /// <param name="logger">The logger used to report failed refreshes.</param>
         /// <param name="expiry">How long a loaded value is used before it is reloaded, or <see langword="null"/> to keep it.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        protected SqlPartitionCache(ISqlConnectionBuilder connectionBuilder, ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null)
-            : base(logger, expiry, timeProvider)
+        /// <param name="refreshInBackground">Whether expired values are reloaded in the background; see <see cref="PartitionCache{T}"/>.</param>
+        protected SqlPartitionCache(ISqlConnectionBuilder connectionBuilder, ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
+            : base(logger, expiry, timeProvider, refreshInBackground)
         {
             _connectionBuilder = EnsureArg.IsNotNull(connectionBuilder, nameof(connectionBuilder));
         }

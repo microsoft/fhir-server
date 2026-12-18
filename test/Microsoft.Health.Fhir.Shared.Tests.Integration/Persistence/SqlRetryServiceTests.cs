@@ -120,7 +120,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 CommandTimeout = _fixture.SqlServerDataStoreConfiguration.Value.CommandTimeout,
                 MaxPoolSize = 37,
             });
-            var sqlRetryService = new SqlRetryService(_fixture.SqlConnectionBuilder, configuration, Microsoft.Extensions.Options.Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor);
+            var sqlRetryService = new SqlRetryService(_fixture.SqlConnectionBuilder, configuration, Microsoft.Extensions.Options.Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor, _fixture.DatabaseParameterCache);
             int? connectionMaxPoolSize = null;
             object result = null;
 
@@ -149,7 +149,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 var sqlRetryServiceOptions = new SqlRetryServiceOptions { RetryMillisecondsDelay = 200, MaxRetries = 3 };
                 sqlRetryServiceOptions.AddTransientErrors.Add(SqlDivByZeroErrorNumber);
                 var sqlConnectionBuilder = new SqlConnectionBuilderOpenConnectionTracker(_fixture.SqlConnectionBuilder);
-                var sqlRetryService = new SqlRetryService(sqlConnectionBuilder, _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor);
+                var sqlRetryService = new SqlRetryService(sqlConnectionBuilder, _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor, _fixture.DatabaseParameterCache);
                 using var sqlCommand = new SqlCommand { CommandText = $"dbo.{storedProcedureName}" };
 
                 await sqlRetryService.ExecuteSql(sqlCommand, SqlCommandActionWithRetries, NullLogger.Instance, "log message", CancellationToken.None);
@@ -343,15 +343,15 @@ END
             sqlRetryServiceOptions.MaxRetries = 3;
             if (testConnectionNoPooling)
             {
-                return new SqlRetryService(new SqlConnectionBuilderNoPooling(_fixture.SqlConnectionBuilder), _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor);
+                return new SqlRetryService(new SqlConnectionBuilderNoPooling(_fixture.SqlConnectionBuilder), _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor, _fixture.DatabaseParameterCache);
             }
             else if (testConnectionInitializationFailure)
             {
-                return new SqlRetryService(new SqlConnectionBuilderWithConnectionInitializationFailure(_fixture.SqlConnectionBuilder, testConnectionInitializationAllRetriesFail), _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor);
+                return new SqlRetryService(new SqlConnectionBuilderWithConnectionInitializationFailure(_fixture.SqlConnectionBuilder, testConnectionInitializationAllRetriesFail), _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor, _fixture.DatabaseParameterCache);
             }
             else
             {
-                return new SqlRetryService(_fixture.SqlConnectionBuilder, _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor);
+                return new SqlRetryService(_fixture.SqlConnectionBuilder, _fixture.SqlServerDataStoreConfiguration, Microsoft.Extensions.Options.Options.Create(sqlRetryServiceOptions), new SqlRetryServiceDelegateOptions(), Microsoft.Extensions.Options.Options.Create(new CoreFeatureConfiguration()), _fixture.FhirRequestContextAccessor, _fixture.DatabaseParameterCache);
             }
         }
 

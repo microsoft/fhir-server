@@ -26,8 +26,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Caching
             Func<IPartitionInfo, bool, CancellationToken, ValueTask<T>> load,
             TimeSpan? expiry = null,
             TimeProvider timeProvider = null,
-            ILogger logger = null)
-            : base(logger ?? NullLogger.Instance, expiry, timeProvider)
+            ILogger logger = null,
+            bool refreshInBackground = false)
+            : base(logger ?? NullLogger.Instance, expiry, timeProvider, refreshInBackground)
         {
             _load = load;
         }

@@ -17,7 +17,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// </summary>
     /// <remarks>
     /// Loads at most once at a time; other callers wait for that load. When a refresh fails, the previous value is
-    /// returned and the next read tries again. A failed first load is not cached.
+    /// returned and the next read tries again. A failed first load is not cached. A cache whose load is slow can refresh
+    /// in the background instead (see the constructor).
     /// </remarks>
     /// <typeparam name="T">The cached value type. Each cache uses its own type, which is also its DI key.</typeparam>
     public abstract class GlobalCache<T>
@@ -31,10 +32,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="logger">The logger used to report failed refreshes.</param>
         /// <param name="expiry">How long a loaded value is used before it is reloaded, or <see langword="null"/> to keep it until the process ends.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        protected GlobalCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null)
+        /// <param name="refreshInBackground">
+        /// Whether reads after the first never wait for a load: an expired value is returned while one background load
+        /// replaces it. A failed load keeps the current value (the type's default if nothing has loaded) and is tried
+        /// again after 5 minutes, or after the expiry if that is shorter. Requires an expiry.
+        /// </param>
+        protected GlobalCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
         {
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
-            _slot = new CacheSlot<T>(LoadAsync, LogRefreshFailed, expiry, timeProvider ?? TimeProvider.System);
+            _slot = new CacheSlot<T>(LoadAsync, LogRefreshFailed, expiry, timeProvider ?? TimeProvider.System, refreshInBackground);
         }
 
         /// <summary>
@@ -67,6 +73,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
 
         // The logger's category is the cache type, so the message doesn't repeat it.
         private void LogRefreshFailed(Exception exception) =>
-            _logger.LogWarning(exception, "Refreshing the cache failed. Using the previous value; the next read tries again.");
+            _logger.LogWarning(exception, "Loading the cache failed. Using the previous value until the next load.");
     }
 }

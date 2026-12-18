@@ -21,7 +21,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
     /// Callers pass the partition already resolved for the request (or from the partition manager), so loaders don't
     /// look it up again; a <see langword="null"/> partition is the unpartitioned value. Each partition loads at most once at a time;
     /// other callers wait for that load. When a refresh fails, the previous value is returned and the next read tries
-    /// again. A failed first load is not cached.
+    /// again. A failed first load is not cached. A cache whose load is slow can refresh in the background instead (see the
+    /// constructor).
     /// </remarks>
     /// <typeparam name="T">The cached value type. Each cache uses its own type, which is also its DI key.</typeparam>
     public abstract class PartitionCache<T>
@@ -30,6 +31,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         private readonly ILogger _logger;
         private readonly TimeSpan? _expiry;
         private readonly TimeProvider _timeProvider;
+        private readonly bool _refreshInBackground;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="PartitionCache{T}"/> class.
@@ -37,16 +39,26 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
         /// <param name="logger">The logger used to report failed refreshes.</param>
         /// <param name="expiry">How long a loaded value is used before it is reloaded, or <see langword="null"/> to keep it until the process ends.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        protected PartitionCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null)
+        /// <param name="refreshInBackground">
+        /// Whether reads after a partition's first never wait for a load: an expired value is returned while one
+        /// background load replaces it. A failed load keeps the current value (the type's default if nothing has loaded)
+        /// and is tried again after 5 minutes, or after the expiry if that is shorter. Requires an expiry.
+        /// </param>
+        protected PartitionCache(ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
         {
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
             if (expiry.HasValue)
             {
                 EnsureArg.IsGt(expiry.Value, TimeSpan.Zero, nameof(expiry));
             }
+            else if (refreshInBackground)
+            {
+                throw new ArgumentException("A background refresh needs an expiry.", nameof(refreshInBackground));
+            }
 
             _expiry = expiry;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _refreshInBackground = refreshInBackground;
         }
 
         /// <summary>
@@ -86,10 +98,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Caching
                 (async, cancellationToken) => GetRemoteDataAsync(partition, async, cancellationToken),
                 ex => LogRefreshFailed(ex, partition?.Id),
                 _expiry,
-                _timeProvider);
+                _timeProvider,
+                _refreshInBackground);
 
         // The logger's category is the cache type, so the message doesn't repeat it.
         private void LogRefreshFailed(Exception exception, string partitionId) =>
-            _logger.LogWarning(exception, "Refreshing partition '{PartitionId}' failed. Using the previous value; the next read tries again.", partitionId);
+            _logger.LogWarning(exception, "Loading partition '{PartitionId}' failed. Using the previous value until the next load.", partitionId);
     }
 }

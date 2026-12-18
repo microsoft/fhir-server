@@ -595,6 +595,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     new CustomQueryCache(Substitute.For<ISqlConnectionBuilder>(), NullLogger<CustomQueryCache>.Instance),
                     requestContextAccessor);
 
+                var skewed = new ScopedCache<SkewedSearchParameters>(
+                    new SkewedSearchParameterCache(Substitute.For<ISqlConnectionBuilder>(), configuration, Options.Create(new SqlServerDataStoreConfiguration()), NullLogger<SkewedSearchParameterCache>.Instance),
+                    requestContextAccessor);
+
+                var existingStats = new ScopedCache<ExistingResourceSearchParamStats>(
+                    new ResourceSearchParamStatsCache(Substitute.For<ISqlConnectionBuilder>(), NullLogger<ResourceSearchParamStatsCache>.Instance),
+                    requestContextAccessor);
+
                 var service = new SqlServerSearchService(
                     Substitute.For<ISearchOptionsFactory>(),
                     Substitute.For<IFhirDataStore>(),
@@ -614,7 +622,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     requestContextAccessor,
                     Substitute.For<ICompressedRawResourceConverter>(),
                     Substitute.For<ISqlQueryHashCalculator>(),
-                    Substitute.For<IQueryPlanReuseChecker>(),
+                    skewed,
+                    existingStats,
                     queries,
                     parameters,
                     Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = _classificationEnabled }),

@@ -40,7 +40,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
         private readonly SecurityProvider _provider;
         private readonly SecurityConfiguration _securityConfiguration;
-        private readonly IOidcDiscoveryService _oidcDiscoveryService;
+        private readonly StubHttpMessageHandler _discovery;
         private readonly IUrlResolver _urlResolver;
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly SmartIdentityProviderConfiguration _smartIdentityProviderConfiguration;
@@ -55,9 +55,9 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
                 },
             };
 
-            _oidcDiscoveryService = Substitute.For<IOidcDiscoveryService>();
-            _oidcDiscoveryService.ResolveEndpointsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
-                .Returns((new Uri(OpenIdAuthorizationEndpointUri), new Uri(OpenIdTokenEndpointUri), null, null));
+            _discovery = StubHttpMessageHandler.Json((
+                SmartAuthorizationEndpointUri.TrimEnd('/') + "/.well-known/openid-configuration",
+                $@"{{ ""authorization_endpoint"": ""{OpenIdAuthorizationEndpointUri}"", ""token_endpoint"": ""{OpenIdTokenEndpointUri}"" }}"));
 
             _urlResolver = Substitute.For<IUrlResolver>();
             _urlResolver.ResolveRouteNameUrl(
@@ -76,7 +76,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
             _smartIdentityProviderConfiguration = new SmartIdentityProviderConfiguration();
             _provider = new SecurityProvider(
                 Options.Create(_securityConfiguration),
-                _oidcDiscoveryService,
+                TestOidcEndpointsCache.Create(_securityConfiguration, handler: _discovery),
                 Substitute.For<ILogger<SecurityConfiguration>>(),
                 _urlResolver,
                 _modelInfoProvider,
@@ -169,8 +169,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
                 OpenIdAuthorizationEndpointUri,
                 OpenIdTokenEndpointUri);
 
-            await _oidcDiscoveryService.Received(enabled ? 1 : 0)
-                .ResolveEndpointsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+            Assert.Equal(enabled ? 1 : 0, _discovery.Requests.Count);
         }
 
         [Theory]

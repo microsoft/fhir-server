@@ -5,7 +5,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.IdentityModel.Tokens.Jwt;
 using System.Threading;
 using System.Threading.Tasks;
 using DotLiquid;
@@ -25,7 +24,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
     public class ContainerRegistryTemplateProvider : IConvertDataTemplateProvider, IDisposable
     {
         private bool _disposed = false;
-        private readonly IContainerRegistryTokenProvider _containerRegistryTokenProvider;
+        private readonly ContainerRegistryTokenCache _containerRegistryTokens;
         private readonly TemplateCollectionProviderFactory _templateCollectionProviderFactory;
         private readonly MemoryCache _cache;
         private readonly MemoryCache _templateProviderCache;
@@ -33,18 +32,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
         private readonly ILogger<ContainerRegistryTemplateProvider> _logger;
 
         public ContainerRegistryTemplateProvider(
-            IContainerRegistryTokenProvider containerRegistryTokenProvider,
+            ContainerRegistryTokenCache containerRegistryTokens,
             IOptions<ConvertDataConfiguration> convertDataConfig,
             ILogger<ContainerRegistryTemplateProvider> logger)
         {
-            EnsureArg.IsNotNull(containerRegistryTokenProvider, nameof(containerRegistryTokenProvider));
+            EnsureArg.IsNotNull(containerRegistryTokens, nameof(containerRegistryTokens));
             EnsureArg.IsNotNull(convertDataConfig?.Value, nameof(convertDataConfig));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
-            _containerRegistryTokenProvider = containerRegistryTokenProvider;
+            _containerRegistryTokens = containerRegistryTokens;
             _logger = logger;
 
-            // Initialize cache and template collection provider factory
+            // The template library caches image layers in this MemoryCache, and template providers are cached by the template
+            // reference in each request, so neither fits the shared cache classes (ADR 2611, catalogue #3). Tokens are in
+            // ContainerRegistryTokenCache.
             _cache = new MemoryCache(new MemoryCacheOptions
             {
                 SizeLimit = convertDataConfig.Value.CacheSizeLimit,
@@ -61,20 +62,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
         /// <param name="request">The convert data request which contains template reference.</param>
         /// <param name="cancellationToken">Cancellation token to cancel the fetch operation.</param>
         /// <returns>Template collection.</returns>
-        public async Task<List<Dictionary<string, Template>>> GetTemplateCollectionAsync(ConvertDataRequest request, CancellationToken cancellationToken)
+        public Task<List<Dictionary<string, Template>>> GetTemplateCollectionAsync(ConvertDataRequest request, CancellationToken cancellationToken)
         {
+            EnsureArg.IsNotNull(request, nameof(request));
             _logger.LogInformation("Using a custom template collection for data conversion.");
 
-            async Task<string> TokenEntryFactory(ICacheEntry entry)
-            {
-                var token = await _containerRegistryTokenProvider.GetTokenAsync(request.RegistryServer, cancellationToken);
-                entry.Size = token.Length;
-                entry.AbsoluteExpiration = GetTokenAbsoluteExpiration(token);
-                return token;
-            }
+            return _containerRegistryTokens.ExecuteWithTokenAsync(
+                request.RegistryServer,
+                accessToken => GetTemplateCollectionAsync(request, accessToken, cancellationToken),
+                cancellationToken);
+        }
 
-            var accessToken = await _cache.GetOrCreateAsync(GetCacheKey(request.RegistryServer), TokenEntryFactory);
-
+        private async Task<List<Dictionary<string, Template>>> GetTemplateCollectionAsync(ConvertDataRequest request, string accessToken, CancellationToken cancellationToken)
+        {
             try
             {
                 /*
@@ -106,8 +106,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
             }
             catch (ContainerRegistryAuthenticationException authEx)
             {
-                // Remove token from cache when authentication failed.
-                _cache.Remove(GetCacheKey(request.RegistryServer));
+                // The cached provider holds the rejected token, so a retry must create a new one.
+                _templateProviderCache.Remove(request.TemplateCollectionReference);
 
                 _logger.LogWarning(authEx, "Failed to access container registry");
                 throw new ContainerRegistryNotAuthorizedException(string.Format(Core.Resources.ContainerRegistryNotAuthorized, request.RegistryServer), authEx);
@@ -127,33 +127,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.ConvertData
                 _logger.LogError(unhandledEx, "Unhandled exception: failed to get template collection");
                 throw new FetchTemplateCollectionFailedException(string.Format(Core.Resources.FetchTemplateCollectionFailed, unhandledEx.Message), unhandledEx);
             }
-        }
-
-        /// <summary>
-        /// Try to parse exp claim from the acr JWT token. Return 30 minutes as default expiration.
-        /// </summary>
-        /// <param name="accessToken">JWT token with "Bearer" prefix.</param>
-        /// <returns>Expiration DateTimeOffset.</returns>
-        private static DateTimeOffset GetTokenAbsoluteExpiration(string accessToken)
-        {
-            var defaultExpiration = DateTimeOffset.Now.AddMinutes(30);
-
-            if (accessToken.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase))
-            {
-                var jwtTokenText = accessToken.Substring(7);
-                var handler = new JwtSecurityTokenHandler();
-                var jwtToken = handler.ReadToken(jwtTokenText) as JwtSecurityToken;
-
-                // Add 5 minutes buffer in case of last minute expirations.
-                return new DateTimeOffset(jwtToken.ValidTo).AddMinutes(-5);
-            }
-
-            return defaultExpiration;
-        }
-
-        private static string GetCacheKey(string registryServer)
-        {
-            return $"registry_{registryServer}";
         }
 
         public void Dispose()

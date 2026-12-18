@@ -314,28 +314,6 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
         }
 
         [Fact]
-        public async Task GetStatsFromDatabase_ReturnsStatistics()
-        {
-            // Arrange
-            var sqlSearchService = _searchService as SqlServerSearchService;
-            Assert.NotNull(sqlSearchService);
-
-            // Act
-            var stats = await sqlSearchService!.GetStatsFromDatabase(CancellationToken.None);
-
-            // Assert
-            Assert.NotNull(stats);
-
-            // If statistics exist, verify they have the expected structure
-            if (stats.Any())
-            {
-                var firstStat = stats.First();
-                Assert.False(string.IsNullOrEmpty(firstStat.TableName));
-                Assert.False(string.IsNullOrEmpty(firstStat.ColumnName));
-            }
-        }
-
-        [Fact]
         public async Task GetStatsFromCache_AfterSearch_ReturnsPopulatedCollection()
         {
             // Arrange - Execute a search to populate stats cache
@@ -352,7 +330,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             await _searchService.SearchAsync("Patient", query, CancellationToken.None);
 
             // Act
-            var stats = SqlServerSearchService.GetStatsFromCache();
+            var stats = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
 
             // Assert
             Assert.NotNull(stats);

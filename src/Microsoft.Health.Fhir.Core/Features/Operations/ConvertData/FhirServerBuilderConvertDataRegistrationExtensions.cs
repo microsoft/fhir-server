@@ -3,6 +3,8 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
+using System.Collections.Generic;
 using EnsureThat;
 using Microsoft.Health.Fhir.Core.Features.Operations.ConvertData;
 using Microsoft.Health.Fhir.Core.Registration;
@@ -34,6 +36,7 @@ namespace Microsoft.Extensions.DependencyInjection
         private static IFhirServerBuilder AddConvertDataTemplateProviders(this IFhirServerBuilder fhirServerBuilder)
         {
             fhirServerBuilder.Services.AddSingleton<DefaultTemplateProvider>();
+            fhirServerBuilder.Services.AddGlobalCache<ContainerRegistryTokenCache, IReadOnlyDictionary<string, (string Token, DateTimeOffset ExpiresOn)>>();
             fhirServerBuilder.Services.AddSingleton<ContainerRegistryTemplateProvider>();
             fhirServerBuilder.Services.AddSingleton<ITemplateProviderFactory, TemplateProviderFactory>();
 

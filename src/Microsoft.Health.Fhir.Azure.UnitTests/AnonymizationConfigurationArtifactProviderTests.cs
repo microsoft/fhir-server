@@ -64,7 +64,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
             // Use federated managed identity (Azure Pipelines workload identity) to access ACR when configured;
             // otherwise fall back to a mock for the argument-validation unit tests that never reach ACR.
             IContainerRegistryTokenProvider acrTokenProvider = CreateAcrTokenProvider() ?? Substitute.For<IContainerRegistryTokenProvider>();
-            _provider = new AnonymizationConfigurationArtifactProvider(azureAccessTokenClientInitializer, acrTokenProvider, optionsExportConfig, new NullLogger<AnonymizationConfigurationArtifactProvider>());
+            _provider = new AnonymizationConfigurationArtifactProvider(azureAccessTokenClientInitializer, CreateTokens(acrTokenProvider), optionsExportConfig, new NullLogger<AnonymizationConfigurationArtifactProvider>());
         }
 
         [Fact]
@@ -77,11 +77,11 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
 
             // Act & Assert
             Assert.Throws<ArgumentNullException>(() =>
-                new AnonymizationConfigurationArtifactProvider(null, tokenProvider, config, logger));
+                new AnonymizationConfigurationArtifactProvider(null, CreateTokens(tokenProvider), config, logger));
         }
 
         [Fact]
-        public void GivenNullTokenProvider_WhenCreatingProvider_ThenThrowsArgumentNullException()
+        public void GivenNullTokenCache_WhenCreatingProvider_ThenThrowsArgumentNullException()
         {
             // Arrange
             var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
@@ -103,7 +103,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
 
             // Act & Assert
             Assert.Throws<ArgumentNullException>(() =>
-                new AnonymizationConfigurationArtifactProvider(clientInitializer, tokenProvider, null, logger));
+                new AnonymizationConfigurationArtifactProvider(clientInitializer, CreateTokens(tokenProvider), null, logger));
         }
 
         [Fact]
@@ -116,7 +116,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
             var logger = new NullLogger<AnonymizationConfigurationArtifactProvider>();
 
             // Act
-            using var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, tokenProvider, config, logger);
+            var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, CreateTokens(tokenProvider), config, logger);
 
             // Assert
             Assert.NotNull(provider);
@@ -170,21 +170,6 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
         }
 
         [Fact]
-        public void GivenProviderCreated_WhenDisposed_ThenCanBeDisposedMultipleTimes()
-        {
-            // Arrange
-            var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
-            var tokenProvider = Substitute.For<IContainerRegistryTokenProvider>();
-            var config = Options.Create(new ExportJobConfiguration());
-            var logger = new NullLogger<AnonymizationConfigurationArtifactProvider>();
-            using var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, tokenProvider, config, logger);
-
-            // Act & Assert - Should not throw when disposed multiple times
-            provider.Dispose();
-            provider.Dispose(); // Dispose again
-        }
-
-        [Fact]
         public async Task GivenJobRecordWithoutAcrReference_WhenFetchingAsync_ThenUsesBlobStoragePath()
         {
             // Arrange
@@ -204,7 +189,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
                 anonymizationConfigurationCollectionReference: null, // No ACR reference
                 anonymizationConfigurationLocation: "config.json");
 
-            using var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, tokenProvider, config, logger);
+            var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, CreateTokens(tokenProvider), config, logger);
             using var stream = new MemoryStream();
 
             // Act & Assert - Will attempt to use blob storage path and fail since we don't have real blob infrastructure
@@ -238,7 +223,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
                 anonymizationConfigurationCollectionReference: "test.azurecr.io/repo:tag", // ACR reference present
                 anonymizationConfigurationLocation: "config.json");
 
-            using var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, tokenProvider, config, logger);
+            var provider = new AnonymizationConfigurationArtifactProvider(clientInitializer, CreateTokens(tokenProvider), config, logger);
             using var stream = new MemoryStream();
 
             // Act & Assert - Will attempt to use ACR path and fail since we don't have real ACR
@@ -362,6 +347,9 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
 
             return new AzurePipelinesCredential(tenantId, clientId, serviceConnectionId, systemAccessToken);
         }
+
+        private static ContainerRegistryTokenCache CreateTokens(IContainerRegistryTokenProvider tokenProvider) =>
+            new(tokenProvider, Options.Create(new ConvertDataConfiguration()), NullLogger<ContainerRegistryTokenCache>.Instance);
 
         private static IContainerRegistryTokenProvider CreateAcrTokenProvider()
         {

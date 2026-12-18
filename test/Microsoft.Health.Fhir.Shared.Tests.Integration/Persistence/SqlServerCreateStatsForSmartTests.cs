@@ -83,14 +83,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
             }
 
             var sqlSearchService = (SqlServerSearchService)_fixture.SearchService;
-            foreach (var stat in await sqlSearchService.GetStatsFromDatabase(CancellationToken.None))
+            foreach (var stat in await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync())
             {
                 _output.WriteLine($"database {stat}");
             }
@@ -136,14 +136,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
             }
 
             var sqlSearchService = (SqlServerSearchService)_fixture.SearchService;
-            var dbStat = await sqlSearchService.GetStatsFromDatabase(CancellationToken.None);
+            var dbStat = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync();
             foreach (var stat in dbStat)
             {
                 _output.WriteLine($"database {stat}");
@@ -219,14 +219,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
             }
 
             var sqlSearchService = (SqlServerSearchService)_fixture.SearchService;
-            var dbStat = await sqlSearchService.GetStatsFromDatabase(CancellationToken.None);
+            var dbStat = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync();
             foreach (var stat in dbStat)
             {
                 _output.WriteLine($"database {stat}");
@@ -295,14 +295,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             using var conn = await _fixture.SqlHelper.GetSqlConnectionAsync();
             _output.WriteLine($"database={conn.Database}");
 
-            var statsFromCache = SqlServerSearchService.GetStatsFromCache();
+            var statsFromCache = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromCacheAsync();
             foreach (var stat in statsFromCache)
             {
                 _output.WriteLine($"cache {stat}");
             }
 
             var sqlSearchService = (SqlServerSearchService)_fixture.SearchService;
-            var dbStat = await sqlSearchService.GetStatsFromDatabase(CancellationToken.None);
+            var dbStat = await ((SqlServerFhirStorageTestsFixture)_fixture.Service).GetStatsFromDatabaseAsync();
             foreach (var stat in dbStat)
             {
                 _output.WriteLine($"database {stat}");
