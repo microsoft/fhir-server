@@ -38,6 +38,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         IEnumerable<SearchParameterInfo> GetSearchParameters(string resourceType);
 
         /// <summary>
+        /// Gets the effective resource type and code lookup bindings. Enumeration can observe concurrent updates.
+        /// </summary>
+        /// <returns>The lookup keys and their currently selected definitions.</returns>
+        IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings();
+
+        /// <summary>
         /// Retrieves the search parameter with <paramref name="code"/> associated with <paramref name="resourceType"/>.
         /// </summary>
         /// <param name="resourceType">The resource type.</param>

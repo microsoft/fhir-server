@@ -249,14 +249,28 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Registry
             return tempStatus;
         }
 
-        public async Task<CacheConsistencyResult> CheckCacheConsistencyAsync(DateTime updateEventsSince, DateTime activeHostsSince, CancellationToken cancellationToken)
+        public async Task<CacheConsistencyResult> CheckCacheConsistencyAsync(DateTime updateEventsSince, DateTime activeHostsSince, CancellationToken cancellationToken, string updateProcess = null)
         {
-            return await _searchParameterStatusDataStore.CheckCacheConsistencyAsync(updateEventsSince, activeHostsSince, cancellationToken);
+            return await _searchParameterStatusDataStore.CheckCacheConsistencyAsync(updateEventsSince, activeHostsSince, cancellationToken, updateProcess);
         }
 
         public async Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken)
         {
             await _searchParameterStatusDataStore.TryLogEvent(process, status, text, startDate, cancellationToken);
+        }
+
+        public async Task TryLogCacheUpdateProof(string process, string text, CancellationToken cancellationToken)
+        {
+            await _searchParameterStatusDataStore.TryLogCacheUpdateProof(process, text, cancellationToken);
+        }
+
+        /// <summary>
+        /// Persists an invalid cache proof before the local cache changes.
+        /// </summary>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        public async Task InvalidateCacheUpdateProof(CancellationToken cancellationToken)
+        {
+            await _searchParameterStatusDataStore.InvalidateCacheUpdateProof(cancellationToken);
         }
 
         private struct TempStatus

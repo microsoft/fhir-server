@@ -7,6 +7,7 @@ using System;
 using System.Threading.Tasks;
 using Castle.Core.Logging;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
@@ -62,6 +63,37 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Context
 
             Assert.True(httpContext.Response.Headers.TryGetValue("X-Request-Id", out StringValues value));
             Assert.Equal(new StringValues(expectedRequestId), value);
+        }
+
+        [Fact]
+        public async Task GivenResponseHeadersClearedByAnExceptionHandler_WhenStartingTheResponse_ThenSecurityAndCorrelationHeadersAreRestored()
+        {
+            HttpContext httpContext = CreateHttpContext();
+            httpContext.Request.Headers["X-Request-Id"] = "client-request";
+
+            var responseFeature = Substitute.For<IHttpResponseFeature>();
+            responseFeature.Headers.Returns(new HeaderDictionary());
+            httpContext.Features.Set(responseFeature);
+
+            Func<object, Task> onStarting = null;
+            object onStartingState = null;
+            responseFeature.When(feature => feature.OnStarting(Arg.Any<Func<object, Task>>(), Arg.Any<object>()))
+                .Do(call =>
+                {
+                    onStarting = call.Arg<Func<object, Task>>();
+                    onStartingState = call.ArgAt<object>(1);
+                });
+
+            IFhirRequestContext fhirRequestContext = await SetupAsync(httpContext);
+            httpContext.Response.Headers.Clear();
+            Assert.NotNull(onStarting);
+            await onStarting(onStartingState);
+
+            Assert.Equal(fhirRequestContext.CorrelationId, httpContext.Response.Headers["X-Request-Id"].ToString());
+            Assert.Equal("client-request", httpContext.Response.Headers["X-Correlation-Id"].ToString());
+            Assert.Equal("nosniff", httpContext.Response.Headers["X-Content-Type-Options"].ToString());
+            Assert.Equal("SAMEORIGIN", httpContext.Response.Headers["X-Frame-Options"].ToString());
+            Assert.Equal("frame-src 'self';", httpContext.Response.Headers["Content-Security-Policy"].ToString());
         }
 
         [Theory]

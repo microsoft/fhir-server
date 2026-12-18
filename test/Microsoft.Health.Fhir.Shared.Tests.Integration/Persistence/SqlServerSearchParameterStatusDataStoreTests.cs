@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
@@ -40,6 +41,75 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         {
             _fixture = fixture;
             _testHelper = fixture.TestHelper;
+        }
+
+        [Fact]
+        public async Task GivenPackageCacheProofs_WhenCheckingActiveHosts_ThenAllHostsMustHaveTwoMatchingProofs()
+        {
+            // Arrange
+            DateTime since = DateTime.UtcNow.AddMinutes(5);
+            string hostA = "package-a-" + Guid.NewGuid().ToString("N");
+            string hostB = "package-b-" + Guid.NewGuid().ToString("N");
+            const string proofA = "2026-01-02 03:04:05.0000000|AAAA";
+            const string proofB = "2026-01-02 03:04:05.0000000|BBBB";
+            await using SqlConnection connection = await _fixture.SqlHelper.GetSqlConnectionAsync();
+            await connection.OpenAsync();
+
+            try
+            {
+                // Act and assert: an empty host set is not convergence.
+                CacheConsistencyResult empty = await CheckPackageCacheAsync(since);
+                Assert.False(empty.IsConsistent);
+                Assert.Equal(0, empty.ActiveHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(1), hostA, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(2), hostA, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(3), hostB, "OtherActivity", null);
+                CacheConsistencyResult noProof = await CheckPackageCacheAsync(since);
+                Assert.False(noProof.IsConsistent);
+                Assert.Equal(2, noProof.ActiveHosts);
+                Assert.Equal(1, noProof.ConvergedHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(4), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                CacheConsistencyResult oneProof = await CheckPackageCacheAsync(since);
+                Assert.False(oneProof.IsConsistent);
+                Assert.Equal(1, oneProof.ConvergedHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(5), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofB);
+                await InsertCacheEventAsync(connection, since.AddSeconds(6), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofB);
+                CacheConsistencyResult differentFingerprint = await CheckPackageCacheAsync(since);
+                Assert.False(differentFingerprint.IsConsistent);
+                Assert.Equal(1, differentFingerprint.ConvergedHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(7), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(8), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                CacheConsistencyResult converged = await CheckPackageCacheAsync(since);
+                Assert.True(converged.IsConsistent);
+                Assert.Equal(2, converged.ActiveHosts);
+                Assert.Equal(2, converged.ConvergedHosts);
+                Assert.Equal(proofA, converged.SearchParameterVersion);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(9), hostB, SearchParameterCacheFingerprint.UpdateProcessName, SearchParameterCacheFingerprint.InvalidFingerprint);
+                CacheConsistencyResult invalidated = await CheckPackageCacheAsync(since);
+                Assert.False(invalidated.IsConsistent);
+                Assert.Equal(1, invalidated.ConvergedHosts);
+
+                await InsertCacheEventAsync(connection, since.AddSeconds(10), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                await InsertCacheEventAsync(connection, since.AddSeconds(11), hostB, SearchParameterCacheFingerprint.UpdateProcessName, proofA);
+                CacheConsistencyResult reconverged = await CheckPackageCacheAsync(since);
+                Assert.True(reconverged.IsConsistent);
+                Assert.Equal(proofA, reconverged.SearchParameterVersion);
+            }
+            finally
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = "DELETE FROM dbo.EventLog WHERE HostName IN (@hostA, @hostB)";
+                command.Parameters.AddWithValue("@hostA", hostA);
+                command.Parameters.AddWithValue("@hostB", hostB);
+                await command.ExecuteNonQueryAsync();
+            }
         }
 
         [Fact]
@@ -477,19 +547,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         [Fact]
         public async Task GivenUpsertStatuses_WhenStatusValueChanges_ThenChangeIsReflectedInDatabase()
         {
-            await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
             // Comprehensive test for all status transition scenarios
             // Consolidates multiple transition tests into one comprehensive test
 
             // Arrange
+            var initialStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
             var testUri = "http://hl7.org/fhir/SearchParameter/Test-StatusChanges-" + Guid.NewGuid();
             var status = new ResourceSearchParameterStatus
             {
                 Uri = new Uri(testUri),
                 Status = SearchParameterStatus.Disabled,
                 IsPartiallySupported = false,
-                LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated,
+                LastUpdated = initialStatuses.Max(s => s.LastUpdated),
             };
 
             try
@@ -504,12 +573,10 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
                 await Task.Delay(100);
 
-                await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
                 // Transition to Enabled
                 status.Status = SearchParameterStatus.Enabled;
                 status.IsPartiallySupported = true;
-                status.LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated;
+                status.LastUpdated = statuses1.Max(s => s.LastUpdated);
                 await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
 
                 var statuses2 = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
@@ -521,12 +588,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
                 await Task.Delay(100);
 
-                await _fixture.SearchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
-
                 // Transition to Supported
                 status.Status = SearchParameterStatus.Supported;
                 status.IsPartiallySupported = false;
-                status.LastUpdated = _fixture.SearchParameterOperations.SearchParamLastUpdated;
+
+                // These data-store-only statuses have no resource definitions. The application cache
+                // must defer their refresh, so use the database snapshot's concurrency token instead.
+                status.LastUpdated = statuses2.Max(s => s.LastUpdated);
                 await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
 
                 var statuses3 = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
@@ -534,6 +602,46 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 Assert.Equal(SearchParameterStatus.Supported, dbStatus3.Status);
                 Assert.False(dbStatus3.IsPartiallySupported);
                 Assert.True(dbStatus3.LastUpdated >= lastUpdated2);
+            }
+            finally
+            {
+                await _testHelper.DeleteSearchParameterStatusAsync(testUri);
+            }
+        }
+
+        [Fact]
+        public async Task GivenUpsertStatuses_WhenLastUpdatedIsStale_ThenUpdateIsRejectedAndStatusIsUnchanged()
+        {
+            // Arrange
+            var initialStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+            var testUri = "http://hl7.org/fhir/SearchParameter/Test-StaleStatus-" + Guid.NewGuid();
+            var status = new ResourceSearchParameterStatus
+            {
+                Uri = new Uri(testUri),
+                Status = SearchParameterStatus.Disabled,
+                IsPartiallySupported = false,
+                LastUpdated = initialStatuses.Max(s => s.LastUpdated),
+            };
+
+            try
+            {
+                await _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None);
+                var createdStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+                var createdStatus = createdStatuses.Single(s => s.Uri.OriginalString == testUri);
+                Assert.True(createdStatus.LastUpdated > status.LastUpdated);
+
+                // Act - retain the token from before the first write.
+                status.Status = SearchParameterStatus.Enabled;
+                status.IsPartiallySupported = true;
+                await Assert.ThrowsAsync<Microsoft.Health.Fhir.Core.Features.Persistence.BadRequestException>(
+                    () => _fixture.SearchParameterStatusDataStore.UpsertStatuses([status], CancellationToken.None));
+
+                // Assert
+                var finalStatuses = await _fixture.SearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+                var unchangedStatus = finalStatuses.Single(s => s.Uri.OriginalString == testUri);
+                Assert.Equal(SearchParameterStatus.Disabled, unchangedStatus.Status);
+                Assert.False(unchangedStatus.IsPartiallySupported);
+                Assert.Equal(createdStatus.LastUpdated, unchangedStatus.LastUpdated);
             }
             finally
             {
@@ -716,6 +824,24 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             {
                 await _testHelper.DeleteSearchParameterStatusAsync(testUri);
             }
+        }
+
+        private Task<CacheConsistencyResult> CheckPackageCacheAsync(DateTime since) =>
+            _fixture.SearchParameterStatusDataStore.CheckCacheConsistencyAsync(
+                since,
+                since,
+                CancellationToken.None,
+                SearchParameterCacheFingerprint.UpdateProcessName);
+
+        private static async Task InsertCacheEventAsync(SqlConnection connection, DateTime date, string host, string process, string text)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO dbo.EventLog (EventDate, Process, Status, EventText, SPID, HostName) VALUES (@date, @process, 'Warn', @text, @@SPID, @host)";
+            command.Parameters.AddWithValue("@date", date);
+            command.Parameters.AddWithValue("@process", process);
+            command.Parameters.AddWithValue("@text", (object)text ?? DBNull.Value);
+            command.Parameters.AddWithValue("@host", host);
+            await command.ExecuteNonQueryAsync();
         }
     }
 }
