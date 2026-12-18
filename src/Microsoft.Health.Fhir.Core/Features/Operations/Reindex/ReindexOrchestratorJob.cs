@@ -175,7 +175,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
                 var msg = $"The reindex id={_jobInfo.Id} failed.";
                 _logger.LogJobError(ex, _jobInfo, msg);
                 AddErrorResult(OperationOutcomeConstants.IssueSeverity.Error, OperationOutcomeConstants.IssueType.Exception, ex.Message);
-                throw new JobExecutionException(msg, _result, ex, ex is CustomerManagedKeyException);
+                throw new JobExecutionException(msg, _result, ex, ex is CustomerManagedKeyException || cancellationToken.IsCancellationRequested);
             }
             finally
             {
