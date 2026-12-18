@@ -12,12 +12,14 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.FhirPackages;
+using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Features.Validation;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Features.Search;
+using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -273,6 +275,36 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             Assert.All(exception.Issues, i => Assert.Equal("Duplicate", i.Code));
         }
 
+        [Theory]
+        [InlineData("SearchParameter")]
+        [InlineData("Resource")]
+        [InlineData("DomainResource")]
+        public async Task GivenAPackageMemberWhoseBaseCoversSearchParameter_WhenValidating_ThenItIsRejectedAsNotSupported(string baseType)
+        {
+            // Arrange
+            ConfigureResourceHierarchy();
+            _modelInfoProvider.GetResourceTypeNames().Returns(new[] { "Patient", "Observation", KnownResourceTypes.SearchParameter });
+            _modelInfoProvider.GetTypeForFhirType(KnownResourceTypes.SearchParameter).Returns(typeof(Hl7.Fhir.Model.SearchParameter));
+            JsonObject json = SearchParameterNode(UrlA, "a", expression: $"{baseType}.id");
+            json["base"] = new JsonArray(baseType);
+            var entries = new[]
+            {
+                Entry("package/SearchParameter-a.json", json.ToJsonString()),
+                Entry("package/SearchParameter-b.json", SearchParameterJson(UrlB, "b")),
+            };
+
+            // Act
+            FhirPackageException exception = await Assert.ThrowsAsync<FhirPackageException>(
+                () => CreateHandler().ValidateAsync(entries, _package, CancellationToken.None));
+
+            // Assert
+            OperationOutcomeIssue issue = Assert.Single(exception.Issues);
+            Assert.Equal("NotSupported", issue.Code);
+            Assert.Contains("package/SearchParameter-a.json", issue.Diagnostics, StringComparison.Ordinal);
+            Assert.Contains($"'{baseType}'", issue.Diagnostics, StringComparison.Ordinal);
+            await _writer.DidNotReceiveWithAnyArgs().WriteAsync(default, default, default, default);
+        }
+
         [Fact]
         public async Task GivenTwoPackageMembersWithTheSameCodeOnUnrelatedBases_WhenValidating_ThenBothAreAccepted()
         {
@@ -395,6 +427,28 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
 
             // Assert
             Assert.Equal(2, exception.Issues.Count(i => i.Code == "Duplicate" && i.Diagnostics.Contains("'same'", StringComparison.Ordinal)));
+        }
+
+        [Fact]
+        public async Task GivenTwoSearchParametersWithTheSameId_WhenValidating_ThenBothAreReportedAsDuplicates()
+        {
+            // Arrange
+            JsonObject a = SearchParameterNode(UrlA, "a");
+            a["id"] = "same-id";
+            JsonObject b = SearchParameterNode(UrlB, "b");
+            b["id"] = "same-id";
+            var entries = new[]
+            {
+                Entry("package/SearchParameter-a.json", a.ToJsonString()),
+                Entry("package/SearchParameter-b.json", b.ToJsonString()),
+            };
+
+            // Act
+            FhirPackageException exception = await Assert.ThrowsAsync<FhirPackageException>(
+                () => CreateHandler().ValidateAsync(entries, _package, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(2, exception.Issues.Count(i => i.Code == "Duplicate" && i.Diagnostics.Contains("The id is used", StringComparison.Ordinal)));
         }
 
         [Fact]
@@ -741,6 +795,28 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
         }
 
         [Fact]
+        public async Task GivenTheIgnixaProvider_WhenAnExpressionHasASyntaxError_ThenItIsRejectedAsInvalidBeforeSupportIsResolved()
+        {
+            // Arrange
+            var entries = new[] { Entry("package/SearchParameter-a.json", SearchParameterJson(UrlA, "a", type: "string", expression: "Patient..name")) };
+            var ignixa = new IgnixaFhirPathProvider(new IgnixaSchemaContext(ModelInfoProvider.Instance));
+            var provider = Substitute.For<IFhirPathProvider>();
+            provider.Compile(Arg.Any<string>()).Returns(call => ignixa.Compile(call.Arg<string>()));
+
+            // Act
+            FhirPackageException exception = await Assert.ThrowsAsync<FhirPackageException>(
+                () => CreateHandler(fhirPathProvider: provider).ValidateAsync(entries, _package, CancellationToken.None));
+
+            // Assert
+            provider.Received(1).Compile("Patient..name");
+            OperationOutcomeIssue issue = Assert.Single(exception.Issues);
+            Assert.Equal("Invalid", issue.Code);
+            Assert.Contains("Patient..name", issue.Diagnostics, StringComparison.Ordinal);
+            _supportResolver.DidNotReceiveWithAnyArgs().IsSearchParameterSupported(default);
+            await _writer.DidNotReceiveWithAnyArgs().WriteAsync(default, default, default, default);
+        }
+
+        [Fact]
         public async Task GivenAnExpressionTheModelCannotResolve_WhenValidating_ThenItIsRejectedAsInvalid()
         {
             // Arrange
@@ -796,7 +872,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             await _writer.DidNotReceiveWithAnyArgs().WriteAsync(default, default, default, default);
         }
 
-        private SearchParameterPackageHandler CreateHandler(ISearchParameterSupportResolver supportResolver = null) =>
+        private SearchParameterPackageHandler CreateHandler(ISearchParameterSupportResolver supportResolver = null, IFhirPathProvider fhirPathProvider = null) =>
             new SearchParameterPackageHandler(
                 _definitionManager,
                 _searchParameterOperations,
@@ -806,6 +882,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 _dataStoreValidator,
                 new ModelAttributeValidator(),
                 _writer,
+                fhirPathProvider ?? new FirelyFhirPathProvider(),
                 NullLogger<SearchParameterPackageHandler>.Instance);
 
         private void ConfigureResourceHierarchy()

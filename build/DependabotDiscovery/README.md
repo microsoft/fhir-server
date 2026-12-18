@@ -43,14 +43,11 @@ dotnet msbuild build/DependabotDiscovery -t:ValidateDependabotCoverage
 
 That needs no package feeds and takes about a second.
 
-## Three things not to do
+## Things not to do
 
 Each of these used to break Dependabot silently. They fail the build now, but the reasoning is
 still worth knowing.
 
 - **Don't add this project to `Microsoft.Health.Fhir.sln`.** Dependabot searches upward for a
   solution that owns the project. If it finds one, it goes back to scanning everything.
-- **Don't move `TargetFramework` into the `.csproj`.** `Directory.Packages.props` reads it to pick
-  the ASP.NET version, and it does that before the `.csproj` is read. The ASP.NET packages would
-  end up with no version at all.
 - **Don't put versions here.** Central Package Management supplies them.

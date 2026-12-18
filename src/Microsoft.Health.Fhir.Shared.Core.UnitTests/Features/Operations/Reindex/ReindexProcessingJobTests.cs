@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Utility;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Definition;
@@ -21,12 +22,14 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NSubstitute;
 using Xunit;
 
@@ -49,11 +52,11 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
 
         public ReindexProcessingJobTests()
         {
-            Func<Health.Extensions.DependencyInjection.IScoped<IFhirDataStore>> fhirDataStoreScope = () => _fhirDataStore.CreateMockScope();
+            IScopeProvider<IFhirDataStore> fhirDataStoreScope = _fhirDataStore.CreateMockScopeProvider();
             _cancellationToken = _cancellationTokenSource.Token;
             _reindexProcessingJobTaskFactory = () =>
                  new ReindexProcessingJob(
-                     () => _searchService.CreateMockScope(),
+                     _searchService.CreateMockScopeProvider(),
                      fhirDataStoreScope,
                      _resourceWrapperFactory,
                      _searchParameterOperations,
@@ -139,6 +142,70 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
                 await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
 
             Assert.Equal(_mockedSearchCount, result.SucceededResourceCount);
+        }
+
+        [Fact]
+        public async Task GivenReindexedResourcesWithOverlongReferenceIds_WhenExecuted_ThenTheResultCountsThemPerResourceTypeAndParameter()
+        {
+            var expectedResourceType = "Observation";
+            var job = new ReindexProcessingJobDefinition()
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = expectedResourceType,
+                ResourceCount = new SearchResultReindex() { Count = 3, EndResourceSurrogateId = 0, StartResourceSurrogateId = 0 },
+                SearchParameterHash = "observationHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+
+            _searchParameterOperations.GetSearchParameterHash(Arg.Any<string>()).Returns(job.SearchParameterHash);
+            var jobInfo = new JobInfo() { Id = 1, Definition = JsonConvert.SerializeObject(job), QueueType = (byte)QueueType.Reindex, GroupId = 1, CreateDate = DateTime.UtcNow, Status = JobStatus.Running };
+
+            _searchService.SearchForReindexAsync(Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<string>(), false, Arg.Any<CancellationToken>(), true)
+                .Returns(new SearchResult(Enumerable.Range(1, 3).Select(i => CreateSearchResultEntry(i.ToString(), expectedResourceType)).ToList(), null, null, new List<Tuple<string, string>>()));
+
+            var performer = new SearchParameterInfo("performer", "performer", ValueSets.SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-performer"));
+            var overlong = new ReferenceSearchValue(ReferenceKind.InternalOrExternal, null, "Patient", new string('a', 64)) { OverlongResourceIdLength = 65, MaxResourceIdLength = 64 };
+            _resourceWrapperFactory
+                .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
+                .Do(callInfo =>
+                {
+                    ResourceWrapper wrapper = callInfo.Arg<ResourceWrapper>();
+                    wrapper.UpdateSearchIndices(wrapper.ResourceId == "3" ? new List<SearchIndexEntry>() : new List<SearchIndexEntry> { new SearchIndexEntry(performer, overlong) });
+                });
+
+            string serialized = await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken);
+            var result = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(serialized);
+
+            Assert.Equal(3, result.SucceededResourceCount);
+            OverlongReferenceIdCount count = Assert.Single(result.OverlongReferenceIds);
+            Assert.Equal(expectedResourceType, count.ResourceType);
+            Assert.Equal("performer", count.SearchParameterCode);
+            Assert.Equal(64, count.MaxResourceIdLength);
+            Assert.Equal(2, count.Count);
+        }
+
+        [Fact]
+        public async Task GivenReindexedResourcesWithoutOverlongReferenceIds_WhenExecuted_ThenTheResultOmitsTheCounts()
+        {
+            var job = new ReindexProcessingJobDefinition()
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Account",
+                ResourceCount = new SearchResultReindex() { Count = 1, EndResourceSurrogateId = 0, StartResourceSurrogateId = 0 },
+                SearchParameterHash = "accountHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+
+            _searchParameterOperations.GetSearchParameterHash(Arg.Any<string>()).Returns(job.SearchParameterHash);
+            var jobInfo = new JobInfo() { Id = 1, Definition = JsonConvert.SerializeObject(job), QueueType = (byte)QueueType.Reindex, GroupId = 1, CreateDate = DateTime.UtcNow, Status = JobStatus.Running };
+            _searchService.SearchForReindexAsync(Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<string>(), false, Arg.Any<CancellationToken>(), true)
+                .Returns(new SearchResult(new List<SearchResultEntry> { CreateSearchResultEntry("1", "Account") }, null, null, new List<Tuple<string, string>>()));
+
+            string serialized = await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken);
+
+            Assert.DoesNotContain(JobRecordProperties.OverlongReferenceIds, serialized, StringComparison.Ordinal);
         }
 
         private SearchResultEntry CreateSearchResultEntry(string id, string type)
@@ -233,6 +300,58 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             var jobResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(result);
             Assert.NotNull(jobResult);
             Assert.Equal(2, jobResult.SucceededResourceCount);
+            Assert.Null(jobResult.Warnings);
+            Assert.DoesNotContain("Warning", result, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task GivenTheDataStoreReturnsWarnings_WhenExecuted_ThenTheJobCompletesAndReportsThem()
+        {
+            var job = new ReindexProcessingJobDefinition()
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Patient",
+                ResourceCount = new SearchResultReindex() { Count = 2, StartResourceSurrogateId = 1, EndResourceSurrogateId = 100 },
+                SearchParameterHash = "patientHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+            _searchParameterOperations.GetSearchParameterHash(Arg.Any<string>()).Returns(job.SearchParameterHash);
+            var jobInfo = new JobInfo() { Id = 1, Definition = JsonConvert.SerializeObject(job), QueueType = (byte)QueueType.Reindex, GroupId = 1, CreateDate = DateTime.UtcNow, Status = JobStatus.Running };
+            _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(new[] { CreateSearchResultEntry("1", "Patient"), CreateSearchResultEntry("2", "Patient") }, null, null, new List<Tuple<string, string>>()));
+            _fhirDataStore.BulkUpdateSearchParameterIndicesAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>())
+                .Returns(new List<string> { "Resource Patient/1 was not indexed." });
+
+            var jobResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            Assert.Equal(2, jobResult.SucceededResourceCount);
+            Assert.Null(jobResult.Error);
+            Assert.Equal(new[] { "Resource Patient/1 was not indexed." }, jobResult.Warnings);
+        }
+
+        [Fact]
+        public void GivenTheSameWarningTwice_WhenAdded_ThenItIsKeptOnce()
+        {
+            var result = new ReindexProcessingJobResult();
+
+            result.AddWarnings(new[] { "same", "same" });
+            result.AddWarnings(new[] { "same", "other" });
+            result.AddWarnings(null);
+
+            Assert.Equal(new[] { "same", "other" }, result.Warnings);
+
+            var roundTripped = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(JsonConvert.SerializeObject(result));
+            Assert.Equal(result.Warnings, roundTripped.Warnings);
+        }
+
+        [Fact]
+        public void GivenAResultFromAnOlderVersion_WhenDeserialized_ThenItHasNoWarnings()
+        {
+            var result = JsonConvert.DeserializeObject<ReindexProcessingJobResult>("{\"SucceededResourceCount\":5,\"Error\":null}");
+
+            Assert.Equal(5, result.SucceededResourceCount);
+            Assert.Null(result.Warnings);
         }
 
         [Fact]
@@ -274,6 +393,94 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             await _fhirDataStore.Received(1).BulkUpdateSearchParameterIndicesAsync(
                 Arg.Is<IReadOnlyCollection<ResourceWrapper>>(r => r.Count == 2),
                 Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task GivenCancellationDuringIndexing_WhenReindexing_ThenNoFurtherResourcesAreIndexedOrWritten(int cancelAt)
+        {
+            var resources = new[] { CreateSearchResultEntry("1", "Patient").Resource, CreateSearchResultEntry("2", "Patient").Resource };
+            _resourceWrapperFactory.When(factory => factory.Update(resources[cancelAt])).Do(_ => _cancellationTokenSource.Cancel());
+            var job = _reindexProcessingJobTaskFactory();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => job.ComputeAndWrite(resources, _fhirDataStore, _cancellationToken));
+
+            _resourceWrapperFactory.Received(cancelAt + 1).Update(Arg.Any<ResourceWrapper>());
+            await _fhirDataStore.DidNotReceiveWithAnyArgs().BulkUpdateSearchParameterIndicesAsync(default, default);
+        }
+
+        [Fact]
+        public async Task GivenTheFirstWriteAttemptIsThrottled_WhenExecuted_ThenIndexingIsNotRepeatedAndTheRetryWarningsAreReported()
+        {
+            var job = new ReindexProcessingJobDefinition()
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Patient",
+                ResourceCount = new SearchResultReindex() { Count = 1, StartResourceSurrogateId = 1, EndResourceSurrogateId = 100 },
+                SearchParameterHash = "patientHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+            _searchParameterOperations.GetSearchParameterHash(Arg.Any<string>()).Returns(job.SearchParameterHash);
+            var jobInfo = new JobInfo() { Id = 1, Definition = JsonConvert.SerializeObject(job), QueueType = (byte)QueueType.Reindex, GroupId = 1, CreateDate = DateTime.UtcNow, Status = JobStatus.Running };
+            SearchResultEntry entry = CreateSearchResultEntry("1", "Patient");
+            var computedIndices = new List<SearchIndexEntry> { new SearchIndexEntry(new SearchParameterInfo("ext-uri", "ext-uri"), new StringSearchValue("value")) };
+            entry.Resource.UpdateSearchIndices(computedIndices);
+            _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(new[] { entry }, null, null, new List<Tuple<string, string>>()));
+            var indicesSeenByTheDataStore = new List<int>();
+            int attempts = 0;
+            _fhirDataStore.BulkUpdateSearchParameterIndicesAsync(Arg.Any<IReadOnlyCollection<ResourceWrapper>>(), Arg.Any<CancellationToken>())
+                .Returns(callInfo =>
+                {
+                    ResourceWrapper resource = callInfo.Arg<IReadOnlyCollection<ResourceWrapper>>().Single();
+                    indicesSeenByTheDataStore.Add(resource.SearchIndices.Count);
+
+                    // Like the SQL data store, remove the values it can't index from the wrapper before the write fails.
+                    resource.UpdateSearchIndices(new List<SearchIndexEntry>());
+                    return ++attempts == 1
+                        ? Task.FromException<IReadOnlyList<string>>(new RequestRateExceededException(TimeSpan.FromMilliseconds(1)))
+                        : Task.FromResult<IReadOnlyList<string>>(new List<string> { "Resources of type Patient were not indexed." });
+                });
+
+            var jobResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(await _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            _resourceWrapperFactory.Received(1).Update(Arg.Any<ResourceWrapper>());
+            Assert.Equal(new[] { 1, 1 }, indicesSeenByTheDataStore);
+            Assert.Equal(1, jobResult.SucceededResourceCount);
+            Assert.Equal(new[] { "Resources of type Patient were not indexed." }, jobResult.Warnings);
+        }
+
+        [Fact]
+        public async Task GivenCmkFailure_WhenProcessingExecutes_ThenSoftFailureIsCustomerCaused()
+        {
+            // Arrange
+            var definition = new ReindexProcessingJobDefinition
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Patient",
+                ResourceCount = new SearchResultReindex { Count = 1, StartResourceSurrogateId = 1, EndResourceSurrogateId = 100 },
+                SearchParameterHash = "patientHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+            _searchParameterOperations.GetSearchParameterHash("Patient").Returns("patientHash");
+            var failure = new CustomerManagedKeyException("Customer managed key is inaccessible.");
+            _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<SearchResult>(failure));
+            var jobInfo = new JobInfo { Id = 1, Definition = JsonConvert.SerializeObject(definition) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(() => _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Same(failure, exception.InnerException);
+            var result = Assert.IsType<ReindexProcessingJobResult>(exception.Error);
+            Assert.Equal(failure.Message, result.Error);
+            var serializedResult = JObject.Parse(JsonConvert.SerializeObject(result));
+            Assert.True(serializedResult["isCustomerCaused"].Value<bool>());
         }
 
         [Fact]
@@ -322,6 +529,53 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             var jobResult = exception.Error as ReindexProcessingJobResult;
             string errorMessage = Assert.IsType<string>(jobResult?.Error);
             Assert.Contains("Search service error", errorMessage);
+            Assert.False(exception.IsCustomerCaused);
+        }
+
+        /// <summary>
+        /// A search parameter evaluation failure must be reported in the job result without exposing internal exception details.
+        /// </summary>
+        [Fact]
+        public async Task GivenEvaluationFailure_WhenProcessingResources_ThenResultContainsSafeError()
+        {
+            // Arrange
+            var url = new Uri("http://example.org/SearchParameter/evaluation-test");
+            var evaluationException = new SearchParameterEvaluationException(url, new InvalidOperationException("Internal evaluation details."));
+            var definition = new ReindexProcessingJobDefinition
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Patient",
+                ResourceCount = new SearchResultReindex { Count = 1, StartResourceSurrogateId = 1, EndResourceSurrogateId = 100 },
+                SearchParameterHash = "patientHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+            var jobInfo = new JobInfo
+            {
+                Id = 1,
+                GroupId = 1,
+                Definition = JsonConvert.SerializeObject(definition),
+                QueueType = (byte)QueueType.Reindex,
+                CreateDate = DateTime.UtcNow,
+                Status = JobStatus.Running,
+            };
+            _searchParameterOperations.GetSearchParameterHash("Patient").Returns(definition.SearchParameterHash);
+            _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(new[] { CreateSearchResultEntry("1", "Patient") }, null, null, new List<Tuple<string, string>>()));
+            _resourceWrapperFactory
+                .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
+                .Do(_ => throw evaluationException);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
+                () => _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            var result = Assert.IsType<ReindexProcessingJobResult>(exception.Error);
+            var persistedResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(JsonConvert.SerializeObject(result));
+            Assert.Equal(evaluationException.Message, persistedResult.Error);
+            Assert.Same(evaluationException, exception.InnerException);
+            Assert.False(exception.IsCustomerCaused);
         }
 
         [Fact]
@@ -374,7 +628,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             _fhirDataStore.BulkUpdateSearchParameterIndicesAsync(
                 Arg.Any<IReadOnlyCollection<ResourceWrapper>>(),
                 Arg.Any<CancellationToken>())
-                .Returns(Task.FromException(new InvalidOperationException("General error during bulk update")));
+                .Returns(Task.FromException<IReadOnlyList<string>>(new InvalidOperationException("General error during bulk update")));
 
             // Expect JobExecutionSoftFailureException to be thrown
             var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
@@ -677,7 +931,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
                 _fhirDataStore.BulkUpdateSearchParameterIndicesAsync(
                     Arg.Any<IReadOnlyCollection<ResourceWrapper>>(),
                     Arg.Any<CancellationToken>())
-                    .Returns(_ => Task.FromException(new OutOfMemoryException("Simulated OOM")));
+                    .Returns(_ => Task.FromException<IReadOnlyList<string>>(new OutOfMemoryException("Simulated OOM")));
             }
 
             var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
