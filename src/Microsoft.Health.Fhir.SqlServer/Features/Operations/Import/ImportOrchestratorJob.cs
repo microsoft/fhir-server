@@ -95,6 +95,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     responseHeaders: new Dictionary<string, StringValues>())
             {
                 IsBackgroundTask = true,
+                Partition = _contextAccessor.RequestContext?.Partition,
             };
             _contextAccessor.RequestContext = fhirRequestContext;
 
@@ -338,6 +339,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     AllowNegativeVersions = coordDefinition.AllowNegativeVersions,
                     EventualConsistency = coordDefinition.EventualConsistency,
                     ErrorContainerName = coordDefinition.ErrorContainerName,
+                    ArtifactPartitionKey = coordDefinition.ArtifactPartitionKey,
                 };
 
                 definitions.Add(importJobPayload);

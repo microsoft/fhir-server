@@ -129,7 +129,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 includeHistory: request.IncludeHistory,
                 includeDeleted: request.IncludeDeleted,
                 smartRequest: smartRequest,
-                authorizedIncludeResourceTypes: _exportSmartScopeAuthorizer.GetAuthorizedIncludeResourceTypes());
+                authorizedIncludeResourceTypes: _exportSmartScopeAuthorizer.GetAuthorizedIncludeResourceTypes(),
+                artifactPartitionKey: ArtifactPartitionKey.Create(_contextAccessor?.RequestContext?.Partition?.Id));
 
             var outcome = await _fhirOperationDataStore.CreateExportJobAsync(jobRecord, cancellationToken);
 

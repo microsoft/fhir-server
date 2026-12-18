@@ -13,6 +13,10 @@ namespace Microsoft.Health.JobManagement
 
         public byte QueueType { get; set; }
 
+        /// <summary>Gets or sets the partition in which this job was enqueued.</summary>
+        /// <remarks>The queue supplies this identifier when reading the job from its database. Null denotes an unpartitioned service.</remarks>
+        public string PartitionId { get; set; }
+
         public JobStatus? Status { get; set; }
 
         public long GroupId { get; set; }

@@ -31,6 +31,7 @@ namespace Microsoft.Health.Fhir.Core.Configs
 
         /// <summary>
         /// Max running task count at the same time.
+        /// Reindex orchestrator jobs do not count toward this per-instance limit.
         /// </summary>
         public short? MaxRunningTaskCount { get; set; }
 

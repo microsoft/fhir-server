@@ -143,6 +143,7 @@ namespace Microsoft.Health.Fhir.Web
 
         private void AddTaskHostingService(IServiceCollection services)
         {
+            services.AddSingleton<IJobPartitionProvider, JobPartitionProvider>();
             services.Add<JobHosting>()
                 .Scoped()
                 .AsSelf();

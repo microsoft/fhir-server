@@ -15,6 +15,7 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
 using Microsoft.Health.Test.Utilities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NSubstitute;
 using Xunit;
 
@@ -150,6 +151,77 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(record.AuthorizedIncludeResourceTypes, deserializedRecord.AuthorizedIncludeResourceTypes);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenSameGroupInDifferentPartitions_WhenCreatingExportRecords_ThenArtifactNamesAreDistinctAndStable(bool customContainer)
+        {
+            // Arrange
+            const string partitionA = "0123456789abcdef0123456789abcdef";
+            const string partitionB = "fedcba9876543210fedcba9876543210";
+            string container = customContainer ? "customer-container" : null;
+            var recordA = CreatePartitionedRecord(partitionA, container);
+            var recordB = CreatePartitionedRecord(partitionB, container);
+            var restoredA = JsonConvert.DeserializeObject<ExportJobRecord>(JsonConvert.SerializeObject(recordA));
+
+            // Act
+            var outputA = TestableExportOrchestratorJob.InvokeCreateExportRecord(recordA, "Patient", long.MaxValue);
+            var outputB = TestableExportOrchestratorJob.InvokeCreateExportRecord(recordB, "Patient", long.MaxValue);
+            var resumedA = TestableExportOrchestratorJob.InvokeCreateExportRecord(restoredA, "Patient", long.MaxValue);
+
+            // Assert
+            Assert.Equal(outputA.StorageAccountContainerName, resumedA.StorageAccountContainerName);
+            Assert.Equal(outputA.ExportFormat, resumedA.ExportFormat);
+            if (customContainer)
+            {
+                Assert.Equal(container, outputA.StorageAccountContainerName);
+                Assert.Equal(container, outputB.StorageAccountContainerName);
+                Assert.NotEqual(outputA.ExportFormat, outputB.ExportFormat);
+                Assert.Contains(partitionA, outputA.ExportFormat);
+            }
+            else
+            {
+                Assert.NotEqual(outputA.StorageAccountContainerName, outputB.StorageAccountContainerName);
+                Assert.InRange(outputA.StorageAccountContainerName.Length, 3, 63);
+                Assert.Matches("^[a-z0-9]+(?:-[a-z0-9]+)*$", outputA.StorageAccountContainerName);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenLegacyExport_WhenResumed_ThenOriginalArtifactNamesAreUsed(bool customContainer)
+        {
+            // Arrange
+            var record = CreatePartitionedRecord(null, customContainer ? "customer-container" : null);
+            var legacyDefinition = JObject.FromObject(record);
+            legacyDefinition.Remove("artifactPartitionKey");
+            var restored = legacyDefinition.ToObject<ExportJobRecord>();
+
+            // Act
+            var output = TestableExportOrchestratorJob.InvokeCreateExportRecord(restored, "Patient", 42);
+
+            // Assert
+            Assert.Equal(customContainer ? "customer-container" : "export-42", output.StorageAccountContainerName);
+            Assert.Equal(
+                customContainer ? $"{ExportFormatTags.Timestamp}-42/{ExportFormatTags.ResourceName}-{ExportFormatTags.Id}" : $"{ExportFormatTags.ResourceName}-{ExportFormatTags.Id}",
+                output.ExportFormat);
+        }
+
+        private static ExportJobRecord CreatePartitionedRecord(string partitionKey, string container)
+        {
+            return new ExportJobRecord(
+                new Uri("http://localhost/$export"),
+                ExportJobType.All,
+                ExportFormatTags.ResourceName,
+                resourceType: "Patient",
+                filters: null,
+                hash: "hash",
+                rollingFileSizeInMB: 64,
+                storageAccountContainerName: container,
+                artifactPartitionKey: partitionKey);
+        }
+
         private static ExportJobRecord CreateRecord(string resourceType)
         {
             return new ExportJobRecord(
@@ -177,9 +249,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
                 ValidateResourceTypes(searchService, resourceTypes, record);
             }
 
-            public static ExportJobRecord InvokeCreateExportRecord(ExportJobRecord record, string resourceType)
+            public static ExportJobRecord InvokeCreateExportRecord(ExportJobRecord record, string resourceType, long groupId = 1)
             {
-                return CreateExportRecord(record, groupId: 1, resourceType: resourceType);
+                return CreateExportRecord(record, groupId: groupId, resourceType: resourceType);
             }
         }
     }

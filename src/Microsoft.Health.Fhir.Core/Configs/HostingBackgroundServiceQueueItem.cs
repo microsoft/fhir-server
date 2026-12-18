@@ -21,6 +21,7 @@ public class HostingBackgroundServiceQueueItem
 
     /// <summary>
     /// Gets or sets the max running task count at the same time for this queue type.
+    /// Reindex orchestrator jobs do not count toward this per-instance limit.
     /// </summary>
     public short? MaxRunningTaskCount { get; set; }
 }

@@ -81,6 +81,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     responseHeaders: new Dictionary<string, StringValues>())
             {
                 IsBackgroundTask = true,
+                Partition = _contextAccessor.RequestContext?.Partition,
             };
 
             _contextAccessor.RequestContext = fhirRequestContext;
@@ -97,7 +98,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.
                 IImportErrorStore importErrorStore;
-                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id);
+                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id, definition.ArtifactPartitionKey);
 
                 if (string.IsNullOrEmpty(definition.ErrorContainerName))
                 {
@@ -253,9 +254,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private static string GetErrorFileName(string resourceType, long groupId, long jobId)
+        private static string GetErrorFileName(string resourceType, long groupId, long jobId, string artifactPartitionKey)
         {
-            return $"{resourceType}{groupId}_{jobId}.ndjson"; // jobId instead of surrogate id
+            return artifactPartitionKey == null
+                ? $"{resourceType}{groupId}_{jobId}.ndjson"
+                : $"partition-{artifactPartitionKey}/{resourceType}{groupId}_{jobId}.ndjson";
         }
     }
 }

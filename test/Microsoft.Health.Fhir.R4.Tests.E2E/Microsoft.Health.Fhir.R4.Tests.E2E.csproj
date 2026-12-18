@@ -29,6 +29,7 @@
     <PackageReference Include="Azure.Containers.ContainerRegistry" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.Azure.ContainerRegistry" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="Microsoft.Health.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Health.Test.Utilities" />
     <PackageReference Include="xunit.v3.mtp-v2" />
