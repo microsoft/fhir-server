@@ -1043,15 +1043,14 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         [InlineData("2024-06-01T12:34:56.1200000+05:30")]
         [InlineData("2024-06-01T12:34:56-00:00")]
         [InlineData("2024-06-01")]
-        public void GivenInstant_WhenNormalized_ThenMatchesFirelyAndIsIdempotent(string input)
+        public void GivenInstant_WhenParsedAndFormatted_ThenMatchesFirely(string input)
         {
             var instant = PrimitiveTypeConverter.ConvertTo<DateTimeOffset>(input);
             string expected = PrimitiveTypeConverter.ConvertTo<string>(instant);
 
-            string actual = ImportInstant.Normalize(input);
+            string actual = ImportInstant.Format(ImportInstant.Parse(input));
 
             Assert.Equal(expected, actual);
-            Assert.Same(actual, ImportInstant.Normalize(actual));
         }
 
         [Theory]
@@ -1089,8 +1088,8 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.True(result.IndexOf("meta") < result.IndexOf("contained"));
             Assert.False(result["meta"].AsObject().ContainsKey("_lastUpdated"));
             Assert.Equal(keepVersion, result["meta"].AsObject().ContainsKey("_versionId"));
-            Assert.Equal("2020-01-02T03:04:05.1234567+00:00", result["contained"][0]["meta"]["lastUpdated"].GetValue<string>());
-            Assert.Equal("2020-01-02T03:04:05.1234566+00:00", result["contained"][0]["issued"].GetValue<string>());
+            Assert.Equal("2020-01-02T03:04:05.1234567Z", result["contained"][0]["meta"]["lastUpdated"].GetValue<string>());
+            Assert.Equal("2020-01-02T03:04:05.12345665Z", result["contained"][0]["issued"].GetValue<string>());
         }
 
         [Theory]
@@ -1151,51 +1150,45 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         }
 
         [Fact]
-        public void GivenObservationWithExtensions_WhenImported_ThenOnlyInstantsAreNormalized()
+        public void GivenObservationWithExtensions_WhenImported_ThenTemporalStringsArePreserved()
         {
             const string json = """
                 {"resourceType":"Observation","id":"o","status":"final","code":{"text":"test"},
                  "issued":"2020-01-02T03:04:05Z","effectiveDateTime":"2020-01-02T03:04:05Z",
                  "extension":[{"url":"http://example.org/a","valueInstant":"2020-01-02T03:04:05Z"},
-                              {"url":"http://example.org/b","extension":[{"url":"child","valueInstant":"2020-01-02T03:04:05Z"}]}],
+                              {"url":"http://example.org/b","extension":[{"url":"child","valueInstant":"2020-01-02T03:04:05Z"}]},
+                              {"url":"http://example.org/date","valueDate":"2020-01"},
+                              {"url":"http://example.org/time","valueTime":"03:04:05.120"}],
                  "_status":{"extension":[{"url":"http://example.org/c","valueInstant":"2020-01-02T03:04:05Z"}]}}
                 """;
-            var result = ParseWithBoth(json);
-            const string expected = "2020-01-02T03:04:05+00:00";
-            Assert.Equal(expected, result["issued"].GetValue<string>());
-            Assert.Equal("2020-01-02T03:04:05Z", result["effectiveDateTime"].GetValue<string>());
-            Assert.Equal(expected, result["extension"][0]["valueInstant"].GetValue<string>());
-            Assert.Equal(expected, result["extension"][1]["extension"][0]["valueInstant"].GetValue<string>());
-            Assert.Equal(expected, result["_status"]["extension"][0]["valueInstant"].GetValue<string>());
+            AssertPreservedExceptRootMeta(json);
         }
 
 #if !Stu3
         [Fact]
-        public void GivenDocumentReference_WhenImported_ThenDateIsAnInstant()
+        public void GivenDocumentReference_WhenImported_ThenDateIsPreserved()
         {
             const string json = """
                 {"resourceType":"DocumentReference","id":"d","status":"current","date":"2020-01-02T03:04:05.120Z",
                  "content":[{"attachment":{"url":"https://example.org/doc"}}]}
                 """;
-            Assert.Equal("2020-01-02T03:04:05.12+00:00", ParseWithBoth(json)["date"].GetValue<string>());
+            AssertPreservedExceptRootMeta(json);
         }
 #endif
 
         [Fact]
-        public void GivenBundle_WhenImported_ThenResponseAndResourceInstantsAreNormalized()
+        public void GivenBundle_WhenImported_ThenResponseAndResourceInstantsArePreserved()
         {
             const string json = """
                 {"resourceType":"Bundle","id":"b","type":"batch-response","entry":[{
                   "response":{"status":"200","lastModified":"2020-01-02T03:04:05Z"},
                   "resource":{"resourceType":"Observation","id":"o","status":"final","code":{"text":"test"},"issued":"2020-01-02T03:04:05Z"}}]}
                 """;
-            var entry = ParseWithBoth(json)["entry"][0];
-            Assert.Equal("2020-01-02T03:04:05+00:00", entry["response"]["lastModified"].GetValue<string>());
-            Assert.Equal("2020-01-02T03:04:05+00:00", entry["resource"]["issued"].GetValue<string>());
+            AssertPreservedExceptRootMeta(json);
         }
 
         [Fact]
-        public void GivenBundleSignature_WhenImported_ThenSignatureInstantIsNormalized()
+        public void GivenBundleSignature_WhenImported_ThenSignatureInstantIsPreserved()
         {
 #if Stu3
             const string signer = "whoReference";
@@ -1208,28 +1201,26 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                   "{{{signer}}}":{"reference":"Practitioner/pr1"},
                   "when":"2020-01-02T03:04:05.120Z"}}
                 """;
-            Assert.Equal("2020-01-02T03:04:05.12+00:00", ParseWithBoth(json)["signature"]["when"].GetValue<string>());
+            AssertPreservedExceptRootMeta(json);
         }
 
         [Fact]
-        public void GivenRecursiveParameters_WhenImported_ThenNestedChoiceIsNormalized()
+        public void GivenRecursiveParameters_WhenImported_ThenNestedInstantIsPreserved()
         {
             const string json = """
                 {"resourceType":"Parameters","id":"params","parameter":[{"name":"outer","part":[{"name":"middle",
                   "part":[{"name":"inner","valueInstant":"2020-01-02T03:04:05Z"}]}]}]}
                 """;
-            var part = ParseWithBoth(json)["parameter"][0]["part"][0]["part"][0];
-            Assert.Equal("2020-01-02T03:04:05+00:00", part["valueInstant"].GetValue<string>());
+            AssertPreservedExceptRootMeta(json);
         }
 
-        private JsonObject ParseWithBoth(string json)
+        private void AssertPreservedExceptRootMeta(string json)
         {
-            JsonObject expected = JsonNode.Parse(_firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad).ResourceWrapper.RawResource.Data).AsObject();
+            JsonObject expected = JsonNode.Parse(json).AsObject();
             JsonObject actual = JsonNode.Parse(_ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad).ResourceWrapper.RawResource.Data).AsObject();
             expected.Remove("meta");
             actual.Remove("meta");
             Assert.True(JsonNode.DeepEquals(expected, actual), actual.ToJsonString());
-            return actual;
         }
 
         // Documented validation difference: Firely coerces date-only Observation.issued ("2024-01-15")

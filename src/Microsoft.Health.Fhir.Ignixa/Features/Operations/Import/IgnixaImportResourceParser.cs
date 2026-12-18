@@ -151,8 +151,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 }
             }
 
-            // Native JSON preserves the input spelling of instants, but stored JSON must match Firely's serialization.
-            _schemaContext.ImportInstants.Normalize(root, resourceType);
             resource.InvalidateCaches();
             IElement element = resource.ToElement(_schemaContext.Schema);
             bool isDeleted = IsSoftDeleted(element);
@@ -173,6 +171,9 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 element = resource.ToElement(_schemaContext.Schema);
             }
 
+            // ImportInstant.Format matches Firely for root meta.lastUpdated. To avoid walking each JSON tree,
+            // we keep other instants verbatim from NDJSON. Firely's POCO round-trip changes Z to +00:00
+            // and trims trailing fractional zeros. Both forms represent the same FHIR instant.
             string serializedJson = resource.SerializeToString();
             var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
 
