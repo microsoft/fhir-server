@@ -4,8 +4,10 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Hl7.Fhir.Serialization;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security;
@@ -18,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
@@ -25,6 +28,7 @@ using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa.Features.Search;
 using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
@@ -80,10 +84,6 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
                 ResourceIdPolicy.Standard);
         }
 
-        // Documented serialization difference: Firely formats meta.lastUpdated with 3 fractional digits
-        // (e.g. "2026-01-02T03:04:05.123+00:00"), whereas Ignixa's ResourceJsonNode.SerializeToString()
-        // writes 7 fractional digits (e.g. "2026-01-02T03:04:05.1230000+00:00"). Both represent the
-        // exact same instant and produce identical ImportResource metadata and remaining JSON.
         [Fact]
         public void GivenValidResource_WhenParsed_ThenProvidersProduceEquivalentImportMetadata()
         {
@@ -119,11 +119,7 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             string firelyLastUpdated = firelyJson["meta"]["lastUpdated"].GetValue<string>();
             string ignixaLastUpdated = ignixaJson["meta"]["lastUpdated"].GetValue<string>();
             Assert.Equal("2026-01-02T03:04:05.123+00:00", firelyLastUpdated);
-            Assert.Equal("2026-01-02T03:04:05.1230000+00:00", ignixaLastUpdated);
-            Assert.Equal(DateTimeOffset.Parse(firelyLastUpdated), DateTimeOffset.Parse(ignixaLastUpdated));
-
-            firelyJson["meta"]["lastUpdated"] = "<normalized>";
-            ignixaJson["meta"]["lastUpdated"] = "<normalized>";
+            Assert.Equal(firelyLastUpdated, ignixaLastUpdated);
             Assert.True(JsonNode.DeepEquals(firelyJson, ignixaJson));
         }
 
@@ -972,6 +968,19 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad));
         }
 
+        [Theory]
+        [InlineData("2024-06-30T23:59:60Z", typeof(FormatException))]
+        [InlineData("0001-01-01T00:00:00+01:00", typeof(ArgumentOutOfRangeException))]
+        public void GivenUnrepresentableLastUpdated_WhenParsedOnInitialLoad_ThenBothProvidersReject(string lastUpdated, Type ignixaException)
+        {
+            string json = $$"""
+                {"resourceType":"Patient","id":"p","meta":{"lastUpdated":"{{lastUpdated}}"} }
+                """;
+
+            Assert.Throws<Hl7.Fhir.ElementModel.StructuralTypeException>(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+            Assert.Throws(ignixaException, () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+        }
+
         [Fact]
         public void GivenMalformedJson_WhenParsed_ThenIgnixaNormalizesToFormatExceptionWithInnerException()
         {
@@ -985,36 +994,242 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.IsAssignableFrom<System.Text.Json.JsonException>(formatException.InnerException);
         }
 
-        // Documented serialization difference: both providers parse the exact same LastModified
-        // DateTimeOffset (+02:00 offset, truncated to millisecond precision), but Firely serializes
-        // meta.lastUpdated preserving the +02:00 offset with 3 fractional digits ("2024-06-01T12:34:56.789+02:00")
-        // whereas Ignixa's ResourceJsonNode.Meta.LastUpdatedOffset normalizes the serialized instant to UTC
-        // with 7 fractional digits ("2024-06-01T10:34:56.7890000+00:00"). Both represent the exact same instant.
-        [Fact]
-        public void GivenNonUtcMetaLastUpdated_WhenParsedOnIncrementalLoad_ThenFirelyPreservesOffsetAndIgnixaNormalizesToUtc()
+        [Theory]
+        [InlineData("Z")]
+        [InlineData("+00:00")]
+        [InlineData("-00:00")]
+        [InlineData(".000Z")]
+        [InlineData(".120+05:30")]
+        [InlineData(".789123+02:00")]
+        [InlineData(".1234567-04:00")]
+        [InlineData(".12345665Z")]
+        [InlineData(".99999999Z")]
+        public void GivenLastUpdated_WhenImported_ThenSerializationOffsetAndPointIndexMatchFirely(string suffix)
+        {
+            string json = $$"""
+                {"resourceType":"Patient","id":"patient-tz","meta":{"versionId":"2","lastUpdated":"2024-06-01T12:34:56{{suffix}}"} }
+                """;
+            var definitions = Substitute.For<ISupportedSearchParameterDefinitionManager>();
+            definitions.GetSearchParameters("Patient").Returns(new[]
+            {
+                new SearchParameterInfo("lastUpdated", SearchParameterNames.LastUpdated, SearchParamType.Date, SearchParameterNames.LastUpdatedUri, expression: "Resource.meta.lastUpdated"),
+            });
+            var schema = new IgnixaSchemaContext(new VersionSpecificModelInfoProvider());
+            var indexer = new IgnixaElementSearchIndexer(definitions, schema, Substitute.For<ICodeSystemResolver>(), _requestContextAccessor, NullLoggerFactory.Instance);
+            var parser = new IgnixaImportResourceParser(schema, indexer, _compartmentIndexer, _searchParameterDefinitionManager, _requestContextAccessor, _claimsExtractor, ResourceIdPolicy.Standard);
+            using var clock = Mock.Property(() => ClockResolver.TimeProvider, new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+
+            foreach (var mode in new[] { ImportMode.InitialLoad, ImportMode.IncrementalLoad })
+            {
+                ResourceWrapper expected = _firelyParser.Parse(0, 0, json.Length, json, mode).ResourceWrapper;
+                ResourceWrapper actual = parser.Parse(0, 0, json.Length, json, mode).ResourceWrapper;
+
+                Assert.Equal(expected.LastModified, actual.LastModified);
+                Assert.Equal(expected.LastModified.Offset, actual.LastModified.Offset);
+                Assert.Equal(
+                    JsonNode.Parse(expected.RawResource.Data)["meta"]["lastUpdated"].GetValue<string>(),
+                    JsonNode.Parse(actual.RawResource.Data)["meta"]["lastUpdated"].GetValue<string>());
+                var entry = Assert.Single(actual.SearchIndices, e => e.SearchParameter.Code == SearchParameterNames.LastUpdated);
+                var point = Assert.IsType<DateTimeSearchValue>(entry.Value);
+                Assert.Equal(expected.LastModified, point.Start);
+                Assert.Equal(point.Start, point.End);
+            }
+        }
+
+        [Theory]
+        [InlineData("2024-06-01T12:34:56.12345665Z")]
+        [InlineData("2024-06-01T12:34:56.12345675-04:00")]
+        [InlineData("2024-12-31T23:59:59.99999999Z")]
+        [InlineData("2024-06-01T12:34:56.1200000+05:30")]
+        [InlineData("2024-06-01T12:34:56-00:00")]
+        [InlineData("2024-06-01")]
+        public void GivenInstant_WhenNormalized_ThenMatchesFirelyAndIsIdempotent(string input)
+        {
+            var instant = PrimitiveTypeConverter.ConvertTo<DateTimeOffset>(input);
+            string expected = PrimitiveTypeConverter.ConvertTo<string>(instant);
+
+            string actual = ImportInstant.Normalize(input);
+
+            Assert.Equal(expected, actual);
+            Assert.Same(actual, ImportInstant.Normalize(actual));
+        }
+
+        [Theory]
+        [InlineData("fi-FI")]
+        [InlineData("th-TH")]
+        public void GivenNonInvariantCulture_WhenFormattingInstant_ThenUsesGregorianIsoFormat(string culture)
+        {
+            var previous = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+                var value = new DateTimeOffset(2024, 6, 1, 12, 34, 56, 120, TimeSpan.Zero);
+                Assert.Equal("2024-06-01T12:34:56.12+00:00", value.ToInstantString());
+                Assert.Equal(value.ToInstantString(), ImportInstant.Format(value));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previous;
+            }
+        }
+
+        [Theory]
+        [InlineData(ImportMode.InitialLoad, false)]
+        [InlineData(ImportMode.IncrementalLoad, true)]
+        public void GivenContainedBeforeMeta_WhenImported_ThenOnlyRootMetadataIsReplaced(ImportMode mode, bool keepVersion)
         {
             const string json = """
-                {
-                  "resourceType":"Patient",
-                  "id":"patient-tz",
-                  "meta":{"versionId":"2","lastUpdated":"2024-06-01T12:34:56.789123+02:00"}
-                }
+                {"resourceType":"Patient","id":"p",
+                 "contained":[{"resourceType":"Observation","id":"o","status":"final","code":{"text":"test"},
+                   "meta":{"lastUpdated":"2020-01-02T03:04:05.1234567Z"},"issued":"2020-01-02T03:04:05.12345665Z"}],
+                 "meta":{"versionId":"2","_versionId":{"id":"v"},"lastUpdated":"2020-01-02T03:04:05.120Z","_lastUpdated":{"id":"t"}}}
                 """;
+            JsonObject result = JsonNode.Parse(_ignixaParser.Parse(0, 0, json.Length, json, mode).ResourceWrapper.RawResource.Data).AsObject();
 
-            ImportResource firely = _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
-            ImportResource ignixa = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+            Assert.True(result.IndexOf("meta") < result.IndexOf("contained"));
+            Assert.False(result["meta"].AsObject().ContainsKey("_lastUpdated"));
+            Assert.Equal(keepVersion, result["meta"].AsObject().ContainsKey("_versionId"));
+            Assert.Equal("2020-01-02T03:04:05.1234567+00:00", result["contained"][0]["meta"]["lastUpdated"].GetValue<string>());
+            Assert.Equal("2020-01-02T03:04:05.1234566+00:00", result["contained"][0]["issued"].GetValue<string>());
+        }
 
-            Assert.Equal(firely.ResourceWrapper.LastModified, ignixa.ResourceWrapper.LastModified);
-            Assert.Equal(TimeSpan.FromHours(2), firely.ResourceWrapper.LastModified.Offset);
-            Assert.Equal(TimeSpan.FromHours(2), ignixa.ResourceWrapper.LastModified.Offset);
+        [Theory]
+        [InlineData("meta", false)]
+        [InlineData("meta", true)]
+        [InlineData("_id", false)]
+        [InlineData("_id", true)]
+        [InlineData("_versionId", true)]
+        public void GivenExtensionBeforeMetadata_WhenImported_ThenFirstSerializedMetadataValuesBelongToRoot(string location, bool supplied)
+        {
+#if R4B
+            // R4B excludes Meta from Extension.value[x].
+            var extension = JsonNode.Parse("""[{"url":"http://example.org/meta","valueString":"retained"}]""");
+#else
+            var extension = JsonNode.Parse("""
+                [{"url":"http://example.org/meta","valueMeta":{"versionId":"7","lastUpdated":"2020-01-01T00:00:00Z"}}]
+                """);
+#endif
+            var root = new JsonObject { ["resourceType"] = "Patient", ["id"] = "p" };
+            var meta = new JsonObject();
+            if (location == "_id")
+            {
+                root["_id"] = new JsonObject { ["extension"] = extension };
+            }
+            else if (location == "_versionId")
+            {
+                meta["_versionId"] = new JsonObject { ["extension"] = extension };
+            }
+            else
+            {
+                meta["extension"] = extension;
+            }
 
-            JsonNode firelyJson = JsonNode.Parse(firely.ResourceWrapper.RawResource.Data);
-            JsonNode ignixaJson = JsonNode.Parse(ignixa.ResourceWrapper.RawResource.Data);
-            string firelyLastUpdated = firelyJson["meta"]["lastUpdated"].GetValue<string>();
-            string ignixaLastUpdated = ignixaJson["meta"]["lastUpdated"].GetValue<string>();
-            Assert.Equal("2024-06-01T12:34:56.789+02:00", firelyLastUpdated);
-            Assert.Equal("2024-06-01T10:34:56.7890000+00:00", ignixaLastUpdated);
-            Assert.Equal(DateTimeOffset.Parse(firelyLastUpdated), DateTimeOffset.Parse(ignixaLastUpdated));
+            if (supplied)
+            {
+                meta["versionId"] = "2";
+                meta["lastUpdated"] = "2024-01-01T00:00:00Z";
+            }
+
+            if (meta.Count > 0)
+            {
+                root["meta"] = meta;
+            }
+
+            string json = root.ToJsonString();
+            string raw = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad).ResourceWrapper.RawResource.Data;
+            var result = JsonNode.Parse(raw);
+            var retained = location == "_versionId" ? result["meta"]["_versionId"] : result[location];
+            Assert.Equal("http://example.org/meta", retained["extension"][0]["url"].GetValue<string>());
+            int extensionIndex = raw.IndexOf("\"extension\":", StringComparison.Ordinal);
+            foreach (string name in new[] { "versionId", "lastUpdated" })
+            {
+                string prefix = $"\"{name}\":\"";
+                int first = raw.IndexOf(prefix, StringComparison.Ordinal);
+                Assert.InRange(first, 0, extensionIndex - 1);
+                Assert.StartsWith($"{prefix}{result["meta"][name]}\"", raw[first..], StringComparison.Ordinal);
+            }
+        }
+
+        [Fact]
+        public void GivenObservationWithExtensions_WhenImported_ThenOnlyInstantsAreNormalized()
+        {
+            const string json = """
+                {"resourceType":"Observation","id":"o","status":"final","code":{"text":"test"},
+                 "issued":"2020-01-02T03:04:05Z","effectiveDateTime":"2020-01-02T03:04:05Z",
+                 "extension":[{"url":"http://example.org/a","valueInstant":"2020-01-02T03:04:05Z"},
+                              {"url":"http://example.org/b","extension":[{"url":"child","valueInstant":"2020-01-02T03:04:05Z"}]}],
+                 "_status":{"extension":[{"url":"http://example.org/c","valueInstant":"2020-01-02T03:04:05Z"}]}}
+                """;
+            var result = ParseWithBoth(json);
+            const string expected = "2020-01-02T03:04:05+00:00";
+            Assert.Equal(expected, result["issued"].GetValue<string>());
+            Assert.Equal("2020-01-02T03:04:05Z", result["effectiveDateTime"].GetValue<string>());
+            Assert.Equal(expected, result["extension"][0]["valueInstant"].GetValue<string>());
+            Assert.Equal(expected, result["extension"][1]["extension"][0]["valueInstant"].GetValue<string>());
+            Assert.Equal(expected, result["_status"]["extension"][0]["valueInstant"].GetValue<string>());
+        }
+
+#if !Stu3
+        [Fact]
+        public void GivenDocumentReference_WhenImported_ThenDateIsAnInstant()
+        {
+            const string json = """
+                {"resourceType":"DocumentReference","id":"d","status":"current","date":"2020-01-02T03:04:05.120Z",
+                 "content":[{"attachment":{"url":"https://example.org/doc"}}]}
+                """;
+            Assert.Equal("2020-01-02T03:04:05.12+00:00", ParseWithBoth(json)["date"].GetValue<string>());
+        }
+#endif
+
+        [Fact]
+        public void GivenBundle_WhenImported_ThenResponseAndResourceInstantsAreNormalized()
+        {
+            const string json = """
+                {"resourceType":"Bundle","id":"b","type":"batch-response","entry":[{
+                  "response":{"status":"200","lastModified":"2020-01-02T03:04:05Z"},
+                  "resource":{"resourceType":"Observation","id":"o","status":"final","code":{"text":"test"},"issued":"2020-01-02T03:04:05Z"}}]}
+                """;
+            var entry = ParseWithBoth(json)["entry"][0];
+            Assert.Equal("2020-01-02T03:04:05+00:00", entry["response"]["lastModified"].GetValue<string>());
+            Assert.Equal("2020-01-02T03:04:05+00:00", entry["resource"]["issued"].GetValue<string>());
+        }
+
+        [Fact]
+        public void GivenBundleSignature_WhenImported_ThenSignatureInstantIsNormalized()
+        {
+#if Stu3
+            const string signer = "whoReference";
+#else
+            const string signer = "who";
+#endif
+            const string json = $$$"""
+                {"resourceType":"Bundle","id":"b","type":"collection","signature":{
+                  "type":[{"system":"urn:iso-astm:E1762-95:2013","code":"1.2.840.10065.1.12.1.1"}],
+                  "{{{signer}}}":{"reference":"Practitioner/pr1"},
+                  "when":"2020-01-02T03:04:05.120Z"}}
+                """;
+            Assert.Equal("2020-01-02T03:04:05.12+00:00", ParseWithBoth(json)["signature"]["when"].GetValue<string>());
+        }
+
+        [Fact]
+        public void GivenRecursiveParameters_WhenImported_ThenNestedChoiceIsNormalized()
+        {
+            const string json = """
+                {"resourceType":"Parameters","id":"params","parameter":[{"name":"outer","part":[{"name":"middle",
+                  "part":[{"name":"inner","valueInstant":"2020-01-02T03:04:05Z"}]}]}]}
+                """;
+            var part = ParseWithBoth(json)["parameter"][0]["part"][0]["part"][0];
+            Assert.Equal("2020-01-02T03:04:05+00:00", part["valueInstant"].GetValue<string>());
+        }
+
+        private JsonObject ParseWithBoth(string json)
+        {
+            JsonObject expected = JsonNode.Parse(_firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad).ResourceWrapper.RawResource.Data).AsObject();
+            JsonObject actual = JsonNode.Parse(_ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad).ResourceWrapper.RawResource.Data).AsObject();
+            expected.Remove("meta");
+            actual.Remove("meta");
+            Assert.True(JsonNode.DeepEquals(expected, actual), actual.ToJsonString());
+            return actual;
         }
 
         // Documented validation difference: Firely coerces date-only Observation.issued ("2024-01-15")

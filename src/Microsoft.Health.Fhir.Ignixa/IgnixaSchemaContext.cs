@@ -11,6 +11,7 @@ using Ignixa.Specification.Generated;
 using Ignixa.Validation.Abstractions;
 using Ignixa.Validation.Schema;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 
 namespace Microsoft.Health.Fhir.Ignixa
 {
@@ -22,6 +23,7 @@ namespace Microsoft.Health.Fhir.Ignixa
     {
         private readonly FrozenSet<string> _concreteResourceTypes;
         private readonly CachedValidationSchemaResolver _validationSchemaResolver;
+        private readonly Lazy<ImportInstantMap> _importInstants;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaSchemaContext"/> class.
@@ -32,6 +34,7 @@ namespace Microsoft.Health.Fhir.Ignixa
             ArgumentNullException.ThrowIfNull(modelInfoProvider);
 
             Schema = GetSchemaProvider(modelInfoProvider.Version);
+            _importInstants = new Lazy<ImportInstantMap>(() => new ImportInstantMap(Schema));
             _concreteResourceTypes = modelInfoProvider.GetResourceTypeNames()
                 .Where(name => Schema.GetTypeDefinition(name) is { Info.IsResource: true, Info.IsAbstract: false })
                 .ToFrozenSet(StringComparer.Ordinal);
@@ -43,6 +46,8 @@ namespace Microsoft.Health.Fhir.Ignixa
         /// Gets the generated Ignixa schema for the current FHIR version, including reference metadata.
         /// </summary>
         public IFhirSchemaProvider Schema { get; }
+
+        internal ImportInstantMap ImportInstants => _importInstants.Value;
 
         /// <summary>
         /// Gets the cached <see cref="ValidationSchema"/> for the specified FHIR resource type, or <c>null</c> if none exists.

@@ -15,6 +15,7 @@ using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
 using Microsoft.Health.Fhir.ValueSets;
 using CoreSearchIndexEntry = Microsoft.Health.Fhir.Core.Features.Search.SearchIndexEntry;
 using CoreSearchParamInfo = Microsoft.Health.Fhir.Core.Models.SearchParameterInfo;
@@ -132,7 +133,7 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Search
                     {
                         var entry = new CoreSearchIndexEntry(
                             param,
-                            new CoreValues.DateTimeSearchValue(PartialDateTime.Parse(lastUpdated)));
+                            new CoreValues.DateTimeSearchValue(ImportInstant.Parse(lastUpdated)));
                         if (seen.Add(entry))
                         {
                             results.Add(entry);

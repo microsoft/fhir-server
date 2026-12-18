@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using EnsureThat;
 using Ignixa.Abstractions;
 using Ignixa.FhirPath.Evaluation;
@@ -101,15 +102,19 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             ValidateResource(initialElement, resourceType);
             CheckConditionalReferenceInResource(initialElement, importMode);
 
-            bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || resource.Meta.LastUpdatedOffset == null;
-            DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : resource.Meta.LastUpdatedOffset.Value;
+            DateTimeOffset? inputLastUpdated = resource.Meta.LastUpdated is string value ? ImportInstant.Parse(value) : null;
+            bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || inputLastUpdated == null;
+            DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : inputLastUpdated.Value;
             var truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
             if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
             {
                 throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
             }
 
-            resource.Meta.LastUpdatedOffset = truncatedLastUpdated;
+            resource.Meta.LastUpdated = ImportInstant.Format(truncatedLastUpdated);
+            JsonObject root = ((IMutableJsonNode)resource).MutableNode;
+            JsonObject meta = root["meta"].AsObject();
+            meta.Remove("_lastUpdated");
 
             bool keepVersion = true;
             string versionId = resource.Meta.VersionId;
@@ -117,9 +122,31 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
             {
                 versionId = "1";
                 resource.Meta.VersionId = versionId;
+                meta.Remove("_versionId");
                 keepVersion = false;
             }
 
+            // SQL reads the first textual versionId and lastUpdated, even inside valueMeta extensions.
+            if (meta.IndexOf("versionId") != 0 || meta.IndexOf("lastUpdated") != 1)
+            {
+                meta.Remove("versionId", out JsonNode version);
+                meta.Remove("lastUpdated", out JsonNode updated);
+                meta.Insert(0, "versionId", version);
+                meta.Insert(1, "lastUpdated", updated);
+            }
+
+            int metaIndex = root.IndexOf("meta");
+            for (int i = 0; i < metaIndex; i++)
+            {
+                if (root.GetAt(i).Value is JsonObject or JsonArray)
+                {
+                    root.Remove("meta");
+                    root.Insert(i, "meta", meta);
+                    break;
+                }
+            }
+
+            _schemaContext.ImportInstants.Normalize(root, resourceType);
             resource.InvalidateCaches();
             IElement element = resource.ToElement(_schemaContext.Schema);
             bool isDeleted = IsSoftDeleted(element);
