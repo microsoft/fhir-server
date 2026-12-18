@@ -21,8 +21,9 @@ using Xunit;
 namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 {
     /// <summary>
-    /// Loads SQL partition caches from real partition databases through one application connection string, using
-    /// database-qualified names. Skipped when the server doesn't allow cross-database queries.
+    /// Loads SQL partition caches from real databases through one application connection string. Tests reading partition
+    /// databases use database-qualified names and are skipped when the server doesn't allow cross-database queries (as on
+    /// Azure SQL Database in CI); tests reading the application database always run.
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Caching)]
@@ -102,30 +103,54 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             Assert.Equal([("dbo.ReferenceSearchParam", "ReferenceResourceId", (short)20, (short)2, (short?)3)], beta.Stats);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenTheCheckIsOn_WhenLoaded_ThenOnlySearchParametersSkewedAboveTheThresholdAreFound(bool async)
+        {
+            SkewedSearchParameterCache cache = CreateSkewedSearchParameterCache(skewThreshold: 30);
+
+            SkewedSearchParameters skewed = async ? await cache.GetAsync(partition: null) : cache.Get(partition: null);
+
+            // Parameter 1 is skewed above 30, for two resource types. Skews at the threshold or unknown don't count, nor do a
+            // reference-type filtered statistic or a statistic that isn't on a search parameter.
+            Assert.True(skewed.Contains("http://app/skewed"));
+            Assert.False(skewed.Contains("http://app/even"));
+            Assert.False(skewed.Contains("http://app/at-threshold"));
+            Assert.False(skewed.Contains("http://app/no-skew"));
+            Assert.False(skewed.Contains("http://app/reference-type-filtered"));
+        }
+
+        [Fact]
+        public async Task GivenTheCheckIsOnAndNoStatisticIsAboveTheThreshold_WhenLoaded_ThenNothingIsSkewed()
+        {
+            SkewedSearchParameterCache cache = CreateSkewedSearchParameterCache(skewThreshold: 1000);
+
+            Assert.Same(SkewedSearchParameters.None, await cache.GetAsync(partition: null));
+        }
+
         [Fact]
         public async Task GivenSkewedStatisticsInEachPartitionDatabase_WhenLoaded_ThenEachPartitionSeesOnlyItsOwnSkewedSearchParameters()
         {
             Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
-            var cache = new SkewedSearchParameterCache(
-                _connectionBuilder,
-                new FhirSqlServerConfiguration { EnableQueryPlanReuseChecker = true, QueryPlanReuseCheckerSkewThreshold = 30 },
-                Options.Create(new SqlServerDataStoreConfiguration()),
-                NullLogger<SkewedSearchParameterCache>.Instance);
+            SkewedSearchParameterCache cache = CreateSkewedSearchParameterCache(skewThreshold: 30);
 
             SkewedSearchParameters alpha = await cache.GetAsync(_alpha);
             SkewedSearchParameters beta = cache.Get(_beta);
 
-            // Each database has the same search parameter IDs; only parameter 1 is skewed above 30 (for two resource types), and
-            // the URL comes from that database. Skews at the threshold or unknown don't count, nor do other statistic names.
+            // Each database has the same search parameter IDs; the URLs come from the partition's own database.
             Assert.True(alpha.Contains("http://alpha/skewed"));
-            Assert.False(alpha.Contains("http://alpha/even"));
-            Assert.False(alpha.Contains("http://alpha/at-threshold"));
-            Assert.False(alpha.Contains("http://alpha/no-skew"));
-            Assert.False(alpha.Contains("http://alpha/reference-type-filtered"));
             Assert.False(alpha.Contains("http://beta/skewed"));
             Assert.True(beta.Contains("http://beta/skewed"));
             Assert.False(beta.Contains("http://alpha/skewed"));
         }
+
+        private SkewedSearchParameterCache CreateSkewedSearchParameterCache(double skewThreshold) =>
+            new(
+                _connectionBuilder,
+                new FhirSqlServerConfiguration { EnableQueryPlanReuseChecker = true, QueryPlanReuseCheckerSkewThreshold = skewThreshold },
+                Options.Create(new SqlServerDataStoreConfiguration()),
+                NullLogger<SkewedSearchParameterCache>.Instance);
 
         /// <summary>
         /// Creates an application database and two partition databases once for the class (each test reads them only),
@@ -149,6 +174,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             public async ValueTask InitializeAsync()
             {
                 await CreateDatabaseAsync(_applicationDatabase, "CustomQuery_app", parameterValue: null);
+                ConnectionBuilder = new DefaultSqlConnectionBuilder(
+                    Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
+                    SqlConfigurableRetryFactory.CreateNoneRetryProvider());
 
                 try
                 {
@@ -162,10 +190,6 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
                 await CreateDatabaseAsync(_alphaDatabase, "CustomQuery_alpha", parameterValue: 1);
                 await CreateDatabaseAsync(_betaDatabase, "CustomQuery_beta", parameterValue: 2);
-
-                ConnectionBuilder = new DefaultSqlConnectionBuilder(
-                    Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
-                    SqlConfigurableRetryFactory.CreateNoneRetryProvider());
 
                 Alpha = new SqlPartitionInfo { Id = "alpha", Database = _alphaDatabase };
                 Beta = new SqlPartitionInfo { Id = "beta", Database = _betaDatabase };
@@ -190,31 +214,34 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             {
                 await ExecuteAsync(null, $"CREATE DATABASE [{database}]");
                 await ExecuteAsync(database, $"CREATE PROCEDURE dbo.[{procedureName}] AS SELECT 1");
+
+                // Stand-ins for the schema's skewed statistics procedure (same columns) and search parameter table.
+                string name = parameterValue switch { 1 => "alpha", 2 => "beta", _ => "app" };
+                const string statsProperties =
+                    "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
+                    "('ST_Code_WHERE_ResourceTypeId_11_SearchParamId_1', 'TokenSearchParam', 50), " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2), " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_3', 'TokenSearchParam', 30), " +
+                    "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_4', 'TokenSearchParam', NULL), " +
+                    "('ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_5_ReferenceResourceTypeId_3', 'ReferenceSearchParam', 100), " +
+                    "('_WA_Sys_00000002_12345678', 'TokenSearchParam', 100)) AS s (stat_name, table_name, skew)";
+                string searchParams =
+                    "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
+                    $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even'), (3, 'http://{name}/at-threshold'), " +
+                    $"(4, 'http://{name}/no-skew'), (5, 'http://{name}/reference-type-filtered')";
+                await ExecuteAsync(database, statsProperties);
+                await ExecuteAsync(database, searchParams);
+
                 if (parameterValue.HasValue)
                 {
-                    string name = parameterValue == 1 ? "alpha" : "beta";
                     string stat = parameterValue == 1
                         ? "ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1"
                         : "ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_2_ReferenceResourceTypeId_3";
                     string table = parameterValue == 1 ? "TokenSearchParam" : "ReferenceSearchParam";
 
-                    // Stand-ins for the schema's procedures, returning the same columns.
-                    const string statsProperties =
-                        "CREATE PROCEDURE dbo.GetResourceSearchParamStatsProperties AS SELECT stat_name, table_name, skew FROM (VALUES " +
-                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_1', 'TokenSearchParam', 100), " +
-                        "('ST_Code_WHERE_ResourceTypeId_11_SearchParamId_1', 'TokenSearchParam', 50), " +
-                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_2', 'TokenSearchParam', 2), " +
-                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_3', 'TokenSearchParam', 30), " +
-                        "('ST_Code_WHERE_ResourceTypeId_10_SearchParamId_4', 'TokenSearchParam', NULL), " +
-                        "('ST_ReferenceResourceId_WHERE_ResourceTypeId_20_SearchParamId_5_ReferenceResourceTypeId_3', 'ReferenceSearchParam', 100), " +
-                        "('_WA_Sys_00000002_12345678', 'TokenSearchParam', 100)) AS s (stat_name, table_name, skew)";
-                    string searchParams =
-                        "CREATE TABLE dbo.SearchParam (SearchParamId smallint NOT NULL, Uri varchar(128) NOT NULL); " +
-                        $"INSERT INTO dbo.SearchParam VALUES (1, 'http://{name}/skewed'), (2, 'http://{name}/even'), (3, 'http://{name}/at-threshold'), " +
-                        $"(4, 'http://{name}/no-skew'), (5, 'http://{name}/reference-type-filtered')";
+                    // Stand-in for the schema's statistics procedure, returning the same columns.
                     await ExecuteAsync(database, $"CREATE PROCEDURE dbo.GetResourceSearchParamStats AS SELECT TableName = '{table}', StatsName = '{stat}', DatabaseName = db_name()");
-                    await ExecuteAsync(database, statsProperties);
-                    await ExecuteAsync(database, searchParams);
                     string parameters =
                         "CREATE TABLE dbo.Parameters (Id varchar(100) NOT NULL PRIMARY KEY, Number float NULL, Char varchar(4000) NULL); " +
                         $"INSERT INTO dbo.Parameters (Id, Number, Char) VALUES ('{ParameterId}', {parameterValue.Value}, NULL), ('{TextParameterId}', NULL, 'text-{parameterValue.Value}')";
