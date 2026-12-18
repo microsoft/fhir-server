@@ -10,9 +10,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Caching;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
@@ -22,8 +24,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
     /// </summary>
     internal sealed class ResourceSearchParamStatsCache : SqlPartitionCache<ExistingResourceSearchParamStats>
     {
-        public ResourceSearchParamStatsCache(ISqlConnectionBuilder connectionBuilder, ILogger<ResourceSearchParamStatsCache> logger)
-            : base(connectionBuilder, logger)
+        public ResourceSearchParamStatsCache(ISqlConnectionBuilder connectionBuilder, ILogger<ResourceSearchParamStatsCache> logger, IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration = null)
+            : base(connectionBuilder, sqlServerDataStoreConfiguration, logger)
         {
         }
 
