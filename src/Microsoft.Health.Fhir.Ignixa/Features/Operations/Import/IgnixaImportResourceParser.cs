@@ -136,13 +136,13 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                 }
 
                 isDeleted = IsSoftDeleted(root, resourceType, _schemaContext.Schema);
-                string lastUpdatedString = truncatedLastUpdated.ToInstantString();
+                string lastUpdatedString = ImportInstant.Format(truncatedLastUpdated);
 
                 string serializedJson = IgnixaResourceJsonWriter.Write(
                     root,
                     _schemaContext.Schema,
                     out bool normalizedDivergedFromInput,
-                    versionIdOverride: versionId,
+                    versionIdOverride: keepVersion ? null : versionId,
                     lastUpdatedOverride: lastUpdatedString,
                     initialCapacity: rawResource.Length + 64,
                     rejectConditionalReferences: importMode == ImportMode.InitialLoad,

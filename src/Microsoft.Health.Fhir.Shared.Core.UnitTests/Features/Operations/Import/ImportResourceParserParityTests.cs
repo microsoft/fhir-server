@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Hl7.Fhir.Serialization;
 using Microsoft.Extensions.Options;
@@ -990,6 +991,187 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
             Assert.Equal(firely.ResourceWrapper.RawResource.Data, ignixa.ResourceWrapper.RawResource.Data);
         }
 
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public void GivenIdCompanion_WhenImported_ThenRootMetaPrecedesTheCompanion(ImportMode mode)
+        {
+            const string json = """
+                {"resourceType":"Patient","id":"patient","_id":{"extension":[{"url":"http://example.org/id","valueString":"retained"}]}}
+                """;
+            string raw = _ignixaParser.Parse(0, 0, json.Length, json, mode).ResourceWrapper.RawResource.Data;
+            JsonNode patient = JsonNode.Parse(raw);
+            Assert.NotNull(patient["meta"]);
+            Assert.Equal("retained", patient["_id"]["extension"][0]["valueString"].GetValue<string>());
+            Assert.True(raw.IndexOf("\"meta\":", StringComparison.Ordinal) < raw.IndexOf("\"_id\":", StringComparison.Ordinal));
+        }
+
+#if !R4B // Ignixa's R4B Extension.value[x] does not include Meta.
+        [Fact]
+        public void GivenNestedMetaInPrimitiveExtensions_WhenImported_ThenRootMetadataIsFirstInStoredJson()
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient","id":"patient",
+                  "_id":{"extension":[{"url":"http://example.org/id","valueMeta":{"versionId":"7","lastUpdated":"2020-01-01T00:00:00Z"}}]},
+                  "meta":{
+                    "extension":[{"url":"http://example.org/meta","valueMeta":{"versionId":"8","lastUpdated":"2021-01-01T00:00:00Z"}}],
+                    "_versionId":{"extension":[{"url":"http://example.org/version","valueMeta":{"versionId":"9","lastUpdated":"2022-01-01T00:00:00Z"}}]},
+                    "versionId":"10","lastUpdated":"2023-01-01T00:00:00Z"
+                  }
+                }
+                """;
+
+            string raw = _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad).ResourceWrapper.RawResource.Data;
+            JsonNode patient = JsonNode.Parse(raw);
+            JsonNode meta = patient["meta"];
+            Assert.True(raw.IndexOf("\"meta\":", StringComparison.Ordinal) < raw.IndexOf("\"_id\":", StringComparison.Ordinal));
+            Assert.StartsWith("\"versionId\":\"10\"", raw[raw.IndexOf("\"versionId\":\"", StringComparison.Ordinal)..], StringComparison.Ordinal);
+            Assert.StartsWith("\"lastUpdated\":\"2023-01-01T00:00:00+00:00\"", raw[raw.IndexOf("\"lastUpdated\":\"", StringComparison.Ordinal)..], StringComparison.Ordinal);
+            AssertNestedMeta(patient["_id"], "7", "2020-01-01T00:00:00+00:00");
+            AssertNestedMeta(meta, "8", "2021-01-01T00:00:00+00:00");
+            AssertNestedMeta(meta["_versionId"], "9", "2022-01-01T00:00:00+00:00");
+
+            static void AssertNestedMeta(JsonNode parent, string version, string lastUpdated)
+            {
+                JsonNode nested = parent["extension"][0]["valueMeta"];
+                Assert.Equal(version, nested["versionId"].GetValue<string>());
+                Assert.Equal(lastUpdated, nested["lastUpdated"].GetValue<string>());
+            }
+        }
+
+#endif
+
+        [Theory]
+        [InlineData("fi-FI", "7", true)]
+        [InlineData("th-TH", "invalid", false)]
+        public void GivenRootPrimitiveMetadata_WhenImported_ThenOnlyKeptVersionRetainsMetadata(string culture, string version, bool keepVersion)
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Patient","id":"patient",
+                  "meta":{
+                    "versionId":"{{version}}","_versionId":{"id":"v"},
+                    "lastUpdated":"2024-06-01T12:34:56.120999+05:30","_lastUpdated":{"id":"t"}
+                  }
+                }
+                """;
+            CultureInfo original = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+                foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+                {
+                    ImportResource imported = parser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+                    DateTimeOffset modified = imported.ResourceWrapper.LastModified;
+                    JsonNode meta = JsonNode.Parse(imported.ResourceWrapper.RawResource.Data)["meta"];
+                    Assert.Equal(TimeSpan.FromMinutes(330), modified.Offset);
+                    Assert.Equal("2024-06-01T12:34:56.12+05:30", modified.ToInstantString());
+                    Assert.Equal("2024-06-01T12:34:56.12+05:30", meta["lastUpdated"].GetValue<string>());
+                    Assert.False(meta.AsObject().ContainsKey("_lastUpdated"));
+                    Assert.Equal(keepVersion, imported.KeepVersion);
+                    Assert.Equal(keepVersion ? version : "1", meta["versionId"].GetValue<string>());
+                    Assert.Equal(keepVersion, meta.AsObject().ContainsKey("_versionId"));
+                    if (keepVersion)
+                    {
+                        Assert.Equal("v", meta["_versionId"]["id"].GetValue<string>());
+                    }
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        [Theory]
+        [InlineData("2024-01-01T23:59:59.12345665Z", "2024-01-01T23:59:59.1234566+00:00")]
+        [InlineData("2024-01-01T23:59:59.99999999Z", "2024-01-02T00:00:00+00:00")]
+        [InlineData("2024-01-01T23:59:59.000-00:00", "2024-01-01T23:59:59+00:00")]
+        [InlineData("2024-01-01T23:59:59.1234500-05:00", "2024-01-01T23:59:59.12345-05:00")]
+        [InlineData("2024-01-01T23:59:59.1234567+05:30", "2024-01-01T23:59:59.1234567+05:30")]
+        public void GivenObservation_WhenImported_ThenOnlyInstantsAreCanonicalized(string instant, string expected)
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Observation","id":"obs",
+                  "contained":[{"resourceType":"Patient","id":"p","meta":{
+                    "lastUpdated":"{{instant}}","_lastUpdated":{"id":"nested"}
+                  },"birthDate":"2001-02"}],
+                  "extension":[{"url":"http://example.org/instant","valueInstant":"{{instant}}"}],
+                  "effectiveDateTime":"2024-01-01T23:59:59.1200Z",
+                  "issued":"{{instant}}","valueTime":"12:34:56.1200"
+                }
+                """;
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                ImportResource imported = parser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+                JsonNode resource = JsonNode.Parse(imported.ResourceWrapper.RawResource.Data);
+                Assert.Equal(expected, resource["issued"].GetValue<string>());
+                Assert.Equal(expected, resource["extension"][0]["valueInstant"].GetValue<string>());
+                Assert.Equal(expected, resource["contained"][0]["meta"]["lastUpdated"].GetValue<string>());
+                Assert.Equal("nested", resource["contained"][0]["meta"]["_lastUpdated"]["id"].GetValue<string>());
+                Assert.Equal("2001-02", resource["contained"][0]["birthDate"].GetValue<string>());
+                Assert.Equal("2024-01-01T23:59:59.1200Z", resource["effectiveDateTime"].GetValue<string>());
+                Assert.Equal("12:34:56.1200", resource["valueTime"].GetValue<string>());
+            }
+        }
+
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public void GivenBundle_WhenImported_ThenResponseAndSignatureInstantsAreCanonicalized(ImportMode mode)
+        {
+            const string json = """
+                {
+                  "resourceType":"Bundle","id":"bundle","type":"transaction-response",
+                  "entry":[{"response":{"status":"200","lastModified":"2024-01-01T00:00:00.1200Z"}}],
+                  "signature":{"when":"2024-01-02T00:00:00.3400Z"}
+                }
+                """;
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                JsonNode bundle = JsonNode.Parse(parser.Parse(0, 0, json.Length, json, mode).ResourceWrapper.RawResource.Data);
+                Assert.Equal("2024-01-01T00:00:00.12+00:00", bundle["entry"][0]["response"]["lastModified"].GetValue<string>());
+                Assert.Equal("2024-01-02T00:00:00.34+00:00", bundle["signature"]["when"].GetValue<string>());
+            }
+        }
+
+        [Theory]
+        [InlineData(ImportMode.InitialLoad)]
+        [InlineData(ImportMode.IncrementalLoad)]
+        public void GivenRecursiveParameterParts_WhenImported_ThenInstantRetainsItsCompanion(ImportMode mode)
+        {
+            const string json = """
+                {
+                  "resourceType":"Parameters","id":"params",
+                  "parameter":[{"name":"outer","part":[{"name":"inner","part":[{
+                    "name":"time","valueInstant":"2024-01-01T00:00:00.1200Z","_valueInstant":{"id":"stamp"}
+                  }]}]}]
+                }
+                """;
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                JsonNode resource = JsonNode.Parse(parser.Parse(0, 0, json.Length, json, mode).ResourceWrapper.RawResource.Data);
+                JsonNode part = resource["parameter"][0]["part"][0]["part"][0];
+                Assert.Equal("2024-01-01T00:00:00.12+00:00", part["valueInstant"].GetValue<string>());
+                Assert.Equal("stamp", part["_valueInstant"]["id"].GetValue<string>());
+            }
+        }
+
+#if !Stu3
+        [Fact]
+        public void GivenDocumentReference_WhenImported_ThenDateIsAnInstant()
+        {
+            const string json = """{"resourceType":"DocumentReference","id":"doc","date":"2024-01-01T00:00:00.12345665Z"}""";
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                ImportResource imported = parser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad);
+                Assert.Contains("\"date\":\"2024-01-01T00:00:00.1234566+00:00\"", imported.ResourceWrapper.RawResource.Data, StringComparison.Ordinal);
+            }
+        }
+#endif
+
         [Fact]
         public void GivenDateOnlyObservationIssued_WhenParsed_ThenBothProvidersNormalizeAndIndexUtcInstant()
         {
@@ -1021,6 +1203,44 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         {
             Assert.Throws<FormatException>(
                 () => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+        }
+
+        [Theory]
+        [InlineData("_lastUpdated")]
+        [InlineData("_versionId")]
+        public void GivenConditionalReferenceInReplacedMetaCompanion_WhenParsedOnInitialLoad_ThenBothProvidersReject(string companion)
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Patient","id":"patient",
+                  "meta":{
+                    "versionId":"7","lastUpdated":"2020-01-01T00:00:00Z",
+                    "{{companion}}":{"extension":[{
+                      "url":"http://example.org/ref","valueReference":{"reference":"Organization?name=Acme"}
+                    }]}
+                  }
+                }
+                """;
+            foreach (IImportResourceParser parser in new[] { _firelyParser, _ignixaParser })
+            {
+                Assert.Throws<NotSupportedException>(() => parser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+            }
+        }
+
+        [Theory]
+        [InlineData("_lastUpdated")]
+        [InlineData("_versionId")]
+        public void GivenMalformedExtensionInReplacedMetaCompanion_WhenParsedOnInitialLoad_ThenIgnixaRejects(string companion)
+        {
+            string json = $$"""
+                {
+                  "resourceType":"Patient","id":"patient",
+                  "meta":{
+                    "{{companion}}":{"extension":[{"url":"http://example.org/ref","valueUnknown":"invalid"}]}
+                  }
+                }
+                """;
+            Assert.Throws<FormatException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
         }
 
         [Fact]
