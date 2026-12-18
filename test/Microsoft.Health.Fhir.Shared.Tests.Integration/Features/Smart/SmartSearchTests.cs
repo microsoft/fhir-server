@@ -2263,7 +2263,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         }
 
         [Fact]
-        public async Task GivenPatientCompartmentDefinition_WhenMaterializedMembershipResolved_ThenEveryResolvableCompartmentTypeIsCovered()
+        public void GivenPatientCompartmentDefinition_WhenMaterializedMembershipResolved_ThenEveryResolvableCompartmentTypeIsCovered()
         {
             Assert.SkipWhen(
                 ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
@@ -2275,7 +2275,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             // parameter must yield a membership rule. A compartment definition or search parameter change that
             // silently drops a resource type from SMART compartment membership fails here instead of shipping.
             (CompartmentDefinitionManager compartmentDefinitionManager, IReadOnlyDictionary<string, IReadOnlyCollection<SearchParameterInfo>> membership) =
-                await ResolveMaterializedMembershipAsync("Patient");
+                ResolveMaterializedMembership("Patient");
 
             AssertMaterializedMembershipCoversResolvableTypes(compartmentDefinitionManager, membership, Microsoft.Health.Fhir.ValueSets.CompartmentType.Patient);
 
@@ -2300,7 +2300,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         }
 
         [Fact]
-        public async Task GivenPractitionerCompartmentDefinition_WhenMaterializedMembershipResolved_ThenEveryResolvableCompartmentTypeIsCovered()
+        public void GivenPractitionerCompartmentDefinition_WhenMaterializedMembershipResolved_ThenEveryResolvableCompartmentTypeIsCovered()
         {
             Assert.SkipWhen(
                 ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
@@ -2309,7 +2309,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
 
             // Same guard as the Patient compartment, for Practitioner (SMART user launch context).
             (CompartmentDefinitionManager compartmentDefinitionManager, IReadOnlyDictionary<string, IReadOnlyCollection<SearchParameterInfo>> membership) =
-                await ResolveMaterializedMembershipAsync("Practitioner");
+                ResolveMaterializedMembership("Practitioner");
 
             AssertMaterializedMembershipCoversResolvableTypes(compartmentDefinitionManager, membership, Microsoft.Health.Fhir.ValueSets.CompartmentType.Practitioner);
 
@@ -2428,10 +2428,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             Assert.Contains(results.Results, x => x.Resource.ResourceTypeName == "Patient" && x.Resource.ResourceId == "smart-patient-A");
         }
 
-        private async Task<(CompartmentDefinitionManager CompartmentDefinitionManager, IReadOnlyDictionary<string, IReadOnlyCollection<SearchParameterInfo>> Membership)> ResolveMaterializedMembershipAsync(string compartmentType)
+        private (CompartmentDefinitionManager CompartmentDefinitionManager, IReadOnlyDictionary<string, IReadOnlyCollection<SearchParameterInfo>> Membership) ResolveMaterializedMembership(string compartmentType)
         {
-            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            await compartmentDefinitionManager.StartAsync(CancellationToken.None);
+            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance, NullLogger<CompartmentDefinitionManager>.Instance);
             var rewriter = new SqlCompartmentSearchRewriter(
                 new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
                 new Lazy<ISearchParameterDefinitionManager>(() => _fixture.SearchParameterDefinitionManager));

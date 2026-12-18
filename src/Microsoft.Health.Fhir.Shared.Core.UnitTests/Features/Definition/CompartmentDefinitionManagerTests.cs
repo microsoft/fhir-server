@@ -6,6 +6,7 @@
 using System.Collections.Generic;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
@@ -21,13 +22,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
     [Trait(Traits.Category, Categories.Operations)]
     public class CompartmentDefinitionManagerTests
     {
-        private CompartmentDefinitionManager _validBuiltCompartment;
+        private readonly CompartmentLookups _validBuiltCompartment;
 
         public CompartmentDefinitionManagerTests()
         {
             var validCompartmentBundle = Samples.GetJsonSample<Bundle>("ValidCompartmentDefinition");
-            _validBuiltCompartment = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            _validBuiltCompartment.Build(new BundleWrapper(validCompartmentBundle.ToTypedElement()));
+            _validBuiltCompartment = CompartmentDefinitionManager.Build(new BundleWrapper(validCompartmentBundle.ToTypedElement()));
         }
 
         [Theory]
@@ -37,8 +37,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         [InlineData(ResourceType.Observation, CompartmentType.Encounter, 1)]
         public void GivenAValidCompartmentDefinitionBundle_WhenValidated_ThenValidSearchParams(ResourceType resourceType, CompartmentType compartmentType, int testCount)
         {
-            Assert.True(_validBuiltCompartment.TryGetSearchParams(resourceType.ToString(), compartmentType, out HashSet<string> searchParams));
-            Assert.Equal(testCount, searchParams.Count);
+            Assert.Equal(testCount, _validBuiltCompartment.SearchParams[resourceType.ToString()][compartmentType].Count);
         }
 
         [Theory]
@@ -46,16 +45,25 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         [InlineData(CompartmentType.Patient)]
         public void GivenAValidCompartmentDefinitionBundle_WhenValidated_ThenValidResourceTypes(CompartmentType compartmentType)
         {
-            Assert.True(_validBuiltCompartment.TryGetResourceTypes(compartmentType, out HashSet<string> resourceTypes));
-            Assert.True(resourceTypes.Count > 0);
+            Assert.NotEmpty(_validBuiltCompartment.ResourceTypes[compartmentType]);
+        }
+
+        [Fact]
+        public void GivenANewManager_WhenCompartmentsAreRead_ThenCompartmentJsonIsLoadedOnFirstRead()
+        {
+            var manager = new CompartmentDefinitionManager(ModelInfoProvider.Instance, NullLogger<CompartmentDefinitionManager>.Instance);
+
+            Assert.True(manager.TryGetSearchParams(KnownResourceTypes.Observation, CompartmentType.Patient, out HashSet<string> searchParams));
+            Assert.Contains("subject", searchParams);
+            Assert.True(manager.TryGetResourceTypes(CompartmentType.Patient, out HashSet<string> resourceTypes));
+            Assert.Contains(KnownResourceTypes.Observation, resourceTypes);
         }
 
         [Fact]
         public void GivenAnInvalidCompartmentDefinitionBundle_Issues_MustBeReturned()
         {
             var invalidCompartmentBundle = Samples.GetJsonSample<Bundle>("InvalidCompartmentDefinition");
-            var invalidBuiltCompartment = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            var exception = Assert.Throws<InvalidDefinitionException>(() => invalidBuiltCompartment.Build(new BundleWrapper(invalidCompartmentBundle.ToTypedElement())));
+            var exception = Assert.Throws<InvalidDefinitionException>(() => CompartmentDefinitionManager.Build(new BundleWrapper(invalidCompartmentBundle.ToTypedElement())));
             Assert.Contains("invalid entries", exception.Message);
             Assert.Equal(3, exception.Issues.Count);
             Assert.Contains(exception.Issues, ic => ic.Severity == OperationOutcome.IssueSeverity.Fatal.ToString() && ic.Code == OperationOutcome.IssueType.Invalid.ToString() && ic.Diagnostics.Contains("not a CompartmentDefinition"));

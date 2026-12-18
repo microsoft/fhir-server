@@ -58,7 +58,7 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
                 new FirelyFhirPathProvider(),
                 logger);
 
-            var compartmentDefinitionManager = new CompartmentDefinitionManager(modelInfoProvider);
+            var compartmentDefinitionManager = new CompartmentDefinitionManager(modelInfoProvider, NullLogger<CompartmentDefinitionManager>.Instance);
 
             var compartmentIndexer = new CompartmentIndexer(compartmentDefinitionManager);
 
@@ -71,9 +71,8 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
 
             var definitionManagerTask = searchParameterDefinitionManager.StartAsync(CancellationToken.None);
             var resolverTask = codeSystemResolver.StartAsync(CancellationToken.None);
-            var comparmentTask = compartmentDefinitionManager.StartAsync(CancellationToken.None);
 
-            var startupTasks = System.Threading.Tasks.Task.WhenAll(definitionManagerTask, resolverTask, comparmentTask);
+            var startupTasks = System.Threading.Tasks.Task.WhenAll(definitionManagerTask, resolverTask);
             while (!startupTasks.IsCompleted)
             {
                 Thread.Sleep(500);
