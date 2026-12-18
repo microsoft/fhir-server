@@ -18,6 +18,8 @@ using Xunit;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 {
+    // With the check on, the load runs two SQL queries, so that path is tested against real partition databases in
+    // SqlServerPartitionCacheTests (Tests.Integration), including the skew threshold and statistic-name edge cases.
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Caching)]
     public class SkewedSearchParameterCacheTests

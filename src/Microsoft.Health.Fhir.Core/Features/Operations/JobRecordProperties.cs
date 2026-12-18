@@ -71,6 +71,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
 
         public const string FailureDetails = "failureDetails";
 
+        /// <summary>
+        /// The property name for customer-caused job failures.
+        /// </summary>
+        public const string IsCustomerCaused = "isCustomerCaused";
+
         public const string Since = "since";
 
         public const string FailureCount = "failureCount";
@@ -202,5 +207,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
         public const string ReadNextPage = "readNextPage";
 
         public const string MetaHistory = "metaHistory";
+
+        public const string SearchWarnings = "searchWarnings";
+
+        public const string OverlongReferenceIds = "overlongReferenceIds";
     }
 }

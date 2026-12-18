@@ -295,6 +295,15 @@ namespace Microsoft.Health.Fhir.Api {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to The _container parameter is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number..
+        /// </summary>
+        public static string InvalidExportContainerName {
+            get {
+                return ResourceManager.GetString("InvalidExportContainerName", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to Failed while running health check..
         /// </summary>
         public static string FailedHealthCheckMessage {
@@ -723,6 +732,15 @@ namespace Microsoft.Health.Fhir.Api {
         public static string SmartScopeSearchParameterIncludesNotSupported {
             get {
                 return ResourceManager.GetString("SmartScopeSearchParameterIncludesNotSupported", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The parameter in &apos;{1}&apos; cannot be enforced as a SMART on FHIR clinical scope constraint. The scope &apos;{0}&apos; must use a search parameter that filters resources..
+        /// </summary>
+        public static string SmartScopeSearchParameterResultParameterNotSupported {
+            get {
+                return ResourceManager.GetString("SmartScopeSearchParameterResultParameterNotSupported", resourceCulture);
             }
         }
         

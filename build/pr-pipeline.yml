@@ -3,6 +3,12 @@
 
 trigger: none
 
+parameters:
+- name: publishHotfixNuGet
+  displayName: 'Publish hotfix NuGet packages (hotfix/* branches only)'
+  type: boolean
+  default: false
+
 variables:
 - template: pr-variables.yml
 - template: build-variables.yml
@@ -60,7 +66,7 @@ stages:
     majorMinorPatch: $[stageDependencies.UpdateVersion.Semver.outputs['SetVariablesFromGitVersion.majorMinorPatch']]
     nuGetVersion: $[stageDependencies.UpdateVersion.Semver.outputs['SetVariablesFromGitVersion.nuGetVersion']]
   jobs:
-  - job: Windows_dotnet10
+  - job: Windows_dotnet11
     pool:
       name: '$(InternalPool)'
       demands:
@@ -96,6 +102,39 @@ stages:
         componentGovernance: true
         packageArtifacts: true
         packageIntegrationTests: true
+
+- ${{ if eq(parameters.publishHotfixNuGet, true) }}:
+  - stage: PublishHotfixNuGet
+    displayName: 'Publish hotfix NuGet packages'
+    dependsOn:
+    - BuildArtifacts
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/'))
+    jobs:
+    - job: PublishNuGet
+      pool:
+        name: '$(InternalPool)'
+        demands:
+          - ImageOverride -equals $(InternalWindowsImage)
+      steps:
+      - checkout: none
+      - task: DownloadBuildArtifacts@0
+        displayName: 'Download NuGet packages'
+        inputs:
+          buildType: 'current'
+          downloadType: 'single'
+          downloadPath: '$(System.ArtifactsDirectory)'
+          artifactName: 'nuget'
+      - task: NuGetToolInstaller@1
+        displayName: 'Use NuGet'
+      - task: NuGetCommand@2
+        displayName: 'Push hotfix NuGet packages'
+        inputs:
+          command: 'push'
+          packagesToPush: '$(System.ArtifactsDirectory)/**/*.nupkg'
+          nuGetFeedType: 'internal'
+          publishVstsFeed: '7621b231-1a7d-4364-935b-2f72b911c43d/075a6ec6-1e31-4709-8868-38e264284b1b'
+          allowPackageConflicts: true
+          publishPackageMetadata: true
 
 - stage: AnalyzeSecurity
   displayName: 'Run Security Analysis and Validate'
@@ -328,6 +367,30 @@ stages:
       sqlServerName: $(DeploymentEnvironmentName)
       reindexEnabled: true
 
+- stage: deployStu3SqlVNext
+  displayName: 'Deploy STU3 SQL vNext SDK Site'
+  dependsOn:
+  - DockerBuild
+  - setupEnvironment
+  - deploySqlServer
+  jobs:
+  - template: ./jobs/provision-deploy.yml
+    parameters:
+      dataStore: sql
+      version: Stu3
+      webAppName: $(DeploymentEnvironmentNameSqlVNext)
+      acaEnvironmentName: $(AcaEnvironmentName)
+      keyVaultName: $(KeyVaultNameSqlVNext)
+      subscription: $(ConnectedServiceName)
+      resourceGroup: $(UniqueResourceGroupName)
+      testEnvironmentUrl: $(TestApplicationResource)
+      imageTag: $(ImageTag)
+      schemaAutomaticUpdatesEnabled: 'auto'
+      sqlServerName: $(DeploymentEnvironmentName)
+      sqlDatabaseName: FHIRStu3VNext
+      fhirSdkProviderSystemDefault: Ignixa
+      reindexEnabled: true
+
 - stage: deployR4
   displayName: 'Deploy R4 CosmosDB Site'
   dependsOn:
@@ -368,6 +431,30 @@ stages:
       imageTag: $(ImageTag)
       schemaAutomaticUpdatesEnabled: 'auto'
       sqlServerName: $(DeploymentEnvironmentName)
+      reindexEnabled: true
+
+- stage: deployR4SqlVNext
+  displayName: 'Deploy R4 SQL vNext SDK Site'
+  dependsOn:
+  - DockerBuild
+  - setupEnvironment
+  - deploySqlServer
+  jobs:
+  - template: ./jobs/provision-deploy.yml
+    parameters:
+      dataStore: sql
+      version: R4
+      webAppName: $(DeploymentEnvironmentNameR4SqlVNext)
+      acaEnvironmentName: $(AcaEnvironmentName)
+      keyVaultName: $(KeyVaultNameR4SqlVNext)
+      subscription: $(ConnectedServiceName)
+      resourceGroup: $(UniqueResourceGroupName)
+      testEnvironmentUrl: $(TestApplicationResource)
+      imageTag: $(ImageTag)
+      schemaAutomaticUpdatesEnabled: 'auto'
+      sqlServerName: $(DeploymentEnvironmentName)
+      sqlDatabaseName: FHIRR4VNext
+      fhirSdkProviderSystemDefault: Ignixa
       reindexEnabled: true
 
 - stage: deployR5Sql
@@ -425,6 +512,28 @@ stages:
       containerAppName: $(DeploymentEnvironmentNameSql)
       integrationSqlServerName: $(DeploymentEnvironmentName)inttest
 
+- stage: testStu3SqlVNext
+  displayName: 'Run Stu3 SQL vNext SDK Tests'
+  dependsOn:
+  - BuildArtifacts
+  - setupEnvironment
+  - deployStu3SqlVNext
+  variables:
+    TestEnvironmentUrl_Stu3_Sql: $[stageDependencies.deployStu3SqlVNext.provisionEnvironment.outputs['SetAcaOutputs.TestEnvironmentUrl_Stu3_Sql']]
+    TestEnvironmentUrl_Sql: $[stageDependencies.deployStu3SqlVNext.provisionEnvironment.outputs['SetAcaOutputs.TestEnvironmentUrl_Sql']]
+  jobs:
+  - template: ./jobs/run-sql-tests.yml
+    parameters:
+      version: Stu3
+      keyVaultName: $(KeyVaultNameSqlVNext)
+      containerAppName: $(DeploymentEnvironmentNameSqlVNext)
+      integrationSqlServerName: $(DeploymentEnvironmentName)inttest
+      runIntegrationTests: false
+      runBulkUpdateJob: false
+      testRunTitleSuffix: ' vNext SDK'
+      expectedFhirSdkProviderSystemDefault: Ignixa
+      expectedSqlDatabaseName: FHIRStu3VNext
+
 - stage: testR4Cosmos
   displayName: 'Run R4 Cosmos Tests'
   dependsOn:
@@ -457,6 +566,28 @@ stages:
       keyVaultName: $(KeyVaultNameR4Sql)
       containerAppName: $(DeploymentEnvironmentNameR4Sql)
       integrationSqlServerName: $(DeploymentEnvironmentName)inttest
+
+- stage: testR4SqlVNext
+  displayName: 'Run R4 SQL vNext SDK Tests'
+  dependsOn:
+  - BuildArtifacts
+  - setupEnvironment
+  - deployR4SqlVNext
+  variables:
+    TestEnvironmentUrl_R4_Sql: $[stageDependencies.deployR4SqlVNext.provisionEnvironment.outputs['SetAcaOutputs.TestEnvironmentUrl_R4_Sql']]
+    TestEnvironmentUrl_Sql: $[stageDependencies.deployR4SqlVNext.provisionEnvironment.outputs['SetAcaOutputs.TestEnvironmentUrl_Sql']]
+  jobs:
+  - template: ./jobs/run-sql-tests.yml
+    parameters:
+      version: R4
+      keyVaultName: $(KeyVaultNameR4SqlVNext)
+      containerAppName: $(DeploymentEnvironmentNameR4SqlVNext)
+      integrationSqlServerName: $(DeploymentEnvironmentName)inttest
+      runIntegrationTests: false
+      runBulkUpdateJob: false
+      testRunTitleSuffix: ' vNext SDK'
+      expectedFhirSdkProviderSystemDefault: Ignixa
+      expectedSqlDatabaseName: FHIRR4VNext
 
 - stage: testR5Sql
   displayName: 'Run R5 SQL Tests'

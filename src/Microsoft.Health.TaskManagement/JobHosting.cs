@@ -12,7 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
-using Microsoft.Health.Extensions.DependencyInjection;
+using Microsoft.Health.Fhir.Scoping;
 using Newtonsoft.Json;
 
 namespace Microsoft.Health.JobManagement
@@ -171,6 +171,18 @@ namespace Microsoft.Health.JobManagement
 
                 _logger.LogJobInformation(nextJob, "Job dequeued.");
                 await ExecuteJobAsync(nextJob);
+
+                switch (nextJob.Status)
+                {
+                    case JobStatus.Completed:
+                        activity?.SetStatus(ActivityStatusCode.Ok);
+                        break;
+                    case JobStatus.Failed:
+                    case JobStatus.Cancelled:
+                    case JobStatus.CancelledByUser:
+                        activity?.SetStatus(ActivityStatusCode.Error);
+                        break;
+                }
             }
         }
 

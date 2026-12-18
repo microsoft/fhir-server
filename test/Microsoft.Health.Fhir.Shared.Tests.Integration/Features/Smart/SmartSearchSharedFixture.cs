@@ -13,10 +13,10 @@ using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
 using Hl7.FhirPath;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Health.Extensions.DependencyInjection;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
@@ -25,6 +25,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
+using Microsoft.Health.Fhir.Scoping;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Common.FixtureParameters;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
@@ -78,6 +79,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                 typedElementToSearchValueConverterManager,
                 referenceToElementResolver,
                 ModelInfoProvider.Instance,
+                new FirelyFhirPathProvider(),
                 NullLogger<TypedElementSearchIndexer>.Instance);
             _searchParameterDefinitionManager = _fixture.SearchParameterDefinitionManager;
             _scopedDataStore = _fixture.DataStore.CreateMockScope();
@@ -115,9 +117,22 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             var resourceRequest = new ResourceRequest(httpMethod);
             var compartmentIndices = Substitute.For<CompartmentIndices>();
             var searchIndices = _searchIndexer.Extract(resourceElement);
+            MarkSortValues(searchIndices);
             var wrapper = new ResourceWrapper(resourceElement, rawResource, resourceRequest, false, searchIndices, compartmentIndices, new List<KeyValuePair<string, string>>(), "hash");
 
             return await _scopedDataStore.Value.UpsertAsync(new ResourceWrapperOperation(wrapper, true, true, null, false, false, bundleResourceContext: null), CancellationToken.None);
+        }
+
+        // Mirrors ResourceWrapperFactory, which this fixture bypasses: sort queries only read values flagged as min/max.
+        private static void MarkSortValues(IReadOnlyCollection<SearchIndexEntry> searchIndices)
+        {
+            foreach (IGrouping<Uri, ISupportSortSearchValue> values in searchIndices
+                .Where(e => e.Value is ISupportSortSearchValue)
+                .GroupBy(e => e.SearchParameter.Url, e => (ISupportSortSearchValue)e.Value))
+            {
+                values.Aggregate((min, v) => v.CompareTo(min, ComparisonRange.Min) < 0 ? v : min).IsMin = true;
+                values.Aggregate((max, v) => v.CompareTo(max, ComparisonRange.Max) > 0 ? v : max).IsMax = true;
+            }
         }
 
         private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()

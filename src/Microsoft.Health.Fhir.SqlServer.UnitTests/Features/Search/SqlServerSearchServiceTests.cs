@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -128,6 +128,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _fhirDataStore,
                 _model,
                 sqlRootExpressionRewriter,
+                new InstantDateTimeRewriter(),
                 chainFlatteningRewriter,
                 sortRewriter,
                 partitionEliminationRewriter,
@@ -546,6 +547,48 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 });
         }
 
+        // The guard must fail closed only when a compartment-bound caller reaches other resources (include or chain)
+        // without a compartment authorization context; plain searches and non-compartment callers must proceed.
+        [Theory]
+        [InlineData("include", true, "Patient")]
+        [InlineData("chain", true, "Patient")]
+        [InlineData("none", false, "Patient")]
+        [InlineData("include", false, null)]
+        public async Task GivenCompartmentBoundCallerWithoutCompartmentScope_WhenSearchIsRun_ThenGuardFailsClosedOnlyForChainOrInclude(string shape, bool shouldThrow, string compartmentResourceType)
+        {
+            // Arrange
+            var fhirRequestContext = Substitute.For<IFhirRequestContext>();
+            fhirRequestContext.Properties.Returns(new Dictionary<string, object>());
+            fhirRequestContext.AccessControlContext.Returns(new AccessControlContext { CompartmentResourceType = compartmentResourceType });
+            fhirRequestContext.Partition.Returns((IPartitionInfo)null);
+            _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
+
+            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var options = CreateIncludesCountOptions(CreateGuardTestExpression(shape));
+
+            if (shouldThrow)
+            {
+                // Act
+                await Assert.ThrowsAsync<InvalidOperationException>(() => searchService.SearchAsync(options, CancellationToken.None));
+
+                // Assert
+                await _sqlRetryService.DidNotReceiveWithAnyArgs().ExecuteSql(
+                    Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<Func<SqlException, bool>>());
+            }
+            else
+            {
+                // Act
+                Exception exception = await Record.ExceptionAsync(() => searchService.SearchAsync(options, CancellationToken.None));
+
+                // Assert
+                Assert.IsNotType<InvalidOperationException>(exception);
+            }
+        }
+
         private static SqlServerFhirModel CreateConcreteModel(ISqlRetryService sqlRetryService)
         {
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
@@ -705,6 +748,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _fhirDataStore,
                 model,
                 sqlRootExpressionRewriter,
+                new InstantDateTimeRewriter(),
                 chainFlatteningRewriter,
                 sortRewriter,
                 partitionEliminationRewriter,
@@ -763,6 +807,33 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 }.Concat(includes).ToArray());
         }
 
+        private static Expression CreateGuardTestExpression(string shape)
+        {
+            switch (shape)
+            {
+                case "include":
+                    return CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false));
+                case "chain":
+                    var reference = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"), null, null, ["Patient"]);
+                    return Expression.And(
+                        Expression.SearchParameter(
+                            SearchParameterInfo.ResourceTypeSearchParameter,
+                            Expression.Equals(FieldName.TokenCode, null, "Patient")),
+                        Expression.Chained(
+                            ["Observation"],
+                            reference,
+                            ["Patient"],
+                            true,
+                            Expression.SearchParameter(
+                                SearchParameterInfo.ResourceTypeSearchParameter,
+                                Expression.Equals(FieldName.TokenCode, null, "Observation"))));
+                case "none":
+                    return CreateIncludesExpression();
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(shape), shape, null);
+            }
+        }
+
         private static SqlException CreateSqlException(int number, string message)
         {
             return SqlExceptionFactory.GetSqlException(number, message);
@@ -797,6 +868,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -850,6 +922,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -903,6 +976,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _fhirDataStore,
                     model,
                     sqlRootExpressionRewriter,
+                    new InstantDateTimeRewriter(),
                     chainFlatteningRewriter,
                     sortRewriter,
                     partitionEliminationRewriter,
@@ -1123,7 +1197,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Fact]
         public void ApplyDateEqualitySemantics_WhenContainmentEnabledAndScalarOff_PassesExpressionThroughUnchanged()
         {
-            SearchParameterExpression containment = BuildExactDayBirthdateEquality();
+            SearchParameterExpression containment = BuildExactDayCalendarDateEquality();
 
             Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(containment, enableFhirDateContainment: true, enableScalarTemporalRewriter: false);
 
@@ -1140,51 +1214,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Null(SqlServerSearchService.ApplyDateEqualitySemantics(null, enableFhirDateContainment: true, enableScalarTemporalRewriter: true));
         }
 
-        // Full date-equality flag matrix for an EXACT-DAY birthdate query, exercising the single mutually-exclusive
-        // dispatch (ApplyDateEqualitySemantics) exactly as CreateDefaultSearchExpression wires it. The scalar-temporal
-        // optimization and the containment range form are never layered: each flag combination resolves to exactly one
-        // path. VP2: a partial-precision stored birthdate (e.g. year-only '1990', stored as a multi-day range with
-        // IsLongerThanADay = true and DateTimeEnd = 1990-12-31T23:59) MATCHES under the overlap form
-        // (DateTimeStart <= hi AND DateTimeEnd >= lo) but is DROPPED under containment. The overlap predicate is
-        // present iff legacy overlap is applied; the IsLongerThanADay=false collapse appears only when the
-        // rewriter runs. No path may emit a temporal UNION.
         [Theory]
-        [InlineData(true, true, true, false)] // both ON => End-only collapse (containment); year-only dropped
-        [InlineData(false, true, false, false)] // containment ON, rewriter OFF => containment two-predicate; year-only dropped
-        [InlineData(true, false, false, true)] // containment OFF => legacy overlap; year-only matched
-        [InlineData(false, false, false, true)] // both OFF => legacy overlap; year-only matched
+        [InlineData(true, true, true, false)]
+        [InlineData(false, true, false, false)]
+        [InlineData(true, false, true, true)]
+        [InlineData(false, false, false, true)]
         public void DateEqualityPipeline_AcrossFlagMatrix_AppliesExpectedSemanticsAndNeverUnions(
             bool enableScalarTemporalRewriter,
             bool enableFhirDateContainment,
-            bool expectEndOnlyCollapse,
+            bool expectScalarDayPredicate,
             bool expectLegacyOverlap)
         {
-            SearchParameterExpression query = BuildExactDayBirthdateEquality();
+            SearchParameterExpression query = BuildExactDayCalendarDateEquality();
 
             Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(
                 query, enableFhirDateContainment, enableScalarTemporalRewriter);
 
-            bool hasEndOnlyCollapse = ContainsPredicate(
+            bool hasScalarDayPredicate = ContainsPredicate(
                 result,
                 e => e is BinaryExpression { FieldName: SqlFieldName.DateTimeIsLongerThanADay, BinaryOperator: BinaryOperator.Equal, Value: false });
             bool hasOverlapPredicate = ContainsPredicate(
                 result,
                 e => e is BinaryExpression { FieldName: FieldName.DateTimeStart, BinaryOperator: BinaryOperator.LessThanOrEqual });
 
-            Assert.Equal(expectEndOnlyCollapse, hasEndOnlyCollapse);
+            Assert.Equal(expectScalarDayPredicate, hasScalarDayPredicate);
             Assert.Equal(expectLegacyOverlap, hasOverlapPredicate);
             Assert.False(ContainsPredicate(result, e => e is UnionExpression), "No date-equality flag combination may emit a temporal UNION.");
         }
 
-        private static SearchParameterExpression BuildExactDayBirthdateEquality()
+        private static SearchParameterExpression BuildExactDayCalendarDateEquality()
         {
             var dateParam = new SearchParameterInfo(
-                "birthdate",
-                "birthdate",
+                "payment-date",
+                "payment-date",
                 SearchParamType.Date,
-                new Uri("http://hl7.org/fhir/SearchParameter/individual-birthdate"),
-                expression: "Patient.birthDate",
-                baseResourceTypes: new[] { "Patient" });
+                new Uri("http://hl7.org/fhir/SearchParameter/ClaimResponse-payment-date"),
+                expression: "ClaimResponse.payment.date",
+                baseResourceTypes: new[] { "ClaimResponse" })
+            {
+                IsSystemDefined = true,
+                TemporalType = TemporalType.Date,
+            };
 
             // Exact UTC calendar day (end-of-day to the tick) so the scalar-temporal rewriter collapses it.
             var lo = new DateTimeOffset(1990, 5, 15, 0, 0, 0, TimeSpan.Zero);

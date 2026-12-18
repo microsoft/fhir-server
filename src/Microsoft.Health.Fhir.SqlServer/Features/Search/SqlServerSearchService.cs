@@ -77,6 +77,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         private readonly ISqlServerFhirModel _model;
         private readonly SqlRootExpressionRewriter _sqlRootExpressionRewriter;
+        private readonly InstantDateTimeRewriter _instantDateTimeRewriter;
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly SortRewriter _sortRewriter;
         private readonly PartitionEliminationRewriter _partitionEliminationRewriter;
@@ -152,6 +153,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             IFhirDataStore fhirDataStore,
             ISqlServerFhirModel model,
             SqlRootExpressionRewriter sqlRootExpressionRewriter,
+            InstantDateTimeRewriter instantDateTimeRewriter,
             ChainFlatteningRewriter chainFlatteningRewriter,
             SortRewriter sortRewriter,
             PartitionEliminationRewriter partitionEliminationRewriter,
@@ -174,6 +176,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             : base(searchOptionsFactory, fhirDataStore, logger)
         {
             EnsureArg.IsNotNull(sqlRootExpressionRewriter, nameof(sqlRootExpressionRewriter));
+            EnsureArg.IsNotNull(instantDateTimeRewriter, nameof(instantDateTimeRewriter));
             EnsureArg.IsNotNull(chainFlatteningRewriter, nameof(chainFlatteningRewriter));
             EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
             EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
@@ -191,6 +194,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _fhirDataStore = fhirDataStore;
             _model = model;
             _sqlRootExpressionRewriter = sqlRootExpressionRewriter;
+            _instantDateTimeRewriter = instantDateTimeRewriter;
             _sortRewriter = sortRewriter;
             _queryGeneratorFactory = queryGeneratorFactory;
             _partitionEliminationRewriter = partitionEliminationRewriter;
@@ -259,6 +263,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         public override async Task<SearchResult> SearchAsync(SearchOptions searchOptions, CancellationToken cancellationToken)
         {
+            AddLongUriSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+            AddTruncatedSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
+
             var isFirstPage = searchOptions.ContinuationToken == null;
             SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
 
@@ -476,6 +483,65 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             return _model.TryGetResourceTypeId(resourceType, out _);
         }
 
+        /// <summary>
+        /// Warns the caller when a URI search value is too long for the URI search index to tell apart from
+        /// other values with the same prefix. The search still runs; this is a documented limitation.
+        /// </summary>
+        /// <param name="expression">The search expression, including any SMART scope restrictions.</param>
+        /// <param name="requestContext">The current request context, or <c>null</c> outside of a request.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void AddLongUriSearchValueWarning(Expression expression, IFhirRequestContext requestContext, ILogger logger)
+        {
+            IList<OperationOutcomeIssue> bundleIssues = requestContext?.BundleIssues;
+            IReadOnlyCollection<string> parameterCodes = expression?.AcceptVisitor(LongUriSearchValueFinder.Instance, null);
+
+            if (bundleIssues == null || parameterCodes == null || parameterCodes.Count == 0)
+            {
+                return;
+            }
+
+            // A request can run several searches (for example $everything) and writes, so keep a single warning naming all parameters.
+            if (!LongUriSearchValueIssue.AddOrMerge(bundleIssues, parameterCodes, LongUriSearchValueFinder.IndexedUriMaxLength))
+            {
+                return;
+            }
+
+            logger.LogWarning(
+                "Search used URI values of at least {IndexedLength} characters. SearchParameters={SearchParameters}",
+                LongUriSearchValueFinder.IndexedUriMaxLength,
+                string.Join(", ", parameterCodes));
+        }
+
+        /// <summary>
+        /// Warns the caller when a token or quantity system, quantity code, or reference base URI search value is at least as
+        /// long as the prefix the data store indexes, so results can be broader or incomplete. The search still runs.
+        /// </summary>
+        /// <param name="expression">The search expression, including any SMART scope restrictions.</param>
+        /// <param name="requestContext">The current request context, or <c>null</c> outside of a request.</param>
+        /// <param name="logger">The logger.</param>
+        internal static void AddTruncatedSearchValueWarning(Expression expression, IFhirRequestContext requestContext, ILogger logger)
+        {
+            IList<OperationOutcomeIssue> bundleIssues = requestContext?.BundleIssues;
+            IReadOnlyCollection<string> parameterCodes = expression?.AcceptVisitor(TruncatedSearchValueFinder.Instance, null);
+
+            if (bundleIssues == null || parameterCodes == null || parameterCodes.Count == 0)
+            {
+                return;
+            }
+
+            if (!TruncatedSearchValueIssue.AddOrMerge(bundleIssues, parameterCodes))
+            {
+                return;
+            }
+
+            logger.LogWarning(
+                "Search used system values of at least {SystemLength} characters, quantity codes of at least {QuantityCodeLength} characters, or reference base URIs of at least {BaseUriBytes} UTF-16 code units, the byte width the base URI index compares. SearchParameters={SearchParameters}",
+                TruncatedSearchValueFinder.SystemComparedLength,
+                TruncatedSearchValueFinder.QuantityCodeComparedLength,
+                TruncatedSearchValueFinder.BaseUriComparedBytes,
+                string.Join(", ", parameterCodes));
+        }
+
         private async Task<SearchResult> RunSearch(SqlSearchOptions sqlSearchOptions, CancellationToken cancellationToken)
         {
             var fhirContext = _requestContextAccessor.RequestContext;
@@ -596,7 +662,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                databaseName: databaseName);
+                                databaseName: databaseName,
+                                logger: _logger);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
                             isSortValueNeeded = queryGenerator.IsSortValueNeeded(clonedSearchOptions);
@@ -2081,7 +2148,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 sqlSearchOptions.IsAsyncOperation,
                                 sqlException,
                                 enableChainSourceDeduplication: _fhirSqlServerConfiguration.EnableChainSourceDeduplication,
-                                databaseName: databaseName);
+                                databaseName: databaseName,
+                                logger: _logger);
 
                             expression.AcceptVisitor(queryGenerator, clonedSearchOptions);
 
@@ -2277,20 +2345,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 .AcceptVisitor(_compartmentSearchRewriter)
                 .AcceptVisitor(_smartCompartmentSearchRewriter);
 
-            // Date/time equality resolves to exactly one of three mutually-exclusive paths — legacy overlap,
-            // birthdate End-only optimization, or Core containment range — none of which emits a temporal
-            // UNION ALL. See ApplyDateEqualitySemantics for the matrix.
             Expression afterDateEquality = ApplyDateEqualitySemantics(
                 afterSmartCompartment,
                 _fhirSqlServerConfiguration.EnableFhirDateContainment,
                 _fhirSqlServerConfiguration.EnableScalarTemporalEqualityRewriter);
 
-            return (SqlRootExpression)afterDateEquality
+            Expression afterDateCombiner = afterDateEquality
                 ?.AcceptVisitor(FlatteningRewriter.Instance)
                 .AcceptVisitor(UntypedReferenceRewriter.Instance)
                 .AcceptVisitor(_sqlRootExpressionRewriter)
-                .AcceptVisitor(DateTimeTableExpressionCombiner.Instance)
-                .AcceptVisitor(_partitionEliminationRewriter)
+                .AcceptVisitor(DateTimeTableExpressionCombiner.Instance);
+
+            if (_fhirSqlServerConfiguration.EnableInstantDateTimeRewriter)
+            {
+                afterDateCombiner = afterDateCombiner?.AcceptVisitor(_instantDateTimeRewriter);
+            }
+
+            return (SqlRootExpression)afterDateCombiner
+                ?.AcceptVisitor(_partitionEliminationRewriter)
                 .AcceptVisitor(_sortRewriter, searchOptions)
                 .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
                 .AcceptVisitor(MissingSearchParamVisitor.Instance)
@@ -2319,18 +2391,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 // parsed fhirUser claim (system scopes never set it, so system-scope searches never enter this
                 // branch), and SearchOptionsFactory adds a SmartCompartmentSearchExpression whenever it is set —
                 // so a compartment-bound request whose expression yields no membership context means the include
-                // CTEs are about to be generated WITHOUT compartment authorization (the pre-fix
-                // _include/_revinclude leak). This should be unreachable; if it ever fires, a rewrite step is
-                // hiding or dropping the compartment expression, and we refuse to serve unauthorized includes.
+                // or chain CTEs are about to be generated WITHOUT compartment authorization (the pre-fix
+                // _include/_revinclude and chained/_has leaks). This should be unreachable; if it ever fires, a
+                // rewrite step is hiding or dropping the compartment expression, and we refuse to serve the request.
                 if (!string.IsNullOrWhiteSpace(_requestContextAccessor.RequestContext?.AccessControlContext?.CompartmentResourceType)
-                    && sqlExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include))
+                    && sqlExpression.RequiresSmartCompartmentMembership)
                 {
                     _logger.LogCritical(
-                        "SMART {CompartmentResourceType} compartment restriction is active but no include authorization context was constructed; refusing to generate _include/_revinclude SQL without compartment authorization.",
+                        "SMART {CompartmentResourceType} compartment restriction is active but no compartment authorization context was constructed; refusing to generate _include/_revinclude or chained/_has SQL without compartment authorization.",
                         _requestContextAccessor.RequestContext.AccessControlContext.CompartmentResourceType);
 
                     throw new InvalidOperationException(
-                        "SMART compartment restriction is active but no include authorization context was constructed for this request.");
+                        "SMART compartment restriction is active but no compartment authorization context was constructed for this request.");
                 }
 
                 return sqlExpression;
@@ -2339,16 +2411,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             // Record on the options that this SQL generation MUST carry the membership context; the query
             // generator re-checks this so that any future rewrite step that reconstructs SqlRootExpression
             // after this point (dropping the attached context) fails loudly instead of silently generating
-            // unauthorized include CTEs.
+            // unauthorized include or chain CTEs.
             searchOptions.IsSmartCompartmentSearch = true;
             return sqlExpression.WithSmartCompartmentMembership(membership);
         }
 
         /// <summary>
-        /// Selects exactly one of three mutually-exclusive date/time equality strategies — legacy overlap
-        /// (<see cref="DateTimeEqualityRewriter"/>), the birthdate End-only optimization
-        /// (<see cref="ScalarTemporalEqualityRewriter"/>), or Core's containment range. The strategies are
-        /// never layered and no path emits a temporal UNION ALL.
+        /// Applies the optional calendar-date optimization without changing the selected date equality semantics.
+        /// No path introduces a temporal <see cref="UnionExpression"/>.
         /// </summary>
         /// <param name="expression">The expression tree to transform. May be null.</param>
         /// <param name="enableFhirDateContainment">Whether spec-compliant date containment is enabled.</param>
@@ -2361,20 +2431,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return null;
             }
 
-            if (!enableFhirDateContainment)
-            {
-                // Legacy overlap (== main). The scalar-temporal rewriter never runs without containment.
-                return expression.AcceptVisitor(DateTimeEqualityRewriter.Instance);
-            }
-
             if (enableScalarTemporalRewriter)
             {
-                // Birthdate End-only optimization overrides containment for allow-listed params only.
-                return expression.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance);
+                expression = expression.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance, !enableFhirDateContainment);
             }
 
-            // Core's containment range form flows straight to SQL for all date params.
-            return expression;
+            return enableFhirDateContainment
+                ? expression
+                : expression.AcceptVisitor(DateTimeEqualityRewriter.Instance);
         }
 
         private static void PopulateGetResourcesByTokensCommand(SqlCommand cmd, short resourceTypeId, short searchParamId, IList<Token> tokens, int top)
@@ -2424,8 +2488,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 else
                 {
                     model.TryGetSearchParamId(spe.Parameter.Url, out searchParamId); // search param
+
+                    // dbo.GetResourcesByTokens compares codes using the column collation only, so it cannot enforce a binary match.
                     if (spe.Expression is StringExpression strExp && strExp.FieldName == FieldName.TokenCode) // single token without system
                     {
+                        if (strExp.RequiresBinaryMatch)
+                        {
+                            return false;
+                        }
+
                         tokens.Add(new Token(strExp.Value, null, null));
                     }
                     else if (spe.Expression is MultiaryExpression multOr && multOr.MultiaryOperation == MultiaryOperator.Or) // multiple tokens
@@ -2434,6 +2505,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                         {
                             if (exp is StringExpression tokenCodeExp && tokenCodeExp.FieldName == FieldName.TokenCode) // token without system
                             {
+                                if (tokenCodeExp.RequiresBinaryMatch)
+                                {
+                                    return false;
+                                }
+
                                 tokens.Add(new Token(tokenCodeExp.Value, null, null));
                             }
                             else if (exp is MultiaryExpression mexp && mexp.MultiaryOperation == MultiaryOperator.And) // token with system
@@ -2480,6 +2556,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 }
                 else if (str.FieldName == FieldName.TokenCode)
                 {
+                    if (str.RequiresBinaryMatch)
+                    {
+                        return false;
+                    }
+
                     tokenCode = str.Value;
                 }
             }

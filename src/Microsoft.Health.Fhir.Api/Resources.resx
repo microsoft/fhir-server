@@ -423,6 +423,10 @@
     <value>Result parameters _include and _revinclude are not supported in SMART on FHIR clinical scopes. The scope '{0}' contains '{1}'.</value>
     <comment>{0} is the scope string; {1} is the offending search parameter key=value</comment>
   </data>
+  <data name="SmartScopeSearchParameterResultParameterNotSupported" xml:space="preserve">
+    <value>The parameter in '{1}' cannot be enforced as a SMART on FHIR clinical scope constraint. The scope '{0}' must use a search parameter that filters resources.</value>
+    <comment>{0} is the scope string; {1} is the offending search parameter key=value</comment>
+  </data>
   <data name="SmartScopeSearchParameterChainedSearchNotSupported" xml:space="preserve">
     <value>Chained search parameters are not supported in SMART on FHIR clinical scopes. The scope '{0}' contains a chained search parameter '{1}'.</value>
     <comment>{0} is the scope string; {1} is the offending search parameter key=value</comment>
@@ -460,6 +464,9 @@
   </data>
   <data name="ExportParameterPathTraversalNotAllowed" xml:space="preserve">
     <value>The value '{0}' is not valid. Path traversal characters are not allowed.</value>
+  </data>
+  <data name="InvalidExportContainerName" xml:space="preserve">
+    <value>The _container parameter is not valid. Container names must be 3-63 characters long, contain only lowercase letters, numbers and single hyphens, and start and end with a letter or number.</value>
   </data>
   <data name="OAuth2ContentTypeMustBeFormUrlEncoded" xml:space="preserve">
     <value>Content-Type must be application/x-www-form-urlencoded.</value>

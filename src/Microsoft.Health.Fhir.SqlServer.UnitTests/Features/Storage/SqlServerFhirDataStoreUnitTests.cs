@@ -14,6 +14,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
@@ -36,6 +37,7 @@ using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration.Merge;
 using Microsoft.Health.Fhir.SqlServer.Registration;
+using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
@@ -52,7 +54,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 {
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.DataSourceValidation)]
-    public class SqlServerFhirDataStoreUnitTests
+    [Collection(Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.ModelInfoProviderSerialCollection.Name)]
+    public class SqlServerFhirDataStoreUnitTests : IClassFixture<ModelInfoProviderFixture>
     {
         public static IEnumerable<object[]> RemoveTrailingZerosTestCases()
         {
@@ -450,6 +453,139 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             Assert.Empty(rows);
         }
 
+        [Fact]
+        public async Task GivenHeartbeatBlockedByItsOwnTransaction_WhenMergeCompletes_ThenMergeDoesNotWaitForTheHeartbeat()
+        {
+            // Arrange - in a sequential transaction bundle, dbo.MergeResources leaves this transaction's dbo.Transactions row
+            // locked until the bundle commits, so an in-flight heartbeat UPDATE on that row cannot finish until then.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var heartbeatStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bundleLockReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var heartbeatFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetupMergeCommands(
+                sqlRetryService,
+                heartbeat: async () =>
+                {
+                    try
+                    {
+                        heartbeatStarted.TrySetResult();
+                        await bundleLockReleased.Task;
+                    }
+                    finally
+                    {
+                        heartbeatFinished.TrySetResult();
+                    }
+                },
+                merge: () => heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService);
+            SetSearchParamIds(dataStore);
+
+            try
+            {
+                // Act
+                Task<MergeOutcome> merge = dataStore.MergeAsync(new[] { CreateVersionedResourceOperation() }, MergeOptions.Default, CancellationToken.None);
+                await heartbeatStarted.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                MergeOutcome outcome = await merge.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Assert - the bundle must be able to continue, and later release its lock, while the heartbeat is still blocked.
+                Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+                Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+                Assert.False(heartbeatFinished.Task.IsCompleted);
+            }
+            finally
+            {
+                bundleLockReleased.TrySetResult();
+                await heartbeatFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        [Fact]
+        public async Task GivenHeartbeatSqlFailure_WhenMerging_ThenMergeCompletesAndFailureIsLogged()
+        {
+            // Arrange - the heartbeat runs from a timer callback that nothing awaits, so SqlStoreClient must handle its
+            // failures; an exception escaping that callback would crash the process.
+            var sqlRetryService = Substitute.For<ISqlRetryService>();
+            var storeClientLogger = new RecordingLogger<SqlStoreClient>();
+            SqlException heartbeatException = SqlExceptionFactory.GetSqlException(-2, "Execution Timeout Expired.");
+            SetupMergeCommands(
+                sqlRetryService,
+                heartbeat: () => throw heartbeatException,
+                merge: () => storeClientLogger.WarningLogged.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+            SqlServerFhirDataStore dataStore = CreateSqlServerFhirDataStore(sqlRetryService, storeClientLogger: storeClientLogger);
+            SetSearchParamIds(dataStore);
+
+            // Act
+            MergeOutcome outcome = await dataStore.MergeAsync(new[] { CreateVersionedResourceOperation() }, MergeOptions.Default, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert - a heartbeat is best effort: its failure never fails the write.
+            Assert.Equal(MergeOutcomeFinalState.Completed, outcome.State);
+            Assert.True(Assert.Single(outcome.Results).Value.IsOperationSuccessful);
+            (Exception exception, string message) = storeClientLogger.Warnings[0];
+            Assert.Same(heartbeatException, exception);
+            Assert.Equal("Error from SQL database on MergeResourcesPutTransactionHeartbeatAsync", message);
+        }
+
+        // Routes the SQL commands of a single-resource merge: the transaction begins, the heartbeat and merge run the given
+        // actions, and reading existing resources returns none.
+        private static void SetupMergeCommands(ISqlRetryService sqlRetryService, Func<Task> heartbeat, Func<Task> merge)
+        {
+            sqlRetryService.ExecuteReaderAsync(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlDataReader, ResourceWrapper>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(Array.Empty<ResourceWrapper>());
+            sqlRetryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(async call =>
+                {
+                    SqlCommand command = call.Arg<SqlCommand>();
+                    switch (command.CommandText)
+                    {
+                        case "dbo.MergeResourcesBeginTransaction":
+                            command.Parameters["@TransactionId"].Value = 41L;
+                            command.Parameters["@SequenceRangeFirstValue"].Value = 0;
+                            break;
+                        case "dbo.MergeResourcesCommitTransaction":
+                            break;
+                        case "dbo.MergeResourcesPutTransactionHeartbeat":
+                            await heartbeat();
+                            break;
+                        case "dbo.MergeResources":
+                            await merge();
+                            break;
+                        default:
+                            throw new InvalidOperationException($"Unexpected SQL command: {command.CommandText}");
+                    }
+                });
+        }
+
+        private static void SetSearchParamIds(SqlServerFhirDataStore dataStore)
+        {
+            typeof(SqlServerFhirModel)
+                .GetField("_searchParamUriToId", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(GetModel(dataStore), new Dictionary<Uri, short>
+                {
+                    { SearchParameterNames.IdUri, 1 },
+                    { SearchParameterNames.LastUpdatedUri, 2 },
+                });
+        }
+
+        private static ResourceWrapperOperation CreateVersionedResourceOperation()
+        {
+            ResourceWrapper resource = CreateResourceWrapper("{\"resourceType\":\"Patient\",\"id\":\"123\",\"meta\":{\"versionId\":\"1\",\"lastUpdated\":\"2023-01-01T00:00:00Z\"}}");
+            return new ResourceWrapperOperation(resource, true, false, null, false, false, null);
+        }
+
         [Theory]
         [InlineData(false, false)]
         [InlineData(false, true)]
@@ -488,11 +624,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 procedureName);
         }
 
-        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null)
+        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlStoreClient> storeClientLogger = null)
         {
             sqlTransactionHandler ??= new SqlTransactionHandler();
 
-            ModelInfoProvider.SetProvider(MockModelInfoProviderBuilder.Create(FhirSpecification.R4).AddKnownTypes(KnownResourceTypes.Group).Build());
+            var modelInfoProvider = MockModelInfoProviderBuilder.Create(FhirSpecification.R4).AddKnownTypes(KnownResourceTypes.Group).Build();
 
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
             {
@@ -504,14 +640,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             var statusDataStore = Substitute.For<ISearchParameterStatusDataStore>();
             var fhirDataStore = Substitute.For<IFhirDataStore>();
             ISearchParameterDefinitionManager defManager = new SearchParameterDefinitionManager(
-                ModelInfoProvider.Instance,
+                modelInfoProvider,
                 Substitute.For<IMediator>(),
                 searchService.CreateMockScopeProvider(),
                 searchParameterComparer,
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
-                NullLogger<SearchParameterDefinitionManager>.Instance);
-            FilebasedSearchParameterStatusDataStore statusStore = new FilebasedSearchParameterStatusDataStore(defManager, ModelInfoProvider.Instance);
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+            FilebasedSearchParameterStatusDataStore statusStore = new FilebasedSearchParameterStatusDataStore(defManager, modelInfoProvider);
 
             var securityConfiguration = new SecurityConfiguration { PrincipalClaims = { "oid" } };
 
@@ -542,7 +679,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                     [SearchParameterNames.LastUpdatedUri] = 2,
                 });
 
-            var storeClient = new SqlStoreClient(sqlRetryService, NullLogger<SqlStoreClient>.Instance, schemaInfo);
+            var storeClient = new SqlStoreClient(sqlRetryService, storeClientLogger ?? NullLogger<SqlStoreClient>.Instance, schemaInfo);
 
             CoreFeatureConfiguration coreFeatureConfiguration = new CoreFeatureConfiguration();
             BundleConfiguration bundleConfiguration = new BundleConfiguration();
@@ -556,7 +693,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 
             var sqlConnectionWrapperFactory = new SqlConnectionWrapperFactory(sqlTransactionHandler, sqlConnectionBuilder, sqlRetryLogicBaseProvider, Options.Create(sqlServerDataStoreConfiguration));
 
-            requestContextAccessor ??= Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            var defaultContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            defaultContextAccessor.RequestContext.Returns(new FhirRequestContext("default", "default", "default", "default", new Dictionary<string, StringValues>(), new Dictionary<string, StringValues>()));
+
+            requestContextAccessor ??= defaultContextAccessor;
+
             var dataStore = new SqlServerFhirDataStore(
                 model,
                 new SearchParameterToSearchValueTypeMap(),
@@ -570,7 +711,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 Substitute.For<ICompressedRawResourceConverter>(),
                 NullLogger<SqlServerFhirDataStore>.Instance,
                 schemaInfo,
-                ModelInfoProvider.Instance,
+                modelInfoProvider,
                 requestContextAccessor,
                 Substitute.For<IImportErrorSerializer>(),
                 storeClient,
@@ -598,6 +739,45 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
             {
                 new ResourceWrapperOperation(wrapper, allowCreate: true, keepHistory: false, weakETag: null, requireETagOnUpdate: false, keepVersion: false, bundleResourceContext: null),
             };
+        }
+
+        // Records warnings in order and signals the first, so tests can sequence work after a logged failure.
+        private sealed class RecordingLogger<T> : ILogger<T>
+        {
+            private readonly List<(Exception Exception, string Message)> _warnings = new();
+
+            public TaskCompletionSource WarningLogged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public IReadOnlyList<(Exception Exception, string Message)> Warnings
+            {
+                get
+                {
+                    lock (_warnings)
+                    {
+                        return _warnings.ToList();
+                    }
+                }
+            }
+
+            public IDisposable BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
+            {
+                if (logLevel != LogLevel.Warning)
+                {
+                    return;
+                }
+
+                lock (_warnings)
+                {
+                    _warnings.Add((exception, formatter(state, exception)));
+                }
+
+                WarningLogged.TrySetResult();
+            }
         }
     }
 }

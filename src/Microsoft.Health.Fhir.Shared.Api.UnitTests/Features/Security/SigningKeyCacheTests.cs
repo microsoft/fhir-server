@@ -42,7 +42,6 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Security
 
             // Act
             IReadOnlyCollection<SecurityKey> keys = await cache.GetAsync();
-            await cache.GetAsync();
 
             // Assert
             Assert.Equal("key-1", Assert.Single(keys).KeyId);

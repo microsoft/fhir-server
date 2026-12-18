@@ -17,11 +17,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
+using Microsoft.Health.SqlServer.Features.Client;
 using Microsoft.Health.SqlServer.Features.Storage;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
@@ -30,6 +32,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
     /// <para>This class implements ISqlRetryService interface that is used to execute retriable SQL commands. If SQL command fails
     /// either because of a connection error or SQL error and the error is determined to be retriable, then methods in this class
     /// will retry the command.</para>
+    /// <para>After retries end, customer-managed key SQL errors are translated to <see cref="CustomerManagedKeyException"/>
+    /// and SQL parameter-limit errors to <see cref="RequestNotValidException"/>.
+    /// Other exceptions are rethrown unchanged.</para>
     /// <para>This class is designed to operate as .NET service and should be initialized as such in a standard .NET way, for
     /// example in Startup.cs or equivalent source file.</para>
     /// <para>This class does not support Microsoft.Data.SqlClient.SqlTransaction class used to execute SQL transactions. However,
@@ -41,6 +46,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         internal const string ReplicaTrafficRatioParameterId = "ReplicaTrafficRatio";
         internal const string EventLogConnectionStringParameterId = "EventLogConnectionString";
 
+        /// <summary>
+        /// Smallest accepted <see cref="SqlServerDataStoreConfiguration.MaxPoolSize"/>. Some operations, such as search include
+        /// expansion and event logging, open a second pooled connection while holding the first, so a request can need up to
+        /// three connections from the same pool. Very small pools would time out even under light load.
+        /// </summary>
+        internal const int MinimumMaxPoolSize = 10;
+
         private ISqlConnectionBuilder _sqlConnectionBuilder;
         private readonly IsExceptionRetriable _defaultIsExceptionRetriable = DefaultIsExceptionRetriable;
         private readonly bool _defaultIsExceptionRetriableOff;
@@ -49,6 +61,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private int _maxRetries;
         private int _retryMillisecondsDelay;
         private int _commandTimeout;
+        private readonly int? _maxPoolSize;
         private long _replicaUsageCounter;
         private CoreFeatureConfiguration _coreFeatureConfiguration;
         private readonly RequestContextAccessor<IFhirRequestContext> _fhirRequestContextAccessor;
@@ -80,7 +93,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             EnsureArg.IsNotNull(sqlRetryServiceDelegateOptions, nameof(sqlRetryServiceDelegateOptions));
             EnsureArg.IsNotNull(coreFeatureConfiguration?.Value, nameof(coreFeatureConfiguration));
             EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
-            _commandTimeout = (int)EnsureArg.IsNotNull(sqlServerDataStoreConfiguration?.Value, nameof(sqlServerDataStoreConfiguration)).CommandTimeout.TotalSeconds;
+            SqlServerDataStoreConfiguration storeConfiguration = EnsureArg.IsNotNull(sqlServerDataStoreConfiguration?.Value, nameof(sqlServerDataStoreConfiguration));
+            _commandTimeout = (int)storeConfiguration.CommandTimeout.TotalSeconds;
+
+            _maxPoolSize = storeConfiguration.MaxPoolSize;
+            if (_maxPoolSize.HasValue)
+            {
+                EnsureArg.IsGte(_maxPoolSize.Value, MinimumMaxPoolSize, nameof(SqlServerDataStoreConfiguration.MaxPoolSize));
+                EnsureArg.IsLt(_maxPoolSize.Value, SqlConstants.MaxPoolSizeLimit, nameof(SqlServerDataStoreConfiguration.MaxPoolSize));
+            }
 
             _sqlConnectionBuilder = sqlConnectionBuilder;
             _fhirRequestContextAccessor = fhirRequestContextAccessor;
@@ -197,7 +218,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         /// <summary>
         /// Executes delegate <paramref name="action"/> and retries it's execution if retriable error is encountered error.
-        /// In the case if non-retriable exception or if the last retry failed tha same exception is thrown.
+        /// Non-retriable exceptions and exhausted retries are rethrown, with customer-managed key and parameter-limit errors translated to FHIR exceptions.
         /// </summary>
         /// <param name="action">Delegate to be executed.</param>
         /// <param name="logger">Logger used on first try error (or retry error) and connection open.</param>
@@ -205,6 +226,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <param name="isReadOnly">"Flag indicating whether connection to read only replica can be used."</param>
         /// <param name="shouldNotRetry">A SQL exception predicate that can prevent retrying selected errors.</param>
         /// <returns>A task representing the asynchronous operation.</returns>
+        /// <exception cref="CustomerManagedKeyException">The SQL operation failed due to a customer-managed key error after retries ended.</exception>
+        /// <exception cref="RequestNotValidException">The SQL operation exceeded the parameter limit after retries ended.</exception>
         /// <exception>When executing this method, if exception is thrown that is not retriable or if last retry fails, then same exception is thrown by this method.</exception>
         public async Task ExecuteSql(Func<SqlConnection, CancellationToken, SqlException, Task> action, ILogger logger, CancellationToken cancellationToken, bool isReadOnly = false, Func<SqlException, bool> shouldNotRetry = null)
         {
@@ -225,6 +248,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 {
                     if (++retry >= _maxRetries || !IsRetriable(ex, shouldNotRetry))
                     {
+                        ThrowIfKnownSqlError(ex, logger);
                         throw;
                     }
 
@@ -243,7 +267,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <summary>
         /// Creates and opens SQL connection and assigns it to <paramref name="sqlCommand"/>. Then executes delegate <paramref name="action"/>
         /// and retries entire process on SQL error or failed SQL connection error. In the case if non-retriable exception or if the last retry failed
-        /// tha same exception is thrown.
+        /// the exception is rethrown, with customer-managed key and parameter-limit errors translated to FHIR exceptions.
         /// </summary>
         /// <param name="sqlCommand">SQL command to be executed.</param>
         /// <param name="action">Delegate to be executed by passing <paramref name="sqlCommand"/> as input parameter.</param>
@@ -254,7 +278,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         /// <param name="disableRetries">"Flag indicating whether retries are disabled."</param>
         /// <param name="applicationName">"Application name."</param>
         /// <returns>A task representing the asynchronous operation.</returns>
-        /// <exception>When executing this method, if exception is thrown that is not retriable or if last retry fails, then same exception is thrown by this method.</exception>
+        /// <exception cref="CustomerManagedKeyException">The SQL operation failed due to a customer-managed key error after retries ended.</exception>
+        /// <exception cref="RequestNotValidException">The SQL operation exceeded the parameter limit after retries ended.</exception>
         public async Task ExecuteSql(SqlCommand sqlCommand, Func<SqlCommand, CancellationToken, Task> action, ILogger logger, string logMessage, CancellationToken cancellationToken, bool isReadOnly = false, bool disableRetries = false, string applicationName = null)
         {
             EnsureArg.IsNotNull(sqlCommand, nameof(sqlCommand));
@@ -274,12 +299,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             {
                 try
                 {
-                    using SqlConnection sqlConnection = await GetConnection(isReadOnly, applicationName, logger, cancellationToken);
-                    //// only change if not default 30 seconds. This should allow to handle any explicitly set timeouts correctly.
-                    sqlCommand.CommandTimeout = sqlCommand.CommandTimeout == 30 ? _commandTimeout : sqlCommand.CommandTimeout;
-                    sqlCommand.Connection = sqlConnection;
+                    using (SqlConnection sqlConnection = await GetConnection(isReadOnly, applicationName, logger, cancellationToken))
+                    {
+                        //// only change if not default 30 seconds. This should allow to handle any explicitly set timeouts correctly.
+                        sqlCommand.CommandTimeout = sqlCommand.CommandTimeout == 30 ? _commandTimeout : sqlCommand.CommandTimeout;
+                        sqlCommand.Connection = sqlConnection;
 
-                    await action(sqlCommand, cancellationToken);
+                        await action(sqlCommand, cancellationToken);
+                    }
+
+                    // Log after the connection is returned to the pool, so the event log does not hold a second connection from it.
                     if (retry > 0)
                     {
                         await TryLogEvent($"SuccessOnRetry:{sqlCommand.CommandText}", "Warn", $"retries={retry} error={lastException}", start, databaseTarget, cancellationToken);
@@ -292,6 +321,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     lastException = ex;
                     if (disableRetries || !IsRetriable(ex))
                     {
+                        ThrowIfKnownSqlError(ex, logger);
                         throw;
                     }
 
@@ -299,6 +329,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     {
                         logger.LogError(ex, $"Final attempt ({retry}): {logMessage}");
                         await TryLogEvent($"Retry:{sqlCommand.CommandText}", "Error", $"retries={retry} error={lastException}", start, databaseTarget, cancellationToken);
+                        ThrowIfKnownSqlError(ex, logger);
                         throw;
                     }
 
@@ -306,6 +337,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 }
 
                 await Task.Delay(_retryMillisecondsDelay, cancellationToken);
+            }
+        }
+
+        private static void ThrowIfKnownSqlError(Exception exception, ILogger logger)
+        {
+            if (exception is SqlException sqlException)
+            {
+                if (sqlException.IsCMKError())
+                {
+                    logger.LogWarning(sqlException, "SQL operation failed due to a customer-managed key error.");
+                    throw new CustomerManagedKeyException(Core.Resources.OperationFailedForCustomerManagedKey, sqlException);
+                }
+
+                if (sqlException.Number == SqlErrorCodes.TooManyParameters)
+                {
+                    logger.LogWarning(sqlException, "SQL operation exceeded the parameter limit.");
+                    throw new RequestNotValidException(Core.Resources.TooManyParameters);
+                }
             }
         }
 
@@ -429,6 +478,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 if (connStr == null)
                 {
                     using var conn = await _sqlConnectionBuilder.GetSqlConnectionAsync(initialCatalog: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    ApplyMaxPoolSize(conn, _maxPoolSize);
                     conn.RetryLogicProvider = null;
                     await conn.OpenAsync(cancellationToken);
                     cmd.Connection = conn;
@@ -459,6 +509,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 #pragma warning restore CA2100
         }
 
+        /// <summary>
+        /// Applies the configured maximum pool size to a connection that has not been opened yet. SqlClient keys connection pools by
+        /// connection string, so every connection created by this service must receive the same value to share a pool.
+        /// </summary>
+        /// <param name="connection">Connection that has not been opened.</param>
+        /// <param name="maxPoolSize">Configured maximum pool size. When null, the connection string is left unchanged.</param>
+        internal static void ApplyMaxPoolSize(SqlConnection connection, int? maxPoolSize)
+        {
+            if (!maxPoolSize.HasValue)
+            {
+                return;
+            }
+
+            var builder = new SqlConnectionStringBuilder(connection.ConnectionString)
+            {
+                MaxPoolSize = maxPoolSize.Value,
+            };
+
+            connection.ConnectionString = builder.ConnectionString;
+        }
+
         private ValueTask<DatabaseParameters> GetDatabaseParametersAsync(CancellationToken cancellationToken) =>
             _databaseParameters.GetAsync(_fhirRequestContextAccessor.RequestContext?.Partition, cancellationToken);
 
@@ -485,6 +556,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 isReadOnlyConnection = useReadOnly ? "read-only " : string.Empty;
                 conn = await _sqlConnectionBuilder.GetSqlConnectionAsync(useReadOnly, applicationName);
             }
+
+            ApplyMaxPoolSize(conn, _maxPoolSize);
 
             // Connection is never opened by the _sqlConnectionBuilder but RetryLogicProvider is set to the old, deprecated retry implementation. According to the .NET spec, RetryLogicProvider
             // must be set before opening connection to take effect. Therefore we must reset it to null here before opening the connection.

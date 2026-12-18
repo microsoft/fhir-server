@@ -80,6 +80,20 @@ namespace Microsoft.Extensions.DependencyInjection
                 {
                     var config = new FhirSqlServerConfiguration();
                     provider.GetService<IConfiguration>().GetSection("FhirSqlServer").Bind(config);
+                    if (config.EnableInstantDateTimeRewriter &&
+                        !provider.GetRequiredService<IOptions<CoreFeatureConfiguration>>().Value.EnableSearchParameterTemporalClassification)
+                    {
+                        provider.GetRequiredService<ILogger<FhirSqlServerConfiguration>>().LogWarning(
+                            "FhirSqlServer:EnableInstantDateTimeRewriter is enabled, but FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification is disabled. Instant searches will use existing SQL.");
+                    }
+
+                    if (config.EnableScalarTemporalEqualityRewriter &&
+                        !provider.GetRequiredService<IOptions<CoreFeatureConfiguration>>().Value.EnableSearchParameterTemporalClassification)
+                    {
+                        provider.GetRequiredService<ILogger<FhirSqlServerConfiguration>>().LogWarning(
+                            "FhirSqlServer:EnableScalarTemporalEqualityRewriter is enabled, but FhirServer:CoreFeatures:EnableSearchParameterTemporalClassification is disabled. Calendar date searches will use existing SQL.");
+                    }
+
                     return config;
                 })
                 .Singleton()
@@ -135,6 +149,10 @@ namespace Microsoft.Extensions.DependencyInjection
                 .Singleton()
                 .AsSelf();
 
+            services.Add<InstantDateTimeRewriter>()
+                .Singleton()
+                .AsSelf();
+
             services.Add<ChainFlatteningRewriter>()
                 .Singleton()
                 .AsSelf();
@@ -151,8 +169,6 @@ namespace Microsoft.Extensions.DependencyInjection
                 .Singleton()
                 .AsSelf()
                 .AsImplementedInterfaces();
-
-            services.AddFactory<IScoped<SqlConnectionWrapperFactory>>();
 
             services.Add<SqlServerFhirModel>()
                 .Singleton()
@@ -220,7 +236,6 @@ namespace Microsoft.Extensions.DependencyInjection
             services.Add<GeoReplicationLagWatchdog>().Singleton().AsSelf();
             services.Add<JobMonitorWatchdog>().Singleton().AsSelf();
             services.Add<TransactionWatchdog>().Scoped().AsSelf();
-            services.AddFactory<IScoped<TransactionWatchdog>>();
 
             services.RemoveServiceTypeExact<JobMonitorMetricNotifier, INotificationHandler<JobMonitorMetricsNotification>>()
                     .Add<JobMonitorMetricNotifier>()

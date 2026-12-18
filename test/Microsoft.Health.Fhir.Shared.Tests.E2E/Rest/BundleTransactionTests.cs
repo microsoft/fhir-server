@@ -961,6 +961,84 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             Assert.True(historyBundle.Resource.Entry.Count == 1, "History count");
         }
 
+        [Fact]
+        [Trait(Traits.Priority, Priority.One)]
+        public async Task GivenConcurrentSequentialTransactionBundles_WhenSubmitted_ThenEveryBundleCommitsAllOfItsResources()
+        {
+            // A sequential transaction bundle keeps one SQL transaction open across all of its entries. Bundles that
+            // write different resources must each commit, without stalling on their own transaction or blocking each other.
+            const int numberOfBundles = 4;
+            const int numberOfObservationsPerBundle = 9;
+            string tag = Guid.NewGuid().ToString();
+
+            List<System.Threading.Tasks.Task<FhirResponse<Bundle>>> bundleTasks = Enumerable.Range(0, numberOfBundles)
+                .Select(_ => _client.PostBundleAsync(
+                    CreateTransactionWithPatientAndObservations(tag, numberOfObservationsPerBundle),
+                    new FhirBundleOptions() { BundleProcessingLogic = FhirBundleProcessingLogic.Sequential }))
+                .ToList();
+
+            FhirResponse<Bundle>[] bundleResponses = await Task.WhenAll(bundleTasks);
+
+            foreach (FhirResponse<Bundle> bundleResponse in bundleResponses)
+            {
+                using (bundleResponse)
+                {
+                    Assert.Equal(HttpStatusCode.OK, bundleResponse.StatusCode);
+                    Assert.Equal(numberOfObservationsPerBundle + 1, bundleResponse.Resource.Entry.Count);
+                    Assert.All(bundleResponse.Resource.Entry, entry => Assert.Equal("201", entry.Response.Status));
+
+                    string patientReference = $"Patient/{bundleResponse.Resource.Entry[0].Resource.Id}";
+                    Assert.All(
+                        bundleResponse.Resource.Entry.Skip(1),
+                        entry => Assert.Equal(patientReference, Assert.IsType<Observation>(entry.Resource).Subject.Reference));
+                }
+            }
+
+            // The responses alone don't show that the transactions committed, so read the resources back.
+            using FhirResponse<Bundle> patients = await _client.SearchAsync($"Patient?_tag={tag}&_summary=count");
+            Assert.Equal(numberOfBundles, patients.Resource.Total);
+
+            using FhirResponse<Bundle> observations = await _client.SearchAsync($"Observation?_tag={tag}&_summary=count");
+            Assert.Equal(numberOfBundles * numberOfObservationsPerBundle, observations.Resource.Total);
+        }
+
+        private static Bundle CreateTransactionWithPatientAndObservations(string tag, int numberOfObservations)
+        {
+            string patientFullUrl = $"urn:uuid:{Guid.NewGuid()}";
+            var meta = new Meta { Tag = new List<Coding> { new Coding("http://e2etests", tag) } };
+
+            var bundle = new Bundle
+            {
+                Type = BundleType.Transaction,
+                Entry = new List<EntryComponent>
+                {
+                    new()
+                    {
+                        FullUrl = patientFullUrl,
+                        Resource = new Patient { Meta = meta, Active = true },
+                        Request = new RequestComponent { Method = HTTPVerb.POST, Url = "Patient" },
+                    },
+                },
+            };
+
+            for (int i = 0; i < numberOfObservations; i++)
+            {
+                bundle.Entry.Add(new EntryComponent
+                {
+                    Resource = new Observation
+                    {
+                        Meta = meta,
+                        Status = ObservationStatus.Final,
+                        Code = new CodeableConcept("http://loinc.org", "1234-5", "Blood Pressure"),
+                        Subject = new ResourceReference(patientFullUrl),
+                    },
+                    Request = new RequestComponent { Method = HTTPVerb.POST, Url = "Observation" },
+                });
+            }
+
+            return bundle;
+        }
+
         private static void ValidateReferenceToPatient(
             string prefix,
             Resource resource,

@@ -176,5 +176,23 @@ namespace Microsoft.Health.Fhir.Azure {
                 return ResourceManager.GetString("StorageAccountNotFound", resourceCulture);
             }
         }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The export container allows public access. Use a container with public access disabled..
+        /// </summary>
+        internal static string ExportContainerAllowsPublicAccess {
+            get {
+                return ResourceManager.GetString("ExportContainerAllowsPublicAccess", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The export container name is not valid..
+        /// </summary>
+        internal static string InvalidExportContainerName {
+            get {
+                return ResourceManager.GetString("InvalidExportContainerName", resourceCulture);
+            }
+        }
     }
 }

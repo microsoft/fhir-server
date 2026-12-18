@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
@@ -50,15 +51,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             bool sortHasMissingModifier = false;
             for (int i = 0; i < expression.SearchParamTableExpressions.Count; i++)
             {
-                Expression updatedExpression = expression.SearchParamTableExpressions[i].Predicate.AcceptVisitor(this, context);
-
                 if (expression.SearchParamTableExpressions[i].Predicate is MissingSearchParameterExpression && !sortHasMissingModifier)
                 {
                     MissingSearchParameterExpression misingSPExpression = (MissingSearchParameterExpression)expression.SearchParamTableExpressions[i].Predicate;
                     sortHasMissingModifier = !misingSPExpression.IsMissing && context.Sort[0].searchParameterInfo.Name.Equals(misingSPExpression.Parameter.Name, System.StringComparison.OrdinalIgnoreCase);
                 }
 
-                if (updatedExpression == null)
+                if (FiltersEveryResultOn(expression.SearchParamTableExpressions[i].Predicate, context.Sort[0].searchParameterInfo))
                 {
                     matchFound = true;
                     break;
@@ -156,19 +155,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return new SqlRootExpression(newTableExpressions, expression.ResourceTableExpressions);
         }
 
-        public override Expression VisitSearchParameter(SearchParameterExpression expression, SqlSearchOptions context)
+        /// <summary>
+        /// Returns true when every result matching <paramref name="predicate"/> must have a value for <paramref name="sortParameter"/>.
+        /// Only direct filters and plain AND branches qualify; alternatives (OR, unions, SMART scope legs) and negations do not.
+        /// </summary>
+        private static bool FiltersEveryResultOn(Expression predicate, SearchParameterInfo sortParameter)
         {
-            if (context.Sort.Count > 0)
+            return predicate switch
             {
-                if (expression.Parameter.Equals(context.Sort[0].searchParameterInfo))
-                {
-                    // We are returning null here to notify that we have found a SearchParameterExpression
-                    // for the same search parameter used for sort.
-                    return null;
-                }
-            }
-
-            return expression;
+                SearchParameterExpression searchParameter => searchParameter.Parameter.Equals(sortParameter),
+                MultiaryExpression { MultiaryOperation: MultiaryOperator.And, IsSmartV2UnionExpressionForScopesSearchParameters: false } and =>
+                    and.Expressions.Any(e => FiltersEveryResultOn(e, sortParameter)),
+                _ => false,
+            };
         }
     }
 }
