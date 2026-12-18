@@ -291,8 +291,6 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                         throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");
                     }
                 }
-
-                return;
             }
 
             foreach (IElement child in element.Children())

@@ -1265,6 +1265,30 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Import
         }
 
         [Fact]
+        public void GivenConditionalReferenceInReferenceExtension_WhenParsed_ThenBothProvidersRejectOnlyInitialLoad()
+        {
+            const string json = """
+                {
+                  "resourceType":"Patient",
+                  "id":"patient-1",
+                  "managingOrganization":{
+                    "reference":"Organization/1",
+                    "extension":[{
+                      "url":"http://example.org/organization",
+                      "valueReference":{"reference":"Organization?identifier=123"}
+                    }]
+                  }
+                }
+                """;
+
+            Assert.Throws<NotSupportedException>(() => _firelyParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+            Assert.Throws<NotSupportedException>(() => _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.InitialLoad));
+
+            Assert.Equal("patient-1", _firelyParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad).ResourceWrapper.ResourceId);
+            Assert.Equal("patient-1", _ignixaParser.Parse(0, 0, json.Length, json, ImportMode.IncrementalLoad).ResourceWrapper.ResourceId);
+        }
+
+        [Fact]
         public void GivenExtensionAndNestedExtensionConditionalReference_WhenParsedOnInitialLoad_ThenBothProvidersReject()
         {
             const string directExtJson = """
