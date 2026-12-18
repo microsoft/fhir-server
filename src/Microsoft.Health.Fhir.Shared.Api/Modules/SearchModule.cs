@@ -150,10 +150,7 @@ namespace Microsoft.Health.Fhir.Api.Modules
                 .AsSelf()
                 .AsService<ITypedElementToSearchValueConverterManager>();
 
-            services.Add<CodeSystemResolver>()
-                .Singleton()
-                .AsSelf()
-                .AsImplementedInterfaces();
+            services.AddGlobalCache<CodeSystemMapCache, IReadOnlyDictionary<string, string>>(required: true);
 
             services.AddSingleton<ISearchIndexer, TypedElementSearchIndexer>();
 

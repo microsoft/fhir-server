@@ -89,12 +89,11 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             Assert.Equal(TemporalType.Date, _fixture.SearchParameterDefinitionManager.GetSearchParameter("Patient", "birthdate").TemporalType);
             Assert.Equal(TemporalType.Date, _fixture.SearchParameterDefinitionManager.GetSearchParameter("ClaimResponse", "payment-date").TemporalType);
             var parser = new ReferenceSearchValueParser(_fixture.FhirRequestContextAccessor, new FhirServerInstanceConfiguration(), ResourceIdPolicy.Standard);
-            var codeSystemResolver = new CodeSystemResolver(ModelInfoProvider.Instance);
-            await codeSystemResolver.StartAsync(CancellationToken.None);
+            var codeSystemMapCache = new CodeSystemMapCache(ModelInfoProvider.Instance, NullLogger<CodeSystemMapCache>.Instance);
             var converters = typeof(ITypedElementToSearchValueConverter).Assembly.GetTypes()
                 .Where(type => typeof(ITypedElementToSearchValueConverter).IsAssignableFrom(type) && !type.IsAbstract && !type.IsInterface
                     && type != typeof(FhirTypedElementToSearchValueConverterManager.ExtensionConverter))
-                .Select(type => (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, parser, codeSystemResolver));
+                .Select(type => (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, parser, codeSystemMapCache));
             var indexer = new TypedElementSearchIndexer(
                 _fixture.SupportedSearchParameterDefinitionManager,
                 new FhirTypedElementToSearchValueConverterManager(converters),

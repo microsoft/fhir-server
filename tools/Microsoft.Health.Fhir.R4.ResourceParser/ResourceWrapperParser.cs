@@ -43,8 +43,8 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
 
             var supportedSearchParameterDefinitionManager = new SupportedSearchParameterDefinitionManager(searchParameterDefinitionManager);
 
-            var codeSystemResolver = new CodeSystemResolver(modelInfoProvider);
-            var fhirTypedElementConverters = MakeConverters(fhirRequestContextAccessor, codeSystemResolver);
+            var codeSystemMapCache = new CodeSystemMapCache(modelInfoProvider, NullLogger<CodeSystemMapCache>.Instance);
+            var fhirTypedElementConverters = MakeConverters(fhirRequestContextAccessor, codeSystemMapCache);
             var fhirTypedElementToSearchValueConverterManager = new FhirTypedElementToSearchValueConverterManager(fhirTypedElementConverters);
 
             var referenceToElementResolver = new LightweightReferenceToElementResolver(referenceSearchValueParser, modelInfoProvider);
@@ -70,10 +70,9 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
             var resourceWrapperFactory = new ResourceWrapperFactory(rawResourceFactory, fhirRequestContextAccessor, searchIndexer, claimsExtractor, compartmentIndexer, searchParameterDefinitionManager, resourceDeserializer);
 
             var definitionManagerTask = searchParameterDefinitionManager.StartAsync(CancellationToken.None);
-            var resolverTask = codeSystemResolver.StartAsync(CancellationToken.None);
             var comparmentTask = compartmentDefinitionManager.StartAsync(CancellationToken.None);
 
-            var startupTasks = System.Threading.Tasks.Task.WhenAll(definitionManagerTask, resolverTask, comparmentTask);
+            var startupTasks = System.Threading.Tasks.Task.WhenAll(definitionManagerTask, comparmentTask);
             while (!startupTasks.IsCompleted)
             {
                 Thread.Sleep(500);
@@ -98,7 +97,7 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
             return _fhirJsonSerializer.SerializeToString(_fhirJsonParser.Parse(wrapper.RawResource.ToITypedElement(_modelInfoProvider)));
         }
 
-        private static List<ITypedElementToSearchValueConverter> MakeConverters(RequestContextAccessor<IFhirRequestContext> requestContextAccessor, ICodeSystemResolver codeSystemResolver)
+        private static List<ITypedElementToSearchValueConverter> MakeConverters(RequestContextAccessor<IFhirRequestContext> requestContextAccessor, CodeSystemMapCache codeSystemMapCache)
         {
             var fhirTypedElementConverters = new List<ITypedElementToSearchValueConverter>();
             var instanceConfiguration = new FhirServerInstanceConfiguration();
@@ -110,7 +109,7 @@ namespace Microsoft.Health.Fhir.R4.ResourceParser
             fhirTypedElementConverters.Add(new CodeableConceptToTokenSearchValueConverter());
             fhirTypedElementConverters.Add(new CodeableReferenceToReferenceSearchValueConverter(referenceSearchValueParser));
             fhirTypedElementConverters.Add(new CodeableReferenceToTokenSearchValueConverter());
-            fhirTypedElementConverters.Add(new CodeToTokenSearchValueConverter(codeSystemResolver));
+            fhirTypedElementConverters.Add(new CodeToTokenSearchValueConverter(codeSystemMapCache));
             fhirTypedElementConverters.Add(new CodingToTokenSearchValueConverter());
             fhirTypedElementConverters.Add(new ContactPointToTokenSearchValueConverter());
             fhirTypedElementConverters.Add(new DateToDateTimeSearchValueConverter());
