@@ -343,7 +343,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
         }
 
         [Fact]
-        public async Task GivenCallerCancelsDuringSqlCommand_WhenOrchestratorExecutes_ThenFailureIsCustomerCaused()
+        public async Task GivenCallerCancelsDuringSqlCommand_WhenOrchestratorExecutes_ThenJobIsCancelled()
         {
             // Arrange
             using var cancellationTokenSource = new CancellationTokenSource();
@@ -358,11 +358,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
             var orchestrator = CreateReindexOrchestratorJob();
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => orchestrator.ExecuteAsync(jobInfo, cancellationTokenSource.Token));
+            var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => orchestrator.ExecuteAsync(jobInfo, cancellationTokenSource.Token));
 
             // Assert
-            Assert.True(exception.IsCustomerCaused);
             Assert.Same(failure, exception.InnerException);
+            Assert.Equal(cancellationTokenSource.Token, exception.CancellationToken);
         }
 
         [Theory]
