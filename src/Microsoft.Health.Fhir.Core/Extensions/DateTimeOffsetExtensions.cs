@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Globalization;
 
 namespace Microsoft.Health.Fhir.Core.Extensions
 {
@@ -19,7 +20,7 @@ namespace Microsoft.Health.Fhir.Core.Extensions
         /// <returns>ISO 8601 formatted string from <paramref name="offset"/></returns>
         public static string ToInstantString(this DateTimeOffset offset)
         {
-            return offset.ToString(DateTimeOffsetFormat);
+            return offset.ToString(DateTimeOffsetFormat, CultureInfo.InvariantCulture);
         }
     }
 }
