@@ -9,9 +9,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Caching;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
@@ -28,8 +30,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// <param name="connectionBuilder">Builds SQL connections.</param>
         /// <param name="logger">The logger.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
-        public CustomQueryCache(ISqlConnectionBuilder connectionBuilder, ILogger<CustomQueryCache> logger, TimeProvider timeProvider = null)
-            : base(connectionBuilder, logger, Expiry, timeProvider)
+        /// <param name="sqlServerDataStoreConfiguration">The SQL Server configuration whose maximum pool size is applied to each connection; <see langword="null"/> leaves the connection string unchanged.</param>
+        public CustomQueryCache(ISqlConnectionBuilder connectionBuilder, ILogger<CustomQueryCache> logger, TimeProvider timeProvider = null, IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration = null)
+            : base(connectionBuilder, sqlServerDataStoreConfiguration, logger, Expiry, timeProvider)
         {
         }
 

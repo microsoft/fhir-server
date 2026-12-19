@@ -9,9 +9,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Caching;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
@@ -24,8 +26,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
         private readonly ILogger<DatabaseParameterCache> _logger;
 
-        public DatabaseParameterCache(ISqlConnectionBuilder connectionBuilder, ILogger<DatabaseParameterCache> logger, TimeProvider timeProvider = null)
-            : base(connectionBuilder, logger, Expiry, timeProvider)
+        public DatabaseParameterCache(ISqlConnectionBuilder connectionBuilder, ILogger<DatabaseParameterCache> logger, TimeProvider timeProvider = null, IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration = null)
+            : base(connectionBuilder, sqlServerDataStoreConfiguration, logger, Expiry, timeProvider)
         {
             _logger = logger;
         }

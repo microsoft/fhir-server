@@ -8,9 +8,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
@@ -58,6 +60,35 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 
             // Act / Assert
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cache.GetAsync(partition: null, cancellation.Token));
+        }
+
+        [Theory]
+        [InlineData(250, 250)]
+        [InlineData(null, 150)]
+        public async Task GivenAMaxPoolSizeSetting_WhenLoaded_ThenTheConnectionIsOpenedWithTheConfiguredPoolSize(int? maxPoolSize, int expectedMaxPoolSize)
+        {
+            // Arrange: SqlClient pools connections by connection string, so capture it when the connection is opened.
+            // OpenAsync hands itself to the retry logic provider first, which records it and fails instead of connecting.
+            string openedConnectionString = null;
+            var retryLogicProvider = Substitute.For<SqlRetryLogicBaseProvider>();
+            retryLogicProvider.ExecuteAsync(Arg.Any<object>(), Arg.Any<Func<Task>>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    openedConnectionString = call.ArgAt<SqlConnection>(0).ConnectionString;
+                    return Task.FromException(new InvalidOperationException("not connecting"));
+                });
+            using var connection = new SqlConnection("Data Source=localhost;Encrypt=True;Initial Catalog=fhir;Max Pool Size=150") { RetryLogicProvider = retryLogicProvider };
+            _connectionBuilder.GetSqlConnectionAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(connection));
+            var configuration = Options.Create(new SqlServerDataStoreConfiguration { MaxPoolSize = maxPoolSize });
+            var cache = new DatabaseParameterCache(_connectionBuilder, NullLogger<DatabaseParameterCache>.Instance, sqlServerDataStoreConfiguration: configuration);
+
+            // Act
+            await cache.GetAsync(partition: null);
+
+            // Assert
+            var builder = new SqlConnectionStringBuilder(openedConnectionString);
+            Assert.Equal(expectedMaxPoolSize, builder.MaxPoolSize);
+            Assert.Equal("fhir", builder.InitialCatalog);
         }
     }
 }

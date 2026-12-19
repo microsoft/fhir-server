@@ -11,11 +11,13 @@ using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
 {
@@ -23,26 +25,36 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
     /// A <see cref="PartitionCache{T}"/> loaded from each partition's SQL database.
     /// </summary>
     /// <remarks>
-    /// Queries run on the shared connection string, like the rest of partition routing, so every partition uses the same
-    /// connection pool. Object names are qualified with the partition's database through <see cref="SqlObjectNameFormatter"/>.
+    /// Queries run on the shared connection string with <see cref="SqlServerDataStoreConfiguration.MaxPoolSize"/> applied, like
+    /// <see cref="SqlRetryService"/> connections, so every partition uses the same connection pool as the rest of the server.
+    /// Object names are qualified with the partition's database through <see cref="SqlObjectNameFormatter"/>.
     /// </remarks>
     /// <typeparam name="T">The cached value type.</typeparam>
     internal abstract class SqlPartitionCache<T> : PartitionCache<T>
     {
         private readonly ISqlConnectionBuilder _connectionBuilder;
+        private readonly int? _maxPoolSize;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="SqlPartitionCache{T}"/> class.
         /// </summary>
         /// <param name="connectionBuilder">Builds SQL connections.</param>
+        /// <param name="sqlServerDataStoreConfiguration">The SQL Server configuration whose maximum pool size is applied to each connection, or <see langword="null"/> to leave the connection string unchanged.</param>
         /// <param name="logger">The logger used to report failed refreshes.</param>
         /// <param name="expiry">How long a loaded value is used before it is reloaded, or <see langword="null"/> to keep it.</param>
         /// <param name="timeProvider">The time provider; defaults to <see cref="TimeProvider.System"/>.</param>
         /// <param name="refreshInBackground">Whether expired values are reloaded in the background; see <see cref="PartitionCache{T}"/>.</param>
-        protected SqlPartitionCache(ISqlConnectionBuilder connectionBuilder, ILogger logger, TimeSpan? expiry = null, TimeProvider timeProvider = null, bool refreshInBackground = false)
+        protected SqlPartitionCache(
+            ISqlConnectionBuilder connectionBuilder,
+            IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration,
+            ILogger logger,
+            TimeSpan? expiry = null,
+            TimeProvider timeProvider = null,
+            bool refreshInBackground = false)
             : base(logger, expiry, timeProvider, refreshInBackground)
         {
             _connectionBuilder = EnsureArg.IsNotNull(connectionBuilder, nameof(connectionBuilder));
+            _maxPoolSize = sqlServerDataStoreConfiguration?.Value?.MaxPoolSize;
         }
 
         /// <summary>
@@ -67,6 +79,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
             using SqlConnection connection = async
                 ? await _connectionBuilder.GetSqlConnectionAsync(cancellationToken: cancellationToken)
                 : _connectionBuilder.GetSqlConnection();
+            SqlRetryService.ApplyMaxPoolSize(connection, _maxPoolSize);
 
             if (async)
             {
