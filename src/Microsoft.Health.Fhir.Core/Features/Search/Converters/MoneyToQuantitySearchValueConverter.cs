@@ -58,7 +58,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Converters
                 }
 
                 yield return new QuantitySearchValue(
-                    CurrencyValueSet.CodeSystemUri, // TODO: Use ICodeSystemResolver to pull this from resourcepath-codesystem-mappings.json once it's added.
+                    CurrencyValueSet.CodeSystemUri, // TODO: Use CodeSystemMapCache to pull this from resourcepath-codesystem-mappings.json once it's added.
                     currency,
                     decimalValue.GetValueOrDefault());
             }

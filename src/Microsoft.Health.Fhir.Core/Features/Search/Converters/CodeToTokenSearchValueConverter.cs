@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
 using Microsoft.Health.Fhir.Core.Features.FhirPath;
@@ -16,14 +17,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Converters
     /// </summary>
     public class CodeToTokenSearchValueConverter : FhirTypedElementToSearchValueConverter<TokenSearchValue>
     {
-        private readonly ICodeSystemResolver _codeSystemResolver;
+        private readonly CodeSystemMapCache _codeSystemMapCache;
 
-        public CodeToTokenSearchValueConverter(ICodeSystemResolver codeSystemResolver)
+        public CodeToTokenSearchValueConverter(CodeSystemMapCache codeSystemMapCache)
             : base("code", "codeOfT", "System.Code")
         {
-            EnsureArg.IsNotNull(codeSystemResolver, nameof(codeSystemResolver));
+            EnsureArg.IsNotNull(codeSystemMapCache, nameof(codeSystemMapCache));
 
-            _codeSystemResolver = codeSystemResolver;
+            _codeSystemMapCache = codeSystemMapCache;
         }
 
         protected override IEnumerable<ISearchValue> Convert(ITypedElement value)
@@ -37,7 +38,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Converters
             // the definition of the element, and not carried in the instance.
             if (string.IsNullOrWhiteSpace(system) && !string.IsNullOrWhiteSpace(code))
             {
-                var lookupSystem = _codeSystemResolver.ResolveSystem(value.Location);
+                var lookupSystem = _codeSystemMapCache.Get().GetValueOrDefault(NormalizePath(value.Location));
                 if (!string.IsNullOrWhiteSpace(lookupSystem))
                 {
                     system = lookupSystem;
@@ -51,5 +52,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Converters
 
             yield return new TokenSearchValue(system, code, null);
         }
+
+        // The map is keyed by element path without indexes, so Observation.status[0] becomes Observation.status.
+        private static string NormalizePath(string path) =>
+            Regex.Replace(path, "\\[\\w+\\]", string.Empty);
     }
 }
