@@ -31,11 +31,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
         private DateTime _lastValidatorRefresh = DateTime.MinValue;
 
         public ProfileValidator(
+            ZipSource specificationSource,
             IProvideProfilesForValidation profilesResolver,
             IOptions<ValidateOperationConfiguration> options,
             ILogger<ProfileValidator> logger,
             IModelInfoProvider modelInfoProvider)
         {
+            EnsureArg.IsNotNull(specificationSource, nameof(specificationSource));
             EnsureArg.IsNotNull(profilesResolver, nameof(profilesResolver));
             EnsureArg.IsNotNull(options?.Value, nameof(options));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -54,7 +56,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
                     cacheDuration,
                     _maxExpansionSize);
 
-                _resolver = new MultiResolver(new CachedResolver(ZipSource.CreateValidationSource(), cacheDuration), profilesResolver);
+                // Own cache over the shared spec package, so ValueSet expansions stay separate from the terminology code's.
+                _resolver = new MultiResolver(new CachedResolver(specificationSource, cacheDuration), profilesResolver);
             }
             catch (Exception)
             {
