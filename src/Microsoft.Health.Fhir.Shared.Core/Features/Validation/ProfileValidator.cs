@@ -31,13 +31,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
         private DateTime _lastValidatorRefresh = DateTime.MinValue;
 
         public ProfileValidator(
-            IAsyncResourceResolver specificationResolver,
+            ZipSource specificationSource,
             IProvideProfilesForValidation profilesResolver,
             IOptions<ValidateOperationConfiguration> options,
             ILogger<ProfileValidator> logger,
             IModelInfoProvider modelInfoProvider)
         {
-            EnsureArg.IsNotNull(specificationResolver, nameof(specificationResolver));
+            EnsureArg.IsNotNull(specificationSource, nameof(specificationSource));
             EnsureArg.IsNotNull(profilesResolver, nameof(profilesResolver));
             EnsureArg.IsNotNull(options?.Value, nameof(options));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -48,13 +48,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Validation
 
             try
             {
+                int cacheDuration = options.Value.CacheDurationInSeconds <= 0 ? ValidateOperationConfiguration.DefaultCacheDurationInSeconds : options.Value.CacheDurationInSeconds;
                 _maxExpansionSize = options.Value.MaxExpansionSize <= 0 ? ValidateOperationConfiguration.DefaultMaxExpansionSize : options.Value.MaxExpansionSize;
 
                 _logger.LogInformation(
-                    "Creating ProfileValidator with: MaxExpansionSize {MaxExpansionSize}.",
+                    "Creating ProfileValidator with: CacheDuration {CacheDurationInSeconds}; and MaxExpansionSize {MaxExpansionSize}.",
+                    cacheDuration,
                     _maxExpansionSize);
 
-                _resolver = new MultiResolver(specificationResolver, profilesResolver);
+                // Own cache over the shared spec package, so ValueSet expansions stay separate from the terminology code's.
+                _resolver = new MultiResolver(new CachedResolver(specificationSource, cacheDuration), profilesResolver);
             }
             catch (Exception)
             {
