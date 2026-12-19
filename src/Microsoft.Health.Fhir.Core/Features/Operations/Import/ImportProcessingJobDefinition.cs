@@ -73,5 +73,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// Custom container name for error logs. If not specified, the default container will be used.
         /// </summary>
         public string ErrorContainerName { get; set; }
+
+        /// <summary>
+        /// Optional suffix appended to imported resource ids and matching references.
+        /// </summary>
+        public string ResourceIdSuffix { get; set; }
     }
 }

@@ -6,12 +6,15 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using EnsureThat;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 {
@@ -38,18 +41,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
         public int ChannelMaxCapacity { get; set; } = DefaultChannelMaxCapacity;
 
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken, Func<string, string> selectResourceId = null, string resourceIdSuffix = null, Uri targetBaseUri = null)
         {
             EnsureArg.IsNotEmptyOrWhiteSpace(resourceLocation, nameof(resourceLocation));
 
             var outputChannel = Channel.CreateBounded<ImportResource>(ChannelMaxCapacity);
 
-            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
+            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, selectResourceId, resourceIdSuffix, targetBaseUri, cancellationToken), cancellationToken);
 
             return (outputChannel, loadTask);
         }
 
-        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, Func<string, string> selectResourceId, string resourceIdSuffix, Uri targetBaseUri, CancellationToken cancellationToken)
         {
             string leaseId = null;
             long currentIndex = 0;
@@ -67,7 +70,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 foreach (var item in ReadLines(offset, bytesToRead, reader))
                 {
                     currentIndex++;
-                    await outputChannel.Writer.WriteAsync(ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode), cancellationToken);
+                    var resource = ParseImportRawContent(resourceType, (item.Line, currentIndex, item.Length), offset, importMode, selectResourceId, resourceIdSuffix, targetBaseUri);
+                    if (resource != null)
+                    {
+                        await outputChannel.Writer.WriteAsync(resource, cancellationToken);
+                    }
                 }
             }
             finally
@@ -140,12 +147,26 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
             return (line.ToString(), endOfLineLength); // output line is never null
         }
 
-        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode)
+        private ImportResource ParseImportRawContent(string resourceType, (string Content, long Index, int Length) rawContent, long offset, ImportMode importMode, Func<string, string> selectResourceId, string resourceIdSuffix, Uri targetBaseUri)
         {
             ImportResource importResource;
             try
             {
-                importResource = _importResourceParser.Parse(rawContent.Index, offset, rawContent.Length, rawContent.Content, importMode);
+                string content = string.IsNullOrEmpty(resourceIdSuffix)
+                    ? rawContent.Content
+                    : AppendResourceIdSuffix(rawContent.Content, resourceIdSuffix, targetBaseUri);
+                string selectedId = selectResourceId?.Invoke(content);
+                if (selectResourceId != null && selectedId == null)
+                {
+                    return null;
+                }
+
+                importResource = _importResourceParser.Parse(rawContent.Index, offset, rawContent.Length, content, importMode);
+
+                if (selectResourceId != null && !string.Equals(selectedId, importResource.ResourceWrapper?.ResourceId, StringComparison.Ordinal))
+                {
+                    throw new FormatException("Resource id does not match the id found by the string parser.");
+                }
 
                 if (!string.IsNullOrEmpty(resourceType) && !resourceType.Equals(importResource.ResourceWrapper?.ResourceTypeName, StringComparison.Ordinal))
                 {
@@ -164,6 +185,85 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
             }
 
             return importResource;
+        }
+
+        private static string AppendResourceIdSuffix(string rawResource, string suffix, Uri targetBaseUri)
+        {
+            JObject resource = JObject.Parse(rawResource);
+            JProperty idProperty = resource.Property("id", StringComparison.Ordinal);
+            if (idProperty?.Value.Type == JTokenType.String)
+            {
+                idProperty.Value = string.Concat(idProperty.Value.Value<string>(), suffix);
+            }
+
+            foreach (JObject element in resource.DescendantsAndSelf().OfType<JObject>())
+            {
+                JProperty referenceProperty = element.Property("reference", StringComparison.Ordinal);
+                if (referenceProperty?.Value.Type == JTokenType.String)
+                {
+                    referenceProperty.Value = AppendReferenceIdSuffix(referenceProperty.Value.Value<string>(), suffix, targetBaseUri);
+                }
+            }
+
+            return resource.ToString(Formatting.None);
+        }
+
+        private static string AppendReferenceIdSuffix(string reference, string suffix, Uri targetBaseUri)
+        {
+            if (Uri.TryCreate(reference, UriKind.Absolute, out Uri referenceUri))
+            {
+                if (targetBaseUri == null
+                    || !string.Equals(referenceUri.Scheme, targetBaseUri.Scheme, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(referenceUri.IdnHost, targetBaseUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+                    || referenceUri.Port != targetBaseUri.Port)
+                {
+                    return reference;
+                }
+
+                string basePath = targetBaseUri.AbsolutePath.TrimEnd('/');
+                string pathPrefix = basePath + "/";
+                if (!referenceUri.AbsolutePath.StartsWith(pathPrefix, StringComparison.Ordinal))
+                {
+                    return reference;
+                }
+
+                string relativeReference = referenceUri.AbsolutePath.Substring(pathPrefix.Length);
+                string suffixedRelativeReference = AppendRelativeReferenceIdSuffix(relativeReference, suffix);
+                if (string.Equals(relativeReference, suffixedRelativeReference, StringComparison.Ordinal))
+                {
+                    return reference;
+                }
+
+                var uriBuilder = new UriBuilder(referenceUri)
+                {
+                    Path = pathPrefix + suffixedRelativeReference,
+                };
+                return uriBuilder.Uri.ToString();
+            }
+
+            return AppendRelativeReferenceIdSuffix(reference, suffix);
+        }
+
+        private static string AppendRelativeReferenceIdSuffix(string reference, string suffix)
+        {
+            if (reference.Contains('?', StringComparison.Ordinal) || reference.Contains('#', StringComparison.Ordinal))
+            {
+                return reference;
+            }
+
+            string[] segments = reference.Split('/');
+            if ((segments.Length == 2 && !string.IsNullOrEmpty(segments[0]) && !string.IsNullOrEmpty(segments[1]))
+                || (segments.Length == 4
+                    && !string.IsNullOrEmpty(segments[0])
+                    && !string.IsNullOrEmpty(segments[1])
+                    && string.Equals(segments[2], "_history", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(segments[3])))
+            {
+                segments[1] = string.Concat(segments[1], suffix);
+                return string.Join("/", segments);
+            }
+
+            return reference;
         }
     }
 }

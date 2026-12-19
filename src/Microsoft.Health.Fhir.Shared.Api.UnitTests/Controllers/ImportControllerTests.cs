@@ -85,6 +85,19 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
         }
 
         [Fact]
+        public async Task GivenAnImportRequest_WhenResourceIdSuffixContainsInvalidFhirIdCharacter_ThenRequestNotValidExceptionShouldBeThrown()
+        {
+            var request = GetValidBulkImportRequestConfiguration();
+            request.ResourceIdSuffix = "_copy1";
+            var controller = GetController(new ImportJobConfiguration { Enabled = true });
+
+            var exception = await Assert.ThrowsAsync<RequestNotValidException>(() => controller.Import(request.ToParameters()));
+
+            Assert.Contains(ImportRequestExtensions.ResourceIdSuffixParameterName, exception.Message);
+            await _mediator.DidNotReceive().SendAsync(Arg.Any<CreateImportRequest>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
         public async Task GivenAnImportRequest_WhenInMemoryImportTestIsDisabled_ThenRequestNotValidExceptionShouldBeThrown()
         {
             var request = GetValidBulkImportRequestConfiguration();
@@ -161,6 +174,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
             importRequest.Mode = mode;
             importRequest.Force = force;
             importRequest.ErrorContainerName = "errors";
+            importRequest.ResourceIdSuffix = "-copy1";
             importRequest.EventualConsistency = true;
             importRequest.ProcessingUnitBytesToRead = int.MaxValue;
 
@@ -203,6 +217,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Controllers
                 Assert.Equal(importRequest.InputSource, request.InputSource);
                 Assert.Equal(mode, request.ImportMode.ToString(), StringComparer.OrdinalIgnoreCase);
                 Assert.Equal(importRequest.ErrorContainerName, request.ErrorContainerName);
+                Assert.Equal(importRequest.ResourceIdSuffix, request.ResourceIdSuffix);
                 Assert.Equal(importRequest.EventualConsistency, request.EventualConsistency);
                 Assert.Equal(importRequest.ProcessingUnitBytesToRead, request.ProcessingUnitBytesToRead);
                 Assert.Equal(importRequest.Input.Count, request.Input.Count);

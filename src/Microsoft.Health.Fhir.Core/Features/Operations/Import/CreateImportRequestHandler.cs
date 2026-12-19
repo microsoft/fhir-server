@@ -62,6 +62,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 ErrorContainerName = request.ErrorContainerName,
                 ProcessingUnitBytesToRead = request.ProcessingUnitBytesToRead,
                 InMemoryTestProcessingJobs = request.InMemoryTestProcessingJobs,
+                ResourceIdSuffix = request.ResourceIdSuffix,
             };
 
             var jobInfo = (await _queueClient.EnqueueAsync(QueueType.Import, cancellationToken, definitions: definitionObj))[0];

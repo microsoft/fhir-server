@@ -24,6 +24,7 @@ namespace Microsoft.Health.Fhir.Shared.Api.UnitTests.Features.Operations.Import
             input.InputFormat = "test";
             input.Force = true;
             input.Mode = "test";
+            input.ResourceIdSuffix = "-copy1";
             input.InputSource = new Uri("http://dummy");
             input.Input = new List<InputResource>() { new InputResource() { Etag = "etag", Type = "type", Url = new Uri("http://dummy/resource") } };
             input.StorageDetail = new ImportRequestStorageDetail() { Type = "blob" };
@@ -33,6 +34,7 @@ namespace Microsoft.Health.Fhir.Shared.Api.UnitTests.Features.Operations.Import
             Assert.Equal(input.InputSource, output.InputSource);
             Assert.Equal(input.Force, output.Force);
             Assert.Equal(input.Mode, output.Mode);
+            Assert.Equal(input.ResourceIdSuffix, output.ResourceIdSuffix);
             Assert.Equal(input.StorageDetail.Type, output.StorageDetail.Type);
             Assert.Equal(input.Input[0].Type, output.Input[0].Type);
             Assert.Equal(input.Input[0].Url, output.Input[0].Url);
