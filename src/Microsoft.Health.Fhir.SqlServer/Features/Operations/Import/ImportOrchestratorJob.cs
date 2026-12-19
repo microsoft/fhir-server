@@ -347,6 +347,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     AllowNegativeVersions = coordDefinition.AllowNegativeVersions,
                     EventualConsistency = coordDefinition.EventualConsistency,
                     ErrorContainerName = coordDefinition.ErrorContainerName,
+                    ResourceIdSuffix = coordDefinition.ResourceIdSuffix,
                 };
 
                 definitions.Add(importJobPayload);

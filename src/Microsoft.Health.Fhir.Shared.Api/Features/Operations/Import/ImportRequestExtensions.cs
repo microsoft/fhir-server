@@ -28,6 +28,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
         public const string EventualConsistencyParameterName = "eventualConsistency";
         public const string ProcessingUnitBytesToReadParameterName = "processingUnitBytesToRead";
         public const string ErrorContainerNameParameterName = "errorContainerName";
+        public const string ResourceIdSuffixParameterName = "resourceIdSuffix";
         public const string InMemoryTestProcessingJobsParameterName = "inMemoryTestProcessingJobs";
         public const string DefaultStorageDetailType = "azure-blob";
 
@@ -104,6 +105,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
             if (!string.IsNullOrEmpty(importRequest.ErrorContainerName))
             {
                 parameters.Add(ErrorContainerNameParameterName, new FhirString(importRequest.ErrorContainerName));
+            }
+
+            if (!string.IsNullOrEmpty(importRequest.ResourceIdSuffix))
+            {
+                parameters.Add(ResourceIdSuffixParameterName, new FhirString(importRequest.ResourceIdSuffix));
             }
 
             if (importRequest.ProcessingUnitBytesToRead > 0)
@@ -197,6 +203,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
             if (parameters.TryGetStringValue(ErrorContainerNameParameterName, out string errorContainerName))
             {
                 importRequest.ErrorContainerName = errorContainerName;
+            }
+
+            if (parameters.TryGetStringValue(ResourceIdSuffixParameterName, out string resourceIdSuffix))
+            {
+                importRequest.ResourceIdSuffix = resourceIdSuffix;
             }
 
             if (parameters.TryGetIntValue(ProcessingUnitBytesToReadParameterName, out int bytesToRead))

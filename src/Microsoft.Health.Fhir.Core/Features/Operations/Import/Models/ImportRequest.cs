@@ -51,6 +51,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import.Models
         public bool EventualConsistency { get; set; }
 
         /// <summary>
+        /// Optional suffix appended to each imported resource id and matching relative references.
+        /// Use only FHIR id characters: letters, digits, dots, and hyphens.
+        /// </summary>
+        public string ResourceIdSuffix { get; set; }
+
+        /// <summary>
         /// Force import, ignore server status and import mode check
         /// </summary>
         public bool Force { get; set; }

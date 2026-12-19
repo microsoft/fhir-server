@@ -25,7 +25,8 @@ namespace Microsoft.Health.Fhir.Core.Messages.Import
             string errorContainerName,
             bool eventualConsistency,
             int processingUnitBytesToRead,
-            int inMemoryTestProcessingJobs = 0)
+            int inMemoryTestProcessingJobs = 0,
+            string resourceIdSuffix = null)
         {
             EnsureArg.IsNotNull(requestUri, nameof(requestUri));
 
@@ -40,6 +41,7 @@ namespace Microsoft.Health.Fhir.Core.Messages.Import
             EventualConsistency = eventualConsistency;
             ProcessingUnitBytesToRead = processingUnitBytesToRead;
             InMemoryTestProcessingJobs = inMemoryTestProcessingJobs;
+            ResourceIdSuffix = resourceIdSuffix;
         }
 
         /// <summary>
@@ -95,6 +97,11 @@ namespace Microsoft.Health.Fhir.Core.Messages.Import
         /// Number of bytes to be read by processing job.
         /// </summary>
         public int ProcessingUnitBytesToRead { get; set; }
+
+        /// <summary>
+        /// Optional suffix appended to imported resource ids and matching relative references.
+        /// </summary>
+        public string ResourceIdSuffix { get; }
 
         /// <summary>
         /// Test-only. When greater than zero, the orchestrator uses the single required input entry as a template

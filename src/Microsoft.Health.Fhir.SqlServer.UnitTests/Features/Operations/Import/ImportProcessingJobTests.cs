@@ -119,6 +119,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         public async Task GivenImportInput_WhenStartFromClean_ThenAllResoruceShouldBeImported()
         {
             ImportProcessingJobDefinition inputData = GetInputData();
+            inputData.ResourceIdSuffix = "-copy1";
             ImportProcessingJobResult result = new ImportProcessingJobResult();
             await VerifyCommonImportAsync(inputData, result);
         }
@@ -619,7 +620,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             IAuditLogger auditLogger = Substitute.For<IAuditLogger>();
             IQueueClient queueClient = Substitute.For<IQueueClient>();
 
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>(), Arg.Any<Func<string, string>>(), Arg.Any<string>(), Arg.Any<Uri>())
                 .Returns(callInfo =>
                 {
                     Channel<ImportResource> resourceChannel = Channel.CreateUnbounded<ImportResource>();
@@ -678,6 +679,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             Assert.Equal(1 + succeedCountFromProgress, result.SucceededResources);
             Assert.True(result.ClockMilliseconds >= 0);
             Assert.Equal(303, result.DatabaseMilliseconds);
+            loader.Received(1).LoadResources(
+                Arg.Any<string>(),
+                Arg.Any<long>(),
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<ImportMode>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<Func<string, string>>(),
+                "-copy1",
+                new Uri("http://dummy"));
         }
 
         private ImportProcessingJobDefinition GetInputData()

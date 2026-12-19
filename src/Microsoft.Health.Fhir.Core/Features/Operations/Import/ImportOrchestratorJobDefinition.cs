@@ -72,6 +72,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         public string ErrorContainerName { get; set; }
 
         /// <summary>
+        /// Optional suffix appended to imported resource ids and matching references.
+        /// </summary>
+        public string ResourceIdSuffix { get; set; }
+
+        /// <summary>
         /// If not speficied it is 10 million bytes. In case of very large resources (binary data),
         /// this should be increased to the resource size to avoid unnecessary input file scans.
         /// </summary>

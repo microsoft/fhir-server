@@ -34,6 +34,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import.Models;
 using Microsoft.Health.Fhir.Core.Features.Routing;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Messages.Import;
 using Microsoft.Health.Fhir.ValueSets;
 
@@ -127,7 +128,8 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                  importRequest.EventualConsistency,
                  importRequest.ProcessingUnitBytesToRead,
                  importRequest.InMemoryTestProcessingJobs,
-                 HttpContext.RequestAborted);
+                 HttpContext.RequestAborted,
+                 importRequest.ResourceIdSuffix);
 
             var bulkImportResult = ImportResult.Accepted(_logger);
             bulkImportResult.SetContentLocationHeader(_urlResolver, OperationsConstants.Import, response.TaskId);
@@ -201,6 +203,13 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                 throw new RequestNotValidException(string.Format(Resources.ImportRequestValueNotValid, nameof(inputFormat)));
             }
 
+            if (!string.IsNullOrEmpty(importData.ResourceIdSuffix)
+                && (importData.ResourceIdSuffix.Length >= ResourceIdPolicy.LongMaxLength
+                    || importData.ResourceIdSuffix.Any(character => !IsValidResourceIdCharacter(character))))
+            {
+                throw new RequestNotValidException(string.Format(Resources.ImportRequestValueNotValid, ImportRequestExtensions.ResourceIdSuffixParameterName));
+            }
+
             var storageDetails = importData.StorageDetail;
             if (storageDetails != null && !allowedStorageType.Any(s => s.Equals(storageDetails.Type, StringComparison.OrdinalIgnoreCase)))
             {
@@ -266,6 +275,15 @@ namespace Microsoft.Health.Fhir.Api.Controllers
             {
                 throw new RequestNotValidException(string.Format(Resources.UnsupportedResourceType, "SearchParameter"));
             }
+        }
+
+        private static bool IsValidResourceIdCharacter(char character)
+        {
+            return (character >= 'A' && character <= 'Z')
+                || (character >= 'a' && character <= 'z')
+                || (character >= '0' && character <= '9')
+                || character == '.'
+                || character == '-';
         }
 
         private bool IsConfiguredStorageAccountEndpoint(Uri inputUri, bool allowInMemoryTestSource)

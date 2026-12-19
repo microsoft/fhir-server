@@ -155,6 +155,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var definition = CreateInput();
             definition.TypeId = (int)JobType.ImportOrchestrator;
             definition.ProcessingUnitBytesToRead = 5;
+            definition.ResourceIdSuffix = "-copy1";
             var jobInfo = new JobInfo { Id = groupId, GroupId = groupId, QueueType = (byte)QueueType.Import, Definition = JsonConvert.SerializeObject(definition) };
             var storage = Substitute.For<IIntegrationDataStoreClient>();
             storage.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
@@ -193,6 +194,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 Assert.Equal((int)JobType.ImportProcessing, x.TypeId);
                 Assert.Equal(groupId, x.GroupId);
                 Assert.Equal(definition.Input[0].Url.ToString(), x.ResourceLocation);
+                Assert.Equal(definition.ResourceIdSuffix, x.ResourceIdSuffix);
             });
             foreach (var remote in remoteQueues)
             {

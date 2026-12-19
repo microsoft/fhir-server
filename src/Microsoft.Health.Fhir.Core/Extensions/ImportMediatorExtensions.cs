@@ -30,12 +30,13 @@ namespace Microsoft.Health.Fhir.Core.Extensions
             bool eventualConsistency,
             int processingUnitBytesToRead,
             int inMemoryTestProcessingJobs,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string resourceIdSuffix = null)
         {
             EnsureArg.IsNotNull(mediator, nameof(mediator));
             EnsureArg.IsNotNull(requestUri, nameof(requestUri));
 
-            var request = new CreateImportRequest(requestUri, inputFormat, inputSource, input, storageDetail, importMode, allowNegativeVersions, errorContainerName, eventualConsistency, processingUnitBytesToRead, inMemoryTestProcessingJobs);
+            var request = new CreateImportRequest(requestUri, inputFormat, inputSource, input, storageDetail, importMode, allowNegativeVersions, errorContainerName, eventualConsistency, processingUnitBytesToRead, inMemoryTestProcessingJobs, resourceIdSuffix);
 
             CreateImportResponse response = await mediator.SendAsync(request, cancellationToken);
             return response;

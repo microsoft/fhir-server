@@ -25,6 +25,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// <param name="importMode">Import mode.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <param name="selectResourceId">Returns the resource ID to import, or null to skip it. Null disables filtering.</param>
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken, Func<string, string> selectResourceId = null);
+        /// <param name="resourceIdSuffix">Optional suffix appended to the resource ID and matching references before parsing.</param>
+        /// <param name="targetBaseUri">FHIR service base URI, used to rewrite absolute references to this service.</param>
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken, Func<string, string> selectResourceId = null, string resourceIdSuffix = null, Uri targetBaseUri = null);
     }
 }

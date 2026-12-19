@@ -125,7 +125,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // This is not true anymore, as worker deals with just small portion of file accessing it by offset.
                 // We should just open reader and walk through all needed records in a single thread.
                 Func<string, string> selectResourceId = isSharded ? json => SelectResourceId(json, shardId, numberOfShards) : null;
-                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken, selectResourceId);
+                (Channel<ImportResource> importResourceChannel, Task loadTask) = string.IsNullOrEmpty(definition.ResourceIdSuffix)
+                    ? _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken, selectResourceId)
+                    : _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken, selectResourceId, definition.ResourceIdSuffix, Uri.TryCreate(definition.BaseUriString, UriKind.Absolute, out Uri baseUri) ? baseUri : null);
 
                 // Import to data store
                 var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, shardId, cancellationToken);
