@@ -504,7 +504,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     Substitute.For<ISearchParameterStatusDataStore>().CreateMockScopeProvider(),
                     Substitute.For<IFhirDataStore>().CreateMockScopeProvider(),
                     NullLogger<SearchParameterDefinitionManager>.Instance,
-                    Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = classificationEnabled }));
+                    Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = classificationEnabled }),
+                    TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
                 foreach (var custom in new[]
                 {
                     (Code: "custom-start", Path: "Slot.start"),
