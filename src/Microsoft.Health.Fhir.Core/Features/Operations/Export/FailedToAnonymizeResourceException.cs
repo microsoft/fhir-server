@@ -32,5 +32,22 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
                 OperationOutcomeConstants.IssueType.Exception,
                 message));
         }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="FailedToAnonymizeResourceException"/> class.
+        /// </summary>
+        /// <param name="message">The failure message.</param>
+        /// <param name="exception">The underlying exception.</param>
+        /// <param name="isCustomerCaused">Whether the customer caused the failure.</param>
+        public FailedToAnonymizeResourceException(string message, Exception exception, bool isCustomerCaused)
+            : this(message, exception)
+        {
+            IsCustomerCaused = isCustomerCaused;
+        }
+
+        /// <summary>
+        /// Gets whether the customer caused the failure.
+        /// </summary>
+        public bool IsCustomerCaused { get; }
     }
 }

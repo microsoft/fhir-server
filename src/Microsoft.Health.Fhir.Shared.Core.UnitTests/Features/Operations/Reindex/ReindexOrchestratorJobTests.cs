@@ -17,8 +17,10 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Reindex;
 using Microsoft.Health.Fhir.Core.Features.Operations.Reindex.Models;
@@ -29,6 +31,7 @@ using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.Registration;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
+using Microsoft.Health.Fhir.Core.UnitTests.Features.Search;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
 using Microsoft.Health.JobManagement.UnitTests;
@@ -337,6 +340,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
             Assert.Same(failure, exception.InnerException);
             var result = Assert.IsType<ReindexOrchestratorJobResult>(exception.Error);
             Assert.Contains(result.Error, issue => issue.Diagnostics == failure.Message);
+        }
+
+        [Fact]
+        public async Task GivenCallerCancelsDuringSqlCommand_WhenOrchestratorExecutes_ThenJobIsCancelled()
+        {
+            // Arrange
+            using var cancellationTokenSource = new CancellationTokenSource();
+            var failure = new InvalidOperationException("Operation cancelled by user.");
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    cancellationTokenSource.Cancel();
+                    return Task.FromException<IReadOnlyCollection<ResourceSearchParameterStatus>>(failure);
+                });
+            var jobInfo = await CreateReindexJobRecord();
+            var orchestrator = CreateReindexOrchestratorJob();
+
+            // Act
+            var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => orchestrator.ExecuteAsync(jobInfo, cancellationTokenSource.Token));
+
+            // Assert
+            Assert.Same(failure, exception.InnerException);
+            Assert.Equal(cancellationTokenSource.Token, exception.CancellationToken);
         }
 
         [Theory]
@@ -1253,6 +1279,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
                 Arg.Any<CancellationToken>(),
                 Arg.Is<long?>(id => id == jobInfo.Id),
                 Arg.Any<DateTimeOffset?>());
+        }
+
+        [Fact]
+        public async Task GivenSupportedLegacyVectorParameter_WhenReindexRuns_ThenNoJobsAreCreatedAndItsStoredStatusIsNotChanged()
+        {
+            var element = SearchParameterFixtureData.CreateStoredSpecialParameter().ToITypedElement(ModelInfoProvider.Instance);
+            var parameter = new SearchParameterInfo(new SearchParameterWrapper(element));
+            var url = parameter.Url.OriginalString;
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(_cancellationToken)
+                .Returns(new[] { new ResourceSearchParameterStatus { Uri = parameter.Url, Status = SearchParameterStatus.Supported } });
+            _searchParameterOperations.GetSearchParametersByUrlsAsync(Arg.Any<IReadOnlyCollection<string>>(), _cancellationToken)
+                .Returns(new Dictionary<string, ITypedElement> { [url] = element });
+            _searchDefinitionManager.TryGetSearchParameter(url, out Arg.Any<SearchParameterInfo>())
+                .Returns(call =>
+                {
+                    call[1] = parameter;
+                    return true;
+                });
+            var job = await CreateReindexJobRecord();
+
+            var serialized = await CreateReindexOrchestratorJob().ExecuteAsync(job, _cancellationToken);
+
+            var result = JsonConvert.DeserializeObject<ReindexOrchestratorJobResult>(serialized);
+            Assert.Equal(0, result.CreatedJobs);
+            Assert.Empty(result.SearchParameterUrls);
+            await _searchParameterStatusManager.DidNotReceiveWithAnyArgs().UpdateSearchParameterStatusAsync(default, default, default);
         }
 
         [Fact]

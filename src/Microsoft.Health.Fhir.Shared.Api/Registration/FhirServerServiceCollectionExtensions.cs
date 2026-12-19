@@ -91,7 +91,6 @@ namespace Microsoft.Extensions.DependencyInjection
             configurationRoot?.GetSection(FhirServerConfigurationSectionName).Bind(fhirServerConfiguration);
             configureAction?.Invoke(fhirServerConfiguration);
 
-            fhirServerConfiguration.CoreFeatures.VectorSearch.Validate();
             fhirServerConfiguration.Bundle.Validate();
             fhirServerConfiguration.CircuitBreaker.Validate();
 
@@ -101,7 +100,6 @@ namespace Microsoft.Extensions.DependencyInjection
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.Security));
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.Features));
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.CoreFeatures));
-            services.AddSingleton(Options.Options.Create(fhirServerConfiguration.CoreFeatures.VectorSearch));
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.Cors));
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.Operations));
             services.AddSingleton(Options.Options.Create(fhirServerConfiguration.Operations.Export));
@@ -127,8 +125,9 @@ namespace Microsoft.Extensions.DependencyInjection
             if (string.Equals(configurationRoot?["ASPNETCORE_FORWARDEDHEADERS_ENABLED"], "true", StringComparison.OrdinalIgnoreCase))
             {
                 // Parsed eagerly so that invalid entries fail at startup.
-                var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ParseProxy).ToList();
-                var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ParseNetwork).ToList();
+                var knownProxies = fhirServerConfiguration.ForwardedHeaders.KnownProxies.Select(ForwardedHeadersConfigurationParser.ParseProxy).ToList();
+                var knownNetworks = fhirServerConfiguration.ForwardedHeaders.KnownNetworks.Select(ForwardedHeadersConfigurationParser.ParseNetwork).ToList();
+                var allowedHosts = fhirServerConfiguration.ForwardedHeaders.AllowedHosts.Select(ForwardedHeadersConfigurationParser.ParseAllowedHost).ToList();
 
                 services.Configure<ForwardedHeadersOptions>(options =>
                 {
@@ -148,6 +147,13 @@ namespace Microsoft.Extensions.DependencyInjection
                     foreach (System.Net.IPNetwork network in knownNetworks)
                     {
                         options.KnownIPNetworks.Add(network);
+                    }
+
+                    // An empty list accepts any forwarded host from a trusted caller (legacy behavior).
+                    options.AllowedHosts.Clear();
+                    foreach (string host in allowedHosts)
+                    {
+                        options.AllowedHosts.Add(host);
                     }
                 });
             }
@@ -209,26 +215,6 @@ namespace Microsoft.Extensions.DependencyInjection
             fhirServerBuilder.Services.AddSingleton<IBundleOrchestrator, BundleOrchestrator>();
 
             return fhirServerBuilder;
-        }
-
-        private static IPAddress ParseProxy(string value)
-        {
-            if (!IPAddress.TryParse(value, out IPAddress address))
-            {
-                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownProxies entry '{value}'. Expected an IP address.");
-            }
-
-            return address;
-        }
-
-        private static System.Net.IPNetwork ParseNetwork(string value)
-        {
-            if (!System.Net.IPNetwork.TryParse(value, out System.Net.IPNetwork network))
-            {
-                throw new InvalidOperationException($"Invalid FhirServer:ForwardedHeaders:KnownNetworks entry '{value}'. Expected CIDR notation, e.g. 10.0.0.0/8.");
-            }
-
-            return network;
         }
 
         /// <summary>

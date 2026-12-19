@@ -11,12 +11,15 @@ using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Azure;
 using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Audit;
 using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.SqlServer.Features.Operations.Import;
@@ -386,6 +389,105 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
             Assert.Equal(HttpStatusCode.BadRequest, error.HttpStatusCode);
             Assert.Same(badRequestException, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenErrorContainerRejectedByStore_WhenExecuted_ThenJobShouldFailWithBadRequest()
+        {
+            // Arrange
+            ImportProcessingJobDefinition inputData = GetInputData();
+            inputData.ErrorContainerName = "public-container";
+            var storeException = new IntegrationDataStoreException("The error container allows public access.", HttpStatusCode.BadRequest);
+            var importErrorStoreFactory = Substitute.For<IImportErrorStoreFactory>();
+            importErrorStoreFactory.InitializeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<IImportErrorStore>(storeException));
+
+            var job = new ImportProcessingJob(
+                Substitute.For<IMediator>(),
+                Substitute.For<IQueueClient>(),
+                Substitute.For<IImportResourceLoader>(),
+                Substitute.For<IImporter>(),
+                importErrorStoreFactory,
+                Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
+                NullLoggerFactory.Instance,
+                Substitute.For<IAuditLogger>());
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(
+                () => job.ExecuteAsync(GetJobInfo(inputData, null), CancellationToken.None));
+
+            // Assert
+            var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
+            Assert.Equal(HttpStatusCode.BadRequest, error.HttpStatusCode);
+            Assert.Equal(storeException.Message, error.ErrorMessage);
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Same(storeException, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenStorageBadRequestWrappedByStore_WhenExecuted_ThenJobShouldFailWithInternalServerError()
+        {
+            // Arrange
+            ImportProcessingJobDefinition inputData = GetInputData();
+            inputData.ErrorContainerName = "private-container";
+            var storeException = new IntegrationDataStoreException(new RequestFailedException(400, "Raw storage error."), HttpStatusCode.BadRequest);
+            var importErrorStoreFactory = Substitute.For<IImportErrorStoreFactory>();
+            importErrorStoreFactory.InitializeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<IImportErrorStore>(storeException));
+
+            var job = new ImportProcessingJob(
+                Substitute.For<IMediator>(),
+                Substitute.For<IQueueClient>(),
+                Substitute.For<IImportResourceLoader>(),
+                Substitute.For<IImporter>(),
+                importErrorStoreFactory,
+                Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
+                NullLoggerFactory.Instance,
+                Substitute.For<IAuditLogger>());
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(
+                () => job.ExecuteAsync(GetJobInfo(inputData, null), CancellationToken.None));
+
+            // Assert
+            var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
+            Assert.Equal(HttpStatusCode.InternalServerError, error.HttpStatusCode);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Same(storeException, exception.InnerException);
+        }
+
+        [Fact]
+        public async Task GivenErrorContainerAccessDenied_WhenExecuted_ThenFailureIsCustomerCaused()
+        {
+            // Arrange
+            ImportProcessingJobDefinition inputData = GetInputData();
+            inputData.ErrorContainerName = "private-container";
+            var storeException = new IntegrationDataStoreException(
+                new InsufficientAccessException("Failed to create container for fhirlogs:Patient1_2.ndjson", new RequestFailedException(403, "AuthorizationFailure")),
+                HttpStatusCode.Forbidden);
+            var importErrorStoreFactory = Substitute.For<IImportErrorStoreFactory>();
+            importErrorStoreFactory.InitializeAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<IImportErrorStore>(storeException));
+
+            var job = new ImportProcessingJob(
+                Substitute.For<IMediator>(),
+                Substitute.For<IQueueClient>(),
+                Substitute.For<IImportResourceLoader>(),
+                Substitute.For<IImporter>(),
+                importErrorStoreFactory,
+                Substitute.For<RequestContextAccessor<IFhirRequestContext>>(),
+                NullLoggerFactory.Instance,
+                Substitute.For<IAuditLogger>());
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(
+                () => job.ExecuteAsync(GetJobInfo(inputData, null), CancellationToken.None));
+
+            // Assert
+            var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
+            Assert.Equal(HttpStatusCode.BadRequest, error.HttpStatusCode);
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Same(storeException, exception.InnerException);
         }
 
         [Fact]

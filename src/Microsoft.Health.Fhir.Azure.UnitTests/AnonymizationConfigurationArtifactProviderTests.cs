@@ -11,10 +11,12 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Azure.Containers.ContainerRegistry;
 using Azure.Core;
 using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -213,6 +215,51 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests
 
             // Verify that GetAuthorizedClient was called (blob storage path)
             clientInitializer.Received(1).GetAuthorizedClient(Arg.Any<ExportJobConfiguration>());
+        }
+
+        [Theory]
+        [InlineData(412, true)]
+        [InlineData(500, false)]
+        public async Task GivenETagDownloadFails_WhenFetchingFromBlob_ThenOnlyPreconditionFailureIsCustomerCaused(int status, bool expectedCustomerCaused)
+        {
+            // Arrange
+            var blob = Substitute.For<BlobClient>();
+            blob.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
+            blob.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>())
+                .Returns(Response.FromValue(BlobsModelFactory.BlobProperties(contentLength: 10), Substitute.For<Response>()));
+            blob.DownloadToAsync(Arg.Any<Stream>(), Arg.Any<BlobDownloadToOptions>(), Arg.Any<CancellationToken>())
+                .Returns<Task<Response>>(_ => throw new RequestFailedException(status, "Download failed."));
+            var container = Substitute.For<BlobContainerClient>();
+            container.ExistsAsync(Arg.Any<CancellationToken>()).Returns(Response.FromValue(true, Substitute.For<Response>()));
+            container.GetBlobClient(Arg.Any<string>()).Returns(blob);
+            var blobServiceClient = Substitute.For<BlobServiceClient>();
+            blobServiceClient.GetBlobContainerClient(Arg.Any<string>()).Returns(container);
+            var clientInitializer = Substitute.For<IExportClientInitializer<BlobServiceClient>>();
+            clientInitializer.GetAuthorizedClient(Arg.Any<ExportJobConfiguration>()).Returns(blobServiceClient);
+
+            var jobRecord = new ExportJobRecord(
+                new Uri("https://localhost/$export"),
+                ExportJobType.All,
+                "Dummy",
+                resourceType: null,
+                filters: null,
+                "hash",
+                rollingFileSizeInMB: 1,
+                anonymizationConfigurationLocation: "config.json",
+                anonymizationConfigurationFileETag: "etag");
+
+            using var provider = new AnonymizationConfigurationArtifactProvider(
+                clientInitializer,
+                Substitute.For<IContainerRegistryTokenProvider>(),
+                Options.Create(new ExportJobConfiguration()),
+                new NullLogger<AnonymizationConfigurationArtifactProvider>());
+            using var stream = new MemoryStream();
+
+            // Act
+            var exception = await Assert.ThrowsAsync<AnonymizationConfigurationFetchException>(() => provider.FetchAsync(jobRecord, stream, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
         }
 
         [Fact]

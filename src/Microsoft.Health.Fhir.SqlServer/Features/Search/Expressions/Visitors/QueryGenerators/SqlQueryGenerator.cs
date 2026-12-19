@@ -46,6 +46,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private int _tableExpressionCounter = -1;
         private int _smartv2ScopeUnionCTE = -1;
+
+        // CTE that a non-first predicate of a SMART scope union leg must intersect with. Union leg CTEs have no matching
+        // table expression, so the predecessor cannot be looked up by CTE index while a leg is being generated.
+        private int? _smartUnionLegPredecessorIndex;
+
+        // CTE index and input CTE of the last non-chained Normal table expression. A Concatenation is the second half of a
+        // predicate split across two CTEs (for example, a quantity's single value and its range), so it must restrict the same input.
+        private int _lastNormalCteIndex = -1;
+        private int _lastNormalPredecessorIndex = -1;
         private SqlRootExpression _rootExpression;
         private readonly SchemaInformation _schemaInfo;
         private bool _sortVisited = false;
@@ -61,7 +70,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int maxTableExpressionCountLimitForExists = 5;
         private bool _reuseQueryPlans;
         private bool _isAsyncOperation;
-        private bool _semanticMatchesRankedInTop;
         private readonly HashSet<short> _searchParamIds = new();
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly bool _enableChainSourceDeduplication;
@@ -121,19 +129,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             _rootExpression = expression;
-            SqlSearchOptions sqlSearchOptions = context as SqlSearchOptions;
-            bool isVectorSearch = sqlSearchOptions?.PreparedVectorQuery != null;
-            int? approximateCandidateMultiplier = isVectorSearch ? SemanticSearchSqlWriter.GetCandidateMultiplier(sqlSearchOptions) : null;
-
-            // _include/_revinclude expand only the returned semantic matches, so the Top CTE ranks and pages them before
-            // the include CTEs run; the final select then reads their distance instead of searching vectors again.
-            _semanticMatchesRankedInTop = TopRewriter.SemanticMatchesExpandIncludes(expression, context)
-                && expression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Top);
-
-            if (approximateCandidateMultiplier.HasValue)
-            {
-                SemanticSearchSqlWriter.AppendQueryDeclaration(GetContext(), sqlSearchOptions.PreparedVectorQuery);
-            }
 
             // Fail-closed invariant: when a SMART compartment membership context was attached for this search
             // (see SqlServerSearchService.AttachSmartCompartmentMembership), it must still be present on the
@@ -181,11 +176,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     {
                         StringBuilder.Append($"({sortContext.SortColumnName.Metadata.MaxLength})");
                     }
-                }
-
-                if (_semanticMatchesRankedInTop)
-                {
-                    StringBuilder.Append(", ").Append(SemanticSearchSqlWriter.DistanceColumnName).Append(" float");
                 }
 
                 if (!isIncludesCount)
@@ -242,7 +232,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         {
                             sb.Remove(sb.Length - 1, 1); // remove last comma
                             AddParametersHash(); // hash is required in upper SQL
-                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue" : string.Empty)}{(_semanticMatchesRankedInTop ? $", {SemanticSearchSqlWriter.DistanceColumnName}" : string.Empty)} FROM cte{_tableExpressionCounter}");
+                            sb.AppendLine($"INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row{(isSortValueNeeded ? ", SortValue " : " ")}FROM cte{_tableExpressionCounter}");
                             AddOptionClause();
 
                             if (_smartV2UnionVisited)
@@ -301,14 +291,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (searchOptions.CountOnly)
             {
-                if (isVectorSearch)
-                {
-                    selectingFromResourceTable = true;
-
-                    // SELECT is already written above; each resource contributes at most one row (its best chunk).
-                    StringBuilder.Append("count_big(DISTINCT ").Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).AppendLine(")");
-                }
-                else if (expression.SearchParamTableExpressions.Count > 0)
+                if (expression.SearchParamTableExpressions.Count > 0)
                 {
                     // The last CTE has all the surrogate IDs that match the results.
                     // We just need to count those and don't need to join with the Resource table
@@ -333,8 +316,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // to ensure pagination works correctly. Previously TOP was in the inner subquery without ORDER BY,
                 // causing SQL Server to return arbitrary rows before the outer ORDER BY reordered them.
                 // Fix for pagination bug introduced in commit 6dd540c7d.
-                // When the Top CTE pages semantic matches for includes, the result also holds included resources, so it is not limited here.
-                if ((expression.SearchParamTableExpressions.Count == 0 || isVectorSearch) && !_semanticMatchesRankedInTop)
+                if (expression.SearchParamTableExpressions.Count == 0)
                 {
                     StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") * FROM (");
                 }
@@ -353,12 +335,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(", ")
                     .Append(VLatest.Resource.RequestMethod, resourceTableAlias).Append(", ");
 
-                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match.
-                // Vector search suppresses the Top CTE that carries IsMatch/IsPartial, and every ranked row is a match,
-                // unless includes are expanded, in which case Top ranks the matches and the CTE marks them.
-                bool selectMatchBitFromCte = expression.SearchParamTableExpressions.Count > 0 && (!isVectorSearch || _semanticMatchesRankedInTop);
-                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
-                StringBuilder.Append(selectMatchBitFromCte ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
+                // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match
+                StringBuilder.Append(expression.SearchParamTableExpressions.Count > 0 ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
+                StringBuilder.Append(expression.SearchParamTableExpressions.Count > 0 ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
 
                 StringBuilder.Append(VLatest.Resource.IsRawResourceMetaSet, resourceTableAlias).Append(", ");
 
@@ -368,16 +347,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 StringBuilder.Append(VLatest.Resource.RawResource, resourceTableAlias);
-
-                if (_semanticMatchesRankedInTop)
-                {
-                    // Matches carry the distance ranked by Top; included resources carry NULL.
-                    StringBuilder.Append(", ").Append(TableExpressionName(_tableExpressionCounter)).Append('.').Append(SemanticSearchSqlWriter.DistanceColumnName);
-                }
-                else if (isVectorSearch)
-                {
-                    StringBuilder.Append(", semantic.SemanticDistance");
-                }
 
                 if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
                 {
@@ -414,11 +383,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" = ").Append(TableExpressionName(_tableExpressionCounter)).AppendLine(".Sid1");
                 }
 
-                if (isVectorSearch && !_semanticMatchesRankedInTop)
-                {
-                    SemanticSearchSqlWriter.AppendSearch(GetContext(resourceTableAlias), sqlSearchOptions, approximateCandidateMultiplier, expression, TableExpressionName(_tableExpressionCounter), _searchParamIds);
-                }
-
                 using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
                 {
                     foreach (var denormalizedPredicate in expression.ResourceTableExpressions)
@@ -430,11 +394,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     ResourceVersionSqlWriter.AppendHistoryClause(delimitedClause, context.ResourceVersionTypes);
 
                     ResourceVersionSqlWriter.AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
-
-                    if (isVectorSearch && !_semanticMatchesRankedInTop)
-                    {
-                        SemanticSearchSqlWriter.AppendContinuation(GetContext(resourceTableAlias), delimitedClause, sqlSearchOptions, approximateCandidateMultiplier.HasValue);
-                    }
                 }
 
                 if (!searchOptions.CountOnly)
@@ -450,14 +409,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.Append("IsMatch DESC, ");
                     }
 
-                    if (isVectorSearch && (searchOptions.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(searchOptions)))
-                    {
-                        StringBuilder
-                            .Append("SemanticDistance ASC, ")
-                            .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
-                    }
-                    else if (IsPrimaryKeySort(searchOptions))
+                    if (IsPrimaryKeySort(searchOptions))
                     {
                         StringBuilder.AppendDelimited(", ", searchOptions.Sort, (sb, sort) =>
                         {
@@ -695,7 +647,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                     case SearchParamTableExpressionKind.IncludeUnionAll:
                         // The includes operation does not contain matched resources, so no sort value is needed.
-                        Includes.AppendUnionAll(context, _cteMainSelect, !context.IsIncludesOperation && IsSortValueNeeded(context), _semanticMatchesRankedInTop);
+                        Includes.AppendUnionAll(context, _cteMainSelect, !context.IsIncludesOperation && IsSortValueNeeded(context));
                         break;
 
                     case SearchParamTableExpressionKind.Sort:
@@ -784,10 +736,24 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private void HandleTableKindNormal(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var specialCaseTableName = searchParamTableExpression.QueryGenerator.Table;
+            int? level0PredecessorIndex = null;
 
             if (searchParamTableExpression.ChainLevel == 0)
             {
-                int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+                // A union adds CTEs with no matching table expression, so after one the predecessor of a Concatenation
+                // cannot be looked up by CTE index; reuse the input of the Normal half it was split from instead.
+                bool splitFromPreviousNormal = searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation
+                    && _lastNormalCteIndex == _tableExpressionCounter - 1;
+                int predecessorIndex = _smartUnionLegPredecessorIndex
+                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex : FindRestrictingPredecessorTableExpressionIndex());
+
+                if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal)
+                {
+                    _lastNormalCteIndex = _tableExpressionCounter;
+                    _lastNormalPredecessorIndex = predecessorIndex;
+                }
+
+                level0PredecessorIndex = predecessorIndex;
 
                 // if this is not sort mode or if it is the first cte
                 if (!IsInSortMode(context) || predecessorIndex < 0)
@@ -882,7 +848,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             if (UseAppendWithJoin()
                 && searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !context.SkipAppendIntersectionWithPredecessor)
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
@@ -902,7 +868,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     if (!context.SkipAppendIntersectionWithPredecessor)
                     {
                         // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression);
+                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
                     }
                 }
 
@@ -984,12 +950,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             var sortExpression = IsSortValueNeeded(context) ? $"{tableExpressionName}.SortValue" : null;
 
-            if (_semanticMatchesRankedInTop)
-            {
-                HandleSemanticTop(context, tableExpressionName, sortExpression != null, AppendOrderBy);
-                return;
-            }
-
             bool hasIncludeExpression = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
 
             IndentedStringBuilder.IndentedScope indentedScope = default;
@@ -1050,67 +1010,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 else
                 {
                     StringBuilder.Append("Sid1 ASC");
-                }
-            }
-        }
-
-        // Ranks and pages the semantic matches before _include/_revinclude expands them. Only resources with an embedding
-        // within the score threshold are matches, and only the returned page (Row < MaxItemCount + 1, so not the lookahead
-        // row) seeds the includes. Each match carries its best-chunk distance, which the final select returns as its score.
-        private void HandleSemanticTop(SearchOptions context, string filterCte, bool sortValueNeeded, Action appendStructuredOrderBy)
-        {
-            const string resourceTableAlias = "r";
-            const string candidateAlias = "p";
-
-            var sqlSearchOptions = (SqlSearchOptions)context;
-            int? candidateMultiplier = SemanticSearchSqlWriter.GetCandidateMultiplier(sqlSearchOptions);
-            bool rankByDistance = context.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(context);
-
-            StringBuilder.Append("SELECT ROW_NUMBER() OVER (");
-            AppendOrderBy();
-            StringBuilder.AppendLine(") AS Row, *")
-                .AppendLine("FROM")
-                .AppendLine("(");
-
-            using (StringBuilder.Indent())
-            {
-                StringBuilder.Append("SELECT TOP (").Append(Parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") ")
-                    .Append(candidateAlias).Append(".T1, ").Append(candidateAlias).Append(".Sid1, 1 AS IsMatch, 0 AS IsPartial")
-                    .Append(sortValueNeeded ? $", {candidateAlias}.SortValue" : string.Empty)
-                    .Append(", semantic.").AppendLine(SemanticSearchSqlWriter.DistanceColumnName)
-                    .Append("FROM (SELECT DISTINCT T1, Sid1").Append(sortValueNeeded ? ", SortValue" : string.Empty)
-                    .Append(" FROM ").Append(filterCte).Append(") AS ").AppendLine(candidateAlias)
-                    .Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(resourceTableAlias).Append(" ON ")
-                    .Append(VLatest.Resource.ResourceTypeId, resourceTableAlias).Append(" = ").Append(candidateAlias).Append(".T1 AND ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, resourceTableAlias).Append(" = ").Append(candidateAlias).AppendLine(".Sid1");
-
-                SemanticSearchSqlWriter.AppendSearch(GetContext(resourceTableAlias), sqlSearchOptions, candidateMultiplier, _rootExpression, filterCte, _searchParamIds);
-
-                using (var delimitedClause = StringBuilder.BeginDelimitedWhereClause())
-                {
-                    ResourceVersionSqlWriter.AppendHistoryClause(delimitedClause, context.ResourceVersionTypes, tableAlias: resourceTableAlias);
-                    ResourceVersionSqlWriter.AppendDeletedClause(delimitedClause, context.ResourceVersionTypes, resourceTableAlias);
-                    SemanticSearchSqlWriter.AppendContinuation(GetContext(resourceTableAlias), delimitedClause, sqlSearchOptions, candidateMultiplier.HasValue);
-                }
-
-                AppendOrderBy();
-                StringBuilder.AppendLine();
-            }
-
-            StringBuilder.AppendLine(") t");
-
-            // The includes join on the ranked matches.
-            _cteMainSelect = TableExpressionName(_tableExpressionCounter);
-
-            void AppendOrderBy()
-            {
-                if (rankByDistance)
-                {
-                    StringBuilder.Append("ORDER BY ").Append(SemanticSearchSqlWriter.DistanceColumnName).Append(" ASC, T1 ASC, Sid1 ASC");
-                }
-                else
-                {
-                    appendStructuredOrderBy();
                 }
             }
         }
@@ -1387,10 +1286,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                             SearchParamTableExpressionKind.Normal);
 
                         context.SkipAppendIntersectionWithPredecessor = firstQueryParamExpression;
+                        _smartUnionLegPredecessorIndex = firstQueryParamExpression ? null : _tableExpressionCounter - 1;
                         firstQueryParamExpression = false;
-                        using (StringBuilder.Indent())
+                        try
                         {
-                            childSearchParamExpression.AcceptVisitor(this, context);
+                            using (StringBuilder.Indent())
+                            {
+                                childSearchParamExpression.AcceptVisitor(this, context);
+                            }
+                        }
+                        finally
+                        {
+                            _smartUnionLegPredecessorIndex = null;
                         }
 
                         StringBuilder.AppendLine("),");
@@ -1620,7 +1527,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         internal bool IsSortValueNeeded(SearchOptions context)
         {
-            if (context.Sort.Count == 0 || SemanticSearchSqlWriter.IsScoreSort(context))
+            if (context.Sort.Count == 0)
             {
                 return false;
             }

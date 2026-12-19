@@ -270,6 +270,27 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         }
 
         [Theory]
+        [InlineData(HttpStatusCode.BadRequest, true)]
+        [InlineData(HttpStatusCode.Unauthorized, true)]
+        public async Task GivenStorageClientInitializerFailure_WhenOrchestratorExecutes_ThenFailureIsCustomerCaused(HttpStatusCode statusCode, bool expectedCustomerCaused)
+        {
+            // Arrange
+            var failure = new IntegrationDataStoreClientInitializerException("Storage account URI is not a valid Azure Storage endpoint", statusCode);
+            var client = Substitute.For<IIntegrationDataStoreClient>();
+            client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns<Task<Dictionary<string, object>>>(_ => throw failure);
+            var job = CreateOrchestratorJob(client, Substitute.For<IQueueClient>());
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
+            Assert.Equal(expectedCustomerCaused ? HttpStatusCode.BadRequest : HttpStatusCode.InternalServerError, Assert.IsType<ImportJobErrorResult>(exception.Error).HttpStatusCode);
+        }
+
+        [Theory]
         [MemberData(nameof(JobFailureTestData.ClassificationCases), MemberType = typeof(JobFailureTestData))]
         public async Task GivenEnqueueFailure_WhenOrchestratorExecutes_ThenUnderlyingErrorsDetermineClassification(string scenario, bool expectedCustomerCaused)
         {

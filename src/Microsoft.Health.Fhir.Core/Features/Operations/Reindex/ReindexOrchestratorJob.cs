@@ -170,6 +170,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
             {
                 throw;
             }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+            {
+                // SqlClient can surface a caller's cancellation as InvalidOperationException("Operation cancelled by user.").
+                _logger.LogJobInformation(jobInfo, $"The reindex job was cancelled by caller, Id={_jobInfo.Id}");
+                throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+            }
             catch (Exception ex)
             {
                 var msg = $"The reindex id={_jobInfo.Id} failed.";
@@ -281,10 +287,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
 
             // Filter to only those search parameters which have valid definitions
             var targetParams = new List<SearchParameterInfo>();
-            foreach (var validUrl in searchParams.Select(_ => _.Uri.OriginalString))
+            foreach (var storedParameter in searchParams)
             {
+                string validUrl = storedParameter.Uri.OriginalString;
                 if (_searchParameterDefinitionManager.TryGetSearchParameter(validUrl, out var param))
                 {
+                    if (param.GetEffectiveStatus(storedParameter.Status) == SearchParameterStatus.Unsupported)
+                    {
+                        _logger.LogJobInformation(_jobInfo, $"Reindex: skipping unsupported vector SearchParameter '{validUrl}'.");
+                        continue;
+                    }
+
                     targetParams.Add(param);
                     var msg = $"Reindex.GetDefinitionFromCache: url=[{validUrl}] status={param.SearchParameterStatus}";
                     _logger.LogJobInformation(_jobInfo, msg);

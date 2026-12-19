@@ -118,6 +118,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
         }
 
         /// <inheritdoc />
+        public bool SuppressMetricsNotification
+        {
+            get; set;
+        }
+
+        /// <inheritdoc />
         public async Task ExecuteAsync(ExportJobRecord exportJobRecord, WeakETag weakETag, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(exportJobRecord, nameof(exportJobRecord));
@@ -272,7 +278,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 _exportJobRecord.FailureDetails = new JobFailureDetails(
                     dce.Message,
                     dce.StatusCode,
-                    isCustomerCaused: !destinationConnected && (dce.StatusCode == HttpStatusCode.Unauthorized || dce.StatusCode == HttpStatusCode.Forbidden || dce.StatusCode == HttpStatusCode.NotFound || dce.StatusCode == HttpStatusCode.BadRequest));
+                    isCustomerCaused: !destinationConnected && (dce.StatusCode == HttpStatusCode.Unauthorized || dce.StatusCode == HttpStatusCode.Forbidden || dce.StatusCode == HttpStatusCode.NotFound || dce.StatusCode == HttpStatusCode.BadRequest || dce.StatusCode == HttpStatusCode.Conflict));
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
             }
             catch (ResourceNotFoundException rnfe)
@@ -293,14 +299,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             {
                 _logger.LogError(ex, "[JobId:{JobId}] Failed to parse anonymization configuration. The job will be marked as failed.", _exportJobRecord.Id);
 
-                _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest);
+                _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest, isCustomerCaused: true);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
             }
             catch (FailedToAnonymizeResourceException ex)
             {
                 _logger.LogError(ex, "[JobId:{JobId}] Failed to anonymize resource. The job will be marked as failed.", _exportJobRecord.Id);
 
-                _exportJobRecord.FailureDetails = new JobFailureDetails(string.Format(Core.Resources.FailedToAnonymizeResource, ex.Message), HttpStatusCode.BadRequest);
+                _exportJobRecord.FailureDetails = new JobFailureDetails(string.Format(Core.Resources.FailedToAnonymizeResource, ex.Message), HttpStatusCode.BadRequest, isCustomerCaused: ex.IsCustomerCaused);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
             }
             catch (AnonymizationConfigurationNotFoundException ex)
@@ -314,7 +320,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             {
                 _logger.LogError(ex, "[JobId:{JobId}] Failed to fetch anonymization configuration file. The job will be marked as failed.", _exportJobRecord.Id);
 
-                _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest);
+                _exportJobRecord.FailureDetails = new JobFailureDetails(ex.Message, HttpStatusCode.BadRequest, isCustomerCaused: ex.IsCustomerCaused);
                 await CompleteJobAsync(OperationStatus.Failed, cancellationToken);
             }
             catch (RequestEntityTooLargeException retle)
@@ -379,6 +385,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 endTime,
                 dataSize,
                 isAnonymizedExport);
+
+            if (SuppressMetricsNotification)
+            {
+                return;
+            }
 
             try
             {
@@ -884,6 +895,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 try
                 {
                     overrideDataElement = anonymizer.Anonymize(overrideDataElement);
+                }
+                catch (FailedToAnonymizeResourceException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {

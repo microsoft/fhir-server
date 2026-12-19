@@ -306,7 +306,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        internal void AppendUnionAll(SearchOptions context, string mainSelectCte, bool includeSortValue, bool semanticMatchesRankedInTop)
+        internal void AppendUnionAll(SearchOptions context, string mainSelectCte, bool includeSortValue)
         {
             if (IsIncludesCount(context))
             {
@@ -336,11 +336,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 sql.Append(", SortValue");
             }
 
-            if (semanticMatchesRankedInTop)
-            {
-                sql.Append(", ").Append(SemanticSearchSqlWriter.DistanceColumnName);
-            }
-
             sql.AppendLine();
 
             // Excluding a cte for matched resources for $includes operation.
@@ -361,12 +356,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (includeSortValue)
                 {
                     sql.Append(", NULL as SortValue ");
-                }
-
-                if (semanticMatchesRankedInTop)
-                {
-                    // Included resources are not semantic matches and have no score.
-                    sql.Append(", NULL AS ").Append(SemanticSearchSqlWriter.DistanceColumnName);
                 }
 
                 sql.AppendLine();

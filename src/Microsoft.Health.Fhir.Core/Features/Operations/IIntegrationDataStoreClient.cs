@@ -22,7 +22,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
         /// <param name="resourceUri">Resource URI</param>
         /// <param name="startOffset">Start offset in the file</param>
         /// <param name="cancellationToken">Cancellation Token</param>
-        public Stream DownloadResource(Uri resourceUri, long startOffset, CancellationToken cancellationToken);
+        /// <returns>A stream owned by the caller.</returns>
+        public Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, CancellationToken cancellationToken);
 
         /// <summary>
         /// Prepare for new resource

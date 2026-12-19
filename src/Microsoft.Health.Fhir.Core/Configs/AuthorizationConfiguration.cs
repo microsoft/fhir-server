@@ -25,7 +25,9 @@ namespace Microsoft.Health.Fhir.Core.Configs
 
         // Default is true: a missing or invalid fhirUser claim for user-context SMART scopes
         // results in a 400 Bad Request rather than silently omitting the user's compartment filter.
-        // Patient scopes always require a valid patient context, independently of this setting.
+        // Patient scopes require a valid patient context independently of this setting. The only
+        // exception is CoreFeatures:EnableSmartPatientScopePractitionerFallback, which accepts a
+        // Practitioner fhirUser in its place; this setting does not relax that requirement either.
         // Set to false only when a deployment explicitly needs legacy permissive user-scope behavior.
         public bool ErrorOnMissingFhirUserClaim { get; set; } = true;
 

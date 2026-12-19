@@ -400,6 +400,49 @@ namespace Microsoft.Health.Fhir.Client
             return await CreateResponseAsync<Bundle>(response);
         }
 
+        /// <summary>
+        /// Sends a POST search to <c>[type]/_search</c> with a caller-supplied body, for cases where the body encoding must be controlled.
+        /// </summary>
+        /// <param name="resourceType">The resource type to search. When null or empty, a system-level <c>_search</c> is used.</param>
+        /// <param name="query">Optional query string parameters, without the leading <c>?</c>.</param>
+        /// <param name="content">The request body, sent as provided.</param>
+        /// <param name="cancellationToken">The cancellation token</param>
+        public async Task<FhirResponse<Bundle>> PostSearchAsync(string resourceType, string query, HttpContent content, CancellationToken cancellationToken = default)
+        {
+            EnsureArg.IsNotNull(content, nameof(content));
+
+            string path = $"{(string.IsNullOrEmpty(resourceType) ? null : $"{resourceType}/")}_search{(string.IsNullOrEmpty(query) ? null : $"?{query}")}";
+            using var message = new HttpRequestMessage(HttpMethod.Post, path)
+            {
+                Content = content,
+            };
+            message.Headers.Accept.Add(_mediaType);
+
+            using HttpResponseMessage response = await HttpClient.SendAsync(message, cancellationToken);
+
+            await EnsureSuccessStatusCodeAsync(response);
+
+            return await CreateResponseAsync<Bundle>(response);
+        }
+
+        /// <summary>
+        /// Sends a POST search with a form body exactly as written, without percent-encoding it.
+        /// </summary>
+        /// <param name="resourceType">The resource type to search. When null or empty, a system-level <c>_search</c> is used.</param>
+        /// <param name="query">Optional query string parameters, without the leading <c>?</c>.</param>
+        /// <param name="rawFormBody">The <c>application/x-www-form-urlencoded</c> body, for example <c>name=abc%00&amp;_count=10</c>.</param>
+        /// <param name="cancellationToken">The cancellation token</param>
+        public Task<FhirResponse<Bundle>> PostSearchAsync(string resourceType, string query, string rawFormBody, CancellationToken cancellationToken = default)
+        {
+            EnsureArg.IsNotNull(rawFormBody, nameof(rawFormBody));
+
+            return PostSearchAsync(
+                resourceType,
+                query,
+                new StringContent(rawFormBody, Encoding.UTF8, "application/x-www-form-urlencoded"),
+                cancellationToken);
+        }
+
         public async Task<FhirResponse<Resource>> PostAsync(string resourceType, string body, CancellationToken cancellationToken = default)
         {
             using var message = new HttpRequestMessage(HttpMethod.Post, $"{(string.IsNullOrEmpty(resourceType) ? null : $"{resourceType}/")}")

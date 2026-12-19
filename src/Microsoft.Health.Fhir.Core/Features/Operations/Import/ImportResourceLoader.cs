@@ -61,7 +61,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 // Try to acquire lease to block change on the blob.
                 leaseId = await _integrationDataStoreClient.TryAcquireLeaseAsync(new Uri(resourceLocation), Guid.NewGuid().ToString("N"), cancellationToken);
 
-                using var stream = _integrationDataStoreClient.DownloadResource(new Uri(resourceLocation), offset, cancellationToken);
+                using var stream = await _integrationDataStoreClient.DownloadResourceAsync(new Uri(resourceLocation), offset, cancellationToken);
                 using var reader = new StreamReader(stream);
 
                 foreach (var item in ReadLines(offset, bytesToRead, reader))

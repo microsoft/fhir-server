@@ -167,7 +167,7 @@ namespace Microsoft.Health.Fhir.CosmosDb.UnitTests.Features.Storage.Search
 
             // Assert: subquery expression preserves the _tag=allowed scope predicate.
             SearchOptions subquery = Assert.Single(capturedSubqueries);
-            Assert.Contains("(Param _tag (StringEquals TokenCode 'allowed'))", subquery.Expression.ToString(), StringComparison.Ordinal);
+            Assert.Contains("(Param _tag (StringEqualsBinary TokenCode 'allowed'))", subquery.Expression.ToString(), StringComparison.Ordinal);
             Assert.Equal(2, result.Results.Count());
         }
 
@@ -208,7 +208,7 @@ namespace Microsoft.Health.Fhir.CosmosDb.UnitTests.Features.Storage.Search
 
             // Assert: subquery expression preserves the _tag=allowed scope predicate.
             SearchOptions subquery = Assert.Single(capturedSubqueries);
-            Assert.Contains("(Param _tag (StringEquals TokenCode 'allowed'))", subquery.Expression.ToString(), StringComparison.Ordinal);
+            Assert.Contains("(Param _tag (StringEqualsBinary TokenCode 'allowed'))", subquery.Expression.ToString(), StringComparison.Ordinal);
             Assert.Equal(2, result.Results.Count());
         }
 

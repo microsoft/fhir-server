@@ -1,0 +1,39 @@
+﻿// -------------------------------------------------------------------------------------------------
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
+// -------------------------------------------------------------------------------------------------
+
+using System.Threading;
+using System.Threading.Tasks;
+using Azure;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+using EnsureThat;
+
+namespace Microsoft.Health.Fhir.Azure
+{
+    internal static class BlobContainerPublicAccess
+    {
+        /// <summary>
+        /// Creates the container if it does not exist and returns whether it allows anonymous read.
+        /// A newly created container is always private.
+        /// </summary>
+        /// <param name="container">The blob container client.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>True if the container allows anonymous read.</returns>
+        public static async Task<bool> CreateIfNotExistsAndCheckPublicAccessAsync(BlobContainerClient container, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(container, nameof(container));
+
+            // A null response means the container already existed.
+            Response<BlobContainerInfo> created = await container.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+            if (created != null)
+            {
+                return false;
+            }
+
+            BlobContainerProperties properties = (await container.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
+            return properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer;
+        }
+    }
+}
