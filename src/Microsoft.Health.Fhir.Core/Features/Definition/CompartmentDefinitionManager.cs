@@ -4,7 +4,9 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -14,10 +16,11 @@ using EnsureThat;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Serialization;
 using Hl7.Fhir.Utility;
-using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Data;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Models;
@@ -27,21 +30,25 @@ using CompartmentType = Microsoft.Health.Fhir.ValueSets.CompartmentType;
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     /// <summary>
-    /// Manager to access compartment definitions.
+    /// The compartment definitions from the embedded compartment.json, which are the same for every partition.
+    /// Loaded once while the app starts; they never change at runtime.
     /// </summary>
-    public class CompartmentDefinitionManager : IHostedService, ICompartmentDefinitionManager
+    /// <remarks>
+    /// Registered as a required cache, so an invalid compartment.json stops the app from starting.
+    /// </remarks>
+    public sealed class CompartmentDefinitionManager : GlobalCache<CompartmentLookups>, ICompartmentDefinitionManager
     {
         private readonly IModelInfoProvider _modelInfoProvider;
 
-        // This data structure stores the lookup of compartmentSearchParams (in the hash set) by ResourceType and CompartmentType.
-        private Dictionary<string, Dictionary<CompartmentType, HashSet<string>>> _compartmentSearchParamsLookup;
-        private Dictionary<CompartmentType, HashSet<string>> _compartmentResourceTypesLookup;
-
-        public CompartmentDefinitionManager(IModelInfoProvider modelInfoProvider)
+        /// <summary>
+        /// Initializes a new instance of the <see cref="CompartmentDefinitionManager"/> class.
+        /// </summary>
+        /// <param name="modelInfoProvider">The model info provider for the FHIR version whose compartment.json is loaded.</param>
+        /// <param name="logger">The logger.</param>
+        public CompartmentDefinitionManager(IModelInfoProvider modelInfoProvider, ILogger<CompartmentDefinitionManager> logger)
+            : base(logger)
         {
-            EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
-
-            _modelInfoProvider = modelInfoProvider;
+            _modelInfoProvider = EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
         }
 
         public static Dictionary<string, CompartmentType> ResourceTypeToCompartmentType { get; } = new Dictionary<string, CompartmentType>
@@ -53,23 +60,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             { KnownResourceTypes.RelatedPerson, CompartmentType.RelatedPerson },
         };
 
-        public async Task StartAsync(CancellationToken cancellationToken)
-        {
-            // The json file is a bundle compiled from the compartment definitions currently defined by HL7.
-            // The definitions are available at https://www.hl7.org/fhir/compartmentdefinition.html.
-            using Stream stream = _modelInfoProvider.OpenVersionedFileStream("compartment.json");
-            using TextReader reader = new StreamReader(stream);
-            using JsonReader jsonReader = new JsonTextReader(reader);
-            var content = await FhirJsonNode.ReadAsync(jsonReader);
-            var bundle = new BundleWrapper(content.ToTypedElement(_modelInfoProvider.StructureDefinitionSummaryProvider));
-            Build(bundle);
-        }
-
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
         public bool TryGetSearchParams(string resourceType, CompartmentType compartmentType, out HashSet<string> searchParams)
         {
-            if (_compartmentSearchParamsLookup.TryGetValue(resourceType, out Dictionary<CompartmentType, HashSet<string>> compartmentSearchParams)
+            if (Get().SearchParams.TryGetValue(resourceType, out FrozenDictionary<CompartmentType, HashSet<string>> compartmentSearchParams)
                 && compartmentSearchParams.TryGetValue(compartmentType, out searchParams))
             {
                 return true;
@@ -79,16 +72,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return false;
         }
 
-        public bool TryGetResourceTypes(CompartmentType compartmentType, out HashSet<string> resourceTypes)
-        {
-            if (_compartmentResourceTypesLookup.TryGetValue(compartmentType, out resourceTypes))
-            {
-                return true;
-            }
-
-            resourceTypes = null;
-            return false;
-        }
+        public bool TryGetResourceTypes(CompartmentType compartmentType, out HashSet<string> resourceTypes) =>
+            Get().ResourceTypes.TryGetValue(compartmentType, out resourceTypes);
 
         public static string CompartmentTypeToResourceType(string compartmentType)
         {
@@ -96,15 +81,32 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return compartmentType;
         }
 
-        internal void Build(BundleWrapper bundle)
+        /// <inheritdoc />
+        /// <exception cref="InvalidDefinitionException">compartment.json contains invalid entries.</exception>
+        [SuppressMessage("Performance", "CA1849:Call async methods when in an async method", Justification = "The async: false branch must run synchronously.")]
+        protected override async ValueTask<CompartmentLookups> GetRemoteDataAsync(bool async, CancellationToken cancellationToken)
+        {
+            // The json file is a bundle compiled from the compartment definitions currently defined by HL7.
+            // The definitions are available at https://www.hl7.org/fhir/compartmentdefinition.html.
+            using Stream stream = _modelInfoProvider.OpenVersionedFileStream("compartment.json");
+            using TextReader reader = new StreamReader(stream);
+            using JsonReader jsonReader = new JsonTextReader(reader);
+            ISourceNode content = async ? await FhirJsonNode.ReadAsync(jsonReader) : FhirJsonNode.Read(jsonReader);
+            return Build(new BundleWrapper(content.ToTypedElement(_modelInfoProvider.StructureDefinitionSummaryProvider)));
+        }
+
+        internal static CompartmentLookups Build(BundleWrapper bundle)
         {
             var compartmentLookup = ValidateAndGetCompartmentDict(bundle);
-            _compartmentSearchParamsLookup = BuildResourceTypeLookup(compartmentLookup.Values);
-            _compartmentResourceTypesLookup = new Dictionary<CompartmentType, HashSet<string>>();
+            var resourceTypesLookup = new Dictionary<CompartmentType, HashSet<string>>();
             foreach ((CompartmentType key, (CompartmentType Code, Uri Url, IList<(string Resource, IList<string> Params)> Resources) value) in compartmentLookup)
             {
-                _compartmentResourceTypesLookup[key] = value.Resources.Where(x => x.Params.Any()).Select(x => x.Resource).ToHashSet();
+                resourceTypesLookup[key] = value.Resources.Where(x => x.Params.Any()).Select(x => x.Resource).ToHashSet();
             }
+
+            return new CompartmentLookups(
+                BuildResourceTypeLookup(compartmentLookup.Values).ToFrozenDictionary(x => x.Key, x => x.Value.ToFrozenDictionary()),
+                resourceTypesLookup.ToFrozenDictionary());
         }
 
         private static Dictionary<CompartmentType, (CompartmentType Code, Uri Url, IList<(string Resource, IList<string> Params)> Resources)> ValidateAndGetCompartmentDict(BundleWrapper bundle)

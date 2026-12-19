@@ -329,8 +329,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             var chainFlatteningRewriter = new ChainFlatteningRewriter(searchParamTableExpressionQueryGeneratorFactory);
             var sortRewriter = new SortRewriter(searchParamTableExpressionQueryGeneratorFactory);
             var partitionEliminationRewriter = new PartitionEliminationRewriter(sqlServerFhirModel, SchemaInformation, () => searchableSearchParameterDefinitionManager);
-            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            compartmentDefinitionManager.StartAsync(CancellationToken.None).Wait();
+            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance, NullLogger<CompartmentDefinitionManager>.Instance);
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager), new Lazy<ISearchParameterDefinitionManager>(() => _searchParameterDefinitionManager));
             var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(compartmentSearchRewriter, new Lazy<ISearchParameterDefinitionManager>(() => _searchParameterDefinitionManager), Options.Create(new CoreFeatureConfiguration()));
 

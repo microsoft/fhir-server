@@ -163,11 +163,8 @@ namespace Microsoft.Health.Fhir.Api.Modules
             services.AddSingleton<IReferenceToElementResolver, LightweightReferenceToElementResolver>();
             services.AddTransient<ExpressionAccessControl>();
 
-            services.Add<CompartmentDefinitionManager>()
-                .Singleton()
-                .AsSelf()
-                .AsService<IHostedService>()
-                .AsService<ICompartmentDefinitionManager>();
+            services.AddGlobalCache<CompartmentDefinitionManager, CompartmentLookups>(required: true);
+            services.AddSingleton<ICompartmentDefinitionManager>(sp => sp.GetRequiredService<CompartmentDefinitionManager>());
 
             services.Add<CompartmentIndexer>()
                 .Singleton()

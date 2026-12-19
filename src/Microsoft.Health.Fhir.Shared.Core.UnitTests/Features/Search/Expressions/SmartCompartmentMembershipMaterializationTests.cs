@@ -8,7 +8,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.FhirPath;
 using Hl7.Fhir.Model;
@@ -190,8 +189,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.Expressions
         {
             SearchParameterDefinitionManager definitionManager = await new SearchParameterFixtureData().GetSearchDefinitionManagerAsync();
 
-            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            await compartmentDefinitionManager.StartAsync(CancellationToken.None);
+            var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance, NullLogger<CompartmentDefinitionManager>.Instance);
 
             var rewriter = new SqlCompartmentSearchRewriter(
                 new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),

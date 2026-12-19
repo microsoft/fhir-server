@@ -102,8 +102,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 ModelInfoProvider.Instance,
                 new FirelyFhirPathProvider(),
                 NullLogger<TypedElementSearchIndexer>.Instance);
-            var compartments = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            await compartments.StartAsync(CancellationToken.None);
+            var compartments = new CompartmentDefinitionManager(ModelInfoProvider.Instance, NullLogger<CompartmentDefinitionManager>.Instance);
             var claims = Substitute.For<IClaimsExtractor>();
             claims.Extract().Returns(Array.Empty<KeyValuePair<string, string>>());
             _wrapperFactory = new ResourceWrapperFactory(
