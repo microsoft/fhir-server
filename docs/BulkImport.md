@@ -98,6 +98,8 @@ For generating copies, `$import` also supports a rewrite-only request. Set `rewr
 
 The configured integration storage account is used for both input and output, and its identity needs read and write permissions. Rewrite requires exactly one SQL shard. Destination blob names must not collide with other inputs or outputs; existing destination blobs are overwritten. Each blob is published by a block-list commit only after its complete copy is staged. A processing job succeeds only after every copy has been committed; wait for the entire import job to report success before using its output. Retryable storage failures are retried with backoff until success or cancellation. A restart may rewrite copies already committed. Invalid JSON, missing resource IDs, and permanent storage errors fail the job. Source blobs must not change during the job; the rewrite worker does not check the ETag when reading. Blank lines are omitted. Suffix numbers must be nonnegative and distinct. Ensure resulting IDs respect the server's ID-length policy.
 
+Rewrite stages blocks at approximately 8 MiB per suffix per active job; memory usage increases with the number of suffixes and concurrent jobs. Blob SDK retries handle individual block writes and commits; transient failures that remain after SDK retries restart the whole job with jittered exponential backoff. For high-throughput runs, start with fewer workers and monitor throughput and throttling before increasing concurrency. Blob write diagnostic logs can help identify concentrated throttling, but may incur additional costs and expose blob paths.
+
 Example parameters (alongside the normal `inputFormat` and `input` parameters):
 
 ```json

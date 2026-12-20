@@ -76,6 +76,47 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         }
 
         [Fact]
+        public async Task GivenLargeInput_WhenRewritten_ThenStagesEightMiBBlocksWithoutLosingData()
+        {
+            var store = Substitute.For<IIntegrationDataStoreClient>();
+            string record = "{\"resourceType\":\"Patient\",\"id\":\"p\",\"text\":\"" + new string('x', 4 * 1024 * 1024) + "\"}\n";
+            string input = record + record + record;
+            var definition = CreateDefinition();
+            definition.ResourceIdSuffixes = new[] { 0 };
+            var staged = new List<string>();
+            string[] committedBlocks = null;
+            store.PrepareResourceAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(call => new Uri("https://storage.example/big-data/" + call.ArgAt<string>(1)));
+            store.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = (long)Encoding.UTF8.GetByteCount(input) });
+            store.DownloadResourceAsync(Arg.Any<Uri>(), 0, Arg.Any<CancellationToken>())
+                .Returns(_ => new MemoryStream(Encoding.UTF8.GetBytes(input)));
+            store.UploadBlockAsync(Arg.Any<Uri>(), Arg.Any<Stream>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    using var reader = new StreamReader(call.ArgAt<Stream>(1), Encoding.UTF8, leaveOpen: true);
+                    staged.Add(reader.ReadToEnd());
+                    return Task.CompletedTask;
+                });
+            store.CommitAsync(Arg.Any<Uri>(), Arg.Any<string[]>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    committedBlocks = call.ArgAt<string[]>(1);
+                    return Task.CompletedTask;
+                });
+
+            var result = await ImportBlobRewriter.RewriteAsync(store, definition, NullLogger.Instance, CancellationToken.None);
+
+            Assert.Equal(3, result.SucceededResources);
+            Assert.Equal(2, staged.Count);
+            Assert.True(Encoding.UTF8.GetByteCount(staged[0]) >= 8 * 1024 * 1024);
+            Assert.True(Encoding.UTF8.GetByteCount(staged[1]) < 8 * 1024 * 1024);
+            Assert.Equal(input.Replace("\"id\":\"p\"", "\"id\":\"p-0\""), string.Concat(staged));
+            Assert.Equal(2, committedBlocks.Length);
+            Assert.NotEqual(committedBlocks[0], committedBlocks[1]);
+        }
+
+        [Fact]
         public async Task GivenMissingId_WhenRewritten_ThenNoCopyIsCommitted()
         {
             var store = Substitute.For<IIntegrationDataStoreClient>();

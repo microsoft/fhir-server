@@ -23,7 +23,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 {
     internal static class ImportBlobRewriter
     {
-        private const int BlockSize = 1024 * 1024;
+        private const int BlockSize = 8 * 1024 * 1024;
 
         public static async Task<ImportProcessingJobResult> RewriteAsync(IIntegrationDataStoreClient store, ImportProcessingJobDefinition definition, ILogger logger, CancellationToken cancellationToken)
         {
@@ -68,8 +68,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     logger.LogWarning(ex, "Blob rewrite I/O failure; retrying.");
                 }
 
-                int delaySeconds = Math.Min(60, 1 << Math.Min(attempt++, 6));
-                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
+                int maxDelayMilliseconds = Math.Min(60000, 1000 * (1 << Math.Min(attempt++, 6)));
+                int delayMilliseconds = System.Security.Cryptography.RandomNumberGenerator.GetInt32(maxDelayMilliseconds / 2, maxDelayMilliseconds + 1);
+                await Task.Delay(TimeSpan.FromMilliseconds(delayMilliseconds), cancellationToken);
             }
         }
 

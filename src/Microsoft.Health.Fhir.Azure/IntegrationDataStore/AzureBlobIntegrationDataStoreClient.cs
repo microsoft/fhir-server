@@ -82,8 +82,18 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
 
-                                        // Never write import diagnostics to a publicly readable container.
-                                        if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken))
+                                        bool isPublic;
+                                        try
+                                        {
+                                            BlobContainerProperties properties = (await blobContainer.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
+                                            isPublic = properties.PublicAccess is PublicAccessType.Blob or PublicAccessType.BlobContainer;
+                                        }
+                                        catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.NotFound && ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+                                        {
+                                            isPublic = await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken);
+                                        }
+
+                                        if (isPublic)
                                         {
                                             _logger.LogWarning("Rejected import errors to a container that allows public access.");
                                             throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
@@ -113,22 +123,10 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             EnsureArg.IsNotNull(resourceUri, nameof(resourceUri));
             EnsureArg.IsNotNull(stream, nameof(stream));
             EnsureArg.IsNotNullOrEmpty(blockId, nameof(blockId));
-            long? initialPosition = stream.CanSeek ? stream.Position : null;
-
             try
             {
-                await _integrationStoreRetryExceptionPolicyFactory
-                            .RetryPolicy
-                            .ExecuteAsync(async () =>
-                            {
-                                if (initialPosition.HasValue)
-                                {
-                                    stream.Position = initialPosition.Value;
-                                }
-
-                                BlockBlobClient blob = await _integrationDataStoreClientInitializer.GetAuthorizedBlockBlobClientAsync(resourceUri);
-                                await UploadBlockInternalAsync(blob, stream, blockId, cancellationToken);
-                            });
+                BlockBlobClient blob = await _integrationDataStoreClientInitializer.GetAuthorizedBlockBlobClientAsync(resourceUri);
+                await UploadBlockInternalAsync(blob, stream, blockId, cancellationToken);
             }
             catch (RequestFailedException se)
             {
@@ -145,13 +143,8 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
             try
             {
-                await _integrationStoreRetryExceptionPolicyFactory
-                            .RetryPolicy
-                            .ExecuteAsync(async () =>
-                            {
-                                BlockBlobClient blob = await _integrationDataStoreClientInitializer.GetAuthorizedBlockBlobClientAsync(resourceUri);
-                                await CommitInternalAsync(blob, blockIds, cancellationToken);
-                            });
+                BlockBlobClient blob = await _integrationDataStoreClientInitializer.GetAuthorizedBlockBlobClientAsync(resourceUri);
+                await CommitInternalAsync(blob, blockIds, cancellationToken);
             }
             catch (RequestFailedException se)
             {

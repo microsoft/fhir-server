@@ -466,10 +466,11 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             // Assert
             Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
             await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+            await container.DidNotReceive().CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
         }
 
         [Fact]
-        public async Task GivenNewContainer_WhenPreparingResource_ThenPublicAccessIsNotQueried()
+        public async Task GivenNewContainer_WhenPreparingResource_ThenItIsCreated()
         {
             // Arrange
             BlobContainerClient container = SetupContainer(existingPublicAccess: null);
@@ -480,7 +481,42 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
 
             // Assert
             Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
-            await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+            await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenContainerCreatedPubliclyDuringPreparation_WhenPreparingResource_ThenRejectsIt()
+        {
+            BlobContainerClient container = SetupContainer(existingPublicAccess: PublicAccessType.Blob);
+            BlobContainerProperties properties = BlobsModelFactory.BlobContainerProperties(lastModified: DateTimeOffset.UtcNow, eTag: new ETag("etag"), publicAccess: PublicAccessType.Blob);
+            container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(
+                Task.FromException<Response<BlobContainerProperties>>(new RequestFailedException(404, "Missing container", "ContainerNotFound", null)),
+                Task.FromResult(Response.FromValue(properties, Substitute.For<Response>())));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None));
+
+            Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
+            await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+            container.DidNotReceive().GetBlobClient(Arg.Any<string>());
+        }
+
+        [Fact]
+        public async Task GivenFailedBlockStage_WhenUploading_ThenDoesNotAddFixedDelayRetries()
+        {
+            var uri = new Uri("https://test.blob.core.windows.net/container/blob");
+            var blob = Substitute.For<BlockBlobClient>();
+            _clientInitializer.GetAuthorizedBlockBlobClientAsync(uri).Returns(blob);
+            blob.StageBlockAsync(Arg.Any<string>(), Arg.Any<Stream>(), Arg.Any<BlockBlobStageBlockOptions>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<Response<BlockInfo>>(new RequestFailedException(503, "busy")));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+            using var stream = new MemoryStream(new byte[] { 1, 2, 3 });
+
+            var exception = await Assert.ThrowsAsync<IntegrationDataStoreException>(() => client.UploadBlockAsync(uri, stream, "block", CancellationToken.None));
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
+            await blob.Received(1).StageBlockAsync("block", stream, Arg.Any<BlockBlobStageBlockOptions>(), CancellationToken.None);
         }
 
         [Fact]
@@ -623,6 +659,8 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             }
             else
             {
+                container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>())
+                    .Returns(Task.FromException<Response<BlobContainerProperties>>(new RequestFailedException(404, "Missing container", "ContainerNotFound", null)));
                 BlobContainerInfo info = BlobsModelFactory.BlobContainerInfo(new ETag("etag"), DateTimeOffset.UtcNow);
                 container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(Response.FromValue(info, Substitute.For<Response>()));
             }
