@@ -1384,7 +1384,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 },
             };
 
-            // MSRC 165509: search-parameter values are decoded only after the query is split on the raw '&' and '='
+            // Search-parameter values are decoded only after the query is split on the raw '&' and '='
             // delimiters. A raw '&' separates constraints (ANDed); an encoded '%26' or '%3D' is a literal character
             // inside the value, matching how FHIR search reads GET /Observation?identifier=ABC%26status%3Dfinal.
 
@@ -1398,7 +1398,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
                 },
             };
 
-            // Encoded '%26' and '%3D' stay inside one literal identifier value (the MSRC 165509 scope)
+            // Encoded '%26' and '%3D' stay inside one literal identifier value
             yield return new object[]
             {
                 "patient%2fObservation.read?identifier=ABC%26status%3Dfinal",
@@ -1694,7 +1694,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             yield return new object[] { "user/Patient.crudss" };            // duplicate 's' after a full set
             yield return new object[] { "user/Patient.crudsc" };            // duplicate 'c' wrapping a full set
 
-            // MSRC 165509: delimiters must be raw. Encoded delimiters outside a search-parameter value are rejected
+            // Delimiters must be raw. Encoded delimiters outside a search-parameter value are rejected
             // rather than decoded into extra constraints or extra scopes.
             yield return new object[] { "patient%2fObservation.rs%3Fcode%3D44501" };              // fully encoded scope: '?' must be raw
             yield return new object[] { "patient%2fObservation.rs%26code%3D44501" };              // encoded '&' before the query
