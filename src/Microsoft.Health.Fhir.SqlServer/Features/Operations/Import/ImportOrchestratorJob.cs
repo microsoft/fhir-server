@@ -108,6 +108,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                if (inputData.RewriteContainerName != null && queueClient.NumberOfShards != 1)
+                {
+                    throw new JobExecutionException("Rewrite-only import requires exactly one shard.", new ImportJobErrorResult { ErrorMessage = "Rewrite-only import requires exactly one shard.", HttpStatusCode = HttpStatusCode.BadRequest }, true);
+                }
+
                 await ValidateResourcesAsync(inputData, cancellationToken);
                 _logger.LogJobInformation(jobInfo, "Input resources validated.");
 
@@ -274,7 +279,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                             ? BytesToReadDefault
                             : coordDefinition.ProcessingUnitBytesToRead;
 
-            if (coordDefinition.InMemoryTestProcessingJobs > 0)
+            if (coordDefinition.RewriteContainerName != null)
+            {
+                foreach (var input in coordDefinition.Input)
+                {
+                    var properties = await _integrationDataStoreClient.GetPropertiesAsync(input.Url, cancellationToken);
+                    result.TotalBytes += (long)properties[IntegrationDataStoreClientConstants.BlobPropertyLength];
+                    AddNewInput(inputs, input, 0, 0);
+                }
+            }
+            else if (coordDefinition.InMemoryTestProcessingJobs > 0)
             {
                 // Test-only: use the first provided input as a template and generate the requested number of
                 // in-memory processing jobs from it (each with its own unique inmemorytest:// URL), so tests can
@@ -347,6 +361,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     AllowNegativeVersions = coordDefinition.AllowNegativeVersions,
                     EventualConsistency = coordDefinition.EventualConsistency,
                     ErrorContainerName = coordDefinition.ErrorContainerName,
+                    ResourceIdSuffixes = coordDefinition.ResourceIdSuffixes,
+                    RewriteContainerName = coordDefinition.RewriteContainerName,
                 };
 
                 definitions.Add(importJobPayload);

@@ -113,6 +113,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             EnsureArg.IsNotNull(resourceUri, nameof(resourceUri));
             EnsureArg.IsNotNull(stream, nameof(stream));
             EnsureArg.IsNotNullOrEmpty(blockId, nameof(blockId));
+            long? initialPosition = stream.CanSeek ? stream.Position : null;
 
             try
             {
@@ -120,6 +121,11 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                             .RetryPolicy
                             .ExecuteAsync(async () =>
                             {
+                                if (initialPosition.HasValue)
+                                {
+                                    stream.Position = initialPosition.Value;
+                                }
+
                                 BlockBlobClient blob = await _integrationDataStoreClientInitializer.GetAuthorizedBlockBlobClientAsync(resourceUri);
                                 await UploadBlockInternalAsync(blob, stream, blockId, cancellationToken);
                             });

@@ -92,6 +92,21 @@ Select **OK**, then select **Save**. When you're prompted, select **Continue** t
 
 ![set-initial-import-mode](./images/bulk-import/set-initial-import-mode.png)
 
+### Rewrite input blobs without importing
+
+For generating copies, `$import` also supports a rewrite-only request. Set `rewriteContainerName` to the destination container and provide one `resourceIdSuffix` integer parameter per copy, for example `0`, `1`, and `2`. Each input blob produces one processing job, which reads the entire blob once and writes each copy to `<rewriteContainerName>/<number>/<original-blob-path>`. The `processingUnitBytesToRead` parameter is ignored in rewrite-only mode. A hyphen followed by the number is appended to the root resource ID and to relative and same-server absolute references: `Patient/abc` becomes `Patient/abc-1` in folder `1`. External absolute references are unchanged. No FHIR resources are loaded into SQL during this operation.
+
+The configured integration storage account is used for both input and output, and its identity needs read and write permissions. Rewrite requires exactly one SQL shard. Destination blob names must not collide with other inputs or outputs; existing destination blobs are overwritten. Each blob is published by a block-list commit only after its complete copy is staged. A processing job succeeds only after every copy has been committed; wait for the entire import job to report success before using its output. Retryable storage failures are retried with backoff until success or cancellation. A restart may rewrite copies already committed. Invalid JSON, missing resource IDs, and permanent storage errors fail the job. Source blobs must not change during the job; the rewrite worker does not check the ETag when reading. Blank lines are omitted. Suffix numbers must be nonnegative and distinct. Ensure resulting IDs respect the server's ID-length policy.
+
+Example parameters (alongside the normal `inputFormat` and `input` parameters):
+
+```json
+{ "name": "rewriteContainerName", "valueString": "big-data" },
+{ "name": "resourceIdSuffix", "valueInteger": 0 },
+{ "name": "resourceIdSuffix", "valueInteger": 1 },
+{ "name": "resourceIdSuffix", "valueInteger": 2 }
+```
+
 ### Call $import
 
 Make the REST call with ```POST``` method to ```<<FHIR service base URL>>/$import``` with the following required header fields, and [Parameters](http://hl7.org/fhir/parameters.html) resource in the body as described below.

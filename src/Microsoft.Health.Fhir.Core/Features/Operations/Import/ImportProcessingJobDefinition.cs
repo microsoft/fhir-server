@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System.Collections.Generic;
 using Microsoft.Health.JobManagement;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
@@ -73,5 +74,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// Custom container name for error logs. If not specified, the default container will be used.
         /// </summary>
         public string ErrorContainerName { get; set; }
+
+        /// <summary>
+        /// Copy numbers applied to resource identifiers in rewrite-only mode.
+        /// </summary>
+        public IReadOnlyList<int> ResourceIdSuffixes { get; set; }
+
+        /// <summary>
+        /// Destination container for rewrite-only mode.
+        /// </summary>
+        public string RewriteContainerName { get; set; }
     }
 }

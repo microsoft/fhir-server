@@ -66,6 +66,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import.Models
         public int ProcessingUnitBytesToRead { get; set; }
 
         /// <summary>
+        /// Copy numbers for rewrite-only output; null for an ordinary import.
+        /// </summary>
+        public IReadOnlyList<int> ResourceIdSuffixes { get; set; }
+
+        /// <summary>
+        /// Destination container for rewrite-only output.
+        /// </summary>
+        public string RewriteContainerName { get; set; }
+
+        /// <summary>
         /// Test-only. When greater than zero, the orchestrator uses the single required <see cref="Input"/> entry
         /// as a template and creates this many processing jobs from it, instead of splitting by size, so tests can
         /// exercise orchestrator scaling without needing that many distinct input files. Only meaningful with the

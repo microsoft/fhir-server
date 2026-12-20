@@ -78,6 +78,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         public int ProcessingUnitBytesToRead { get; set; }
 
         /// <summary>
+        /// Copy numbers applied to resource identifiers in rewrite-only mode.
+        /// </summary>
+        public IReadOnlyList<int> ResourceIdSuffixes { get; set; }
+
+        /// <summary>
+        /// Destination container for rewrite-only mode.
+        /// </summary>
+        public string RewriteContainerName { get; set; }
+
+        /// <summary>
         /// Test-only. When greater than zero, the orchestrator uses the single <see cref="Input"/> entry as a
         /// template and creates this many processing jobs from it, each reading from the in-memory test source,
         /// instead of splitting the input by size.

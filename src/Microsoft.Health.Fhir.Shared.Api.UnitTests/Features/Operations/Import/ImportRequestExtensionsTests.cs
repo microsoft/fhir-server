@@ -68,6 +68,17 @@ namespace Microsoft.Health.Fhir.Shared.Api.UnitTests.Features.Operations.Import
         }
 
         [Fact]
+        public void GivenRewriteRequest_WhenConverted_ThenAllSuffixesArePreserved()
+        {
+            var input = new ImportRequest { RewriteContainerName = "big-data", ResourceIdSuffixes = new[] { 0, 1, 2 } };
+
+            var output = input.ToParameters().ExtractImportRequest();
+
+            Assert.Equal(input.RewriteContainerName, output.RewriteContainerName);
+            Assert.Equal(input.ResourceIdSuffixes, output.ResourceIdSuffixes);
+        }
+
+        [Fact]
         public void GivenImportRequestWithoutErrorContainerName_WhenConvert_ThenErrorContainerNameShouldBeNull()
         {
             // Arrange

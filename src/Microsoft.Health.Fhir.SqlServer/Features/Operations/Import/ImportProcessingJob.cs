@@ -44,6 +44,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
         private readonly RequestContextAccessor<IFhirRequestContext> _contextAccessor;
         private readonly ILogger<ImportProcessingJob> _logger;
         private readonly IAuditLogger _auditLogger;
+        private readonly IIntegrationDataStoreClient _integrationDataStoreClient;
 
         public ImportProcessingJob(
             IMediator mediator,
@@ -53,8 +54,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             IImportErrorStoreFactory importErrorStoreFactory,
             RequestContextAccessor<IFhirRequestContext> contextAccessor,
             ILoggerFactory loggerFactory,
-            IAuditLogger auditLogger)
+            IAuditLogger auditLogger,
+            IIntegrationDataStoreClient integrationDataStoreClient = null)
         {
+            _integrationDataStoreClient = integrationDataStoreClient;
             _mediator = EnsureArg.IsNotNull(mediator, nameof(mediator));
             _queueClient = EnsureArg.IsNotNull(queueClient, nameof(queueClient));
             _importResourceLoader = EnsureArg.IsNotNull(importResourceLoader, nameof(importResourceLoader));
@@ -99,6 +102,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 {
                     var error = new ImportJobErrorResult { ErrorMessage = "Input blob URI must be a valid absolute URI.", HttpStatusCode = HttpStatusCode.BadRequest };
                     throw new JobExecutionException(error.ErrorMessage, error, true);
+                }
+
+                if (definition.RewriteContainerName != null)
+                {
+                    if (queueClient.NumberOfShards != 1 || _integrationDataStoreClient == null)
+                    {
+                        throw new InvalidOperationException("Rewrite requires one shard and a configured integration data store.");
+                    }
+
+                    var rewriteResult = await ImportBlobRewriter.RewriteAsync(_integrationDataStoreClient, definition, _logger, cancellationToken);
+                    jobInfo.Data = rewriteResult.SucceededResources;
+                    return JsonConvert.SerializeObject(rewriteResult);
                 }
 
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.

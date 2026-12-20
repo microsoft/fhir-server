@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Hl7.Fhir.Model;
+using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import.Models;
 using static Hl7.Fhir.Model.Parameters;
 
@@ -29,6 +30,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
         public const string ProcessingUnitBytesToReadParameterName = "processingUnitBytesToRead";
         public const string ErrorContainerNameParameterName = "errorContainerName";
         public const string InMemoryTestProcessingJobsParameterName = "inMemoryTestProcessingJobs";
+        public const string ResourceIdSuffixParameterName = "resourceIdSuffix";
+        public const string RewriteContainerNameParameterName = "rewriteContainerName";
         public const string DefaultStorageDetailType = "azure-blob";
 
         public static Parameters ToParameters(this ImportRequest importRequest)
@@ -114,6 +117,19 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
             if (importRequest.InMemoryTestProcessingJobs > 0)
             {
                 parameters.Add(InMemoryTestProcessingJobsParameterName, new Integer(importRequest.InMemoryTestProcessingJobs));
+            }
+
+            if (importRequest.ResourceIdSuffixes != null)
+            {
+                foreach (int suffix in importRequest.ResourceIdSuffixes)
+                {
+                    parameters.Add(ResourceIdSuffixParameterName, new Integer(suffix));
+                }
+            }
+
+            if (importRequest.RewriteContainerName != null)
+            {
+                parameters.Add(RewriteContainerNameParameterName, new FhirString(importRequest.RewriteContainerName));
             }
 
             return parameters;
@@ -207,6 +223,28 @@ namespace Microsoft.Health.Fhir.Api.Features.Operations.Import
             if (parameters.TryGetIntValue(InMemoryTestProcessingJobsParameterName, out int inMemoryTestProcessingJobs))
             {
                 importRequest.InMemoryTestProcessingJobs = inMemoryTestProcessingJobs;
+            }
+
+            var suffixParameters = parameters.Get(ResourceIdSuffixParameterName).ToList();
+            if (suffixParameters.Count > 0)
+            {
+                var suffixes = new List<int>();
+                foreach (var parameter in suffixParameters)
+                {
+                    if (parameter.Value is not Integer integer || !integer.Value.HasValue)
+                    {
+                        throw new RequestNotValidException("Resource ID suffixes must be integers.");
+                    }
+
+                    suffixes.Add(integer.Value.Value);
+                }
+
+                importRequest.ResourceIdSuffixes = suffixes;
+            }
+
+            if (parameters.TryGetStringValue(RewriteContainerNameParameterName, out string rewriteContainer))
+            {
+                importRequest.RewriteContainerName = rewriteContainer;
             }
 
             return importRequest;

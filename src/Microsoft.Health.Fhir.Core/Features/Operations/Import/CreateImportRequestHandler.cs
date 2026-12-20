@@ -47,6 +47,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
             await _authorizationService.CheckAccess(DataActions.Import, true, cancellationToken);
 
+            if (request.RewriteContainerName != null && _queueClient.NumberOfShards != 1)
+            {
+                throw new RequestNotValidException("Rewrite-only import requires exactly one shard.");
+            }
+
             var definitionObj = new ImportOrchestratorJobDefinition()
             {
                 TypeId = (int)JobType.ImportOrchestrator,
@@ -62,6 +67,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 ErrorContainerName = request.ErrorContainerName,
                 ProcessingUnitBytesToRead = request.ProcessingUnitBytesToRead,
                 InMemoryTestProcessingJobs = request.InMemoryTestProcessingJobs,
+                ResourceIdSuffixes = request.ResourceIdSuffixes,
+                RewriteContainerName = request.RewriteContainerName,
             };
 
             var jobInfo = (await _queueClient.EnqueueAsync(QueueType.Import, cancellationToken, definitions: definitionObj))[0];

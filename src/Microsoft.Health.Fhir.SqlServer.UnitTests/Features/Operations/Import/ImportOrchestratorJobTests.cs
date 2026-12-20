@@ -210,6 +210,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         }
 
         [Fact]
+        public async Task GivenRewriteSuffixes_WhenOrchestratorExecutes_ThenOneJobCarriesAllSuffixes()
+        {
+            const long groupId = 42;
+            var definition = CreateInput();
+            definition.RewriteContainerName = "big-data";
+            definition.ResourceIdSuffixes = new[] { 0, 1, 2 };
+            definition.ProcessingUnitBytesToRead = 5;
+            var jobInfo = new JobInfo { Id = groupId, GroupId = groupId, QueueType = (byte)QueueType.Import, Definition = JsonConvert.SerializeObject(definition) };
+            var storage = Substitute.For<IIntegrationDataStoreClient>();
+            storage.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>()).Returns(new Dictionary<string, object>
+            {
+                [IntegrationDataStoreClientConstants.BlobPropertyLength] = 100L,
+                [IntegrationDataStoreClientConstants.BlobPropertyETag] = "etag",
+            });
+            var queue = Substitute.For<IQueueClient>();
+            queue.NumberOfShards.Returns((byte)1);
+            string[] definitions = null;
+            queue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    definitions = call.ArgAt<string[]>(1);
+                    return Task.FromResult<IReadOnlyList<JobInfo>>(definitions.Select((_, index) => new JobInfo { Id = index + 1 }).ToList());
+                });
+
+            await CreateOrchestratorJob(storage, queue).ExecuteAsync(jobInfo, queue, CancellationToken.None);
+
+            var processing = JsonConvert.DeserializeObject<ImportProcessingJobDefinition>(Assert.Single(definitions));
+            Assert.Equal(definition.ResourceIdSuffixes, processing.ResourceIdSuffixes);
+            Assert.Equal(definition.Input[0].Url.ToString(), processing.ResourceLocation);
+            Assert.Equal(0, processing.Offset);
+            Assert.Equal(0, processing.BytesToRead);
+        }
+
+        [Fact]
         public async Task GivenReplicaEnqueueFailure_WhenOrchestratorExecutes_ThenFailureIsReportedBeforeLocalJobsAreEnqueued()
         {
             // Arrange

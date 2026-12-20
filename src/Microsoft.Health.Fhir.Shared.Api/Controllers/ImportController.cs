@@ -127,7 +127,9 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                  importRequest.EventualConsistency,
                  importRequest.ProcessingUnitBytesToRead,
                  importRequest.InMemoryTestProcessingJobs,
-                 HttpContext.RequestAborted);
+                 HttpContext.RequestAborted,
+                 importRequest.ResourceIdSuffixes,
+                 importRequest.RewriteContainerName);
 
             var bulkImportResult = ImportResult.Accepted(_logger);
             bulkImportResult.SetContentLocationHeader(_urlResolver, OperationsConstants.Import, response.TaskId);
@@ -222,6 +224,19 @@ namespace Microsoft.Health.Fhir.Api.Controllers
                     || !string.Equals(input[0].Url.Scheme, IntegrationDataStoreClientConstants.InMemoryTestSourceScheme, StringComparison.OrdinalIgnoreCase)))
             {
                 throw new RequestNotValidException(string.Format(Resources.ImportRequestValueNotValid, nameof(importData.InMemoryTestProcessingJobs)));
+            }
+
+            if (importData.RewriteContainerName != null || importData.ResourceIdSuffixes != null)
+            {
+                if (!ExportContainerNameValidator.IsValid(importData.RewriteContainerName)
+                    || importData.ResourceIdSuffixes == null
+                    || importData.ResourceIdSuffixes.Count == 0
+                    || importData.ResourceIdSuffixes.Any(s => s < 0)
+                    || importData.ResourceIdSuffixes.Distinct().Count() != importData.ResourceIdSuffixes.Count
+                    || importData.InMemoryTestProcessingJobs != 0)
+                {
+                    throw new RequestNotValidException("Rewrite requires a valid destination container and distinct nonnegative resource ID suffix numbers.");
+                }
             }
 
             // Ensure that the server has a valid storage account configured for import operations.
