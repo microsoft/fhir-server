@@ -212,6 +212,7 @@ namespace Microsoft.Health.JobManagement
                         Worker worker = workers.First(item => item.JobExecution == completed);
 
                         workers.Remove(worker);
+                        await completed;
 
                         nextPartition = worker.NextPartition;
                         dequeueDelay = worker.Job == null; // no job info == all partitions were empty
@@ -232,8 +233,6 @@ namespace Microsoft.Health.JobManagement
                         _logger.LogInformation("Queue={QueueType}: job hosting is running, total workers = {Workers}.", queueType, workers.Count);
                     }
                 }
-
-                await Task.WhenAll(workers.Select(worker => worker.JobExecution));
             }
             catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested)
             {
@@ -242,6 +241,18 @@ namespace Microsoft.Health.JobManagement
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Queue={QueueType}: job hosting task failed.", queueType);
+                await cancellationTokenSource.CancelAsync();
+            }
+            finally
+            {
+                try
+                {
+                    await Task.WhenAll(workers.Select(worker => worker.JobExecution));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Queue={QueueType}: a job hosting worker failed during shutdown.", queueType);
+                }
             }
         }
 

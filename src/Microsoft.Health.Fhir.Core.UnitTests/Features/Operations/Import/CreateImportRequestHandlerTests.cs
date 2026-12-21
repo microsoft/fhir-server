@@ -57,7 +57,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             }
             else
             {
-                context.Partition.Returns((IPartitionInfo)null);
+                context.Partition.Returns(_ => null);
             }
 
             var accessor = new FhirRequestContextAccessor { RequestContext = context };

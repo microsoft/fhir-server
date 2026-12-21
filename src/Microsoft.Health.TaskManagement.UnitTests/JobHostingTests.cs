@@ -51,6 +51,104 @@ namespace Microsoft.Health.JobManagement.UnitTests
         }
 
         [Fact]
+        public async Task GivenAJobFactoryFailure_WhenAWorkerCompletes_ThenTheHostStops()
+        {
+            // Arrange
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            int calls = 0;
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ => Task.FromResult(Interlocked.Increment(ref calls) == 1 ? new JobInfo() : null));
+            var factory = new TestJobFactory(_ => throw new InvalidOperationException("Job factory failed."));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, _unpartitioned)
+            {
+                PollingFrequencyInSeconds = 1,
+            };
+
+            // Act
+            Task running = host.ExecuteAsync(0, 1, "test", cancellation);
+            try
+            {
+                await running.WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.True(cancellation.IsCancellationRequested);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await running;
+            }
+        }
+
+        [Fact]
+        public async Task GivenAnExemptJobRunning_WhenShutdownInterruptsPolling_ThenTheHostWaitsForTheJob()
+        {
+            // Arrange
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var jobStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var shutdownObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseJob = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _logger.When(logger => logger.Log(
+                LogLevel.Debug,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(state => state.ToString().Contains("delaying job execution", StringComparison.Ordinal)),
+                null,
+                Arg.Any<Func<object, Exception, string>>()))
+                .Do(_ =>
+                {
+                    if (jobStarted.Task.IsCompleted)
+                    {
+                        cancellation.Cancel();
+                    }
+                });
+            _logger.When(logger => logger.Log(
+                LogLevel.Debug,
+                Arg.Any<EventId>(),
+                Arg.Is<object>(state => state.ToString().Contains("job hosting workers canceled during shutdown", StringComparison.Ordinal)),
+                null,
+                Arg.Any<Func<object, Exception, string>>()))
+                .Do(_ => shutdownObserved.TrySetResult());
+            int calls = 0;
+            var queue = Substitute.For<IQueueClient>();
+            queue.IsInitialized().Returns(true);
+            queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
+                .Returns(_ =>
+                {
+                    if (Interlocked.Increment(ref calls) == 1)
+                    {
+                        return Task.FromResult(new JobInfo());
+                    }
+
+                    return Task.FromResult<JobInfo>(null);
+                });
+            var factory = new TestJobFactory(_ => new TestJob(async _ =>
+            {
+                jobStarted.TrySetResult();
+                await releaseJob.Task;
+                return "done";
+            }));
+            var host = new JobHosting(queue, factory, new TestJobMetricFactory(), _logger, _unpartitioned)
+            {
+                PollingFrequencyInSeconds = 1,
+                IsSlotExempt = _ => true,
+            };
+
+            // Act
+            Task running = host.ExecuteAsync(0, 1, "test", cancellation);
+            try
+            {
+                await Task.WhenAll(jobStarted.Task, shutdownObserved.Task).WaitAsync(TimeSpan.FromSeconds(4));
+                Assert.False(running.IsCompleted);
+            }
+            finally
+            {
+                cancellation.Cancel();
+                releaseJob.TrySetResult();
+                await running;
+            }
+        }
+
+        [Fact]
         public async Task GivenReindexHosting_WhenOrchestratorWaits_ThenProcessingCanStart()
         {
             // Arrange
@@ -83,7 +181,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             scope.Value.Returns(host);
             var hostFactory = Substitute.For<IScopeProvider<JobHosting>>();
             hostFactory.Invoke().Returns(scope);
-            var service = new HostingBackgroundService(
+            using var service = new HostingBackgroundService(
                 hostFactory,
                 Options.Create(new TaskHostingConfiguration { PollingFrequencyInSeconds = 0 }),
                 Options.Create(new OperationsConfiguration { Reindex = new ReindexJobConfiguration { Enabled = true, MaxRunningTaskCount = 1 } }),
@@ -100,7 +198,6 @@ namespace Microsoft.Health.JobManagement.UnitTests
             {
                 releaseOrchestrator.TrySetResult();
                 await service.StopAsync(CancellationToken.None);
-                service.Dispose();
             }
 
             // Assert
@@ -305,6 +402,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             int failedAttempts = 0;
             int completedJobs = 0;
+            var executionPartitions = new ConcurrentQueue<string>();
             var queue = Substitute.For<IQueueClient>();
             queue.IsInitialized().Returns(true);
             queue.DequeueAsync(0, "test", Arg.Any<int>(), Arg.Any<CancellationToken>(), null, false)
@@ -325,7 +423,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
                     cancellation.Cancel();
                 }
 
-                Assert.Equal("b", info.PartitionId);
+                executionPartitions.Enqueue(info.PartitionId);
 
                 return Task.FromResult("done");
             }));
@@ -338,6 +436,7 @@ namespace Microsoft.Health.JobManagement.UnitTests
 
             Assert.Equal(4, completedJobs);
             Assert.Equal(1, failedAttempts);
+            Assert.All(executionPartitions, partition => Assert.Equal("b", partition));
         }
 
         [Fact]
@@ -418,12 +517,9 @@ namespace Microsoft.Health.JobManagement.UnitTests
                 .Returns(async call =>
                 {
                     int poll = Interlocked.Increment(ref initialPolls);
-                    if (poll <= 2)
+                    if (poll == 2)
                     {
-                        if (poll == 2)
-                        {
-                            initialPollsStarted.TrySetResult();
-                        }
+                        initialPollsStarted.TrySetResult();
                     }
 
                     return new JobInfo();
