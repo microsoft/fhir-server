@@ -18,6 +18,7 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using ValueSet = Hl7.Fhir.Model.ValueSet;
 
 namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
 {
@@ -51,7 +52,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Modules
             // Assert - one unpacked spec package, but each keeps its own parsed instances (and so its own ValueSet expansions).
             Assert.Same(zipSource, terminologyCache.AsyncResolver);
             Assert.Same(zipSource, validatorCache.AsyncResolver);
-            Assert.NotNull(terminologyValueSet);
+            Assert.Equal(url, Assert.IsType<ValueSet>(terminologyValueSet).Url);
+            Assert.Equal(url, Assert.IsType<ValueSet>(validatorValueSet).Url);
             Assert.NotSame(terminologyValueSet, validatorValueSet);
         }
 
