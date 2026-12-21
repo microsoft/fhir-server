@@ -1,0 +1,14 @@
+.tools/
+.tlc-tmp/
+.tlctmp/
+.jtmp/
+logs/
+tlc-logs/
+states/
+tla2tools.jar
+*.log
+*.out
+*.old
+*.tmp
+*_TTrace_*
+*.dot
