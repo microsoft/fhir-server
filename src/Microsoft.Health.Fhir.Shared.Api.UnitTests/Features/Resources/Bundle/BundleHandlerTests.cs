@@ -25,6 +25,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Abstractions.Features.Transactions;
 using Microsoft.Health.Api.Features.Audit;
+using Microsoft.Health.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Api.Features.Bundle;
 using Microsoft.Health.Fhir.Api.Features.Exceptions;
 using Microsoft.Health.Fhir.Api.Features.Resources.Bundle;
@@ -41,6 +42,7 @@ using Microsoft.Health.Fhir.Core.Features.Resources.Bundle;
 using Microsoft.Health.Fhir.Core.Features.Routing;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
+using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Core.Features.Validation;
 using Microsoft.Health.Fhir.Core.Logging.Metrics;
@@ -387,6 +389,57 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             Assert.True(bundleResponse.Info.ProcessingLogic == BundleProcessingLogic.Parallel, "BundleProcessingLogic is different than the expected.");
             Assert.True(bundleResponse.Info.ExecutionTime.TotalMilliseconds > 0, "ExecutionTime is not higher than zero.");
             Assert.True(bundleResponse.Info.Complexity == BundleComplexity.Low, "BundleComplexity is different than the expected.");
+        }
+
+        [Theory]
+        [InlineData(0, BundleProcessingLogic.Sequential)]
+        [InlineData(1, BundleProcessingLogic.Sequential)]
+        [InlineData(2, BundleProcessingLogic.Sequential)]
+        [InlineData(0, BundleProcessingLogic.Parallel)]
+        [InlineData(1, BundleProcessingLogic.Parallel)]
+        [InlineData(2, BundleProcessingLogic.Parallel)]
+        public async Task GivenATransactionWithConditionalReferences_WhenCallerHasNoSearchPermission_ThenForbiddenIsReturnedRegardlessOfMatches(int matchCount, BundleProcessingLogic processingLogic)
+        {
+            _bundleConfiguration.TransactionDefaultProcessingLogic = processingLogic;
+
+            var authorizationService = Substitute.For<IAuthorizationService<DataActions>>();
+            authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>())
+                .Returns(ci => ci.Arg<DataActions>() & (DataActions.Write | DataActions.Create | DataActions.Update));
+
+            var searchService = Substitute.For<ISearchService>();
+            SearchResultEntry[] matches = Enumerable.Range(0, matchCount)
+                .Select(i => new SearchResultEntry(
+                    new ResourceWrapper(
+                        $"patient-{i}",
+                        "1",
+                        KnownResourceTypes.Patient,
+                        new RawResource("data", FhirResourceFormat.Json, isMetaSet: false),
+                        null,
+                        DateTimeOffset.MinValue,
+                        false,
+                        null,
+                        null,
+                        null)))
+                .ToArray();
+            searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(matches, null, null, Array.Empty<Tuple<string, string>>()));
+
+            BundleHandler bundleHandler = CreateBundleHandler(authorizationService: authorizationService, searchService: searchService);
+
+            var bundle = new Hl7.Fhir.Model.Bundle
+            {
+                Type = BundleType.Transaction,
+                Entry = Enumerable.Range(0, 2).Select(_ => new EntryComponent
+                {
+                    Request = new RequestComponent { Method = HTTPVerb.POST, Url = "Observation" },
+                    Resource = new Observation { Subject = new ResourceReference("Patient?identifier=http://example.org|123") },
+                }).ToList(),
+            };
+
+            await Assert.ThrowsAsync<UnauthorizedFhirActionException>(() => bundleHandler.HandleAsync(new BundleRequest(bundle.ToResourceElement()), CancellationToken.None));
+
+            Assert.Empty(searchService.ReceivedCalls());
+            await _router.DidNotReceiveWithAnyArgs().RouteAsync(default);
         }
 
         [Fact]
@@ -1933,8 +1986,10 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             featureCollection.Set(routingFeature);
         }
 
-        private BundleHandler CreateBundleHandler(ILogger<BundleHandler> logger = null)
+        private BundleHandler CreateBundleHandler(ILogger<BundleHandler> logger = null, IAuthorizationService<DataActions> authorizationService = null, ISearchService searchService = null)
         {
+            authorizationService ??= DisabledFhirAuthorizationService.Instance;
+
             var fhirRuntimeConfiguration = new AzureHealthDataServicesRuntimeConfiguration();
 
             IHttpContextAccessor httpContextAccessor = Substitute.For<IHttpContextAccessor>();
@@ -1944,8 +1999,8 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
 
             var loggerResourceReferenceResolver = Substitute.For<ILogger<ResourceReferenceResolver>>();
 
-            ISearchService searchService = Substitute.For<ISearchService>();
-            var resourceReferenceResolver = new ResourceReferenceResolver(searchService, new QueryStringParser(), loggerResourceReferenceResolver);
+            searchService ??= Substitute.For<ISearchService>();
+            var resourceReferenceResolver = new ResourceReferenceResolver(searchService, new QueryStringParser(), authorizationService, loggerResourceReferenceResolver);
 
             var transactionBundleValidatorLogger = Substitute.For<ILogger<TransactionBundleValidator>>();
             var transactionBundleValidator = new TransactionBundleValidator(resourceReferenceResolver, transactionBundleValidatorLogger);
@@ -1980,7 +2035,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
                 auditEventTypeMapping,
                 bundleOptions,
                 Options.Create(new CoreFeatureConfiguration()),
-                DisabledFhirAuthorizationService.Instance,
+                authorizationService,
                 _profilesResolver,
                 Substitute.For<IModelInfoProvider>(),
                 Substitute.For<ISearchParameterOperations>(),

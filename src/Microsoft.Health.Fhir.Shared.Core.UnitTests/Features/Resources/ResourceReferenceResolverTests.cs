@@ -9,11 +9,13 @@ using System.Linq;
 using System.Threading;
 using Hl7.Fhir.Model;
 using Microsoft.Extensions.Logging;
+using Microsoft.Health.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Resources;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
@@ -29,11 +31,91 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
     public class ResourceReferenceResolverTests
     {
         private readonly ISearchService _searchService = Substitute.For<ISearchService>();
+        private readonly IAuthorizationService<DataActions> _authorizationService = Substitute.For<IAuthorizationService<DataActions>>();
         private readonly ResourceReferenceResolver _referenceResolver;
 
         public ResourceReferenceResolverTests()
         {
-            _referenceResolver = new ResourceReferenceResolver(_searchService, new TestQueryStringParser(), Substitute.For<ILogger<ResourceReferenceResolver>>());
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(ci => ci.Arg<DataActions>());
+            _referenceResolver = new ResourceReferenceResolver(_searchService, new TestQueryStringParser(), _authorizationService, Substitute.For<ILogger<ResourceReferenceResolver>>());
+        }
+
+        [Theory]
+        [InlineData(DataActions.None)]
+        [InlineData(DataActions.Write | DataActions.Create | DataActions.Update)]
+        [InlineData(DataActions.ReadById | DataActions.Export)]
+        public async Task GivenAConditionalReference_WhenCallerHasNoSearchPermission_ThenUnauthorizedFhirActionExceptionIsThrownWithoutSearching(DataActions grantedActions)
+        {
+            SetGrantedActions(grantedActions);
+
+            var bundle = Samples.GetJsonSample("Bundle-TransactionWithConditionalReferenceInResourceBody").ToPoco<Hl7.Fhir.Model.Bundle>();
+            var referenceIdDictionary = new Dictionary<string, (string resourceId, string resourceType)>();
+
+            foreach (var entry in bundle.Entry)
+            {
+                await Assert.ThrowsAsync<UnauthorizedFhirActionException>(() => _referenceResolver.ResolveReferencesAsync(entry.Resource, referenceIdDictionary, entry.Request?.Url, CancellationToken.None));
+                Assert.Equal("Patient?identifier=12345", entry.Resource.GetAllChildren<ResourceReference>().First().Reference);
+            }
+
+            Assert.Empty(_searchService.ReceivedCalls());
+            Assert.Empty(referenceIdDictionary);
+        }
+
+        [Fact]
+        public async Task GivenAConditionalQuery_WhenCallerHasNoSearchPermission_ThenGetExistingResourceIdThrowsWithoutSearching()
+        {
+            SetGrantedActions(DataActions.Write | DataActions.Create);
+
+            await Assert.ThrowsAsync<UnauthorizedFhirActionException>(() => _referenceResolver.GetExistingResourceId("Patient?identifier=12345", "Patient", "identifier=12345", CancellationToken.None));
+
+            Assert.Empty(_searchService.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task GivenLiteralAndIntraBundleReferences_WhenCallerHasNoSearchPermission_ThenReferencesAreResolvedWithoutSearching()
+        {
+            SetGrantedActions(DataActions.Write | DataActions.Create);
+
+            var observation = new Observation
+            {
+                Subject = new ResourceReference("urn:uuid:88f151c0-a954-468a-88ba-b5ac2b9f0c55"),
+                Performer = new List<ResourceReference> { new ResourceReference("Practitioner/abc") },
+            };
+
+            var referenceIdDictionary = new Dictionary<string, (string resourceId, string resourceType)>
+            {
+                { "urn:uuid:88f151c0-a954-468a-88ba-b5ac2b9f0c55", ("123", KnownResourceTypes.Patient) },
+            };
+
+            int resolvedReferences = await _referenceResolver.ResolveReferencesAsync(observation, referenceIdDictionary, KnownResourceTypes.Observation, CancellationToken.None);
+
+            Assert.Equal(1, resolvedReferences);
+            Assert.Equal("Patient/123", observation.Subject.Reference);
+            Assert.Equal("Practitioner/abc", observation.Performer.Single().Reference);
+            Assert.Empty(_searchService.ReceivedCalls());
+            await _authorizationService.DidNotReceiveWithAnyArgs().CheckAccess(default, default);
+        }
+
+        [Theory]
+        [InlineData(DataActions.Read)]
+        [InlineData(DataActions.Search)]
+        public async Task GivenAConditionalReference_WhenCallerHasSearchPermission_ThenReferenceIsResolved(DataActions grantedActions)
+        {
+            SetGrantedActions(grantedActions);
+
+            var bundle = Samples.GetJsonSample("Bundle-TransactionWithConditionalReferenceInResourceBody").ToPoco<Hl7.Fhir.Model.Bundle>();
+
+            var searchResult = new SearchResult(new[] { GetMockSearchEntry("123", KnownResourceTypes.Patient) }, null, null, new Tuple<string, string>[0]);
+            _searchService.SearchAsync("Patient", Arg.Any<IReadOnlyList<Tuple<string, string>>>(), CancellationToken.None).Returns(searchResult);
+
+            var referenceIdDictionary = new Dictionary<string, (string resourceId, string resourceType)>();
+
+            foreach (var entry in bundle.Entry)
+            {
+                await _referenceResolver.ResolveReferencesAsync(entry.Resource, referenceIdDictionary, entry.Request?.Url, CancellationToken.None);
+
+                Assert.Equal("Patient/123", entry.Resource.GetAllChildren<ResourceReference>().First().Reference);
+            }
         }
 
         [Fact]
@@ -162,6 +244,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
                 var exception = await Assert.ThrowsAsync<RequestNotValidException>(() => _referenceResolver.ResolveReferencesAsync(entry.Resource, referenceIdDictionary, requestUrl, CancellationToken.None));
                 Assert.Equal(exception.Message, expectedMessage);
             }
+        }
+
+        private void SetGrantedActions(DataActions grantedActions)
+        {
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(ci => ci.Arg<DataActions>() & grantedActions);
         }
 
         private static SearchResultEntry GetMockSearchEntry(string resourceId, string resourceType)
