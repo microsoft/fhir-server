@@ -21,6 +21,8 @@ using Microsoft.Health.Fhir.Core.Messages.Storage;
 using Microsoft.Health.Fhir.FirelySdk.Features.Operations.Import;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Ignixa.Features.Operations.Import;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
+using Microsoft.Health.Fhir.Ignixa.Features.Search.Converters;
 using Microsoft.Health.Fhir.Shared.Core.Features.Operations.Import;
 
 namespace Microsoft.Health.Fhir.Api.Modules
@@ -78,6 +80,11 @@ namespace Microsoft.Health.Fhir.Api.Modules
                         .Transient()
                         .AsSelf()
                         .AsImplementedInterfaces();
+
+                    services.Add<ImportErrorSerializer>()
+                        .Transient()
+                        .AsSelf()
+                        .AsImplementedInterfaces();
                     break;
 
                 case FhirSdkProvider.Ignixa:
@@ -85,7 +92,25 @@ namespace Microsoft.Health.Fhir.Api.Modules
                         .Singleton()
                         .AsSelf();
 
+                    services.Add<IgnixaElementToSearchValueConverterManager>()
+                        .Singleton()
+                        .AsSelf();
+
+                    services.Add<IgnixaLightweightReferenceResolver>()
+                        .Singleton()
+                        .AsSelf();
+
+                    services.Add<IgnixaElementSearchIndexer>()
+                        .Singleton()
+                        .AsSelf()
+                        .AsService<IIgnixaElementSearchIndexer>();
+
                     services.Add<IgnixaImportResourceParser>()
+                        .Transient()
+                        .AsSelf()
+                        .AsImplementedInterfaces();
+
+                    services.Add<IgnixaImportErrorSerializer>()
                         .Transient()
                         .AsSelf()
                         .AsImplementedInterfaces();
@@ -100,11 +125,6 @@ namespace Microsoft.Health.Fhir.Api.Modules
                 .AsService<IHostedService>();
 
             services.Add<ImportErrorStoreFactory>()
-                .Transient()
-                .AsSelf()
-                .AsImplementedInterfaces();
-
-            services.Add<ImportErrorSerializer>()
                 .Transient()
                 .AsSelf()
                 .AsImplementedInterfaces();
