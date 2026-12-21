@@ -23,7 +23,7 @@
   <!-- SDK Packages -->
   <PropertyGroup>
     <AspNetPackageVersion>11.0.1</AspNetPackageVersion>
-    <DotNetSdkPackageVersion>11.0.0</DotNetSdkPackageVersion>
+    <DotNetSdkPackageVersion>11.0.1</DotNetSdkPackageVersion>
   </PropertyGroup>
   <ItemGroup Label="CVE Mitigation">
     <!--Please include the CGA id if possible-->
