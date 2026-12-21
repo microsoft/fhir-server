@@ -1428,7 +1428,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
                 _fixture.SearchParameterStatusDataStore.CreateMockScopeProvider(),
                 _fixture.DataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
             await _searchParameterDefinitionManager2.EnsureInitializedAsync(CancellationToken.None);
 
             _searchParameterStatusManager2 = new SearchParameterStatusManager(_fixture.SearchParameterStatusDataStore, _searchParameterDefinitionManager2, _searchParameterSupportResolver, mediator, NullLogger<SearchParameterStatusManager>.Instance);

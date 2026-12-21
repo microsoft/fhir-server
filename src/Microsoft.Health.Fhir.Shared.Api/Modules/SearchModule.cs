@@ -76,6 +76,8 @@ namespace Microsoft.Health.Fhir.Api.Modules
 
             services.AddSingleton<IReferenceSearchValueParser, ReferenceSearchValueParser>();
 
+            services.AddGlobalCache<BuiltInSearchParameterCache, IReadOnlyList<SearchParameterDefinition>>(required: true);
+
             services
                 .RemoveServiceTypeExact<SearchParameterDefinitionManager, INotificationHandler<SearchParametersUpdatedNotification>>()
                 .RemoveServiceTypeExact<SearchParameterDefinitionManager, INotificationHandler<StorageInitializedNotification>>()

@@ -18,7 +18,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Data;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
@@ -47,6 +46,46 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             IReadOnlyCollection<ITypedElement> searchParameters,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
             ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> resourceTypeDictionary,
+            SearchParameterInfo resourceTypeSearchParameter,
+            IModelInfoProvider modelInfoProvider,
+            ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
+            ILogger logger,
+            bool isSystemDefined = false,
+            bool enableTemporalClassification = false)
+        {
+            EnsureArg.IsNotNull(searchParameters, nameof(searchParameters));
+
+            // A resource that isn't a SearchParameter becomes null, so it's reported with its index.
+            Build(
+                searchParameters.Select(ToDefinitionOrNull).ToList(),
+                uriDictionary,
+                resourceTypeDictionary,
+                resourceTypeSearchParameter,
+                modelInfoProvider,
+                searchParameterComparer,
+                logger,
+                isSystemDefined,
+                enableTemporalClassification);
+        }
+
+        /// <summary>
+        /// Adds search parameters built from <paramref name="searchParameters"/> to the dictionaries. A URL that is already in
+        /// <paramref name="uriDictionary"/> keeps its existing search parameter.
+        /// </summary>
+        /// <param name="searchParameters">The search parameter values; a <see langword="null"/> entry is reported as not a SearchParameter resource.</param>
+        /// <param name="uriDictionary">The search parameters by URL.</param>
+        /// <param name="resourceTypeDictionary">The search parameter URLs by resource type and code.</param>
+        /// <param name="resourceTypeSearchParameter">The <c>_type</c> search parameter of the dictionaries' owner, which is always added.</param>
+        /// <param name="modelInfoProvider">The model info provider.</param>
+        /// <param name="searchParameterComparer">The search parameter comparer.</param>
+        /// <param name="logger">The logger.</param>
+        /// <param name="isSystemDefined">Whether the search parameters are built-in.</param>
+        /// <param name="enableTemporalClassification">Whether to classify the temporal type of built-in search parameters.</param>
+        internal static void Build(
+            IReadOnlyList<SearchParameterDefinition> searchParameters,
+            ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
+            ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> resourceTypeDictionary,
+            SearchParameterInfo resourceTypeSearchParameter,
             IModelInfoProvider modelInfoProvider,
             ISearchParameterComparer<SearchParameterInfo> searchParameterComparer,
             ILogger logger,
@@ -56,6 +95,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(searchParameters, nameof(searchParameters));
             EnsureArg.IsNotNull(uriDictionary, nameof(uriDictionary));
             EnsureArg.IsNotNull(resourceTypeDictionary, nameof(resourceTypeDictionary));
+            EnsureArg.IsNotNull(resourceTypeSearchParameter, nameof(resourceTypeSearchParameter));
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             EnsureArg.IsNotNull(searchParameterComparer, nameof(searchParameterComparer));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -63,6 +103,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             ILookup<string, SearchParameterInfo> searchParametersLookup = ValidateAndGetFlattenedList(
                 searchParameters,
                 uriDictionary,
+                resourceTypeSearchParameter,
                 modelInfoProvider,
                 isSystemDefined,
                 enableTemporalClassification,
@@ -115,8 +156,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             return new BundleWrapper(modelInfoProvider.ToTypedElement(rawResource));
         }
 
+        private static SearchParameterDefinition ToDefinitionOrNull(ITypedElement searchParameter)
+        {
+            try
+            {
+                return SearchParameterDefinition.Create(searchParameter);
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+        }
+
         private static SearchParameterInfo GetOrCreateSearchParameterInfo(
-            SearchParameterWrapper searchParameter,
+            SearchParameterDefinition searchParameter,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
             IModelInfoProvider modelInfoProvider,
             bool classifyTemporalType)
@@ -129,8 +182,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         }
 
         private static List<(string ResourceType, SearchParameterInfo SearchParameter)> ValidateAndGetFlattenedList(
-            IReadOnlyCollection<ITypedElement> searchParamCollection,
+            IReadOnlyList<SearchParameterDefinition> searchParameters,
             ConcurrentDictionary<string, SearchParameterInfo> uriDictionary,
+            SearchParameterInfo resourceTypeSearchParameter,
             IModelInfoProvider modelInfoProvider,
             bool isSystemDefined,
             bool enableTemporalClassification,
@@ -138,23 +192,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         {
             bool classifyTemporalType = isSystemDefined && enableTemporalClassification;
             var issues = new List<OperationOutcomeIssue>();
-            var searchParameters = searchParamCollection.Select((x, entryIndex) =>
+            for (int entryIndex = 0; entryIndex < searchParameters.Count; entryIndex++)
             {
-                try
-                {
-                    return new SearchParameterWrapper(x);
-                }
-                catch (ArgumentException)
+                if (searchParameters[entryIndex] == null)
                 {
                     AddIssue(Core.Resources.SearchParameterDefinitionInvalidResource, entryIndex);
-                    return null;
                 }
-            }).ToList();
+            }
 
             // Do the first pass to make sure all resources are SearchParameter.
             for (int entryIndex = 0; entryIndex < searchParameters.Count; entryIndex++)
             {
-                SearchParameterWrapper searchParameter = searchParameters[entryIndex];
+                SearchParameterDefinition searchParameter = searchParameters[entryIndex];
 
                 if (searchParameter == null)
                 {
@@ -207,32 +256,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
             EnsureNoIssues();
 
-            SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
-
             var validatedSearchParameters = new List<(string ResourceType, SearchParameterInfo SearchParameter)>
             {
                 // _type is currently missing from the search params definition bundle, so we inject it in here.
-                (KnownResourceTypes.Resource, SearchParameterInfo.ResourceTypeSearchParameter),
+                (KnownResourceTypes.Resource, resourceTypeSearchParameter),
             };
 
-            // _type is a system-defined parameter baked into the FHIR specification.
-            // It must always be marked as such so that SearchParameterStatusManager never sets
-            // IsSearchable = false on it (which causes SearchParameterNotSupportedException
-            // in background tasks that lack an HTTP request context).
-            // Note: Build() is called multiple times — once with isSystemDefined=true for the
-            // spec bundle, and again with isSystemDefined=false for custom/user SearchParameters.
-            // We unconditionally set true here because _type is always system-defined regardless
-            // of which call site invokes Build().
-            SearchParameterInfo.ResourceTypeSearchParameter.IsSystemDefined = true;
-
-            // Unconditionally register the static ResourceTypeSearchParameter in uriDictionary.
+            // Unconditionally register the owner's _type search parameter in uriDictionary.
             // The R4B/R5 bundles include a _type entry whose parsed type may differ from the
-            // authoritative static definition (Token). Overwriting ensures the Token-typed
-            // definition is always the single source of truth.
-            string resourceTypeUrl = SearchParameterInfo.ResourceTypeSearchParameter.Url?.OriginalString;
+            // authoritative definition (Token). Overwriting ensures the Token-typed
+            // definition is always the single source of truth. Each owner passes the same instance
+            // to every Build call, so the statuses set on it are kept.
+            string resourceTypeUrl = resourceTypeSearchParameter.Url?.OriginalString;
             if (!string.IsNullOrWhiteSpace(resourceTypeUrl))
             {
-                uriDictionary[resourceTypeUrl] = SearchParameterInfo.ResourceTypeSearchParameter;
+                uriDictionary[resourceTypeUrl] = resourceTypeSearchParameter;
             }
 
             // Do the second pass to make sure the definition is valid.
@@ -262,8 +300,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
 
                     for (int componentIndex = 0; componentIndex < composites.Count; componentIndex++)
                     {
-                        ITypedElement component = composites[componentIndex];
-                        var definitionUrl = GetComponentDefinition(component);
+                        (string definitionUrl, string componentExpression) = composites[componentIndex];
 
                         if (definitionUrl == null ||
                             !uriDictionary.TryGetValue(definitionUrl, out SearchParameterInfo componentSearchParameter))
@@ -284,7 +321,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                             continue;
                         }
 
-                        if (string.IsNullOrWhiteSpace(component.Scalar("expression")?.ToString()))
+                        if (string.IsNullOrWhiteSpace(componentExpression))
                         {
                             AddIssue(
                                 Core.Resources.SearchParameterDefinitionInvalidComponentExpression,
@@ -485,13 +522,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
 
             return results;
-        }
-
-        private static string GetComponentDefinition(ITypedElement component)
-        {
-            // In Stu3 the Url is under 'definition.reference'
-            return component.Scalar("definition.reference")?.ToString() ??
-                   component.Scalar("definition")?.ToString();
         }
     }
 }
