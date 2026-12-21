@@ -60,8 +60,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
             foreach (var tableExpression in expression.SearchParamTableExpressions)
             {
+                if (containsResourceExpressionFoundOnlyOnResourceTable &&
+                    (tableExpression.Kind == SearchParamTableExpressionKind.All ||
+                     (tableExpression.Kind == SearchParamTableExpressionKind.Normal && tableExpression.Predicate == null)))
+                {
+                    // The All expression added above already seeds the result set, restricted by every Resource table predicate.
+                    continue;
+                }
+
                 if (tableExpression.Kind == SearchParamTableExpressionKind.Include ||
-                    (tableExpression.Kind == SearchParamTableExpressionKind.Normal && tableExpression.ChainLevel > 0) ||
+                    ((tableExpression.Kind == SearchParamTableExpressionKind.Normal || tableExpression.Kind == SearchParamTableExpressionKind.NotExists) && tableExpression.ChainLevel > 0) ||
                     (tableExpression.Kind == SearchParamTableExpressionKind.Chain && tableExpression.ChainLevel > 1))
                 {
                     // these predicates do not apply to referenced resources
@@ -86,8 +94,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 }
                 else
                 {
-                    Expression predicate = tableExpression.Predicate == null
-                        ? extractedCommonResourceExpressions
+                    Expression predicate = tableExpression.Predicate == null || extractedCommonResourceExpressions == null
+                        ? tableExpression.Predicate ?? extractedCommonResourceExpressions
                         : Expression.And(tableExpression.Predicate, extractedCommonResourceExpressions);
 
                     newTableExpressions.Add(new SearchParamTableExpression(tableExpression.QueryGenerator, predicate, tableExpression.Kind, tableExpression.ChainLevel));

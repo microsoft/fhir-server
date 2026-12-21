@@ -47,14 +47,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int _tableExpressionCounter = -1;
         private int _smartv2ScopeUnionCTE = -1;
 
-        // CTE that a non-first predicate of a SMART scope union leg must intersect with. Union leg CTEs have no matching
-        // table expression, so the predecessor cannot be looked up by CTE index while a leg is being generated.
-        private int? _smartUnionLegPredecessorIndex;
+        // The CTE that the current table expression restricts, or -1 for none. Assigned once per table expression in VisitTable.
+        private int _cteInput = -1;
 
-        // CTE index and input CTE of the last non-chained Normal table expression. A Concatenation is the second half of a
-        // predicate split across two CTEs (for example, a quantity's single value and its range), so it must restrict the same input.
-        private int _lastNormalCteIndex = -1;
-        private int _lastNormalPredecessorIndex = -1;
+        // Set for the first predicate of a SMART scope leg, which restricts no CTE; consumed by the next VisitTable.
+        private bool _startsUnionLeg;
+
+        // CTEs that a reader may skip without losing a restriction: the aggregate of a single-leg union (its rows are the leg's
+        // rows) and the CTE of a union's remaining predicates (pushed down to every table expression, so the reader applies them).
+        private readonly HashSet<int> _restrictionFreeCteIndexes = new();
+
         private SqlRootExpression _rootExpression;
         private readonly SchemaInformation _schemaInfo;
         private bool _sortVisited = false;
@@ -62,7 +64,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private bool _smartV2UnionVisited = false;
         private int _unionAggregateCTEIndex = -1; // the index of the CTE that aggregates all union results
         private bool _firstChainAfterUnionVisited = false;
-        private int _lastChainAfterUnionPredecessorIndex = -1;
         private bool _lastChainAfterUnionJoinOnTarget = false;
         private bool _hasIdentifier = false;
         private int _searchParamCount = 0;
@@ -222,6 +223,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         {
                             StringBuilder.AppendLine(", ");
                             AppendNewTableExpression(sb, allOtherRemainingExpressions, ++_tableExpressionCounter, context);
+                            _restrictionFreeCteIndexes.Add(_tableExpressionCounter);
                             _unionAggregateCTEIndex = _tableExpressionCounter;
                         }
                     }
@@ -243,8 +245,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                                 sb.AppendLine("OPTION (RECOMPILE)");
                                 sb.AppendLine($";WITH");
                                 int saveTableExpressionCounter = _tableExpressionCounter;
+                                bool saveSortVisited = _sortVisited;
                                 _tableExpressionCounter = smartV2TableCounter;
+                                _sortVisited = false; // the include statement has no Sort CTE; replay the scope union as it was first generated
                                 AppendSmartNewSetOfUnionAllTableExpressions(context, smartV2UnionExpression, true);
+                                _sortVisited = saveSortVisited;
                                 _tableExpressionCounter = saveTableExpressionCounter;
                                 sb.AppendLine();
                                 sb.AppendLine($",cte{_tableExpressionCounter} AS (SELECT * FROM @FilteredData)");
@@ -602,6 +607,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     _chainTableExpressionIndexes.Remove(_tableExpressionCounter);
                 }
 
+                _cteInput = searchParamTableExpression switch
+                {
+                    { Kind: SearchParamTableExpressionKind.Concatenation } => _cteInput, // the second half of a split predicate keeps the first half's input
+                    _ when _startsUnionLeg => -1,
+                    { ChainLevel: 0, Kind: SearchParamTableExpressionKind.Normal or SearchParamTableExpressionKind.All or SearchParamTableExpressionKind.Sort or SearchParamTableExpressionKind.SortWithFilter } => RestrictingPredecessorIndex(),
+                    _ => _tableExpressionCounter - 1,
+                };
+                _startsUnionLeg = false;
+
                 switch (searchParamTableExpression.Kind)
                 {
                     case SearchParamTableExpressionKind.Normal:
@@ -736,24 +750,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private void HandleTableKindNormal(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var specialCaseTableName = searchParamTableExpression.QueryGenerator.Table;
-            int? level0PredecessorIndex = null;
 
             if (searchParamTableExpression.ChainLevel == 0)
             {
-                // A union adds CTEs with no matching table expression, so after one the predecessor of a Concatenation
-                // cannot be looked up by CTE index; reuse the input of the Normal half it was split from instead.
-                bool splitFromPreviousNormal = searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation
-                    && _lastNormalCteIndex == _tableExpressionCounter - 1;
-                int predecessorIndex = _smartUnionLegPredecessorIndex
-                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex : FindRestrictingPredecessorTableExpressionIndex());
-
-                if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal)
-                {
-                    _lastNormalCteIndex = _tableExpressionCounter;
-                    _lastNormalPredecessorIndex = predecessorIndex;
-                }
-
-                level0PredecessorIndex = predecessorIndex;
+                int predecessorIndex = _cteInput;
 
                 // if this is not sort mode or if it is the first cte
                 if (!IsInSortMode(context) || predecessorIndex < 0)
@@ -787,22 +787,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     specialCaseTableName = new VLatest.ResourceTable();
                 }
 
-                // The union adds CTEs that have no matching table expression, so CTE indexes cannot be used to look up
-                // table expressions here. Join the CTE emitted just before this one; a concatenation is the second half of
-                // a split predicate and must restrict the same input, on the same columns, as the first half.
-                int predecessorIndex;
+                // A concatenation is the second half of a split predicate, so it restricts the first half's input on the same columns.
+                int predecessorIndex = _cteInput;
                 bool joinOnChainTarget;
                 if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation)
                 {
-                    predecessorIndex = _lastChainAfterUnionPredecessorIndex;
                     joinOnChainTarget = _lastChainAfterUnionJoinOnTarget;
                 }
                 else
                 {
                     // A chain CTE exposes the chain target as T2/Sid2, so predicates following it must bind there.
-                    predecessorIndex = _tableExpressionCounter - 1;
                     joinOnChainTarget = _firstChainAfterUnionVisited || _chainTableExpressionIndexes.Contains(predecessorIndex);
-                    _lastChainAfterUnionPredecessorIndex = predecessorIndex;
                     _lastChainAfterUnionJoinOnTarget = joinOnChainTarget;
                 }
 
@@ -819,20 +814,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
             else
             {
-                int predecessorIndex;
-                if (!_unionVisited)
+                int predecessorIndex = _cteInput;
+                if (_unionVisited && searchParamTableExpression.Kind != SearchParamTableExpressionKind.Concatenation)
                 {
-                    predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
-                }
-                else if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation)
-                {
-                    // CTE indexes no longer line up with table expressions after a union; reuse the first half's input.
-                    predecessorIndex = _lastChainAfterUnionPredecessorIndex;
-                }
-                else
-                {
-                    predecessorIndex = _tableExpressionCounter - 1;
-                    _lastChainAfterUnionPredecessorIndex = predecessorIndex;
                     _lastChainAfterUnionJoinOnTarget = true;
                 }
 
@@ -846,9 +830,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             if (UseAppendWithJoin()
-                && searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !context.SkipAppendIntersectionWithPredecessor)
+                && searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context))
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
@@ -865,11 +849,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // To get the intersection we need to AppendIntersectionWithPredecessor
                 if (searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !UseAppendWithJoin())
                 {
-                    if (!context.SkipAppendIntersectionWithPredecessor)
-                    {
-                        // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
-                    }
+                    // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
+                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression);
                 }
 
                 if (searchParamTableExpression.Predicate != null)
@@ -883,7 +864,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindAll(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+            int predecessorIndex = _cteInput;
 
             StringBuilder.Append("SELECT ")
                 .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
@@ -892,7 +873,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
             // where all data is aggregated.
-            if (_unionVisited && predecessorIndex > 0 && searchParamTableExpression.ChainLevel == 0)
+            if (_unionVisited && searchParamTableExpression.ChainLevel == 0)
             {
                 var cte = TableExpressionName(predecessorIndex);
                 StringBuilder.Append(_joinShift).Append("JOIN ").Append(cte)
@@ -914,9 +895,38 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindNotExists(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
+            var predecessorName = TableExpressionName(_tableExpressionCounter - 1);
+
+            if (searchParamTableExpression.ChainLevel > 0)
+            {
+                StringBuilder.AppendLine("SELECT T1, Sid1, T2, Sid2")
+                    .Append("FROM ").AppendLine(predecessorName)
+                    .AppendLine("WHERE NOT EXISTS").AppendLine("(");
+
+                using (StringBuilder.Indent())
+                {
+                    StringBuilder.AppendLine("SELECT *")
+                        .Append("FROM ").AppendLine(searchParamTableExpression.QueryGenerator.Table);
+                    using (var delimited = StringBuilder.BeginDelimitedWhereClause())
+                    {
+                        delimited.BeginDelimitedElement();
+                        StringBuilder.Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(predecessorName).Append(".T2")
+                            .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").Append(predecessorName).Append(".Sid2");
+
+                        ResourceVersionSqlWriter.AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
+
+                        delimited.BeginDelimitedElement();
+                        searchParamTableExpression.Predicate.AcceptVisitor(searchParamTableExpression.QueryGenerator, GetContext());
+                    }
+                }
+
+                StringBuilder.AppendLine(")");
+                return;
+            }
+
             StringBuilder.Append("SELECT T1, Sid1");
             StringBuilder.AppendLine(IsInSortMode(context) ? ", SortValue" : string.Empty);
-            StringBuilder.Append("FROM ").AppendLine(TableExpressionName(_tableExpressionCounter - 1));
+            StringBuilder.Append("FROM ").AppendLine(predecessorName);
             StringBuilder.AppendLine("WHERE Sid1 NOT IN").AppendLine("(");
 
             using (StringBuilder.Indent())
@@ -1054,13 +1064,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.AppendLine();
             }
 
-            // The union adds CTEs that have no matching table expression, so after it the chain restricts the CTE emitted just before it.
-            int? chainPredecessorIndex = _unionVisited ? _tableExpressionCounter - 1 : null;
-
             if (searchParamTableExpression.ChainLevel > 1)
             {
-                int predecessorIndex = chainPredecessorIndex ?? FindRestrictingPredecessorTableExpressionIndex();
-                StringBuilder.Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
+                StringBuilder.Append(_joinShift).Append("JOIN ").Append(TableExpressionName(_cteInput))
                     .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").Append("T2")
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").AppendLine("Sid2");
             }
@@ -1068,7 +1074,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // since we are in chain table expression, we know the Table is the ReferenceSearchParam table
             else if (UseAppendWithJoin())
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
@@ -1093,7 +1099,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (searchParamTableExpression.ChainLevel == 1 && !UseAppendWithJoin())
                 {
                     // if > 1, the intersection is handled by the JOIN
-                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
+                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias);
                 }
 
                 if (chainedExpression.ExpressionOnTarget != null && !expressionOnTargetHandledBySecondJoin)
@@ -1210,6 +1216,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             // Create a final CTE aggregating results from all previous CTEs.
             StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+            if (firstInclusiveTableExpressionId == lastInclusiveTableExpressionId)
+            {
+                _restrictionFreeCteIndexes.Add(_tableExpressionCounter);
+            }
+
             for (int tableExpressionId = firstInclusiveTableExpressionId; tableExpressionId <= lastInclusiveTableExpressionId; tableExpressionId++)
             {
                 using (StringBuilder.Indent())
@@ -1270,12 +1281,37 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // Iterate through all expressions and create a unique CTE for each one.
             foreach (Expression innerExpression in unionExpression.Expressions)
             {
-                context.SkipAppendIntersectionWithPredecessor = false;
                 if (innerExpression is MultiaryExpression innerMultiaryExpression)
                 {
                     bool firstQueryParamExpression = true;
                     foreach (Expression childExpression in innerMultiaryExpression.Expressions)
                     {
+                        if (childExpression is MultiaryExpression { MultiaryOperation: MultiaryOperator.Or } childOr)
+                        {
+                            for (int branchIndex = 0; branchIndex < childOr.Expressions.Count; branchIndex++)
+                            {
+                                Expression branchExpression = childOr.Expressions[branchIndex];
+                                StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+                                var branchQueryGenerator = DetermineQueryGeneratorForExpression(branchExpression);
+
+                                var branchSearchParamExpression = new SearchParamTableExpression(
+                                    branchQueryGenerator,
+                                    branchExpression,
+                                    branchIndex == 0 ? SearchParamTableExpressionKind.Normal : SearchParamTableExpressionKind.Concatenation);
+
+                                _startsUnionLeg = branchIndex == 0 && firstQueryParamExpression;
+                                using (StringBuilder.Indent())
+                                {
+                                    branchSearchParamExpression.AcceptVisitor(this, context);
+                                }
+
+                                StringBuilder.AppendLine("),");
+                            }
+
+                            firstQueryParamExpression = false;
+                            continue;
+                        }
+
                         // Determine the appropriate query generator for this specific inner expression
                         StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
                         var childQueryGenerator = DetermineQueryGeneratorForExpression(childExpression);
@@ -1285,19 +1321,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                             childExpression,
                             SearchParamTableExpressionKind.Normal);
 
-                        context.SkipAppendIntersectionWithPredecessor = firstQueryParamExpression;
-                        _smartUnionLegPredecessorIndex = firstQueryParamExpression ? null : _tableExpressionCounter - 1;
+                        _startsUnionLeg = firstQueryParamExpression;
                         firstQueryParamExpression = false;
-                        try
+                        using (StringBuilder.Indent())
                         {
-                            using (StringBuilder.Indent())
-                            {
-                                childSearchParamExpression.AcceptVisitor(this, context);
-                            }
-                        }
-                        finally
-                        {
-                            _smartUnionLegPredecessorIndex = null;
+                            childSearchParamExpression.AcceptVisitor(this, context);
                         }
 
                         StringBuilder.AppendLine("),");
@@ -1320,12 +1348,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
             }
 
-            context.SkipAppendIntersectionWithPredecessor = false;
             int lastInclusiveTableExpressionId = _tableExpressionCounter;
 
             // Create a final CTE aggregating results from all previous CTEs.
             StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
             _smartv2ScopeUnionCTE = _tableExpressionCounter;
+            if (lastAndedCTEs.Count == 1)
+            {
+                _restrictionFreeCteIndexes.Add(_tableExpressionCounter);
+            }
+
             foreach (int tableExpressionId in lastAndedCTEs)
             {
                 using (StringBuilder.Indent())
@@ -1413,9 +1445,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void AppendIntersectionWithPredecessor(IndentedStringBuilder.DelimitedScope delimited, SearchParamTableExpression searchParamTableExpression, string tableAlias = null, int? predecessorIndexOverride = null)
+        private void AppendIntersectionWithPredecessor(IndentedStringBuilder.DelimitedScope delimited, SearchParamTableExpression searchParamTableExpression, string tableAlias = null)
         {
-            int predecessorIndex = predecessorIndexOverride ?? FindRestrictingPredecessorTableExpressionIndex();
+            int predecessorIndex = _cteInput;
 
             if (predecessorIndex >= 0)
             {
@@ -1430,9 +1462,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void AppendIntersectionWithPredecessorUsingInnerJoin(IndentedStringBuilder sb, SearchParamTableExpression searchParamTableExpression, string tableAlias = null, int? predecessorIndexOverride = null)
+        private void AppendIntersectionWithPredecessorUsingInnerJoin(IndentedStringBuilder sb, SearchParamTableExpression searchParamTableExpression, string tableAlias = null)
         {
-            int predecessorIndex = predecessorIndexOverride ?? FindRestrictingPredecessorTableExpressionIndex();
+            int predecessorIndex = _cteInput;
 
             if (predecessorIndex >= 0)
             {
@@ -1459,6 +1491,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, tableAlias).Append(" = ").Append(intersectWithFirst ? "Sid1" : "Sid2")
                     .AppendLine();
             }
+        }
+
+        // The CTE emitted just before this one. Where the legacy list-slot lookup skips that CTE and it is restriction-free,
+        // keep the skip so that the generated SQL is unchanged.
+        private int RestrictingPredecessorIndex()
+        {
+            int previous = _tableExpressionCounter - 1;
+            return _restrictionFreeCteIndexes.Contains(previous) && FindRestrictingPredecessorTableExpressionIndex() == previous - 1
+                ? previous - 1
+                : previous;
         }
 
         private int FindRestrictingPredecessorTableExpressionIndex()

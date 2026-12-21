@@ -67,6 +67,35 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
                 e => { ValidateNotExpression(subExpression, e); });
         }
 
+        [Fact]
+        public void GivenFlattenedChainedNotExpression_WhenVisited_ThenNotExistsPreservesChainLevelWithoutAddingSeed()
+        {
+            var subExpression = Expression.StringEquals(FieldName.TokenCode, null, "x", false);
+            var chainExpression = new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.Chain, chainLevel: 1);
+            var chainedNotExpression = new SearchParamTableExpression(
+                null,
+                new SearchParameterExpression(new SearchParameterInfo("identifier", "identifier"), Expression.Not(subExpression)),
+                SearchParamTableExpressionKind.Normal,
+                chainLevel: 1);
+
+            var inputExpression = SqlRootExpression.WithSearchParamTableExpressions(new List<SearchParamTableExpression>
+            {
+                chainExpression,
+                chainedNotExpression,
+            });
+
+            var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(NotExpressionRewriter.Instance);
+
+            Assert.Collection(
+                visitedExpression.SearchParamTableExpressions,
+                e => Assert.Same(chainExpression, e),
+                e =>
+                {
+                    ValidateNotExpression(subExpression, e);
+                    Assert.Equal(1, e.ChainLevel);
+                });
+        }
+
         private static void ValidateNotExpression(Expression subExpression, SearchParamTableExpression expressionToValidate)
         {
             Assert.Equal(SearchParamTableExpressionKind.NotExists, expressionToValidate.Kind);

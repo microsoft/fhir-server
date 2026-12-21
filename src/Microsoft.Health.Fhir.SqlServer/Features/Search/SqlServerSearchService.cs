@@ -270,6 +270,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     }
                 }
 
+                if (sqlSearchOptions.ContainsIterativeInclude)
+                {
+                    // The search never issues a $includes link for iterative includes (it returns a truncation warning instead).
+                    throw new BadRequestException(Resources.IncludesOperationDoesNotSupportIterativeInclude);
+                }
+
                 var includesContinuationToken = ParseIncludesContinuationToken(sqlSearchOptions);
 
                 sqlSearchOptions.SortQuerySecondPhase = includesContinuationToken.SortQuerySecondPhase ?? false;
@@ -2373,8 +2379,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 .AcceptVisitor(_sortRewriter, searchOptions)
                 .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
                 .AcceptVisitor(MissingSearchParamVisitor.Instance)
-                .AcceptVisitor(NotExpressionRewriter.Instance)
                 .AcceptVisitor(_chainFlatteningRewriter)
+                .AcceptVisitor(NotExpressionRewriter.Instance)
                 .AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance)
                 .AcceptVisitor(DateTimeBoundedRangeRewriter.Instance)
                 .AcceptVisitor(
