@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Linq;
-using Hl7.Fhir.ElementModel;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -22,7 +21,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         {
             BuiltInSearchParameterCache cache = TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance);
 
-            string[] urls = cache.Get().Select(resource => resource.Children("url").Single().Value.ToString()).ToArray();
+            string[] urls = cache.Get().Select(definition => definition.Url).ToArray();
 
             Assert.Contains("http://hl7.org/fhir/SearchParameter/Resource-id", urls);
             Assert.Contains("https://azurehealthcareapis.com/data-extensions/expiry-date", urls);

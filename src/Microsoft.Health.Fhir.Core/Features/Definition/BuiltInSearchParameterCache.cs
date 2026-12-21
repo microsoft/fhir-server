@@ -9,7 +9,6 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
-using Hl7.Fhir.ElementModel;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Features.Caching;
 using Microsoft.Health.Fhir.Core.Models;
@@ -17,14 +16,14 @@ using Microsoft.Health.Fhir.Core.Models;
 namespace Microsoft.Health.Fhir.Core.Features.Definition
 {
     /// <summary>
-    /// The SearchParameter resources from the embedded FHIR specification (<c>search-parameters.json</c>) and Microsoft
+    /// The search parameters from the embedded FHIR specification (<c>search-parameters.json</c>) and Microsoft
     /// default (<c>ms-search-parameters.json</c>) files, in that order. Loaded once while the app starts; the files never change.
     /// </summary>
     /// <remarks>
-    /// Only the parsed resources are shared. Each <see cref="SearchParameterDefinitionManager"/> builds its own
-    /// search parameter objects from them, because those hold per-database statuses.
+    /// Only the values needed to build search parameters are kept; the parsed files are freed after loading. Each
+    /// <see cref="SearchParameterDefinitionManager"/> builds its own search parameter objects from them, because those hold per-database statuses.
     /// </remarks>
-    public sealed class BuiltInSearchParameterCache : GlobalCache<IReadOnlyList<ITypedElement>>
+    public sealed class BuiltInSearchParameterCache : GlobalCache<IReadOnlyList<SearchParameterDefinition>>
     {
         private readonly IModelInfoProvider _modelInfoProvider;
 
@@ -40,10 +39,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         }
 
         /// <inheritdoc />
-        protected override ValueTask<IReadOnlyList<ITypedElement>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) =>
+        protected override ValueTask<IReadOnlyList<SearchParameterDefinition>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) =>
             new(Array.AsReadOnly(Read("search-parameters.json").Concat(Read("ms-search-parameters.json")).ToArray()));
 
-        private IEnumerable<ITypedElement> Read(string fileName) =>
-            SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters(fileName, _modelInfoProvider).Entries.Select(e => e.Resource);
+        private IEnumerable<SearchParameterDefinition> Read(string fileName) =>
+            SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters(fileName, _modelInfoProvider).Entries.Select(e => SearchParameterDefinition.Create(e.Resource));
     }
 }

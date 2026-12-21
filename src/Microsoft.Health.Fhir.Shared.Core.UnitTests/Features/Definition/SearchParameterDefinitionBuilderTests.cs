@@ -16,7 +16,6 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
-using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
 using Microsoft.Health.Fhir.Core.Models;
@@ -41,6 +40,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         private readonly ConcurrentDictionary<string, SearchParameterInfo> _uriDictionary;
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>> _resourceTypeDictionary;
         private readonly ISearchParameterComparer<SearchParameterInfo> _searchParameterComparer;
+        private readonly SearchParameterInfo _resourceTypeSearchParameter = SearchParameterInfo.CreateResourceTypeSearchParameter();
 
         public SearchParameterDefinitionBuilderTests()
         {
@@ -52,32 +52,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         [Theory]
         [InlineData("Slot.start", TemporalType.Instant)]
         [InlineData("Slot.start.first()", TemporalType.Unknown)]
-        public void GivenWrapperAndActiveModel_WhenConstructed_ThenTemporalTypeIsDerived(string expression, TemporalType expected)
+        public void GivenDefinitionAndActiveModel_WhenConstructed_ThenTemporalTypeIsDerived(string expression, TemporalType expected)
         {
-            SearchParameterWrapper wrapper = CreateWrapper(expression);
+            SearchParameterDefinition definition = CreateSlotDefinition(expression);
 
-            var parameter = new SearchParameterInfo(wrapper, ModelInfoProvider.Instance);
+            var parameter = new SearchParameterInfo(definition, ModelInfoProvider.Instance);
 
             Assert.Equal(expected, parameter.TemporalType);
         }
 
         [Fact]
-        public void GivenWrapperAndDifferentModel_WhenConstructed_ThenSuppliedModelDeterminesTemporalType()
+        public void GivenDefinitionAndDifferentModel_WhenConstructed_ThenSuppliedModelDeterminesTemporalType()
         {
-            SearchParameterWrapper wrapper = CreateWrapper("Slot.start");
+            SearchParameterDefinition definition = CreateSlotDefinition("Slot.start");
             var model = Substitute.For<IModelInfoProvider>();
 
-            var parameter = new SearchParameterInfo(wrapper, model);
+            var parameter = new SearchParameterInfo(definition, model);
 
             Assert.Equal(TemporalType.Unknown, parameter.TemporalType);
         }
 
         [Fact]
-        public void GivenWrapperWithoutModel_WhenConstructed_ThenTemporalTypeIsUnknown()
+        public void GivenDefinitionWithoutModel_WhenConstructed_ThenTemporalTypeIsUnknown()
         {
-            SearchParameterWrapper wrapper = CreateWrapper("Slot.start");
+            SearchParameterDefinition definition = CreateSlotDefinition("Slot.start");
 
-            var parameter = new SearchParameterInfo(wrapper);
+            var parameter = new SearchParameterInfo(definition);
 
             Assert.Equal(TemporalType.Unknown, parameter.TemporalType);
         }
@@ -106,6 +106,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 entries,
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -117,6 +118,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 entries,
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -151,6 +153,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 new[] { resource.ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -177,6 +180,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 new[] { CreateSlotSearchParameter().ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 model,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -223,7 +227,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 $"{typeof(Definitions).Namespace}.DefinitionFiles",
                 typeof(EmbeddedResourceManager).Assembly);
 
-            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
+            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, _resourceTypeSearchParameter, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
 
             Assert.Equal(7, _uriDictionary.Count);
 
@@ -247,7 +251,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 $"{typeof(Definitions).Namespace}.DefinitionFiles",
                 typeof(EmbeddedResourceManager).Assembly);
 
-            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
+            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, _resourceTypeSearchParameter, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
 
             Assert.Equal(
                 ModelInfoProvider.GetResourceTypeNames().Concat(new[] { "Resource", "DomainResource" }).OrderBy(x => x).ToArray(),
@@ -263,7 +267,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 $"{typeof(Definitions).Namespace}.DefinitionFiles",
                 typeof(EmbeddedResourceManager).Assembly);
 
-            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
+            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, _resourceTypeSearchParameter, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
             IDictionary<string, ConcurrentQueue<string>> searchParametersDictionary = _resourceTypeDictionary[ResourceType.Account.ToString()];
 
             ValidateSearchParameters(
@@ -286,6 +290,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 bundle.Entries.Select(e => e.Resource).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -319,7 +324,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 $"{typeof(Definitions).Namespace}.DefinitionFiles",
                 typeof(EmbeddedResourceManager).Assembly);
 
-            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
+            SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, _resourceTypeSearchParameter, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance);
 
             IDictionary<string, ConcurrentQueue<string>> searchParametersDictionary = _resourceTypeDictionary[resourceType.ToString()];
 
@@ -331,7 +336,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
         }
 
         [Fact]
-        public void GivenExistingSearchParameterWithSameUrl_WhenBuilt_ThenStaticResourceTypeDefinitionOverwrites()
+        public void GivenExistingSearchParameterWithSameUrl_WhenBuilt_ThenGivenResourceTypeDefinitionOverwrites()
         {
             var existingParam = new SearchParameterInfo(
                 name: "existing-resource-type",
@@ -347,15 +352,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 new List<ITypedElement>(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
                 isSystemDefined: true);
 
-            // The static ResourceTypeSearchParameter always overwrites any pre-existing entry
+            // The given _type search parameter always overwrites any pre-existing entry
             // for the _type URL, ensuring the Token-typed definition is the single source of truth.
             Assert.True(_uriDictionary.TryGetValue(SearchParameterNames.ResourceTypeUri.OriginalString, out var resolved));
-            Assert.Same(SearchParameterInfo.ResourceTypeSearchParameter, resolved);
+            Assert.Same(_resourceTypeSearchParameter, resolved);
         }
 
         [Fact]
@@ -371,6 +377,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 bundle.Entries.Select(e => e.Resource).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -386,6 +393,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 new List<ITypedElement>(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -409,6 +417,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 new List<ITypedElement> { resourceTypeSearchParameter.ToTypedElement() },
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance,
@@ -435,6 +444,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 bundle.Entries.Select(e => e.Resource).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -443,6 +453,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 searchParameters.Select(x => x.ToTypedElement()).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -467,6 +478,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 searchParameters.Select(x => x.ToTypedElement()).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -475,6 +487,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 conflictingSearchParameters.Select(x => x.ToTypedElement()).ToList(),
                 _uriDictionary,
                 _resourceTypeDictionary,
+                _resourceTypeSearchParameter,
                 ModelInfoProvider.Instance,
                 _searchParameterComparer,
                 NullLogger.Instance);
@@ -508,7 +521,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
             return model;
         }
 
-        private SearchParameterWrapper CreateWrapper(string expression)
+        private SearchParameterDefinition CreateSlotDefinition(string expression)
         {
             SearchParameter resource = _jsonParser.Parse<SearchParameter>(
                 $$"""
@@ -523,7 +536,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                   "expression": "{{expression}}"
                 }
                 """);
-            return new SearchParameterWrapper(resource.ToTypedElement());
+            return SearchParameterDefinition.Create(resource.ToTypedElement());
         }
 
         private void BuildAndVerify(string filename, string expectedIssue)
@@ -535,7 +548,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Definition
                 typeof(EmbeddedResourceManager).Assembly);
 
             InvalidDefinitionException ex = Assert.Throws<InvalidDefinitionException>(
-                () => SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance));
+                () => SearchParameterDefinitionBuilder.Build(bundle.Entries.Select(e => e.Resource).ToList(), _uriDictionary, _resourceTypeDictionary, _resourceTypeSearchParameter, ModelInfoProvider.Instance, _searchParameterComparer, NullLogger.Instance));
 
             Assert.Contains(ex.Issues, issue =>
                 issue.Severity == IssueSeverity.Fatal.ToString() &&

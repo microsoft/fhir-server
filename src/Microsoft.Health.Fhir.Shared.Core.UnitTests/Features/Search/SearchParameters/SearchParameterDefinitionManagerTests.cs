@@ -13,6 +13,7 @@ using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Rest;
 using Hl7.Fhir.Serialization;
+using Hl7.Fhir.Specification;
 using Medino;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -39,6 +40,7 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using EvaluationContext = Hl7.FhirPath.EvaluationContext;
 using SearchParamType = Microsoft.Health.Fhir.ValueSets.SearchParamType;
 using Task = System.Threading.Tasks.Task;
 
@@ -1206,23 +1208,79 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         public void GivenManagersSharingABuiltInSearchParameterCache_WhenOneChangesASearchParameter_ThenTheOtherIsUnaffected()
         {
             BuiltInSearchParameterCache cache = TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance);
-            SearchParameterDefinitionManager first = CreateManager();
-            SearchParameterDefinitionManager second = CreateManager();
+            SearchParameterDefinitionManager first = CreateManagerSharingCache(cache, ModelInfoProvider.Instance);
+            SearchParameterDefinitionManager second = CreateManagerSharingCache(cache, ModelInfoProvider.Instance);
 
-            first.GetSearchParameter(ResourceId).IsSearchable = false;
+            // _type isn't in the built-in files; each manager adds its own.
+            foreach (string url in new[] { ResourceId, SearchParameterNames.ResourceTypeUri.OriginalString })
+            {
+                first.GetSearchParameter(url).IsSearchable = false;
+                first.UpdateSearchParameterStatus(url, SearchParameterStatus.Disabled);
 
-            Assert.True(second.GetSearchParameter(ResourceId).IsSearchable);
+                Assert.True(second.GetSearchParameter(url).IsSearchable);
+                Assert.NotEqual(SearchParameterStatus.Disabled, second.GetSearchParameter(url).SearchParameterStatus);
+            }
+        }
 
-            SearchParameterDefinitionManager CreateManager() => new(
-                ModelInfoProvider.Instance,
-                _mediator,
-                _searchService.CreateMockScopeProvider(),
-                _searchParameterComparer,
-                _searchParameterStatusDataStore.CreateMockScopeProvider(),
-                _fhirDataStore.CreateMockScopeProvider(),
-                NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()),
-                cache);
+        [Fact]
+        public void GivenManagersSharingABuiltInSearchParameterCache_WhenCreated_ThenTheBuiltInFilesAreParsedOnce()
+        {
+            var modelInfoProvider = new ParseCountingModelInfoProvider(ModelInfoProvider.Instance);
+            BuiltInSearchParameterCache cache = TestBuiltInSearchParameterCache.Create(modelInfoProvider);
+
+            CreateManagerSharingCache(cache, modelInfoProvider);
+            CreateManagerSharingCache(cache, modelInfoProvider);
+
+            // One parse each for search-parameters.json and ms-search-parameters.json.
+            Assert.Equal(2, modelInfoProvider.Parses);
+        }
+
+        private SearchParameterDefinitionManager CreateManagerSharingCache(BuiltInSearchParameterCache cache, IModelInfoProvider modelInfoProvider) => new(
+            modelInfoProvider,
+            _mediator,
+            _searchService.CreateMockScopeProvider(),
+            _searchParameterComparer,
+            _searchParameterStatusDataStore.CreateMockScopeProvider(),
+            _fhirDataStore.CreateMockScopeProvider(),
+            NullLogger<SearchParameterDefinitionManager>.Instance,
+            Options.Create(new CoreFeatureConfiguration()),
+            cache);
+
+        private sealed class ParseCountingModelInfoProvider : IModelInfoProvider
+        {
+            private readonly IModelInfoProvider _inner;
+
+            public ParseCountingModelInfoProvider(IModelInfoProvider inner) => _inner = inner;
+
+            public int Parses { get; private set; }
+
+            public FhirSpecification Version => _inner.Version;
+
+            public VersionInfo SupportedVersion => _inner.SupportedVersion;
+
+            public IStructureDefinitionSummaryProvider StructureDefinitionSummaryProvider => _inner.StructureDefinitionSummaryProvider;
+
+            public string GetFhirTypeNameForType(Type type) => _inner.GetFhirTypeNameForType(type);
+
+            public bool IsKnownResource(string name, bool ignoreCase = true) => _inner.IsKnownResource(name, ignoreCase);
+
+            public bool IsKnownCompartmentType(string compartmentType) => _inner.IsKnownCompartmentType(compartmentType);
+
+            public IReadOnlyCollection<string> GetResourceTypeNames() => _inner.GetResourceTypeNames();
+
+            public IReadOnlyCollection<string> GetCompartmentTypeNames() => _inner.GetCompartmentTypeNames();
+
+            public Type GetTypeForFhirType(string resourceType) => _inner.GetTypeForFhirType(resourceType);
+
+            public EvaluationContext GetEvaluationContext(Func<string, ITypedElement> elementResolver = null) => _inner.GetEvaluationContext(elementResolver);
+
+            public ITypedElement ToTypedElement(ISourceNode sourceNode) => _inner.ToTypedElement(sourceNode);
+
+            public ITypedElement ToTypedElement(RawResource rawResource)
+            {
+                Parses++;
+                return _inner.ToTypedElement(rawResource);
+            }
         }
     }
 }
