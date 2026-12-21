@@ -781,7 +781,7 @@ Authorization: Bearer {{searchBearer.response.body.access_token}}
 
 #############################################################################################################################################
 ### Scope received by the FHIR server: patient/Observation.rs?identifier=ABC%26status%3Dfinal
-### Encoded %26 and %3D: one constraint, identifier = "ABC&status=final" (MSRC 165509)
+### Encoded %26 and %3D: one constraint, identifier = "ABC&status=final"
 # @name searchBearer
 POST https://{{hostname}}/connect/token
 content-type: application/x-www-form-urlencoded
