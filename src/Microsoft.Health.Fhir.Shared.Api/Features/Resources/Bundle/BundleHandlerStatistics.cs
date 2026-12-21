@@ -97,8 +97,14 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 .Select(g => new { resourceType = g.Key, count = g.Count() })
                 .ToArray();
 
-            int failedRequests = _entries.Count(e => e.HttpStatusCode >= 500);
-            int customerFailedRequests = _entries.Count(e => e.HttpStatusCode >= 400 && e.HttpStatusCode < 500);
+            // Only HTTP 408 entries can be service timeouts (see RegisterNewEntry). Timeouts are classified per bundle by
+            // BundleTimeoutClassifier: once the bundle passes MaxExecutionTimeInSeconds without the client cancelling it, or the
+            // service starts shutting down, every later HTTP 408 in the same bundle counts as a service timeout. Other 4xx
+            // statuses (400, 401, 403, 404, 424, ...) always stay customer errors.
+            int serviceTimeouts = _entries.Count(e => e.IsServiceTimeout);
+            int clientCancellations = _entries.Count(e => e.HttpStatusCode == (int)HttpStatusCode.RequestTimeout && !e.IsServiceTimeout);
+            int failedRequests = _entries.Count(e => e.HttpStatusCode >= 500 || e.IsServiceTimeout);
+            int customerFailedRequests = _entries.Count(e => e.HttpStatusCode >= 400 && e.HttpStatusCode < 500 && !e.IsServiceTimeout);
             int successedRequests = _entries.Count(e => e.HttpStatusCode >= 200 && e.HttpStatusCode < 300);
             int conditionalOperations = _entries.Count(e => e.IsConditionalOperation);
 
@@ -143,6 +149,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 success = successedRequests,
                 errors = failedRequests,
                 customerErrors = customerFailedRequests,
+                serviceTimeouts,
+                clientCancellations,
                 statistics = finalStatistics,
                 resourceTypes = resourceTypesStatistics,
                 throttlingDelays = ThrottlingDelays,
@@ -160,7 +168,20 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             return serializableEntity.ToString();
         }
 
-        public void RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb httpVerb, string resourceType, int index, HttpStatusCode httpStatusCode, TimeSpan elapsedTime, bool isConditionalOperation)
+        /// <summary>
+        /// Registers the outcome of a bundle entry.
+        /// </summary>
+        /// <param name="httpVerb">The HTTP verb of the entry.</param>
+        /// <param name="resourceType">The resource type of the entry.</param>
+        /// <param name="index">The position of the entry in the bundle.</param>
+        /// <param name="httpStatusCode">The final status code of the entry.</param>
+        /// <param name="elapsedTime">The time spent processing the entry.</param>
+        /// <param name="isConditionalOperation">Whether the entry is a conditional operation.</param>
+        /// <param name="isServiceTimeout">
+        /// Whether the entry returned HTTP 408 because of the service rather than the client.
+        /// Service timeouts are counted as errors, not customer errors. Ignored for other status codes.
+        /// </param>
+        public void RegisterNewEntry(Hl7.Fhir.Model.Bundle.HTTPVerb httpVerb, string resourceType, int index, HttpStatusCode httpStatusCode, TimeSpan elapsedTime, bool isConditionalOperation, bool isServiceTimeout = false)
         {
             _entries.Add(new BundleHandlerStatisticEntry()
             {
@@ -170,6 +191,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                 HttpStatusCode = (int)httpStatusCode,
                 ElapsedTime = elapsedTime,
                 IsConditionalOperation = isConditionalOperation,
+                IsServiceTimeout = isServiceTimeout && httpStatusCode == HttpStatusCode.RequestTimeout,
             });
         }
 
@@ -212,6 +234,8 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
             public TimeSpan ElapsedTime { get; set; }
 
             public bool IsConditionalOperation { get; set; }
+
+            public bool IsServiceTimeout { get; set; }
         }
     }
 }
