@@ -16,10 +16,15 @@ namespace Microsoft.Health.Fhir.Api.Modules
     {
         public void Load(IServiceCollection services)
         {
+            // The FHIR spec package is unpacked and indexed once for the whole app. The terminology code and
+            // ProfileValidator each keep their own CachedResolver on top of it, because Firely stores ValueSet
+            // expansions on the cached instances and each uses a different expansion limit.
+            services.AddSingleton(_ => ZipSource.CreateValidationSource());
+
             services.AddSingleton<IAsyncResourceResolver>(
-                _ =>
+                provider =>
                 {
-                    return new MultiResolver(new CachedResolver(ZipSource.CreateValidationSource()));
+                    return new MultiResolver(new CachedResolver(provider.GetRequiredService<ZipSource>()));
                 });
 
             services.AddSingleton<ITerminologyService, LocalTerminologyService>();

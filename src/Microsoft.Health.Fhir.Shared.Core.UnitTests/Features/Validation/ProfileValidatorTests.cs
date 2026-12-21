@@ -26,6 +26,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Validation;
 [Trait(Traits.Category, Categories.Validate)]
 public class ProfileValidatorTests
 {
+    private readonly ZipSource _specificationSource = ZipSource.CreateValidationSource();
     private readonly IProvideProfilesForValidation _profilesResolver;
     private readonly IOptions<ValidateOperationConfiguration> _options;
     private readonly ILogger<ProfileValidator> _logger;
@@ -52,7 +53,7 @@ public class ProfileValidatorTests
             "This test is only valid for R4 and R4B");
 
         // Arrange - cid-0 spec error only in R4 and R4B (fixed in R5+)
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationSource, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
 
         // Act
         var internalValidator = validator.GetValidator();
@@ -70,7 +71,7 @@ public class ProfileValidatorTests
             "This test is only valid for STU3 and R5");
 
         // Arrange - cid-0 spec error does not apply to STU3 (no ChargeItemDefinition) or R5 (issue fixed)
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationSource, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
 
         // Act
         var internalValidator = validator.GetValidator();
@@ -83,7 +84,7 @@ public class ProfileValidatorTests
     public void GivenABundleWithAnEntryThatHasNoResource_WhenValidating_ThenNoInternalLogicFailureIsReported()
     {
         // Arrange
-        var validator = new ProfileValidator(_profilesResolver, _options, _logger, ModelInfoProvider.Instance);
+        var validator = new ProfileValidator(_specificationSource, _profilesResolver, _options, _logger, ModelInfoProvider.Instance);
         Bundle bundle = CreateTransactionBundleWithAResourcelessEntry();
 
         // Act
