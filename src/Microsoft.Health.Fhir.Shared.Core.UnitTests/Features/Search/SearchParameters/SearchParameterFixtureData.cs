@@ -70,7 +70,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             return _fhirTypedElementToSearchValueConverterManager ??= await CreateFhirTypedElementToSearchValueConverterManagerAsync();
         }
 
-        private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
+        private static Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
         {
             var types = typeof(ITypedElementToSearchValueConverter)
                 .Assembly
@@ -105,7 +105,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 }
             }
 
-            return new FhirTypedElementToSearchValueConverterManager(fhirElementToSearchValueConverters);
+            return Task.FromResult(new FhirTypedElementToSearchValueConverterManager(fhirElementToSearchValueConverters));
         }
 
         public static async Task<SearchParameterDefinitionManager> CreateSearchParameterDefinitionManagerAsync(IModelInfoProvider modelInfoProvider, IMediator mediator)

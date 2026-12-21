@@ -3,6 +3,8 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -43,11 +45,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         protected override ValueTask<IReadOnlyDictionary<string, string>> GetRemoteDataAsync(bool async, CancellationToken cancellationToken) => new(LoadMap());
 
         // The file is embedded in the assembly, so it is read synchronously.
-        private Dictionary<string, string> LoadMap()
+        private FrozenDictionary<string, string> LoadMap()
         {
             using Stream file = _modelInfoProvider.OpenVersionedFileStream("resourcepath-codesystem-mappings.json");
             using var reader = new StreamReader(file);
-            return JsonConvert.DeserializeObject<Dictionary<string, string>>(reader.ReadToEnd());
+            Dictionary<string, string> map = JsonConvert.DeserializeObject<Dictionary<string, string>>(reader.ReadToEnd())
+                ?? throw new InvalidOperationException("The code system mapping file is empty.");
+
+            return map.ToFrozenDictionary(StringComparer.Ordinal);
         }
     }
 }

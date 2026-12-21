@@ -62,7 +62,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             _fixture = new FhirStorageTestsFixture(_dataStore);
             await _fixture.InitializeAsync();
 
-            var typedElementToSearchValueConverterManager = await CreateFhirTypedElementToSearchValueConverterManagerAsync();
+            var typedElementToSearchValueConverterManager = CreateFhirTypedElementToSearchValueConverterManager();
 
             // resolve() support must match the production server (registered in FhirModule). Several
             // compartment membership parameters are resolve()-filtered — clinical-patient, AuditEvent-patient,
@@ -135,7 +135,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
-        private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
+        private static FhirTypedElementToSearchValueConverterManager CreateFhirTypedElementToSearchValueConverterManager()
         {
             var types = typeof(ITypedElementToSearchValueConverter)
                 .Assembly
