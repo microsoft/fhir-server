@@ -77,9 +77,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Caching
         {
             using SqlCommand command = createCommand(partition.GetDatabaseNameFormatter());
             using SqlConnection connection = async
-                ? await _connectionBuilder.GetSqlConnectionAsync(cancellationToken: cancellationToken)
-                : _connectionBuilder.GetSqlConnection();
-            SqlRetryService.ApplyMaxPoolSize(connection, _maxPoolSize);
+                ? await _connectionBuilder.GetSqlConnectionAsync(maxPoolSize: _maxPoolSize, cancellationToken: cancellationToken)
+                : _connectionBuilder.GetSqlConnection(maxPoolSize: _maxPoolSize);
 
             if (async)
             {

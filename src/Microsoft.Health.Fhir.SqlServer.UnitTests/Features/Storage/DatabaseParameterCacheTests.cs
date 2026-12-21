@@ -63,32 +63,28 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
         }
 
         [Theory]
-        [InlineData(250, 250)]
-        [InlineData(null, 150)]
-        public async Task GivenAMaxPoolSizeSetting_WhenLoaded_ThenTheConnectionIsOpenedWithTheConfiguredPoolSize(int? maxPoolSize, int expectedMaxPoolSize)
+        [InlineData(250, true)]
+        [InlineData(250, false)]
+        [InlineData(null, true)]
+        [InlineData(null, false)]
+        public async Task GivenAMaxPoolSizeSetting_WhenLoaded_ThenTheConnectionIsRequestedWithTheConfiguredPoolSize(int? maxPoolSize, bool async)
         {
-            // Arrange: SqlClient pools connections by connection string, so capture it when the connection is opened.
-            // OpenAsync hands itself to the retry logic provider first, which records it and fails instead of connecting.
-            string openedConnectionString = null;
-            var retryLogicProvider = Substitute.For<SqlRetryLogicBaseProvider>();
-            retryLogicProvider.ExecuteAsync(Arg.Any<object>(), Arg.Any<Func<Task>>(), Arg.Any<CancellationToken>())
-                .Returns(call =>
-                {
-                    openedConnectionString = call.ArgAt<SqlConnection>(0).ConnectionString;
-                    return Task.FromException(new InvalidOperationException("not connecting"));
-                });
-            using var connection = new SqlConnection("Data Source=localhost;Encrypt=True;Initial Catalog=fhir;Max Pool Size=150") { RetryLogicProvider = retryLogicProvider };
-            _connectionBuilder.GetSqlConnectionAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(connection));
+            // Arrange: the substituted builder returns no connection, so the load falls back to defaults after the request is recorded.
             var configuration = Options.Create(new SqlServerDataStoreConfiguration { MaxPoolSize = maxPoolSize });
             var cache = new DatabaseParameterCache(_connectionBuilder, NullLogger<DatabaseParameterCache>.Instance, sqlServerDataStoreConfiguration: configuration);
 
             // Act
-            await cache.GetAsync(partition: null);
+            _ = async ? await cache.GetAsync(partition: null) : cache.Get(partition: null);
 
             // Assert
-            var builder = new SqlConnectionStringBuilder(openedConnectionString);
-            Assert.Equal(expectedMaxPoolSize, builder.MaxPoolSize);
-            Assert.Equal("fhir", builder.InitialCatalog);
+            if (async)
+            {
+                await _connectionBuilder.Received(1).GetSqlConnectionAsync(Arg.Any<string>(), maxPoolSize, Arg.Any<CancellationToken>());
+            }
+            else
+            {
+                _connectionBuilder.Received(1).GetSqlConnection(Arg.Any<string>(), maxPoolSize);
+            }
         }
     }
 }
