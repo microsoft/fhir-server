@@ -70,7 +70,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             return _fhirTypedElementToSearchValueConverterManager ??= await CreateFhirTypedElementToSearchValueConverterManagerAsync();
         }
 
-        private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
+        private static Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
         {
             var types = typeof(ITypedElementToSearchValueConverter)
                 .Assembly
@@ -91,8 +91,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             var instanceConfig = Substitute.For<IFhirServerInstanceConfiguration>();
             instanceConfig.BaseUri.Returns(new Uri("https://localhost/"));
             var referenceSearchValueParser = new ReferenceSearchValueParser(requestContextAccessor, instanceConfig, ResourceIdPolicy.Standard);
-            var codeSystemResolver = new CodeSystemResolver(ModelInfoProvider.Instance);
-            await codeSystemResolver.StartAsync(CancellationToken.None);
+            var codeSystemMapCache = new CodeSystemMapCache(ModelInfoProvider.Instance, NullLogger<CodeSystemMapCache>.Instance);
 
             var fhirElementToSearchValueConverters = new List<ITypedElementToSearchValueConverter>();
 
@@ -101,12 +100,12 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 // Filter out the extension converter because it will be added to the converter dictionary in the converter manager's constructor
                 if (type.Name != nameof(FhirTypedElementToSearchValueConverterManager.ExtensionConverter))
                 {
-                    var x = (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, referenceSearchValueParser, codeSystemResolver);
+                    var x = (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, referenceSearchValueParser, codeSystemMapCache);
                     fhirElementToSearchValueConverters.Add(x);
                 }
             }
 
-            return new FhirTypedElementToSearchValueConverterManager(fhirElementToSearchValueConverters);
+            return Task.FromResult(new FhirTypedElementToSearchValueConverterManager(fhirElementToSearchValueConverters));
         }
 
         public static async Task<SearchParameterDefinitionManager> CreateSearchParameterDefinitionManagerAsync(IModelInfoProvider modelInfoProvider, IMediator mediator)

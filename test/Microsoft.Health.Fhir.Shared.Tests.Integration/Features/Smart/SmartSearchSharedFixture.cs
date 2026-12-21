@@ -62,7 +62,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             _fixture = new FhirStorageTestsFixture(_dataStore);
             await _fixture.InitializeAsync();
 
-            var typedElementToSearchValueConverterManager = await CreateFhirTypedElementToSearchValueConverterManagerAsync();
+            var typedElementToSearchValueConverterManager = CreateFhirTypedElementToSearchValueConverterManager();
 
             // resolve() support must match the production server (registered in FhirModule). Several
             // compartment membership parameters are resolve()-filtered — clinical-patient, AuditEvent-patient,
@@ -135,7 +135,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
-        private static async Task<FhirTypedElementToSearchValueConverterManager> CreateFhirTypedElementToSearchValueConverterManagerAsync()
+        private static FhirTypedElementToSearchValueConverterManager CreateFhirTypedElementToSearchValueConverterManager()
         {
             var types = typeof(ITypedElementToSearchValueConverter)
                 .Assembly
@@ -143,15 +143,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                 .Where(x => typeof(ITypedElementToSearchValueConverter).IsAssignableFrom(x) && !x.IsAbstract && !x.IsInterface);
 
             var referenceSearchValueParser = new ReferenceSearchValueParser(new FhirRequestContextAccessor(), new FhirServerInstanceConfiguration(), ResourceIdPolicy.Standard);
-            var codeSystemResolver = new CodeSystemResolver(ModelInfoProvider.Instance);
-            await codeSystemResolver.StartAsync(CancellationToken.None);
+            var codeSystemMapCache = new CodeSystemMapCache(ModelInfoProvider.Instance, NullLogger<CodeSystemMapCache>.Instance);
 
             var fhirElementToSearchValueConverters = new List<ITypedElementToSearchValueConverter>();
 
             foreach (Type type in types.Where(type => type.Name != nameof(FhirTypedElementToSearchValueConverterManager.ExtensionConverter)))
             {
                 // Filter out the extension converter because it will be added to the converter dictionary in the converter manager's constructor
-                var x = (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, referenceSearchValueParser, codeSystemResolver);
+                var x = (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, referenceSearchValueParser, codeSystemMapCache);
                 fhirElementToSearchValueConverters.Add(x);
             }
 

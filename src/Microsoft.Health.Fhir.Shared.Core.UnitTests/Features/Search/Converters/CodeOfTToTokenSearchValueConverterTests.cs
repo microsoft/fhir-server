@@ -4,12 +4,12 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.FhirPath;
 using Hl7.Fhir.Model;
 using Hl7.FhirPath;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
 using Microsoft.Health.Fhir.Core.Models;
@@ -38,11 +38,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.Converters
             }
         }
 
-        protected override async Task<ITypedElementToSearchValueConverter> GetTypeConverterAsync()
+        protected override Task<ITypedElementToSearchValueConverter> GetTypeConverterAsync()
         {
-            var resolver = new CodeSystemResolver(ModelInfoProvider.Instance);
-            await resolver.StartAsync(CancellationToken.None);
-            return new CodeToTokenSearchValueConverter(resolver);
+            return Task.FromResult<ITypedElementToSearchValueConverter>(new CodeToTokenSearchValueConverter(new CodeSystemMapCache(ModelInfoProvider.Instance, NullLogger<CodeSystemMapCache>.Instance)));
         }
 
         [Fact]
