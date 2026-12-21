@@ -45,7 +45,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration,
             ILogger<SkewedSearchParameterCache> logger,
             TimeProvider timeProvider = null)
-            : base(connectionBuilder, logger, TimeSpan.FromSeconds(EnsureArg.IsNotNull(configuration, nameof(configuration)).QueryPlanReuseCheckerRefreshPeriod), timeProvider, refreshInBackground: true)
+            : base(connectionBuilder, sqlServerDataStoreConfiguration, logger, TimeSpan.FromSeconds(EnsureArg.IsNotNull(configuration, nameof(configuration)).QueryPlanReuseCheckerRefreshPeriod), timeProvider, refreshInBackground: true)
         {
             _configuration = configuration;
             _commandTimeoutSeconds = (int)EnsureArg.IsNotNull(sqlServerDataStoreConfiguration?.Value, nameof(sqlServerDataStoreConfiguration)).CommandTimeout.TotalSeconds;

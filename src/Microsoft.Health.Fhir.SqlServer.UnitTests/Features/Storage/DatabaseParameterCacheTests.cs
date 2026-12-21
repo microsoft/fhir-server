@@ -8,9 +8,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer;
+using Microsoft.Health.SqlServer.Configs;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
@@ -58,6 +60,31 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
 
             // Act / Assert
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cache.GetAsync(partition: null, cancellation.Token));
+        }
+
+        [Theory]
+        [InlineData(250, true)]
+        [InlineData(250, false)]
+        [InlineData(null, true)]
+        [InlineData(null, false)]
+        public async Task GivenAMaxPoolSizeSetting_WhenLoaded_ThenTheConnectionIsRequestedWithTheConfiguredPoolSize(int? maxPoolSize, bool async)
+        {
+            // Arrange: the substituted builder returns no connection, so the load falls back to defaults after the request is recorded.
+            var configuration = Options.Create(new SqlServerDataStoreConfiguration { MaxPoolSize = maxPoolSize });
+            var cache = new DatabaseParameterCache(_connectionBuilder, NullLogger<DatabaseParameterCache>.Instance, sqlServerDataStoreConfiguration: configuration);
+
+            // Act
+            _ = async ? await cache.GetAsync(partition: null) : cache.Get(partition: null);
+
+            // Assert
+            if (async)
+            {
+                await _connectionBuilder.Received(1).GetSqlConnectionAsync(Arg.Any<string>(), maxPoolSize, Arg.Any<CancellationToken>());
+            }
+            else
+            {
+                _connectionBuilder.Received(1).GetSqlConnection(Arg.Any<string>(), maxPoolSize);
+            }
         }
     }
 }
