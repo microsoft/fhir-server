@@ -7,7 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using EnsureThat;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Partitions;
@@ -40,27 +39,13 @@ namespace Microsoft.Health.Fhir.Api.Features.BackgroundJobService
                 throw new InvalidOperationException($"Background job partition '{partitionId}' is not configured.");
             }
 
-            IFhirRequestContext previous = _contextAccessor.RequestContext;
-            _contextAccessor.RequestContext = new FhirRequestContext(
+            var context = BackgroundFhirRequestContextScope.Create(
                 "BackgroundJob",
                 "http://localhost/",
                 "http://localhost/",
                 Guid.NewGuid().ToString(),
-                new Dictionary<string, StringValues>(),
-                new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-                Partition = partition,
-            };
-            return new PartitionScope(_contextAccessor, previous);
-        }
-
-        private sealed class PartitionScope(RequestContextAccessor<IFhirRequestContext> contextAccessor, IFhirRequestContext previous) : IDisposable
-        {
-            public void Dispose()
-            {
-                contextAccessor.RequestContext = previous;
-            }
+                partition);
+            return BackgroundFhirRequestContextScope.Begin(_contextAccessor, context);
         }
     }
 }

@@ -15,7 +15,6 @@ using EnsureThat;
 using Hl7.Fhir.Rest;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -68,8 +67,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
         public async Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(jobInfo, nameof(jobInfo));
-            IFhirRequestContext existingFhirRequestContext = _contextAccessor.RequestContext;
-
             BulkUpdateDefinition definition = jobInfo.DeserializeDefinition<BulkUpdateDefinition>();
 
             try
@@ -78,7 +75,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
 
                 var fhirRequestContext = CreateFhirRequestContext(definition, jobInfo);
 
-                _contextAccessor.RequestContext = fhirRequestContext;
+                using var contextScope = BackgroundFhirRequestContextScope.Begin(_contextAccessor, fhirRequestContext);
                 var surrogateIdRangeSize = (int)definition.MaximumNumberOfResourcesPerQuery;
 
                 _logger.LogJobInformation(jobInfo, "Loading job by Group Id.");
@@ -248,25 +245,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
                 result.Issues.Add(ex.Message);
                 throw new JobExecutionException(ex.Message, result, ex, isCustomerCaused: true);
             }
-            finally
-            {
-                _contextAccessor.RequestContext = existingFhirRequestContext;
-            }
         }
 
         internal virtual IFhirRequestContext CreateFhirRequestContext(BulkUpdateDefinition definition, JobInfo jobInfo)
         {
-            return new FhirRequestContext(
+            return BackgroundFhirRequestContextScope.Create(
                 method: "BulkUpdate",
-                uriString: definition.Url,
-                baseUriString: definition.BaseUrl,
+                uri: definition.Url,
+                baseUri: definition.BaseUrl,
                 correlationId: jobInfo.Id.ToString() + '-' + jobInfo.GroupId.ToString(),
-                requestHeaders: new Dictionary<string, StringValues>(),
-                responseHeaders: new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-                Partition = _contextAccessor.RequestContext?.Partition,
-            };
+                partition: _contextAccessor.RequestContext?.Partition);
         }
 
         private static async Task<SearchResult> Search(BulkUpdateDefinition definition, IScoped<ISearchService> searchService, List<Tuple<string, string>> searchParams, CancellationToken cancellationToken)

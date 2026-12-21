@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Threading;
@@ -15,7 +14,6 @@ using EnsureThat;
 using Medino;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Audit;
@@ -72,19 +70,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             var definition = jobInfo.DeserializeDefinition<ImportProcessingJobDefinition>();
             var result = new ImportProcessingJobResult();
 
-            var fhirRequestContext = new FhirRequestContext(
+            using var contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "Import",
-                    uriString: definition.UriString,
-                    baseUriString: definition.BaseUriString,
-                    correlationId: jobInfo.GroupId.ToString(),
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-                Partition = _contextAccessor.RequestContext?.Partition,
-            };
-
-            _contextAccessor.RequestContext = fhirRequestContext;
+                    uri: definition.UriString,
+                    baseUri: definition.BaseUriString,
+                    correlationId: jobInfo.GroupId.ToString());
+            var fhirRequestContext = contextScope.Context;
 
             try
             {

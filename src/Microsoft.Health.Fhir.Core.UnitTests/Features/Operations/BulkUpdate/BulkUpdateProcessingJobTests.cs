@@ -61,6 +61,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
             original.Partition.Returns(partition);
             var accessor = new FhirRequestContextAccessor { RequestContext = original };
             string observedPartition = null;
+            IFhirRequestContext observedContext = null;
+            IFhirRequestContext completionContext = null;
+            _queueClient.GetJobByGroupIdAsync(Arg.Any<byte>(), Arg.Any<long>(), true, Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    completionContext = accessor.RequestContext;
+                    return Array.Empty<JobInfo>();
+                });
             _updater.UpdateMultipleAsync(
                     Arg.Any<string>(),
                     Arg.Any<string>(),
@@ -75,6 +83,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
                 .Returns(_ =>
                 {
                     observedPartition = accessor.RequestContext.Partition?.Id;
+                    observedContext = accessor.RequestContext;
                     return new BulkUpdateResult();
                 });
             var job = new BulkUpdateProcessingJob(_queueClient, _updater.CreateMockScopeProvider(), accessor, _supportedProfilesStore, _mediator, Substitute.For<ILogger<BulkUpdateProcessingJob>>());
@@ -86,6 +95,10 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkUpdate
 
             // Assert
             Assert.Equal("alpha", observedPartition);
+            Assert.True(observedContext.IsBackgroundTask);
+            Assert.Equal("BulkUpdate", observedContext.Method);
+            Assert.Equal("1-0", observedContext.CorrelationId);
+            Assert.Same(original, completionContext);
             Assert.Same(original, accessor.RequestContext);
         }
 
