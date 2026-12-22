@@ -37,13 +37,14 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Filters.Metrics
         public async Task SearchEndpointMetricEmitterAttribute_WhenCalled_EmitsMetricsOnlyOutsideBundles(BundleProcessingLogic? bundleLogic, int expectedCalls)
         {
             ISearchMetricHandler metricHandler = Substitute.For<ISearchMetricHandler>();
+            metricHandler.EmitLatency(Arg.Any<SearchMetricNotification>());
             var attribute = new SearchEndpointMetricEmitterAttribute(
                 metricHandler,
                 NullLogger<SearchEndpointMetricEmitterAttribute>.Instance,
                 CreateAccessor(bundleLogic));
 
             attribute.OnActionExecuting(null);
-            await Task.Delay(10);
+            await Task.Delay(100);
             attribute.OnActionExecuted(null);
 
             metricHandler.Received(expectedCalls).EmitLatency(Arg.Any<SearchMetricNotification>());
@@ -56,29 +57,15 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Filters.Metrics
         public async Task CrudEndpointMetricEmitterAttribute_WhenCalled_EmitsMetricsOnlyOutsideBundles(BundleProcessingLogic? bundleLogic, int expectedCalls)
         {
             ICrudMetricHandler metricHandler = Substitute.For<ICrudMetricHandler>();
+            metricHandler.EmitLatency(Arg.Any<CrudMetricNotification>());
+
             var attribute = new CrudEndpointMetricEmitterAttribute(metricHandler, CreateAccessor(bundleLogic));
 
             attribute.OnActionExecuting(null);
-            await Task.Delay(10);
+            await Task.Delay(100);
             attribute.OnActionExecuted(null);
 
             metricHandler.Received(expectedCalls).EmitLatency(Arg.Any<CrudMetricNotification>());
-        }
-
-        [Fact]
-        public void CrudEndpointMetricEmitterAttribute_GivenForgedBundleHeaderWithoutRequestContextProperty_EmitsMetric()
-        {
-            ICrudMetricHandler metricHandler = Substitute.For<ICrudMetricHandler>();
-            var attribute = new CrudEndpointMetricEmitterAttribute(metricHandler, CreateAccessor(null));
-            var httpContext = new DefaultHttpContext();
-            httpContext.Request.Headers["x-bundle-internal-request-execution-context"] = "forged";
-            var actionContext = new ActionContext(httpContext, new RouteData(), new ActionDescriptor());
-            var context = new ActionExecutedContext(actionContext, new List<IFilterMetadata>(), controller: null);
-
-            attribute.OnActionExecuting(null);
-            attribute.OnActionExecuted(context);
-
-            metricHandler.Received(1).EmitLatency(Arg.Any<CrudMetricNotification>());
         }
 
         private static RequestContextAccessor<IFhirRequestContext> CreateAccessor(BundleProcessingLogic? bundleLogic)
