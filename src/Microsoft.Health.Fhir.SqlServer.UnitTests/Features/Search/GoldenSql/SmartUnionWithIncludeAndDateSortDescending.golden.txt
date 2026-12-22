@@ -1,0 +1,88 @@
+-- SearchParamIds: 41, 48, 49
+-- IsSortValueNeeded: True
+-- @p0 VarChar(256) = 'alpha'
+-- @p1 Int(0) = 11
+-- @p2 Int(0) = 6
+-- @p3 Int(0) = 11
+-- @p4 Int(0) = 6
+-- @p5 Int(0) = 5
+
+DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int, SortValue datetime2)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE SearchParamId = 41
+        AND Code = @p0 
+),
+cte1 AS
+(
+    SELECT * FROM cte0
+)
+,cte2 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1, StartDateTime AS SortValue
+    FROM dbo.DateTimeSearchParam
+         JOIN cte1 ON ResourceTypeId = T1 AND ResourceSurrogateId = Sid1
+    WHERE IsMax = 1
+        AND SearchParamId = 48 
+)
+,cte3 AS
+(
+    SELECT row_number() OVER (ORDER BY SortValue  DESC, Sid1 ASC) AS Row, *
+    FROM
+    (
+        SELECT DISTINCT TOP (@p1) T1, Sid1, 1 AS IsMatch, 0 AS IsPartial , cte2.SortValue
+        FROM cte2
+        ORDER BY SortValue  DESC, Sid1 ASC
+    ) t
+)
+/* HASH eedCBbj24q+O7nXt/EDpGaKboSq7KCCaXpwCbbgMKrY= params=@p0 */
+INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row, SortValue FROM cte3
+OPTION (RECOMPILE)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE SearchParamId = 41
+        AND Code = @p0 
+),
+cte1 AS
+(
+    SELECT * FROM cte0
+)
+,cte3 AS (SELECT * FROM @FilteredData)
+,cte4 AS
+(
+    SELECT DISTINCT TOP (@p2) refTarget.ResourceTypeId AS T1, refTarget.ResourceSurrogateId AS Sid1, 0 AS IsMatch, 0 AS IsPartial 
+    FROM dbo.ReferenceSearchParam refSource
+         JOIN dbo.Resource refTarget ON refSource.ReferenceResourceTypeId = refTarget.ResourceTypeId AND refSource.ReferenceResourceId = refTarget.ResourceId
+    WHERE refSource.SearchParamId = 49
+        AND refSource.ReferenceResourceTypeId = 1
+        AND refTarget.IsHistory = 0 
+        AND refTarget.IsDeleted = 0 
+        AND refSource.ResourceTypeId IN (3)
+        AND EXISTS (SELECT * FROM cte3 WHERE refSource.ResourceTypeId = T1 AND refSource.ResourceSurrogateId = Sid1 AND Row < @p3)
+)
+,cte5 AS
+(
+    SELECT DISTINCT TOP (@p4) T1, Sid1, IsMatch, CASE WHEN count_big(*) over() > @p5 THEN 1 ELSE 0 END AS IsPartial 
+    FROM cte4
+)
+,cte6 AS
+(
+    SELECT T1, Sid1, IsMatch, IsPartial , SortValue
+    FROM cte3
+    UNION ALL
+    SELECT T1, Sid1, IsMatch, IsPartial, NULL as SortValue 
+    FROM cte5 WHERE NOT EXISTS (SELECT * FROM cte3 WHERE cte3.Sid1 = cte5.Sid1 AND cte3.T1 = cte5.T1)
+)
+/* HASH eedCBbj24q+O7nXt/EDpGaKboSq7KCCaXpwCbbgMKrY= params=@p0 */
+SELECT * FROM (SELECT DISTINCT r.ResourceTypeId, r.ResourceId, r.Version, r.IsDeleted, r.ResourceSurrogateId, r.RequestMethod, CAST(IsMatch AS bit) AS IsMatch, CAST(IsPartial AS bit) AS IsPartial, r.IsRawResourceMetaSet, r.SearchParamHash, r.RawResource, cte6.SortValue
+FROM dbo.Resource r
+     JOIN cte6 ON r.ResourceTypeId = cte6.T1 AND r.ResourceSurrogateId = cte6.Sid1
+WHERE IsHistory = 0 
+    AND IsDeleted = 0 
+) AS t ORDER BY IsMatch DESC, (CASE WHEN IsMatch = 1 THEN t.SortValue ELSE NULL END) DESC, t.ResourceTypeId ASC, t.ResourceSurrogateId ASC 

@@ -1,0 +1,52 @@
+-- SearchParamIds: 43, 49, 51, 53
+-- IsSortValueNeeded: False
+-- @p0 VarChar(128) = 'patient-a'
+-- @p1 VarChar(256) = 'male'
+
+DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.Resource
+    WHERE IsHistory = 0 
+        AND IsDeleted = 0 
+        AND ResourceTypeId = 3
+)
+,cte1 AS
+(
+    SELECT refSource.ResourceTypeId AS T1, refSource.ResourceSurrogateId AS Sid1, refTarget.ResourceTypeId AS T2, refTarget.ResourceSurrogateId AS Sid2 
+    FROM dbo.ReferenceSearchParam refSource
+         JOIN dbo.Resource refTarget ON refSource.ReferenceResourceTypeId = refTarget.ResourceTypeId AND refSource.ReferenceResourceId = refTarget.ResourceId
+    WHERE refSource.SearchParamId = 49
+        AND refTarget.IsHistory = 0 
+        AND refTarget.IsDeleted = 0 
+        AND refSource.ResourceTypeId IN (3)
+        AND refSource.ReferenceResourceTypeId IN (1)
+        AND EXISTS (SELECT * FROM cte0 WHERE refSource.ResourceTypeId = T1 AND refSource.ResourceSurrogateId = Sid1)
+        AND ((refTarget.ResourceTypeId = 1 AND refTarget.ResourceId = @p0) OR refTarget.ResourceTypeId IN (2) OR EXISTS (SELECT 1 FROM dbo.ReferenceSearchParam smartCompartmentMembership WHERE smartCompartmentMembership.ResourceTypeId = refTarget.ResourceTypeId AND smartCompartmentMembership.ResourceSurrogateId = refTarget.ResourceSurrogateId AND smartCompartmentMembership.ReferenceResourceTypeId = 1 AND smartCompartmentMembership.ReferenceResourceId = @p0 AND smartCompartmentMembership.BaseUri IS NULL AND ((smartCompartmentMembership.ResourceTypeId = 4 AND smartCompartmentMembership.SearchParamId IN (53)))))
+)
+,cte2 AS
+(
+    SELECT T1, Sid1, ResourceTypeId AS T2, ResourceSurrogateId AS Sid2
+    FROM dbo.TokenSearchParam
+         JOIN cte1 ON ResourceTypeId = T2 AND ResourceSurrogateId = Sid2
+    WHERE SearchParamId = 43
+        AND Code = @p1
+)
+,cte3 AS
+(
+    SELECT refSource.ResourceTypeId AS T2, refSource.ResourceSurrogateId AS Sid2, refTarget.ResourceTypeId AS T1, refTarget.ResourceSurrogateId AS Sid1 
+    FROM dbo.ReferenceSearchParam refSource
+         JOIN dbo.Resource refTarget ON refSource.ReferenceResourceTypeId = refTarget.ResourceTypeId AND refSource.ReferenceResourceId = refTarget.ResourceId
+    WHERE refSource.SearchParamId = 51
+        AND refTarget.IsHistory = 0 
+        AND refTarget.IsDeleted = 0 
+        AND refSource.ResourceTypeId IN (4)
+        AND refSource.ReferenceResourceTypeId IN (3)
+        AND EXISTS (SELECT * FROM cte2 WHERE refTarget.ResourceTypeId = T1 AND refTarget.ResourceSurrogateId = Sid1)
+        AND ((refSource.ResourceTypeId = 1 AND EXISTS (SELECT 1 FROM dbo.Resource smartCompartmentRoot WHERE smartCompartmentRoot.ResourceTypeId = refSource.ResourceTypeId AND smartCompartmentRoot.ResourceSurrogateId = refSource.ResourceSurrogateId AND smartCompartmentRoot.ResourceId = @p0)) OR refSource.ResourceTypeId IN (2) OR EXISTS (SELECT 1 FROM dbo.ReferenceSearchParam smartCompartmentMembership WHERE smartCompartmentMembership.ResourceTypeId = refSource.ResourceTypeId AND smartCompartmentMembership.ResourceSurrogateId = refSource.ResourceSurrogateId AND smartCompartmentMembership.ReferenceResourceTypeId = 1 AND smartCompartmentMembership.ReferenceResourceId = @p0 AND smartCompartmentMembership.BaseUri IS NULL AND ((smartCompartmentMembership.ResourceTypeId = 4 AND smartCompartmentMembership.SearchParamId IN (53)))))
+)
+/* HASH h+JPRMQMNcRZ2VBD/RVmhrxE6Iqm2MYkTA1/6NMeaAw= params=@p1 */
+SELECT count_big(DISTINCT Sid1)
+FROM cte3
