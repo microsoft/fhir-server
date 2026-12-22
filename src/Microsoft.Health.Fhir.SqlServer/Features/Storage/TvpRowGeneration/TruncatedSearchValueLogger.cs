@@ -137,16 +137,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.TvpRowGeneration
         /// </summary>
         private static int? GetExcessDecimalPlaces(decimal? low, decimal? high)
         {
-            int? scale = null;
-            foreach (decimal? value in new[] { low, high })
-            {
-                if (value is decimal d && TruncatedSearchValueFinder.ExceedsDecimalScale(d))
-                {
-                    scale = Math.Max(scale ?? 0, d.Scale);
-                }
-            }
+            int[] scales = new[] { low, high }
+                .Where(value => value.HasValue && TruncatedSearchValueFinder.ExceedsDecimalScale(value.Value))
+                .Select(value => (int)value.Value.Scale)
+                .ToArray();
 
-            return scale;
+            return scales.Length == 0 ? null : scales.Max();
         }
     }
 }
