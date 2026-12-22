@@ -1,9 +1,10 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.IO;
 using System.Linq;
@@ -47,13 +48,15 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
     [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Schema)]
-    public class SqlServerSchemaUpgradeTests
+    public class SqlServerSchemaUpgradeTests : IClassFixture<SqlServerFhirStorageTestsFixture>
     {
         private const string MasterDatabaseName = "master";
+        private readonly SqlServerFhirStorageTestsFixture _fixture;
         private readonly ITestOutputHelper _output;
 
-        public SqlServerSchemaUpgradeTests(ITestOutputHelper output)
+        public SqlServerSchemaUpgradeTests(SqlServerFhirStorageTestsFixture fixture, ITestOutputHelper output)
         {
+            _fixture = fixture;
             _output = output;
         }
 
@@ -107,6 +110,72 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await (snapshotHelper?.DeleteDatabase(snapshotDatabaseName) ?? Task.CompletedTask);
                 await (diffHelper?.DeleteDatabase(diffDatabaseName) ?? Task.CompletedTask);
             }
+        }
+
+        [Fact]
+        public async Task GivenSchema_WhenGetGeoReplicationLastCommitIsExecuted_ThenSingleRowIsReturned()
+        {
+            // Arrange
+            using var conn = new SqlConnection(_fixture.TestConnectionString);
+            await conn.OpenAsync();
+
+            bool dmvExists;
+            using (var cmd = new SqlCommand("SELECT CASE WHEN object_id('sys.dm_database_replica_states') IS NULL THEN 0 ELSE 1 END", conn))
+            {
+                dmvExists = Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 1;
+            }
+
+            // Act
+            var rows = new List<object>();
+            using (var cmd = new SqlCommand("dbo.GetGeoReplicationLastCommit", conn) { CommandType = CommandType.StoredProcedure })
+            using (var reader = await cmd.ExecuteReaderAsync())
+            {
+                Assert.Equal(1, reader.FieldCount);
+                Assert.Equal("LastCommitTime", reader.GetName(0));
+                while (await reader.ReadAsync())
+                {
+                    rows.Add(reader.GetValue(0));
+                }
+            }
+
+            // Assert
+            Assert.Single(rows);
+            if (dmvExists)
+            {
+                Assert.True(rows[0] == DBNull.Value || rows[0] is DateTime, $"Unexpected LastCommitTime value: {rows[0]}");
+            }
+            else
+            {
+                Assert.Equal(DBNull.Value, rows[0]);
+            }
+        }
+
+        [Fact]
+        public async Task GivenSchema_WhenGeoReplicationReaderRoleIsChecked_ThenRoleHasOnlyExecuteOnGetGeoReplicationLastCommit()
+        {
+            // Arrange
+            using var conn = new SqlConnection(_fixture.TestConnectionString);
+            await conn.OpenAsync();
+            const string query = @"
+SELECT P.permission_name, P.state_desc, ObjectName = object_name(P.major_id)
+  FROM sys.database_permissions P
+       JOIN sys.database_principals R ON R.principal_id = P.grantee_principal_id
+  WHERE R.name = 'fhir_georeplication_reader' AND R.type = 'R'";
+
+            // Act
+            var permissions = new List<(string Permission, string State, string ObjectName)>();
+            using (var cmd = new SqlCommand(query, conn))
+            using (var reader = await cmd.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    permissions.Add((reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)));
+                }
+            }
+
+            // Assert
+            var permission = Assert.Single(permissions);
+            Assert.Equal(("EXECUTE", "GRANT", "GetGeoReplicationLastCommit"), permission);
         }
 
         private async Task<(SqlServerFhirStorageTestHelper testHelper, SchemaUpgradeRunner upgradeRunner)> SetupTestHelperAndCreateDatabase(string databaseName, int maxSchemaVersion)
