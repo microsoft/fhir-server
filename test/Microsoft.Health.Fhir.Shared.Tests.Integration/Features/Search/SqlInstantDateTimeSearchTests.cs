@@ -611,14 +611,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     new InstantDateTimeRewriter(),
                     new ChainFlatteningRewriter(_factory),
                     new SortRewriter(_factory),
-                    new PartitionEliminationRewriter(Model, _schema, () => Definitions),
+                    new PartitionEliminationRewriter(Model, () => Definitions),
                     compartment,
                     new SmartCompartmentSearchRewriter(compartment, new Lazy<ISearchParameterDefinitionManager>(() => Definitions), Options.Create(new CoreFeatureConfiguration())),
                     _factory,
                     Substitute.For<ISqlRetryService>(),
                     Options.Create(new SqlServerDataStoreConfiguration()),
                     configuration,
-                    _schema,
+                    new ScopedCache<SchemaInformation>(new SchemaVersionCache(Substitute.For<ISqlConnectionBuilder>(), Options.Create(new SqlServerDataStoreConfiguration()), _schema, NullLogger<SchemaVersionCache>.Instance), requestContextAccessor),
                     requestContextAccessor,
                     Substitute.For<ICompressedRawResourceConverter>(),
                     Substitute.For<ISqlQueryHashCalculator>(),
@@ -629,7 +629,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = _classificationEnabled }),
                     NullLogger<SqlServerSearchService>.Instance);
                 var method = typeof(SqlServerSearchService).GetMethod("CreateDefaultSearchExpression", BindingFlags.Instance | BindingFlags.NonPublic);
-                return (SqlRootExpression)method.Invoke(service, new object[] { expression, new SqlSearchOptions(CreateOptions()) });
+                return (SqlRootExpression)method.Invoke(service, new object[] { expression, new SqlSearchOptions(CreateOptions()) { SchemaInformation = _schema } });
             }
 
             internal SqlCommand Generate(string url, bool instant, bool containment = false, bool scalar = false)

@@ -112,7 +112,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
             var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
             var sortRewriter = new SortRewriter(_queryGeneratorFactory);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(_model, _schemaInformation, () => Substitute.For<ISearchParameterDefinitionManager>());
+            var partitionEliminationRewriter = new PartitionEliminationRewriter(_model, () => Substitute.For<ISearchParameterDefinitionManager>());
             var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
@@ -138,7 +138,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _sqlRetryService,
                 Options.Create(config),
                 fhirConfig,
-                _schemaInformation,
+                new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(_schemaInformation), _requestContextAccessor),
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
@@ -734,7 +734,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             searchParameterDefinitionManager.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType)
                 .Returns(SearchParameterInfo.ResourceTypeSearchParameter);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, _schemaInformation, () => searchParameterDefinitionManager);
+            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, () => searchParameterDefinitionManager);
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
                 new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
                 new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
@@ -758,7 +758,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _sqlRetryService,
                 Options.Create(new SqlServerDataStoreConfiguration { CommandTimeout = TimeSpan.FromSeconds(30) }),
                 new FhirSqlServerConfiguration(),
-                _schemaInformation,
+                new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(_schemaInformation), _requestContextAccessor),
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
@@ -849,7 +849,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sortRewriter = new SortRewriter(queryGeneratorFactory);
             var model = Substitute.For<ISqlServerFhirModel>();
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
+            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, () => Substitute.For<ISearchParameterDefinitionManager>());
             var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
@@ -878,7 +878,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     _sqlRetryService,
                     Options.Create(new SqlServerDataStoreConfiguration()),
                     new FhirSqlServerConfiguration(),
-                    schemaInfo,
+                    new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(schemaInfo), _requestContextAccessor),
                     _requestContextAccessor,
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
@@ -903,7 +903,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sortRewriter = new SortRewriter(queryGeneratorFactory);
             var model = Substitute.For<ISqlServerFhirModel>();
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
+            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, () => Substitute.For<ISearchParameterDefinitionManager>());
             var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
@@ -932,7 +932,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     null,
                     Options.Create(new SqlServerDataStoreConfiguration()),
                     new FhirSqlServerConfiguration(),
-                    schemaInfo,
+                    new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(schemaInfo), _requestContextAccessor),
                     _requestContextAccessor,
                     _compressedRawResourceConverter,
                     _queryHashCalculator,
@@ -957,7 +957,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sortRewriter = new SortRewriter(queryGeneratorFactory);
             var model = Substitute.For<ISqlServerFhirModel>();
             var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
+            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, () => Substitute.For<ISearchParameterDefinitionManager>());
             var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(

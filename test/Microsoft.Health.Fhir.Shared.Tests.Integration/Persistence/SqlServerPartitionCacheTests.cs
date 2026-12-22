@@ -8,13 +8,17 @@ using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
+using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Fhir.SqlServer.Features.Partitions;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
+using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
 
@@ -33,6 +37,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         private const string TextParameterId = "Test.Partition.Text";
         private const string CrossDatabaseQueriesUnavailable = "Cross-database queries aren't enabled on this SQL server.";
 
+        private readonly PartitionDatabases _databases;
         private readonly ISqlConnectionBuilder _connectionBuilder;
         private readonly SqlPartitionInfo _alpha;
         private readonly SqlPartitionInfo _beta;
@@ -40,6 +45,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
         public SqlServerPartitionCacheTests(PartitionDatabases databases)
         {
+            _databases = databases;
             _connectionBuilder = databases.ConnectionBuilder;
             _alpha = databases.Alpha;
             _beta = databases.Beta;
@@ -145,6 +151,42 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             Assert.False(beta.Contains("http://alpha/skewed"));
         }
 
+        [Fact]
+        public async Task GivenTheApplicationDatabaseAsAPartition_WhenItsSchemaVersionChanges_ThenTheSupportedCompletedVersionIsReadAndRefreshedAfterThePollingInterval()
+        {
+            // Uses the application database through a database-qualified name, which is allowed without cross-database queries.
+            var time = new FakeTimeProvider();
+            var options = new SqlServerDataStoreConfiguration();
+            var cache = new SchemaVersionCache(_connectionBuilder, Options.Create(options), new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max), NullLogger<SchemaVersionCache>.Instance, time);
+
+            // Only completed versions this build supports count, so the partition is below the minimum and unavailable.
+            await _databases.ExecuteInApplicationDatabaseAsync(
+                $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min - 1}, 'completed'), ({SchemaVersionConstants.Max}, 'started'), ({SchemaVersionConstants.Max + 1}, 'completed')");
+            Assert.Throws<ServiceUnavailableException>(() => cache.Get(_databases.Application));
+
+            // A failed load isn't cached, so the next request reads the version again.
+            await _databases.ExecuteInApplicationDatabaseAsync($"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min}, 'complete')");
+            Assert.Equal(SchemaVersionConstants.Min, (await cache.GetAsync(_databases.Application)).Current);
+
+            // An upgrade is picked up once the shared schema job's polling interval has passed.
+            await _databases.ExecuteInApplicationDatabaseAsync($"UPDATE dbo.SchemaVersion SET Status = 'completed' WHERE Version = {SchemaVersionConstants.Max}");
+            Assert.Equal(SchemaVersionConstants.Min, cache.Get(_databases.Application).Current);
+            time.Advance(TimeSpan.FromSeconds(options.SchemaOptions.JobPollingFrequencyInSeconds));
+            Assert.Equal(SchemaVersionConstants.Max, cache.Get(_databases.Application).Current);
+        }
+
+        [Fact]
+        public async Task GivenPartitionsOnDifferentSchemaVersions_WhenLoaded_ThenEachPartitionGetsItsOwnVersionAndOnlyAnUnsupportedOneIsUnavailable()
+        {
+            Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
+            var applicationSchema = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max };
+            var cache = new SchemaVersionCache(_connectionBuilder, Options.Create(new SqlServerDataStoreConfiguration()), applicationSchema, NullLogger<SchemaVersionCache>.Instance);
+
+            Assert.Equal(SchemaVersionConstants.Min, (await cache.GetAsync(_alpha)).Current);
+            await Assert.ThrowsAsync<ServiceUnavailableException>(async () => await cache.GetAsync(_beta));
+            Assert.Same(applicationSchema, cache.Get(null));
+        }
+
         private SkewedSearchParameterCache CreateSkewedSearchParameterCache(double skewThreshold) =>
             new(
                 _connectionBuilder,
@@ -153,7 +195,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 NullLogger<SkewedSearchParameterCache>.Instance);
 
         /// <summary>
-        /// Creates an application database and two partition databases once for the class (each test reads them only),
+        /// Creates an application database and two partition databases once for the class (tests only read them, except one that changes the application database's dbo.SchemaVersion),
         /// keeping the number of databases low on Azure SQL in CI.
         /// </summary>
         public sealed class PartitionDatabases : IAsyncLifetime
@@ -164,6 +206,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             private readonly string _betaDatabase = NewDatabaseName("beta");
 
             public ISqlConnectionBuilder ConnectionBuilder { get; private set; }
+
+            /// <summary>
+            /// The application database as a partition, read through database-qualified names without a cross-database query.
+            /// </summary>
+            public SqlPartitionInfo Application { get; private set; }
 
             public SqlPartitionInfo Alpha { get; private set; }
 
@@ -177,6 +224,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 ConnectionBuilder = new DefaultSqlConnectionBuilder(
                     Options.Create(new SqlServerDataStoreConfiguration { ConnectionString = GetConnectionString(_applicationDatabase) }),
                     SqlConfigurableRetryFactory.CreateNoneRetryProvider());
+                Application = new SqlPartitionInfo { Id = "application", Database = _applicationDatabase };
 
                 try
                 {
@@ -205,6 +253,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 }
             }
 
+            /// <summary>
+            /// Changes the application database's <c>dbo.SchemaVersion</c>, which only the schema version test reads.
+            /// </summary>
+            /// <param name="sql">The statement to run.</param>
+            /// <returns>A task that completes when the statement has run.</returns>
+            public Task ExecuteInApplicationDatabaseAsync(string sql) => ExecuteAsync(_applicationDatabase, sql);
+
             private static string NewDatabaseName(string partition) => $"PartitionCache_{partition}_{Guid.NewGuid():N}";
 
             private string GetConnectionString(string database) =>
@@ -232,6 +287,15 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                     $"(4, 'http://{name}/no-skew'), (5, 'http://{name}/reference-type-filtered')";
                 await ExecuteAsync(database, statsProperties);
                 await ExecuteAsync(database, searchParams);
+
+                // Alpha is on the minimum supported version with an upgrade in progress; beta is below it. The application's rows are added by its test.
+                string schemaVersions = parameterValue switch
+                {
+                    1 => $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min}, 'completed'), ({SchemaVersionConstants.Max}, 'started')",
+                    2 => $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min - 1}, 'completed')",
+                    _ => string.Empty,
+                };
+                await ExecuteAsync(database, "CREATE TABLE dbo.SchemaVersion (Version int PRIMARY KEY, Status varchar(10)); " + schemaVersions);
 
                 if (parameterValue.HasValue)
                 {

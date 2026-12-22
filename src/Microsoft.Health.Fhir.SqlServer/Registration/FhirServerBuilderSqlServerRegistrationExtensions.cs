@@ -138,6 +138,7 @@ namespace Microsoft.Extensions.DependencyInjection
             services.AddPartitionCache<DatabaseParameterCache, DatabaseParameters>();
             services.AddPartitionCache<ResourceSearchParamStatsCache, ExistingResourceSearchParamStats>();
             services.AddPartitionCache<SkewedSearchParameterCache, SkewedSearchParameters>();
+            services.AddPartitionCache<SchemaVersionCache, SchemaInformation>();
 
             AddSqlServerTableRowParameterGenerators(services);
 

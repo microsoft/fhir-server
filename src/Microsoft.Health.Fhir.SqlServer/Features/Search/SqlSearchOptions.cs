@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.SqlServer.Features.Schema;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
@@ -42,6 +43,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         /// include, chained or _has CTEs without compartment authorization.
         /// </summary>
         public bool IsSmartCompartmentSearch { get; internal set; }
+
+        /// <summary>
+        /// The schema of the partition database this search runs against, resolved once when the search starts.
+        /// </summary>
+        public SchemaInformation SchemaInformation { get; internal set; }
 
         /// <summary>
         /// Performs a shallow clone of this instance
