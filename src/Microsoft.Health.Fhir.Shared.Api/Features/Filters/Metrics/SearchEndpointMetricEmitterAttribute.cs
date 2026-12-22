@@ -10,7 +10,9 @@ using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Primitives;
+using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Logging.Metrics;
 using Microsoft.Health.Fhir.Core.Models;
 
@@ -24,7 +26,9 @@ namespace Microsoft.Health.Fhir.Api.Features.Filters.Metrics
 
         public SearchEndpointMetricEmitterAttribute(
             ISearchMetricHandler metricHandler,
-            ILogger<SearchEndpointMetricEmitterAttribute> logger)
+            ILogger<SearchEndpointMetricEmitterAttribute> logger,
+            RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor)
+            : base(fhirRequestContextAccessor)
         {
             EnsureArg.IsNotNull(metricHandler, nameof(metricHandler));
             EnsureArg.IsNotNull(logger, nameof(logger));
@@ -33,7 +37,7 @@ namespace Microsoft.Health.Fhir.Api.Features.Filters.Metrics
             _logger = logger;
         }
 
-        // Under the scope of bundle requests, this methid is not called and no nested metrics are emitted.
+        // Not invoked for bundle entries; see BaseEndpointMetricEmitterAttribute.
         public override void EmitMetricOnActionExecuted(ActionExecutedContext context, ActionExecutedStatistics statistics)
         {
             SearchComplexity complexity = DetermineComplexity(context, _logger);

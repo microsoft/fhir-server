@@ -3,6 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
@@ -11,7 +12,11 @@ using Microsoft.AspNetCore.Mvc.Abstractions;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Primitives;
+using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Api.Features.Filters.Metrics;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Persistence.Orchestration;
 using Microsoft.Health.Fhir.Core.Logging.Metrics;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -25,36 +30,70 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Filters.Metrics
     [Trait(Traits.Category, Categories.Operations)]
     public sealed class MetricEmitterAttributeTests
     {
-        [Fact]
-        public async Task SearchEndpointMetricEmitterAttribute_WhenCalled_EmittsMetrics()
+        [Theory]
+        [InlineData(null, 1)]
+        [InlineData(BundleProcessingLogic.Sequential, 0)]
+        [InlineData(BundleProcessingLogic.Parallel, 0)]
+        public async Task SearchEndpointMetricEmitterAttribute_WhenCalled_EmitsMetricsOnlyOutsideBundles(BundleProcessingLogic? bundleLogic, int expectedCalls)
         {
             ISearchMetricHandler metricHandler = Substitute.For<ISearchMetricHandler>();
-            metricHandler.EmitLatency(Arg.Any<SearchMetricNotification>());
-
             var attribute = new SearchEndpointMetricEmitterAttribute(
                 metricHandler,
-                NullLogger<SearchEndpointMetricEmitterAttribute>.Instance);
+                NullLogger<SearchEndpointMetricEmitterAttribute>.Instance,
+                CreateAccessor(bundleLogic));
 
             attribute.OnActionExecuting(null);
-            await Task.Delay(100);
+            await Task.Delay(10);
             attribute.OnActionExecuted(null);
 
-            metricHandler.Received(1).EmitLatency(Arg.Any<SearchMetricNotification>());
+            metricHandler.Received(expectedCalls).EmitLatency(Arg.Any<SearchMetricNotification>());
+        }
+
+        [Theory]
+        [InlineData(null, 1)]
+        [InlineData(BundleProcessingLogic.Sequential, 0)]
+        [InlineData(BundleProcessingLogic.Parallel, 0)]
+        public async Task CrudEndpointMetricEmitterAttribute_WhenCalled_EmitsMetricsOnlyOutsideBundles(BundleProcessingLogic? bundleLogic, int expectedCalls)
+        {
+            ICrudMetricHandler metricHandler = Substitute.For<ICrudMetricHandler>();
+            var attribute = new CrudEndpointMetricEmitterAttribute(metricHandler, CreateAccessor(bundleLogic));
+
+            attribute.OnActionExecuting(null);
+            await Task.Delay(10);
+            attribute.OnActionExecuted(null);
+
+            metricHandler.Received(expectedCalls).EmitLatency(Arg.Any<CrudMetricNotification>());
         }
 
         [Fact]
-        public async Task CrudEndpointMetricEmitterAttribute_WhenCalled_EmittsMetrics()
+        public void CrudEndpointMetricEmitterAttribute_GivenForgedBundleHeaderWithoutRequestContextProperty_EmitsMetric()
         {
             ICrudMetricHandler metricHandler = Substitute.For<ICrudMetricHandler>();
-            metricHandler.EmitLatency(Arg.Any<CrudMetricNotification>());
-
-            var attribute = new CrudEndpointMetricEmitterAttribute(metricHandler);
+            var attribute = new CrudEndpointMetricEmitterAttribute(metricHandler, CreateAccessor(null));
+            var httpContext = new DefaultHttpContext();
+            httpContext.Request.Headers["x-bundle-internal-request-execution-context"] = "forged";
+            var actionContext = new ActionContext(httpContext, new RouteData(), new ActionDescriptor());
+            var context = new ActionExecutedContext(actionContext, new List<IFilterMetadata>(), controller: null);
 
             attribute.OnActionExecuting(null);
-            await Task.Delay(100);
-            attribute.OnActionExecuted(null);
+            attribute.OnActionExecuted(context);
 
             metricHandler.Received(1).EmitLatency(Arg.Any<CrudMetricNotification>());
+        }
+
+        private static RequestContextAccessor<IFhirRequestContext> CreateAccessor(BundleProcessingLogic? bundleLogic)
+        {
+            var requestContext = new FhirRequestContext("GET", "https://localhost/Patient", "https://localhost", Guid.NewGuid().ToString(), new Dictionary<string, StringValues>(), new Dictionary<string, StringValues>());
+            if (bundleLogic.HasValue)
+            {
+                requestContext.Properties.Add(
+                    BundleOrchestratorNamingConventions.HttpBundleInnerRequestExecutionContext,
+                    new BundleResourceContext(Hl7.Fhir.Model.Bundle.BundleType.Batch, bundleLogic.Value, Hl7.Fhir.Model.Bundle.HTTPVerb.PUT, Guid.NewGuid().ToString(), Guid.NewGuid()));
+            }
+
+            var accessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
+            accessor.RequestContext.Returns(requestContext);
+            return accessor;
         }
 
         [Theory]
