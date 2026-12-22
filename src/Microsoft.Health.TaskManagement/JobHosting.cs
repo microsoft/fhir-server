@@ -75,7 +75,7 @@ namespace Microsoft.Health.JobManagement
             IReadOnlyList<string> partitions = _partitionProvider.PartitionIds;
             if (partitions.Count == 0)
             {
-                throw new InvalidOperationException("Job hosting requires at least one partition.");
+                partitions = new string[] { null };
             }
 
             var workers = new List<Worker>();
