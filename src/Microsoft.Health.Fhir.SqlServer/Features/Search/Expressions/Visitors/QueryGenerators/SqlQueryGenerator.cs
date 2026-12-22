@@ -35,15 +35,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         // In the case of input search parameter being too complex, there is a possibility of a stack overflow.
         // Stack overflow exceptions cannot be caught in .NET and will abort the process. For that reason, we enforce this stack depth limit.
         private const int _stackOverflowLimiter = 100;
-        private int _stackDepth = 0;
-
+        private int _stackDepth;
+        private const int _maxTableExpressionCountLimitForExists = 5;
         private const string _joinShift = "     ";
+        private const string _referenceSourceTableAlias = "refSource";
+        private const string _referenceTargetResourceTableAlias = "refTarget";
         internal const string ParametersHashStart = "/* HASH ";
         internal const string ParametersHashEnd = " */";
 
         private string _cteMainSelect; // This is represents the CTE that is the main selector for use with includes
         private List<string> _includeCteIds;
-        private Dictionary<string, List<string>> _includeLimitCtesByResourceType; // ctes of each include value, by their resource type
+        private readonly Dictionary<string, List<string>> _includeLimitCtesByResourceType = new(); // ctes of each include value, by their resource type
 
         // Include:iterate may be applied on results from multiple ctes
         private List<string> _includeFromCteIds;
@@ -61,21 +63,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private int _lastNormalPredecessorIndex = -1;
         private SqlRootExpression _rootExpression;
         private readonly SchemaInformation _schemaInfo;
-        private bool _sortVisited = false;
-        private bool _unionVisited = false;
-        private bool _smartV2UnionVisited = false;
+        private bool _sortVisited;
+        private bool _unionVisited;
+        private bool _smartV2UnionVisited;
         private int _unionAggregateCTEIndex = -1; // the index of the CTE that aggregates all union results
-        private bool _firstChainAfterUnionVisited = false;
+        private bool _firstChainAfterUnionVisited;
         private int _lastChainAfterUnionPredecessorIndex = -1;
-        private bool _lastChainAfterUnionJoinOnTarget = false;
-        private HashSet<int> _cteToLimit = new HashSet<int>();
-        private bool _hasIdentifier = false;
-        private int _searchParamCount = 0;
-        private bool previousSqlQueryGeneratorFailure = false;
-        private int maxTableExpressionCountLimitForExists = 5;
-        private bool _reuseQueryPlans;
-        private bool _isAsyncOperation;
-        private readonly HashSet<short> _searchParamIds = new();
+        private bool _lastChainAfterUnionJoinOnTarget;
+        private bool _hasIdentifier;
+        private int _searchParamCount;
+        private readonly bool _previousSqlQueryGeneratorFailure;
+        private readonly bool _reuseQueryPlans;
+        private readonly bool _isAsyncOperation;
         private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
         private readonly bool _enableChainSourceDeduplication;
         private readonly HashSet<int> _chainTableExpressionIndexes = new();
@@ -109,14 +108,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _isAsyncOperation = isAsyncOperation;
             _enableChainSourceDeduplication = enableChainSourceDeduplication;
             _logger = logger ?? NullLogger.Instance;
-
-            if (sqlException?.Number == SqlErrorCodes.QueryProcessorNoQueryPlan)
-            {
-                previousSqlQueryGeneratorFailure = true;
-            }
+            _previousSqlQueryGeneratorFailure = sqlException?.Number == SqlErrorCodes.QueryProcessorNoQueryPlan;
         }
 
-        public HashSet<short> SearchParamIds => _searchParamIds;
+        public HashSet<short> SearchParamIds { get; } = new();
 
         public IndentedStringBuilder StringBuilder { get; }
 
@@ -124,9 +119,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public ISqlServerFhirModel Model { get; }
 
+        private bool HasIncludeExpressions => _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
+
         public override object VisitSqlRoot(SqlRootExpression expression, SearchOptions context)
         {
-            if (!(context is SearchOptions searchOptions))
+            if (context is null)
             {
                 throw new ArgumentException($"Argument should be of type {nameof(SearchOptions)}", nameof(context));
             }
@@ -159,6 +156,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
 
                 bool isIncludesCount = IsIncludesCount(context);
+                var isSortValueNeeded = IsSortValueNeeded(context);
 
                 // Union expressions must be executed first than all other expressions. The overral idea is that Union All expressions will
                 // filter the highest group of records, and the following expressions will be executed on top of this group of records.
@@ -166,27 +164,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (!isIncludesCount)
                 {
                     StringBuilder.Append("DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int");
-                }
-
-                var isSortValueNeeded = IsSortValueNeeded(context);
-                if (!isIncludesCount && isSortValueNeeded)
-                {
-                    var sortContext = GetSortRelatedDetails(context);
-                    var dbType = sortContext.SortColumnName.Metadata.SqlDbType;
-                    var typeStr = dbType.ToString().ToLowerInvariant();
-                    StringBuilder.Append($", SortValue {typeStr}");
-                    if (dbType != System.Data.SqlDbType.DateTime2 && dbType != System.Data.SqlDbType.DateTime) // we support only date time and short string
+                    if (isSortValueNeeded)
                     {
-                        StringBuilder.Append($"({sortContext.SortColumnName.Metadata.MaxLength})");
+                        var sortContext = GetSortRelatedDetails(context);
+                        var dbType = sortContext.SortColumnName.Metadata.SqlDbType;
+                        var typeStr = dbType.ToString().ToLowerInvariant();
+                        StringBuilder.Append($", SortValue {typeStr}");
+                        if (dbType != System.Data.SqlDbType.DateTime2 && dbType != System.Data.SqlDbType.DateTime) // we support only date time and short string
+                        {
+                            StringBuilder.Append($"({sortContext.SortColumnName.Metadata.MaxLength})");
+                        }
                     }
-                }
 
-                if (!isIncludesCount)
-                {
                     StringBuilder.AppendLine(")");
                 }
 
-                bool hasIncludeExpressions = expression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
                 bool hasSmartV2UnionExpressionInTheSet = expression.SearchParamTableExpressions.Any(t => t.HasSmartV2UnionExpression());
 
                 // Find number of union expressions
@@ -208,11 +200,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                             var parametersBeforeSmartScopesAreApplied = Parameters.ParametersToHash;
                             AppendSmartNewSetOfUnionAllTableExpressions(context, unionExpression, false);
 
-                            if (hasIncludeExpressions)
+                            if (HasIncludeExpressions)
                             {
                                 // For include and revinclude searches we need to mark the parameters added during smart scope union as smart scope parameters
                                 // As we are going to use these parameters to generate a hash for the include filtered data table
-                                MarkNewParametersAsSmartScopeParameter(parametersBeforeSmartScopesAreApplied.ToHashSet());
+                                MarkNewParametersAsSmartScopeParameter(parametersBeforeSmartScopesAreApplied);
                             }
                         }
                         else
@@ -224,7 +216,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         if ((!hasSmartV2UnionExpressionInTheSet && allOtherRemainingExpressions != null) || (hasSmartV2UnionExpressionInTheSet && allOtherRemainingExpressions != null && numberOfUnionExpressions == 0))
                         {
                             StringBuilder.AppendLine(", ");
-                            AppendNewTableExpression(sb, allOtherRemainingExpressions, ++_tableExpressionCounter, context);
+                            AppendNewTableExpression(allOtherRemainingExpressions, context);
                             _unionAggregateCTEIndex = _tableExpressionCounter;
                         }
                     }
@@ -262,7 +254,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                             visitedInclude = true;
                         }
 
-                        AppendNewTableExpression(sb, tableExpression, ++_tableExpressionCounter, context);
+                        AppendNewTableExpression(tableExpression, context);
                     }
                 });
 
@@ -274,7 +266,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 hasParametersHash = AddParametersHash(); // for include and rev-include we already added hash for all filtering conditions to the filter query
             }
-            else if (visitedInclude && _smartV2UnionVisited)
+            else if (_smartV2UnionVisited)
             {
                 hasParametersHash = AddParametersHash(true); // for include and rev-include with smart v2 scopes with search parameters add the hash
             }
@@ -292,7 +284,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _queryShapePositions.Add((StringBuilder.Length, false));
             }
 
-            if (searchOptions.CountOnly)
+            if (context.CountOnly)
             {
                 if (expression.SearchParamTableExpressions.Count > 0)
                 {
@@ -399,12 +391,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     AppendDeletedClause(delimitedClause, context.ResourceVersionTypes);
                 }
 
-                if (!searchOptions.CountOnly)
+                if (!context.CountOnly)
                 {
                     var orderTableAlias = "t";
                     StringBuilder.Append(") AS ").Append(orderTableAlias).Append(" ORDER BY ");
 
-                    var hasIncludes = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
+                    var hasIncludes = HasIncludeExpressions;
 
                     if (hasIncludes)
                     {
@@ -412,9 +404,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.Append("IsMatch DESC, ");
                     }
 
-                    if (IsPrimaryKeySort(searchOptions))
+                    if (IsPrimaryKeySort(context))
                     {
-                        StringBuilder.AppendDelimited(", ", searchOptions.Sort, (sb, sort) =>
+                        StringBuilder.AppendDelimited(", ", context.Sort, (sb, sort) =>
                         {
                             Column column = sort.searchParameterInfo.Name switch
                             {
@@ -446,7 +438,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                         StringBuilder.AppendLine();
                     }
-                    else if (IsSortValueNeeded(searchOptions) && !context.IsIncludesOperation)
+                    else if (IsSortValueNeeded(context) && !context.IsIncludesOperation)
                     {
                         if (hasIncludes)
                         {
@@ -463,7 +455,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         }
 
                         StringBuilder
-                            .Append(searchOptions.Sort[0].sortOrder == SortOrder.Ascending ? "ASC" : "DESC").Append(", ")
+                            .Append(context.Sort[0].sortOrder == SortOrder.Ascending ? "ASC" : "DESC").Append(", ")
                             .Append(VLatest.Resource.ResourceTypeId, orderTableAlias).Append(" ASC, ")
                             .Append(VLatest.Resource.ResourceSurrogateId, orderTableAlias).AppendLine(" ASC ");
                     }
@@ -532,7 +524,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         {
             foreach (var searchParamId in Parameters.SearchParamIds)
             {
-                _searchParamIds.Add(searchParamId);
+                SearchParamIds.Add(searchParamId);
             }
 
             bool hasParametersHash = Parameters.HasParametersToHash && !_reuseQueryPlans;
@@ -573,21 +565,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         /// Marks parameters that were added after a specific point in time as SMART scope parameters.
         /// </summary>
         /// <param name="parametersBefore">The set of parameters that existed before the operation.</param>
-        /// <returns>List of new parameters that were added and marked as SMART scope parameters.</returns>
-        private List<SqlParameter> MarkNewParametersAsSmartScopeParameter(HashSet<SqlParameter> parametersBefore)
+        private void MarkNewParametersAsSmartScopeParameter(IReadOnlyCollection<SqlParameter> parametersBefore)
         {
-            var parametersAfter = new HashSet<SqlParameter>(Parameters.ParametersToHash);
-            var newParameters = parametersAfter.Except(parametersBefore).ToList();
-
-            if (newParameters.Any())
+            foreach (var param in Parameters.ParametersToHash.Except(parametersBefore))
             {
-                foreach (var param in newParameters)
-                {
-                    Parameters.MarkAsSmartScopeParameter(param);
-                }
+                Parameters.MarkAsSmartScopeParameter(param);
             }
-
-            return newParameters;
         }
 
         private static string TableExpressionName(int id) => "cte" + id;
@@ -603,9 +586,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 {
                     throw new SearchParameterTooComplexException();
                 }
-
-                const string referenceSourceTableAlias = "refSource";
-                const string referenceTargetResourceTableAlias = "refTarget";
 
                 if (searchParamTableExpression.ChainLevel > 0)
                 {
@@ -641,11 +621,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         break;
 
                     case SearchParamTableExpressionKind.Chain:
-                        HandleTableKindChain(searchParamTableExpression, context, referenceSourceTableAlias, referenceTargetResourceTableAlias);
+                        HandleTableKindChain(searchParamTableExpression, context);
                         break;
 
                     case SearchParamTableExpressionKind.Include:
-                        HandleTableKindInclude(searchParamTableExpression, context, referenceSourceTableAlias, referenceTargetResourceTableAlias);
+                        HandleTableKindInclude(searchParamTableExpression, context);
                         break;
 
                     case SearchParamTableExpressionKind.IncludeLimit:
@@ -657,11 +637,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         break;
 
                     case SearchParamTableExpressionKind.Sort:
-                        HandleTableKindSort(searchParamTableExpression, context);
-                        break;
-
                     case SearchParamTableExpressionKind.SortWithFilter:
-                        HandleTableKindSortWithFilter(searchParamTableExpression, context);
+                        HandleTableKindSort(searchParamTableExpression, context);
                         break;
 
                     case SearchParamTableExpressionKind.Union:
@@ -683,7 +660,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private void HandleParamTableUnion(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var specialCaseTableName = searchParamTableExpression.QueryGenerator.Table;
-            StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+            AppendNextCteHeader();
 
             using (StringBuilder.Indent())
             {
@@ -815,13 +792,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     _lastChainAfterUnionJoinOnTarget = joinOnChainTarget;
                 }
 
-                StringBuilder.Append("SELECT T1, Sid1, ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
-                    .Append("FROM ").AppendLine(specialCaseTableName)
-                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
-                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(joinOnChainTarget ? "T2" : "T1")
-                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine(joinOnChainTarget ? "Sid2" : "Sid1");
+                AppendSelectAsChainTargetJoinedTo(specialCaseTableName, predecessorIndex, joinOnChainTarget);
 
                 // Every CTE emitted here exposes the chain target as T2/Sid2, so the remaining inner joins bind on T2/Sid2.
                 _firstChainAfterUnionVisited = true;
@@ -845,13 +816,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     _lastChainAfterUnionJoinOnTarget = true;
                 }
 
-                StringBuilder.Append("SELECT T1, Sid1, ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
-                    .Append("FROM ").AppendLine(searchParamTableExpression.QueryGenerator.Table)
-                    .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
-                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append("T2")
-                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine("Sid2");
+                AppendSelectAsChainTargetJoinedTo(searchParamTableExpression.QueryGenerator.Table, predecessorIndex, joinOnChainTarget: true);
             }
 
             if (UseAppendWithJoin()
@@ -872,13 +837,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // For smart request when we have union of all scopes ANDed with their respective search parameters
                 // Like (ResourceType = x and searchParam1 = foo) Intersect (ResourceType = x and searchParam2 = doo) UNION (ResourceType = y and searchParam3 = goo) Intersect (ResourceType = y and searchParam4 = woo)
                 // To get the intersection we need to AppendIntersectionWithPredecessor
-                if (searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !UseAppendWithJoin())
+                // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
+                if (searchParamTableExpression.ChainLevel == 0 && !IsInSortMode(context) && !UseAppendWithJoin() && !context.SkipAppendIntersectionWithPredecessor)
                 {
-                    if (!context.SkipAppendIntersectionWithPredecessor)
-                    {
-                        // if chainLevel > 0 or if in sort mode or if we need to simplify the query, the intersection is already handled in a JOIN
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
-                    }
+                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, predecessorIndexOverride: level0PredecessorIndex);
                 }
 
                 if (searchParamTableExpression.Predicate != null)
@@ -890,50 +852,44 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
+        private void AppendSelectAsChainTargetJoinedTo(Table table, int predecessorIndex, bool joinOnChainTarget)
+        {
+            StringBuilder.Append("SELECT T1, Sid1, ")
+                .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
+                .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
+                .Append("FROM ").AppendLine(table)
+                .Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
+                .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(joinOnChainTarget ? "T2" : "T1")
+                .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").AppendLine(joinOnChainTarget ? "Sid2" : "Sid1");
+        }
+
         private void HandleTableKindAll(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+
+            StringBuilder.Append("SELECT ")
+                .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
+                .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
+                .Append("FROM ").AppendLine(VLatest.Resource);
 
             // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
             // where all data is aggregated.
             if (_unionVisited && predecessorIndex > 0 && searchParamTableExpression.ChainLevel == 0)
             {
                 var cte = TableExpressionName(predecessorIndex);
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1") // SELECT and FROM can be on same line only for singe line statements
-                    .Append("FROM ").AppendLine(VLatest.Resource)
-                    .Append(_joinShift).Append("JOIN ").Append(cte)
+                StringBuilder.Append(_joinShift).Append("JOIN ").Append(cte)
                     .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, null).Append(" = ").Append(cte).Append(".T1")
                     .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" = ").Append(cte).AppendLine(".Sid1");
-
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
-                {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes);
-                    AppendDeletedClause(delimited, context.ResourceVersionTypes);
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
-                    }
-                }
             }
-            else
-            {
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
-                    .Append("FROM ").AppendLine(VLatest.Resource);
 
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
+            using (var delimited = StringBuilder.BeginDelimitedWhereClause())
+            {
+                AppendHistoryClause(delimited, context.ResourceVersionTypes);
+                AppendDeletedClause(delimited, context.ResourceVersionTypes);
+                if (searchParamTableExpression.Predicate != null)
                 {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes);
-                    AppendDeletedClause(delimited, context.ResourceVersionTypes);
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
-                    }
+                    delimited.BeginDelimitedElement();
+                    searchParamTableExpression.Predicate.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext());
                 }
             }
         }
@@ -976,7 +932,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             var sortExpression = IsSortValueNeeded(context) ? $"{tableExpressionName}.SortValue" : null;
 
-            bool hasIncludeExpression = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
+            bool hasIncludeExpression = HasIncludeExpressions;
 
             IndentedStringBuilder.IndentedScope indentedScope = default;
             if (hasIncludeExpression)
@@ -992,12 +948,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             // Everything in the top expression is considered a match
-            const string selectStatement = "SELECT DISTINCT";
-
             // Normal searches fetch one extra match to detect the next page. When replaying a page for
             // $includes, select only the matches actually returned so references from that extra match are excluded.
             var matchPageSize = IncludesContinuationToken.FromString(context.IncludesContinuationToken)?.MatchPageSize;
-            StringBuilder.Append(selectStatement).Append(" TOP (").Append(Parameters.AddParameter(matchPageSize ?? context.MaxItemCount + 1, includeInHash: false)).Append(") T1, Sid1, 1 AS IsMatch, 0 AS IsPartial ")
+            StringBuilder.Append("SELECT DISTINCT TOP (").Append(Parameters.AddParameter(matchPageSize ?? context.MaxItemCount + 1, includeInHash: false)).Append(") T1, Sid1, 1 AS IsMatch, 0 AS IsPartial ")
                 .AppendLine(sortExpression == null ? string.Empty : $", {sortExpression}")
                 .Append("FROM ").AppendLine(tableExpressionName);
 
@@ -1040,18 +994,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private void HandleTableKindChain(
-            SearchParamTableExpression searchParamTableExpression,
-            SearchOptions context,
-            string referenceSourceTableAlias,
-            string referenceTargetResourceTableAlias)
+        private void HandleTableKindChain(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var chainedExpression = (SqlChainLinkExpression)searchParamTableExpression.Predicate;
             StringBuilder.Append("SELECT ");
             if (searchParamTableExpression.ChainLevel == 1)
             {
-                StringBuilder.Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed ? "T2" : "T1").Append(", ");
-                StringBuilder.Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, referenceSourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed ? "Sid2" : "Sid1").Append(", ");
+                StringBuilder.Append(VLatest.ReferenceSearchParam.ResourceTypeId, _referenceSourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed ? "T2" : "T1").Append(", ");
+                StringBuilder.Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, _referenceSourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed ? "Sid2" : "Sid1").Append(", ");
             }
             else
             {
@@ -1059,12 +1009,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             StringBuilder
-                .Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed && searchParamTableExpression.ChainLevel > 1 ? referenceSourceTableAlias : referenceTargetResourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed && searchParamTableExpression.ChainLevel == 1 ? "T1, " : "T2, ")
-                .Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed && searchParamTableExpression.ChainLevel > 1 ? referenceSourceTableAlias : referenceTargetResourceTableAlias).Append(" AS ").AppendLine(chainedExpression.Reversed && searchParamTableExpression.ChainLevel == 1 ? "Sid1 " : "Sid2 ")
-                .Append("FROM ").Append(VLatest.ReferenceSearchParam).Append(' ').AppendLine(referenceSourceTableAlias)
-                .Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(referenceTargetResourceTableAlias)
-                .Append(" ON ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, referenceTargetResourceTableAlias)
-                .Append(" AND ").Append(VLatest.ReferenceSearchParam.ReferenceResourceId, referenceSourceTableAlias).Append(" = ").AppendLine(VLatest.Resource.ResourceId, referenceTargetResourceTableAlias);
+                .Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed && searchParamTableExpression.ChainLevel > 1 ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias).Append(" AS ").Append(chainedExpression.Reversed && searchParamTableExpression.ChainLevel == 1 ? "T1, " : "T2, ")
+                .Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed && searchParamTableExpression.ChainLevel > 1 ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias).Append(" AS ").AppendLine(chainedExpression.Reversed && searchParamTableExpression.ChainLevel == 1 ? "Sid1 " : "Sid2 ")
+                .Append("FROM ").Append(VLatest.ReferenceSearchParam).Append(' ').AppendLine(_referenceSourceTableAlias)
+                .Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(_referenceTargetResourceTableAlias)
+                .Append(" ON ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, _referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, _referenceTargetResourceTableAlias)
+                .Append(" AND ").Append(VLatest.ReferenceSearchParam.ReferenceResourceId, _referenceSourceTableAlias).Append(" = ").AppendLine(VLatest.Resource.ResourceId, _referenceTargetResourceTableAlias);
 
             // For reverse chaining, if there is a parameter on the _id search parameter, we need another join to get the resource ID of the reference source (all we have is the surrogate ID at this point)
             bool expressionOnTargetHandledBySecondJoin = chainedExpression.ExpressionOnTarget != null && chainedExpression.Reversed && chainedExpression.ExpressionOnTarget.AcceptVisitor(ExpressionContainsParameterVisitor.Instance, SearchParameterNames.Id);
@@ -1072,8 +1022,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 const string referenceSourceResourceTableAlias = "refSourceResource";
                 StringBuilder.Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(referenceSourceResourceTableAlias)
-                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, referenceSourceResourceTableAlias)
-                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, referenceSourceResourceTableAlias)
+                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, _referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, referenceSourceResourceTableAlias)
+                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, _referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceSurrogateId, referenceSourceResourceTableAlias)
                     .Append(" AND ");
                 chainedExpression.ExpressionOnTarget.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(referenceSourceResourceTableAlias));
                 StringBuilder.AppendLine();
@@ -1086,31 +1036,31 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 int predecessorIndex = chainPredecessorIndex ?? FindRestrictingPredecessorTableExpressionIndex();
                 StringBuilder.Append(_joinShift).Append("JOIN ").Append(TableExpressionName(predecessorIndex))
-                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").Append("T2")
-                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias).Append(" = ").AppendLine("Sid2");
+                    .Append(" ON ").Append(VLatest.Resource.ResourceTypeId, chainedExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias).Append(" = ").Append("T2")
+                    .Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, chainedExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias).Append(" = ").AppendLine("Sid2");
             }
 
             // since we are in chain table expression, we know the Table is the ReferenceSearchParam table
             else if (UseAppendWithJoin())
             {
-                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
+                AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression, chainedExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias, chainPredecessorIndex);
             }
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
             {
-                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.SearchParamId, referenceSourceTableAlias)
+                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.SearchParamId, _referenceSourceTableAlias)
                     .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.SearchParamId, Model.GetSearchParamId(chainedExpression.ReferenceSearchParameter.Url), true));
 
                 // We should remove IsHistory from ReferenceSearchParam (Source) only but keep on Resource (Target)
-                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, referenceTargetResourceTableAlias);
-                AppendDeletedClause(delimited, context.ResourceVersionTypes, referenceTargetResourceTableAlias);
+                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, _referenceTargetResourceTableAlias);
+                AppendDeletedClause(delimited, context.ResourceVersionTypes, _referenceTargetResourceTableAlias);
 
-                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
+                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, _referenceSourceTableAlias)
                     .Append(" IN (")
                     .Append(string.Join(", ", chainedExpression.ResourceTypes.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(x), true))))
                     .Append(")");
 
-                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
+                delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, _referenceSourceTableAlias)
                     .Append(" IN (")
                     .Append(string.Join(", ", chainedExpression.TargetResourceTypes.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(x), true))))
                     .Append(")");
@@ -1118,19 +1068,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (searchParamTableExpression.ChainLevel == 1 && !UseAppendWithJoin())
                 {
                     // if > 1, the intersection is handled by the JOIN
-                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias, chainPredecessorIndex);
+                    AppendIntersectionWithPredecessor(delimited, searchParamTableExpression, chainedExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias, chainPredecessorIndex);
                 }
 
                 if (chainedExpression.ExpressionOnTarget != null && !expressionOnTargetHandledBySecondJoin)
                 {
                     delimited.BeginDelimitedElement();
-                    chainedExpression.ExpressionOnTarget.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(chainedExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias));
+                    chainedExpression.ExpressionOnTarget.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(chainedExpression.Reversed ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias));
                 }
 
                 if (chainedExpression.ExpressionOnSource != null)
                 {
                     delimited.BeginDelimitedElement();
-                    chainedExpression.ExpressionOnSource.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(chainedExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias));
+                    chainedExpression.ExpressionOnSource.AcceptVisitor(ResourceTableSearchParameterQueryGenerator.Instance, GetContext(chainedExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias));
                 }
 
                 // The root compartment filter only restricts the returned resources. Each chain link introduces a new
@@ -1141,22 +1091,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 {
                     AppendSmartCompartmentCandidatePredicate(
                         delimited.BeginDelimitedElement(),
-                        chainedExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias,
+                        chainedExpression.Reversed ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias,
                         candidateIsResourceTable: !chainedExpression.Reversed);
                 }
             }
         }
 
-        private void HandleTableKindInclude(
-            SearchParamTableExpression searchParamTableExpression,
-            SearchOptions context,
-            string referenceSourceTableAlias,
-            string referenceTargetResourceTableAlias)
+        private void HandleTableKindInclude(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var includeExpression = (IncludeExpression)searchParamTableExpression.Predicate;
-            _includeCteIds = _includeCteIds ?? new List<string>();
-            _includeLimitCtesByResourceType = _includeLimitCtesByResourceType ?? new Dictionary<string, List<string>>();
-            _includeFromCteIds = _includeFromCteIds ?? new List<string>();
+            _includeCteIds ??= new List<string>();
+            _includeFromCteIds ??= new List<string>();
 
             StringBuilder.Append("SELECT DISTINCT ");
 
@@ -1167,7 +1112,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.Append("TOP (").Append(Parameters.AddParameter(context.IncludeCount + 1, includeInHash: false)).Append(") ");
             }
 
-            var table = !includeExpression.Reversed ? referenceTargetResourceTableAlias : referenceSourceTableAlias;
+            var table = !includeExpression.Reversed ? _referenceTargetResourceTableAlias : _referenceSourceTableAlias;
 
             StringBuilder.Append(VLatest.Resource.ResourceTypeId, table).Append(" AS T1, ")
                 .Append(VLatest.Resource.ResourceSurrogateId, table);
@@ -1175,87 +1120,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             // Always project IsPartial to maintain consistent column count across UNION branches
             StringBuilder.AppendLine(" AS Sid1, 0 AS IsMatch, 0 AS IsPartial ");
 
-            StringBuilder.Append("FROM ").Append(VLatest.ReferenceSearchParam).Append(' ').AppendLine(referenceSourceTableAlias)
-                .Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(referenceTargetResourceTableAlias)
-                .Append(" ON ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, referenceTargetResourceTableAlias)
-                .Append(" AND ").Append(VLatest.ReferenceSearchParam.ReferenceResourceId, referenceSourceTableAlias).Append(" = ").AppendLine(VLatest.Resource.ResourceId, referenceTargetResourceTableAlias);
+            StringBuilder.Append("FROM ").Append(VLatest.ReferenceSearchParam).Append(' ').AppendLine(_referenceSourceTableAlias)
+                .Append(_joinShift).Append("JOIN ").Append(VLatest.Resource).Append(' ').Append(_referenceTargetResourceTableAlias)
+                .Append(" ON ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, _referenceSourceTableAlias).Append(" = ").Append(VLatest.Resource.ResourceTypeId, _referenceTargetResourceTableAlias)
+                .Append(" AND ").Append(VLatest.ReferenceSearchParam.ReferenceResourceId, _referenceSourceTableAlias).Append(" = ").AppendLine(VLatest.Resource.ResourceId, _referenceTargetResourceTableAlias);
 
             using (var delimited = StringBuilder.BeginDelimitedWhereClause())
             {
                 if (!includeExpression.WildCard)
                 {
-                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.SearchParamId, referenceSourceTableAlias)
+                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.SearchParamId, _referenceSourceTableAlias)
                         .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.SearchParamId, Model.GetSearchParamId(includeExpression.ReferenceSearchParameter.Url), true));
 
                     if (includeExpression.TargetResourceType != null)
                     {
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
+                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, _referenceSourceTableAlias)
                             .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(includeExpression.TargetResourceType), true));
-                    }
-                    else if (!_smartV2UnionVisited &&
-                            includeExpression.AllowedResourceTypesByScope != null &&
-                            !includeExpression.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All))
-                    {
-                        // AllowedResourceTypesByScope - types allowed by SMART scopes on this request
-                        // If the list contains "All", then we don't add a filter
-                        // Restrict the reference resource types that are returned to the allowed types by scope
-                        // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
-                        // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
-                        // Smart V2 with SP has a special handling for references resources
-                        if (!includeExpression.Reversed)
-                        {
-                            delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
-                                .Append(" IN (")
-                                .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(x), true))))
-                                .Append(")");
-                        }
-                        else
-                        {
-                            // For _revinclude we need to filter on ResourceTypeId (the resource type that contains the reference)
-                            // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
-                            // In this case, we need to filter the resources referring Patient by the allowed types by scope
-                            delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
-                            .Append(" IN (")
-                            .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(x), true))))
-                            .Append(")");
-                        }
-                    }
-                }
-                else if (!_smartV2UnionVisited &&
-                        includeExpression.WildCard &&
-                        includeExpression.AllowedResourceTypesByScope != null &&
-                        !includeExpression.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All))
-                {
-                    // AllowedResourceTypesByScope - types allowed by SMART scopes on this request
-                    // If the list contains "All", then we don't add a filter
-                    // Restrict the reference resource types that are returned to the allowed types by scope
-                    // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
-                    // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
-                    if (!includeExpression.Reversed)
-                    {
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias)
-                            .Append(" IN (")
-                            .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, Model.GetResourceTypeId(x), true))))
-                            .Append(")");
                     }
                     else
                     {
-                        // For _revinclude we need to filter on ResourceTypeId (the resource type that contains the reference)
-                        // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
-                        // In this case, we need to filter the resources referring Patient by the allowed types by scope
-                        delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
-                        .Append(" IN (")
-                        .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(x), true))))
-                        .Append(")");
+                        AppendAllowedResourceTypesByScopeFilter(delimited, includeExpression);
                     }
+                }
+                else
+                {
+                    AppendAllowedResourceTypesByScopeFilter(delimited, includeExpression);
                 }
 
                 // We should remove IsHistory from ReferenceSearchParam (Source) only but keep on Resource (Target)
-                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, referenceTargetResourceTableAlias);
+                AppendHistoryClause(delimited, context.ResourceVersionTypes, null, _referenceTargetResourceTableAlias);
 
-                AppendDeletedClause(delimited, context.ResourceVersionTypes, referenceTargetResourceTableAlias);
+                AppendDeletedClause(delimited, context.ResourceVersionTypes, _referenceTargetResourceTableAlias);
 
-                table = !includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias;
+                table = !includeExpression.Reversed ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias;
 
                 // For RevIncludeIterate we expect to have a TargetType specified if the target reference can be of multiple types
                 var resourceTypeIds = includeExpression.ResourceTypes.Select(x => Model.GetResourceTypeId(x)).ToArray();
@@ -1277,8 +1174,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     .Append(")");
 
                 // Get FROM ctes
-                List<string> fromCte = new List<string>();
-                fromCte.Add(_cteMainSelect);
+                var fromCte = new List<string> { _cteMainSelect };
 
                 if (includeExpression.Iterate)
                 {
@@ -1287,7 +1183,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     {
                         // _include:iterate may appear without a preceding _include, in case of circular reference
                         // On that case, the fromCte is _cteMainSelect
-                        if (TryGetIncludeCtes(includeExpression.SourceResourceType, out _includeFromCteIds))
+                        if (_includeLimitCtesByResourceType.TryGetValue(includeExpression.SourceResourceType, out _includeFromCteIds))
                         {
                             fromCte = _includeFromCteIds;
                         }
@@ -1298,7 +1194,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     {
                         if (includeExpression.TargetResourceType != null)
                         {
-                            if (TryGetIncludeCtes(includeExpression.TargetResourceType, out _includeFromCteIds))
+                            if (_includeLimitCtesByResourceType.TryGetValue(includeExpression.TargetResourceType, out _includeFromCteIds))
                             {
                                 fromCte = _includeFromCteIds;
                             }
@@ -1306,10 +1202,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         else if (includeExpression.ReferenceSearchParameter?.TargetResourceTypes != null)
                         {
                             // Assumes TargetResourceTypes is of length 1. Otherwise, a BadRequest would have been thrown earlier for _revinclude:iterate
-                            List<string> fromCtes;
                             var targetType = includeExpression.ReferenceSearchParameter.TargetResourceTypes[0];
 
-                            if (TryGetIncludeCtes(targetType, out fromCtes))
+                            if (_includeLimitCtesByResourceType.TryGetValue(targetType, out List<string> fromCtes))
                             {
                                 _includeFromCteIds.AddRange(fromCtes);
                             }
@@ -1322,14 +1217,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 if (includeExpression.Reversed && includeExpression.SourceResourceType != "*")
                 {
-                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias)
+                    delimited.BeginDelimitedElement().Append(VLatest.ReferenceSearchParam.ResourceTypeId, _referenceSourceTableAlias)
                         .Append(" = ").Append(Parameters.AddParameter(VLatest.ReferenceSearchParam.ResourceTypeId, Model.GetResourceTypeId(includeExpression.SourceResourceType), true));
                 }
 
                 var includesContinuationToken = IncludesContinuationToken.FromString(context.IncludesContinuationToken);
                 if (context.IsIncludesOperation && !IsIncludesCount(context) && includesContinuationToken?.IncludeResourceTypeId != null && includesContinuationToken?.IncludeResourceSurrogateId != null)
                 {
-                    var tableAlias = includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias;
+                    var tableAlias = includeExpression.Reversed ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias;
                     delimited.BeginDelimitedElement()
                         .Append("(")
                         .Append(VLatest.Resource.ResourceTypeId, tableAlias)
@@ -1373,23 +1268,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
                 if (includeExpression.AllowedResourceTypesByScope != null && _smartV2UnionVisited)
                 {
+                    var scopeForSmartV2 = delimited.BeginDelimitedElement()
+                        .Append("EXISTS (SELECT * FROM ").Append(TableExpressionName(_smartv2ScopeUnionCTE)).Append(" WHERE ");
                     if (!includeExpression.Reversed)
                     {
-                        var scopeForSmartV2 = delimited.BeginDelimitedElement();
-                        scopeForSmartV2.Append("EXISTS (");
-                        scopeForSmartV2.Append("SELECT * FROM ");
-                        scopeForSmartV2.Append(TableExpressionName(_smartv2ScopeUnionCTE))
-                            .Append(" WHERE ").Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, referenceSourceTableAlias).Append(" = T1 AND ")
-                            .Append(VLatest.Resource.ResourceSurrogateId, referenceTargetResourceTableAlias).Append(" = Sid1)");
+                        scopeForSmartV2.Append(VLatest.ReferenceSearchParam.ReferenceResourceTypeId, _referenceSourceTableAlias).Append(" = T1 AND ")
+                            .Append(VLatest.Resource.ResourceSurrogateId, _referenceTargetResourceTableAlias).Append(" = Sid1)");
                     }
                     else
                     {
-                        var scopeForSmartV2 = delimited.BeginDelimitedElement();
-                        scopeForSmartV2.Append("EXISTS (");
-                        scopeForSmartV2.Append("SELECT * FROM ");
-                        scopeForSmartV2.Append(TableExpressionName(_smartv2ScopeUnionCTE))
-                            .Append(" WHERE ").Append(VLatest.ReferenceSearchParam.ResourceTypeId, referenceSourceTableAlias).Append(" = T1 AND ")
-                            .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, referenceSourceTableAlias).Append(" = Sid1)");
+                        scopeForSmartV2.Append(VLatest.ReferenceSearchParam.ResourceTypeId, _referenceSourceTableAlias).Append(" = T1 AND ")
+                            .Append(VLatest.ReferenceSearchParam.ResourceSurrogateId, _referenceSourceTableAlias).Append(" = Sid1)");
                     }
                 }
 
@@ -1397,7 +1286,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 {
                     AppendSmartCompartmentCandidatePredicate(
                         delimited.BeginDelimitedElement(),
-                        includeExpression.Reversed ? referenceSourceTableAlias : referenceTargetResourceTableAlias,
+                        includeExpression.Reversed ? _referenceSourceTableAlias : _referenceTargetResourceTableAlias,
                         candidateIsResourceTable: !includeExpression.Reversed);
                 }
             }
@@ -1412,20 +1301,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _includeCteIds.Add(TableExpressionName(_tableExpressionCounter));
             }
 
-            if (includeExpression.Reversed)
-            {
-                // mark that this cte is a reverse one, meaning we need to add another items limitation
-                // cte on top of it
-                _cteToLimit.Add(_tableExpressionCounter);
-            }
-
             // Update target reference cte dictionary
             // An includes operation has no per-include limit cte, so for a count the include cte itself is what
             // :iterate expressions read from. Otherwise the cte that follows (the next include) would be referenced.
             var curLimitCte = TableExpressionName(IsIncludesCount(context) ? _tableExpressionCounter : _tableExpressionCounter + 1);
-
-            // Take the count before AddIncludeLimitCte because _includeFromCteIds?.Count will be incremented differently depending on the resource type.
-            int count = _includeFromCteIds?.Count ?? 0;
 
             // Add current cte limit to the dictionary
             if (includeExpression.Reversed)
@@ -1449,6 +1328,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             {
                 includeExpression.ReferencedTypes?.ToList().ForEach(t => AddIncludeLimitCte(t, curLimitCte));
             }
+        }
+
+        private void AppendAllowedResourceTypesByScopeFilter(in IndentedStringBuilder.DelimitedScope delimited, IncludeExpression includeExpression)
+        {
+            // AllowedResourceTypesByScope - types allowed by SMART scopes on this request
+            // If the list contains "All", then we don't add a filter
+            // Smart V2 with SP has a special handling for references resources
+            if (_smartV2UnionVisited ||
+                includeExpression.AllowedResourceTypesByScope == null ||
+                includeExpression.AllowedResourceTypesByScope.Contains(KnownResourceTypes.All))
+            {
+                return;
+            }
+
+            // Restrict the reference resource types that are returned to the allowed types by scope
+            // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
+            // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
+            // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
+            // In this case, we need to filter the resources referring Patient by the allowed types by scope
+            Column column = includeExpression.Reversed ? VLatest.ReferenceSearchParam.ResourceTypeId : VLatest.ReferenceSearchParam.ReferenceResourceTypeId;
+            delimited.BeginDelimitedElement().Append(column, _referenceSourceTableAlias)
+                .Append(" IN (")
+                .Append(string.Join(", ", includeExpression.AllowedResourceTypesByScope.Select(x => Parameters.AddParameter(column, Model.GetResourceTypeId(x), true))))
+                .Append(")");
         }
 
         private void AppendSmartCompartmentCandidatePredicate(
@@ -1704,10 +1607,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         StringBuilder.AppendLine("UNION ALL");
                     }
 
-                    StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial FROM ").Append(includeCte)
-                        .Append(" WHERE NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
-                        .Append(" WHERE ").Append(_cteMainSelect).Append(".Sid1 = ").Append(includeCte).Append(".Sid1")
-                        .Append(" AND ").Append(_cteMainSelect).Append(".T1 = ").Append(includeCte).AppendLine(".T1)");
+                    StringBuilder.Append("SELECT T1, Sid1, IsMatch, IsPartial ");
+                    AppendFromIncludeCteExcludingMatches(includeCte);
                 }
 
                 return;
@@ -1751,70 +1652,26 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     StringBuilder.AppendLine();
                 }
 
-                // Matched results should be excluded from included CTEs
-                StringBuilder.Append("FROM ").Append(includeCte)
-                    .Append(" WHERE NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
-                    .Append(" WHERE ").Append(_cteMainSelect).Append(".Sid1 = ").Append(includeCte).Append(".Sid1")
-                    .Append(" AND ").Append(_cteMainSelect).Append(".T1 = ").Append(includeCte).AppendLine(".T1)");
+                AppendFromIncludeCteExcludingMatches(includeCte);
             }
+        }
+
+        // Matched results should be excluded from included CTEs
+        private void AppendFromIncludeCteExcludingMatches(string includeCte)
+        {
+            StringBuilder.Append("FROM ").Append(includeCte)
+                .Append(" WHERE NOT EXISTS (SELECT * FROM ").Append(_cteMainSelect)
+                .Append(" WHERE ").Append(_cteMainSelect).Append(".Sid1 = ").Append(includeCte).Append(".Sid1")
+                .Append(" AND ").Append(_cteMainSelect).Append(".T1 = ").Append(includeCte).AppendLine(".T1)");
         }
 
         private void HandleTableKindSort(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            if (searchParamTableExpression.ChainLevel != 0)
+            if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Sort && searchParamTableExpression.ChainLevel != 0)
             {
                 throw new InvalidOperationException("Multiple chain level is not possible.");
             }
 
-            SortContext sortContext = GetSortRelatedDetails(context);
-
-            if (!string.IsNullOrEmpty(sortContext.SortColumnName) && searchParamTableExpression.QueryGenerator != null)
-            {
-                StringBuilder.Append("SELECT ")
-                    .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
-                    .Append(VLatest.Resource.ResourceSurrogateId, null).Append(" AS Sid1, ")
-                    .Append(sortContext.SortColumnName, null).AppendLine(" AS SortValue")
-                    .Append("FROM ").AppendLine(searchParamTableExpression.QueryGenerator.Table);
-
-                if (UseAppendWithJoin())
-                {
-                    AppendIntersectionWithPredecessorUsingInnerJoin(StringBuilder, searchParamTableExpression);
-                }
-
-                using (var delimited = StringBuilder.BeginDelimitedWhereClause())
-                {
-                    AppendHistoryClause(delimited, context.ResourceVersionTypes, searchParamTableExpression);
-                    AppendMinOrMax(delimited, context);
-
-                    if (searchParamTableExpression.Predicate != null)
-                    {
-                        delimited.BeginDelimitedElement();
-                        searchParamTableExpression.Predicate.AcceptVisitor(searchParamTableExpression.QueryGenerator, GetContext());
-                    }
-
-                    // if continuation token exists, add it to the query
-                    if (sortContext.ContinuationToken != null)
-                    {
-                        var sortOperand = sortContext.SortOrder == SortOrder.Ascending ? ">" : "<";
-
-                        delimited.BeginDelimitedElement();
-                        StringBuilder.Append("((").Append(sortContext.SortColumnName, null).Append(" = ").Append(Parameters.AddParameter(sortContext.SortColumnName, sortContext.SortValue, includeInHash: false));
-                        StringBuilder.Append(" AND ").Append(VLatest.Resource.ResourceSurrogateId, null).Append(" > ").Append(Parameters.AddParameter(VLatest.Resource.ResourceSurrogateId, sortContext.ContinuationToken.ResourceSurrogateId, includeInHash: false)).Append(")");
-                        StringBuilder.Append(" OR ").Append(sortContext.SortColumnName, null).Append(" ").Append(sortOperand).Append(" ").Append(Parameters.AddParameter(sortContext.SortColumnName, sortContext.SortValue, includeInHash: false)).AppendLine(")");
-                    }
-
-                    if (!UseAppendWithJoin())
-                    {
-                        AppendIntersectionWithPredecessor(delimited, searchParamTableExpression);
-                    }
-                }
-            }
-
-            _sortVisited = true;
-        }
-
-        private void HandleTableKindSortWithFilter(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
-        {
             SortContext sortContext = GetSortRelatedDetails(context);
 
             if (!string.IsNullOrEmpty(sortContext.SortColumnName) && searchParamTableExpression.QueryGenerator != null)
@@ -1890,49 +1747,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             int lastInclusiveTableExpressionId = _tableExpressionCounter;
-
-            // Create a final CTE aggregating results from all previous CTEs.
-            StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
-            for (int tableExpressionId = firstInclusiveTableExpressionId; tableExpressionId <= lastInclusiveTableExpressionId; tableExpressionId++)
-            {
-                using (StringBuilder.Indent())
-                {
-                    StringBuilder.Append("SELECT * FROM ").Append(TableExpressionName(tableExpressionId));
-
-                    if (tableExpressionId < lastInclusiveTableExpressionId)
-                    {
-                        StringBuilder.AppendLine();
-                        StringBuilder.Append("UNION ALL ");
-                    }
-                }
-            }
-
-            StringBuilder.AppendLine();
-            StringBuilder.Append(")");
+            AppendUnionAllAggregateCte(
+                Enumerable.Range(firstInclusiveTableExpressionId, lastInclusiveTableExpressionId - firstInclusiveTableExpressionId + 1),
+                lastInclusiveTableExpressionId);
 
             // check for a previous union all, and if so, join the new union all with the previous one
             if (_unionAggregateCTEIndex > -1)
             {
-                var prevUnionAggregateTableName = TableExpressionName(_unionAggregateCTEIndex);
-                var currentUnionAggregateTableName = TableExpressionName(_tableExpressionCounter);
-
-                StringBuilder.Append(", ");
-                StringBuilder.AppendLine();
-                StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
-
-                using (StringBuilder.Indent())
-                {
-                    StringBuilder.Append("SELECT ").Append(prevUnionAggregateTableName + ".T1, ").Append(prevUnionAggregateTableName + ".Sid1")
-                    .AppendLine()
-                    .Append("FROM ").Append(prevUnionAggregateTableName)
-                    .AppendLine()
-                    .Append(_joinShift).Append("JOIN ").Append(currentUnionAggregateTableName)
-                    .Append(" ON ").Append(prevUnionAggregateTableName + ".T1").Append(" = ").Append(currentUnionAggregateTableName + ".T1")
-                    .Append(" AND ").Append(prevUnionAggregateTableName + ".Sid1").Append(" = ").Append(currentUnionAggregateTableName + ".Sid1")
-                    .AppendLine();
-                }
-
-                StringBuilder.Append(")");
+                AppendJoinWithPreviousUnionAggregate();
             }
 
             _unionAggregateCTEIndex = _tableExpressionCounter;
@@ -1960,7 +1782,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     foreach (Expression childExpression in innerMultiaryExpression.Expressions)
                     {
                         // Determine the appropriate query generator for this specific inner expression
-                        StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+                        AppendNextCteHeader();
                         var childQueryGenerator = DetermineQueryGeneratorForExpression(childExpression);
 
                         var childSearchParamExpression = new SearchParamTableExpression(
@@ -2004,18 +1826,47 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
 
             context.SkipAppendIntersectionWithPredecessor = false;
-            int lastInclusiveTableExpressionId = _tableExpressionCounter;
-
-            // Create a final CTE aggregating results from all previous CTEs.
-            StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+            AppendUnionAllAggregateCte(lastAndedCTEs, _tableExpressionCounter);
             _smartv2ScopeUnionCTE = _tableExpressionCounter;
-            foreach (int tableExpressionId in lastAndedCTEs)
+
+            // check for a previous union all, and if so, join the new union all with the previous one
+            if (!skipJoinFromPreviousUnions && _unionAggregateCTEIndex > -1)
+            {
+                AppendJoinWithPreviousUnionAggregate();
+            }
+
+            _unionVisited = true;
+            _smartV2UnionVisited = true;
+            _firstChainAfterUnionVisited = false;
+        }
+
+        private void AppendNewTableExpression(SearchParamTableExpression tableExpression, SearchOptions context)
+        {
+            AppendNextCteHeader();
+
+            using (StringBuilder.Indent())
+            {
+                tableExpression.AcceptVisitor(this, context);
+            }
+
+            StringBuilder.Append(")");
+        }
+
+        private void AppendNextCteHeader()
+        {
+            StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
+        }
+
+        private void AppendUnionAllAggregateCte(IEnumerable<int> cteIds, int lastInclusiveCteId)
+        {
+            AppendNextCteHeader();
+            foreach (int cteId in cteIds)
             {
                 using (StringBuilder.Indent())
                 {
-                    StringBuilder.Append("SELECT * FROM ").Append(TableExpressionName(tableExpressionId));
+                    StringBuilder.Append("SELECT * FROM ").Append(TableExpressionName(cteId));
 
-                    if (tableExpressionId < lastInclusiveTableExpressionId)
+                    if (cteId < lastInclusiveCteId)
                     {
                         StringBuilder.AppendLine();
                         StringBuilder.Append("UNION ALL ");
@@ -2025,47 +1876,30 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             StringBuilder.AppendLine();
             StringBuilder.Append(")");
-
-            // check for a previous union all, and if so, join the new union all with the previous one
-            if (!skipJoinFromPreviousUnions && _unionAggregateCTEIndex > -1)
-            {
-                var prevUnionAggregateTableName = TableExpressionName(_unionAggregateCTEIndex);
-                var currentUnionAggregateTableName = TableExpressionName(_tableExpressionCounter);
-
-                StringBuilder.Append(", ");
-                StringBuilder.AppendLine();
-                StringBuilder.Append(TableExpressionName(++_tableExpressionCounter)).AppendLine(" AS").AppendLine("(");
-
-                using (StringBuilder.Indent())
-                {
-                    StringBuilder.Append("SELECT ").Append(prevUnionAggregateTableName + ".T1, ").Append(prevUnionAggregateTableName + ".Sid1")
-                    .AppendLine()
-                    .Append("FROM ").Append(prevUnionAggregateTableName)
-                    .AppendLine()
-                    .Append(_joinShift).Append("JOIN ").Append(currentUnionAggregateTableName)
-                    .Append(" ON ").Append(prevUnionAggregateTableName + ".T1").Append(" = ").Append(currentUnionAggregateTableName + ".T1")
-                    .Append(" AND ").Append(prevUnionAggregateTableName + ".Sid1").Append(" = ").Append(currentUnionAggregateTableName + ".Sid1")
-                    .AppendLine();
-                }
-
-                StringBuilder.Append(")");
-            }
-
-            _unionVisited = true;
-            _smartV2UnionVisited = true;
-            _firstChainAfterUnionVisited = false;
         }
 
-        private void AppendNewTableExpression(IndentedStringBuilder sb, SearchParamTableExpression tableExpression, int cteId, SearchOptions context)
+        private void AppendJoinWithPreviousUnionAggregate()
         {
-            sb.Append(TableExpressionName(cteId)).AppendLine(" AS").AppendLine("(");
+            var prevUnionAggregateTableName = TableExpressionName(_unionAggregateCTEIndex);
+            var currentUnionAggregateTableName = TableExpressionName(_tableExpressionCounter);
 
-            using (sb.Indent())
+            StringBuilder.Append(", ");
+            StringBuilder.AppendLine();
+            AppendNextCteHeader();
+
+            using (StringBuilder.Indent())
             {
-                tableExpression.AcceptVisitor(this, context);
+                StringBuilder.Append("SELECT ").Append(prevUnionAggregateTableName + ".T1, ").Append(prevUnionAggregateTableName + ".Sid1")
+                .AppendLine()
+                .Append("FROM ").Append(prevUnionAggregateTableName)
+                .AppendLine()
+                .Append(_joinShift).Append("JOIN ").Append(currentUnionAggregateTableName)
+                .Append(" ON ").Append(prevUnionAggregateTableName + ".T1").Append(" = ").Append(currentUnionAggregateTableName + ".T1")
+                .Append(" AND ").Append(prevUnionAggregateTableName + ".Sid1").Append(" = ").Append(currentUnionAggregateTableName + ".Sid1")
+                .AppendLine();
             }
 
-            sb.Append(")");
+            StringBuilder.Append(")");
         }
 
         /// <summary>
@@ -2079,22 +1913,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return specificGenerator ?? NotReferencedQueryGenerator.Instance;
         }
 
-        private bool UseAppendWithJoin()
-        {
-            // if either:
-            // 1. the number of table expressions is greater than the limit indicating a complex query
-            // 2. the previous query generator failed to generate a query
-            // then we will NOT use the EXISTS clause instead of the inner join
-            if (_rootExpression.SearchParamTableExpressions.Count > maxTableExpressionCountLimitForExists ||
-                previousSqlQueryGeneratorFailure)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-        }
+        // if either:
+        // 1. the number of table expressions is greater than the limit indicating a complex query
+        // 2. the previous query generator failed to generate a query
+        // then we will NOT use the EXISTS clause instead of the inner join
+        private bool UseAppendWithJoin() =>
+            _rootExpression.SearchParamTableExpressions.Count > _maxTableExpressionCountLimitForExists || _previousSqlQueryGeneratorFailure;
 
         private void AppendIntersectionWithPredecessor(IndentedStringBuilder.DelimitedScope delimited, SearchParamTableExpression searchParamTableExpression, string tableAlias = null, int? predecessorIndexOverride = null)
         {
@@ -2160,18 +1984,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // Include all the required SearchParamTableExpressionKind here
                 switch (currentSearchParamTableExpression.Kind)
                 {
+                    case SearchParamTableExpressionKind.Concatenation:
+                        return FindImpl(currentIndex - 1);
                     case SearchParamTableExpressionKind.NotExists:
                     case SearchParamTableExpressionKind.Normal:
                     case SearchParamTableExpressionKind.Chain:
                     case SearchParamTableExpressionKind.Top:
-                        return currentIndex - 1;
-                    case SearchParamTableExpressionKind.Concatenation:
-                        return FindImpl(currentIndex - 1);
                     case SearchParamTableExpressionKind.Sort:
                     case SearchParamTableExpressionKind.SortWithFilter:
-                        return currentIndex - 1;
                     case SearchParamTableExpressionKind.All:
-                        return currentIndex - 1;
                     case SearchParamTableExpressionKind.Include:
                     case SearchParamTableExpressionKind.IncludeLimit:
                     case SearchParamTableExpressionKind.Union:
@@ -2242,9 +2063,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void AddIncludeLimitCte(string resourceType, string cte)
         {
-            _includeLimitCtesByResourceType ??= new Dictionary<string, List<string>>();
-            List<string> ctes;
-            if (!_includeLimitCtesByResourceType.TryGetValue(resourceType, out ctes))
+            if (!_includeLimitCtesByResourceType.TryGetValue(resourceType, out List<string> ctes))
             {
                 ctes = new List<string>();
                 _includeLimitCtesByResourceType.Add(resourceType, ctes);
@@ -2252,19 +2071,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (!ctes.Contains(cte))
             {
-                _includeLimitCtesByResourceType[resourceType].Add(cte);
+                ctes.Add(cte);
             }
-        }
-
-        private bool TryGetIncludeCtes(string resourceType, out List<string> ctes)
-        {
-            if (_includeLimitCtesByResourceType == null)
-            {
-                ctes = null;
-                return false;
-            }
-
-            return _includeLimitCtesByResourceType.TryGetValue(resourceType, out ctes);
         }
 
         /// <summary>
@@ -2311,9 +2119,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         /// <returns>True if all condition are met</returns>
         private bool AddOptimizeForUnknownClause()
         {
-            var hasInclude = _rootExpression.SearchParamTableExpressions.Any(t => t.Kind == SearchParamTableExpressionKind.Include);
-
-            return hasInclude && _hasIdentifier && (_searchParamCount >= 2);
+            return HasIncludeExpressions && _hasIdentifier && (_searchParamCount >= 2);
         }
 
         private void CheckForIdentifierSearchParams(Expression predicate)
@@ -2346,8 +2152,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     sortContext.SortColumnName = VLatest.DateTimeSearchParam.StartDateTime;
                     if (sortContext.ContinuationToken != null)
                     {
-                        DateTime dateSortValue;
-                        if (DateTime.TryParseExact(sortContext.ContinuationToken.SortValue, "o", null, DateTimeStyles.None, out dateSortValue))
+                        if (DateTime.TryParseExact(sortContext.ContinuationToken.SortValue, "o", null, DateTimeStyles.None, out DateTime dateSortValue))
                         {
                             sortContext.SortValue = dateSortValue;
                         }
@@ -2369,9 +2174,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private static SearchParameterExpression CheckExpressionOrFirstChildIsSearchParam(Expression expression)
         {
-            while (expression is MultiaryExpression)
+            while (expression is MultiaryExpression multiaryExpression)
             {
-                expression = ((MultiaryExpression)expression).Expressions[0];
+                expression = multiaryExpression.Expressions[0];
             }
 
             return expression as SearchParameterExpression;
