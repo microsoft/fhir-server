@@ -168,6 +168,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)Features\Resources\Patch\FhirPatchMoveTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Resources\Patch\FhirPatchReplaceTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Resources\Patch\FhirPatchTypeTests.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)VersionSpecificModelInfoProviderTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="$(MSBuildThisFileDirectory)TestFiles\USCoreMissinData-JsonNonCompliantSamples.json" />

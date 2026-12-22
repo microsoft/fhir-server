@@ -174,6 +174,20 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Null(token);
         }
 
+        [Theory]
+        [InlineData("[]")]
+        [InlineData("[true]")]
+        [InlineData("[\"x\"]")]
+        [InlineData("[[1],1,2]")]
+        [InlineData("[{},1,2]")]
+        [InlineData("[10,100,200,null,null,true,1]")]
+        [InlineData("[10,100,200,null,null,true,\"not-json\"]")]
+        [InlineData("[10,100,200,null,null,true,\"[[1],1,2]\"]")]
+        public void GivenATokenThatIsNotAnIssuedShape_WhenFromString_ThenReturnsNull(string json)
+        {
+            Assert.Null(IncludesContinuationToken.FromString(json));
+        }
+
         [Fact]
         public void GivenValidJson_WhenFromString_ThenReturnsValidToken()
         {

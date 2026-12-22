@@ -342,6 +342,29 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Reindex
             Assert.Contains(result.Error, issue => issue.Diagnostics == failure.Message);
         }
 
+        [Fact]
+        public async Task GivenCallerCancelsDuringSqlCommand_WhenOrchestratorExecutes_ThenJobIsCancelled()
+        {
+            // Arrange
+            using var cancellationTokenSource = new CancellationTokenSource();
+            var failure = new InvalidOperationException("Operation cancelled by user.");
+            _searchParameterStatusManager.GetAllSearchParameterStatuses(Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    cancellationTokenSource.Cancel();
+                    return Task.FromException<IReadOnlyCollection<ResourceSearchParameterStatus>>(failure);
+                });
+            var jobInfo = await CreateReindexJobRecord();
+            var orchestrator = CreateReindexOrchestratorJob();
+
+            // Act
+            var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => orchestrator.ExecuteAsync(jobInfo, cancellationTokenSource.Token));
+
+            // Assert
+            Assert.Same(failure, exception.InnerException);
+            Assert.Equal(cancellationTokenSource.Token, exception.CancellationToken);
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

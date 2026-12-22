@@ -143,6 +143,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             {
                 return null;
             }
+            catch (NotSupportedException)
+            {
+                return null;
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -193,7 +201,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 && bool.TryParse(_tokens[5]?.ToString(), out sortQuerySecondPhase))
                             {
                                 SortQuerySecondPhase = sortQuerySecondPhase;
-                                SecondPhaseContinuationToken = FromString((string)_tokens[6]);
+                                if (_tokens[6] is string secondPhaseJson)
+                                {
+                                    SecondPhaseContinuationToken = FromString(secondPhaseJson);
+                                    initialized = SecondPhaseContinuationToken != null;
+                                }
+                                else if (_tokens[6] != null)
+                                {
+                                    initialized = false;
+                                }
 
                                 if (_tokens.Length == 9)
                                 {

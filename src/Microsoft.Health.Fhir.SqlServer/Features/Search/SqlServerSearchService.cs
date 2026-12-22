@@ -309,7 +309,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 {
                     // We have reached the requested include count but there are more includes to be fetched.
                     // We need to preserve the second phase continuation token.
-                    var newIncludesContinuationToken = IncludesContinuationToken.FromString(includesSearchResult.IncludesContinuationToken);
+                    var newIncludesContinuationToken = ParseIssuedIncludesContinuationToken(includesSearchResult.IncludesContinuationToken);
 
                     var combinedIncludesContinuationToken = newIncludesContinuationToken
                         .WithSecondPhase(includesContinuationToken.SecondPhaseContinuationToken).ToJson();
@@ -413,8 +413,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                             }
                             else
                             {
-                                var firstToken = IncludesContinuationToken.FromString(includesContinuationToken);
-                                var secondToken = IncludesContinuationToken.FromString(secondSearchResult.IncludesContinuationToken);
+                                var firstToken = ParseIssuedIncludesContinuationToken(includesContinuationToken);
+                                var secondToken = ParseIssuedIncludesContinuationToken(secondSearchResult.IncludesContinuationToken);
                                 includesContinuationToken = firstToken.WithSecondPhase(secondToken).ToJson();
                             }
                         }
@@ -2219,6 +2219,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
 
             return includesContinuationToken;
+        }
+
+        /// <summary>
+        /// Reads an includes continuation token this server just produced.
+        /// A failure is an internal error, not a client error.
+        /// </summary>
+        /// <param name="json">The token string returned by the search.</param>
+        /// <returns>The parsed token.</returns>
+        private static IncludesContinuationToken ParseIssuedIncludesContinuationToken(string json)
+        {
+            return IncludesContinuationToken.FromString(json)
+                ?? throw new InvalidOperationException("An includes continuation token produced by the search could not be read.");
         }
 
         private async Task<SearchResult> SearchIncludeImpl(SqlSearchOptions sqlSearchOptions, CancellationToken cancellationToken)
