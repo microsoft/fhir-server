@@ -145,7 +145,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                         }
 
                         // Keep building the sql the old way when there are other remaining expressions after the union all without smart v2 scopes with search parameters
-                        if ((!hasSmartV2UnionExpressionInTheSet && allOtherRemainingExpressions != null) || (hasSmartV2UnionExpressionInTheSet && allOtherRemainingExpressions != null && numberOfUnionExpressions == 0))
+                        if (allOtherRemainingExpressions != null && (!hasSmartV2UnionExpressionInTheSet || numberOfUnionExpressions == 0))
                         {
                             AppendNewTableExpression(allOtherRemainingExpressions, context, CteRole.UnionRemainder);
                             _ctes.MarkUnionResult();
@@ -261,7 +261,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         {
             var specialCaseTableName = searchParamTableExpression.QueryGenerator.Table;
             _ctes.Open(CteRole.UnionMember);
-            _ctes.Project(CteColumnSet.Sid);
 
             using (StringBuilder.Indent())
             {
@@ -329,7 +328,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 if (IsInSortMode(context) && _ctes.Current.RestrictingPredecessor is CteId predecessor)
                 {
                     // we are in sort mode and we need to join with previous cte to propagate the SortValue
-                    _ctes.Project(CteColumnSet.SidAndSortValue);
                     StringBuilder.Append("SELECT ")
                         .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
                         .Append(VLatest.Resource.ResourceSurrogateId, null).Append(" AS Sid1, ")
@@ -339,7 +337,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 }
                 else
                 {
-                    _ctes.Project(CteColumnSet.Sid);
                     StringBuilder.Append("SELECT ")
                         .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
                         .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
@@ -348,7 +345,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
             else if (searchParamTableExpression.ChainLevel == 1 && _ctes.AnyUnion)
             {
-                // handle special case where we want to Union a specific resource to the results
                 var searchParameterExpressionPredicate = CheckExpressionOrFirstChildIsSearchParam(searchParamTableExpression.Predicate);
                 if (searchParameterExpressionPredicate != null &&
                     searchParameterExpressionPredicate.Parameter.ColumnLocation().HasFlag(SearchParameterColumnLocation.ResourceTable))
@@ -405,7 +401,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindAll(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            _ctes.Project(CteColumnSet.Sid);
             StringBuilder.Append("SELECT ")
                 .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
                 .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid1")
@@ -432,7 +427,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindNotExists(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            _ctes.Project(IsInSortMode(context) ? CteColumnSet.SidAndSortValue : CteColumnSet.Sid);
             StringBuilder.Append("SELECT T1, Sid1");
             StringBuilder.AppendLine(IsInSortMode(context) ? ", SortValue" : string.Empty);
             StringBuilder.Append("FROM ").AppendLine(_ctes.Current.Id.Previous.Name);
@@ -463,7 +457,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // The $includes count covers the whole original search, so the matches must not be truncated, paged or
                 // sorted. The Row column only exists to satisfy the shape of @FilteredData; it is never used for a count.
                 StringBuilder.Append("SELECT DISTINCT T1, Sid1, 1 AS IsMatch, 0 AS IsPartial, 0 AS Row FROM ").AppendLine(tableExpressionName);
-                _ctes.Project(CteColumnSet.MatchRow);
                 _ctes.MarkMainSelect();
                 return;
             }
@@ -502,14 +495,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 StringBuilder.AppendLine(") t");
             }
 
-            _ctes.Project((hasIncludeExpression, sortExpression != null) switch
-            {
-                (true, true) => CteColumnSet.MatchRowAndSortValue,
-                (true, false) => CteColumnSet.MatchRow,
-                (false, true) => CteColumnSet.MatchAndSortValue,
-                (false, false) => CteColumnSet.Match,
-            });
-
             // For any includes, the source of the resource surrogate ids to join on is saved
             _ctes.MarkMainSelect();
 
@@ -543,7 +528,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         private void HandleTableKindChain(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
             var chainedExpression = (SqlChainLinkExpression)searchParamTableExpression.Predicate;
-            _ctes.Project(CteColumnSet.SidAndChainTarget);
             StringBuilder.Append("SELECT ");
             if (searchParamTableExpression.ChainLevel == 1)
             {
@@ -844,7 +828,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (!string.IsNullOrEmpty(sortContext.SortColumnName) && searchParamTableExpression.QueryGenerator != null)
             {
-                _ctes.Project(CteColumnSet.SidAndSortValue);
                 StringBuilder.Append("SELECT ")
                     .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T1, ")
                     .Append(VLatest.Resource.ResourceSurrogateId, null).Append(" AS Sid1, ")

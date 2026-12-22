@@ -22,12 +22,6 @@ internal static class SqlQueryStructuralValidator
 {
     private static readonly Regex CteName = new(@"^cte\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static readonly HashSet<string> SmartCompartmentAliases = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "smartCompartmentMembership",
-        "smartCompartmentRoot",
-    };
-
     public static void Validate(string sql, SqlParameterCollection parameters, bool requireSmartCompartmentOnIncludesOrChains = false)
     {
         IReadOnlyList<string> violations = FindViolations(
@@ -55,16 +49,16 @@ internal static class SqlQueryStructuralValidator
         }
 
         var violations = new List<string>();
-        var tableVariableColumnCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var tableVariableColumns = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (TSqlStatement statement in ((TSqlScript)script).Batches.SelectMany(b => b.Statements))
         {
             if (statement is DeclareTableVariableStatement declareTable)
             {
-                tableVariableColumnCounts[declareTable.Body.VariableName.Value] = declareTable.Body.Definition.ColumnDefinitions.Count;
+                tableVariableColumns[declareTable.Body.VariableName.Value] = declareTable.Body.Definition.ColumnDefinitions.Select(c => c.ColumnIdentifier.Value).ToList();
             }
 
-            CheckStatement(statement, tableVariableColumnCounts, requireSmartCompartmentOnIncludesOrChains, violations);
+            CheckStatement(statement, tableVariableColumns, requireSmartCompartmentOnIncludesOrChains, violations);
         }
 
         CheckParameterBinding(script, parameterNames, violations);
@@ -74,12 +68,12 @@ internal static class SqlQueryStructuralValidator
 
     private static void CheckStatement(
         TSqlStatement statement,
-        IReadOnlyDictionary<string, int> tableVariableColumnCounts,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> tableVariableColumns,
         bool requireSmartCompartment,
         List<string> violations)
     {
         string statementName = statement.GetType().Name;
-        var scope = new Dictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
+        var scope = new Dictionary<string, IReadOnlyList<string>>(tableVariableColumns, StringComparer.OrdinalIgnoreCase);
         var cteBodyReferences = new HashSet<NamedTableReference>(ReferenceEqualityComparer.Instance);
 
         if (statement is StatementWithCtesAndXmlNamespaces { WithCtesAndXmlNamespaces: { } with })
@@ -102,14 +96,14 @@ internal static class SqlQueryStructuralValidator
                     }
                 }
 
-                CheckUnionParity(cte.QueryExpression, scope, tableVariableColumnCounts, $"{statementName} CTE '{name}'", violations);
+                CheckUnionParity(cte.QueryExpression, scope, $"{statementName} CTE '{name}'", violations);
 
                 if (requireSmartCompartment)
                 {
                     CheckSmartCompartmentPredicate(cte, statementName, violations);
                 }
 
-                scope[name] = cte.Columns.Count > 0 ? cte.Columns.Count : ProjectedColumnCount(cte.QueryExpression, scope, tableVariableColumnCounts);
+                scope[name] = cte.Columns.Count > 0 ? cte.Columns.Select(c => c.Value).ToList() : ProjectedColumns(cte.QueryExpression, scope);
             }
         }
 
@@ -122,6 +116,17 @@ internal static class SqlQueryStructuralValidator
             }
         }
 
+        foreach (ColumnReferenceExpression column in Collect<ColumnReferenceExpression>(statement))
+        {
+            (string qualifier, string name) = ColumnOf(column);
+            if (qualifier != null && CteName.IsMatch(qualifier) &&
+                scope.TryGetValue(qualifier, out IReadOnlyList<string> projected) && projected != null &&
+                !projected.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                violations.Add($"{statementName}: '{qualifier}.{name}' at line {column.StartLine} is not a column that '{qualifier}' projects");
+            }
+        }
+
         QueryExpression body = statement switch
         {
             SelectStatement select => select.QueryExpression,
@@ -130,7 +135,7 @@ internal static class SqlQueryStructuralValidator
         };
         if (body != null)
         {
-            CheckUnionParity(body, scope, tableVariableColumnCounts, statementName, violations);
+            CheckUnionParity(body, scope, statementName, violations);
         }
 
         IList<OptimizerHint> hints = statement switch
@@ -147,15 +152,14 @@ internal static class SqlQueryStructuralValidator
 
     private static void CheckUnionParity(
         TSqlFragment fragment,
-        IReadOnlyDictionary<string, int?> scope,
-        IReadOnlyDictionary<string, int> tableVariableColumnCounts,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> scope,
         string location,
         List<string> violations)
     {
         foreach (BinaryQueryExpression union in Collect<BinaryQueryExpression>(fragment))
         {
-            int? left = ProjectedColumnCount(union.FirstQueryExpression, scope, tableVariableColumnCounts);
-            int? right = ProjectedColumnCount(union.SecondQueryExpression, scope, tableVariableColumnCounts);
+            int? left = ProjectedColumns(union.FirstQueryExpression, scope)?.Count;
+            int? right = ProjectedColumns(union.SecondQueryExpression, scope)?.Count;
             if (left.HasValue && right.HasValue && left != right)
             {
                 violations.Add($"{location}: {union.BinaryQueryExpressionType} combines {left} column(s) with {right} column(s) at line {union.StartLine}");
@@ -163,45 +167,44 @@ internal static class SqlQueryStructuralValidator
         }
     }
 
-    private static int? ProjectedColumnCount(
-        QueryExpression query,
-        IReadOnlyDictionary<string, int?> scope,
-        IReadOnlyDictionary<string, int> tableVariableColumnCounts)
+    private static IReadOnlyList<string> ProjectedColumns(QueryExpression query, IReadOnlyDictionary<string, IReadOnlyList<string>> scope)
     {
         switch (query)
         {
             case QueryParenthesisExpression parenthesis:
-                return ProjectedColumnCount(parenthesis.QueryExpression, scope, tableVariableColumnCounts);
+                return ProjectedColumns(parenthesis.QueryExpression, scope);
             case BinaryQueryExpression binary:
-                return ProjectedColumnCount(binary.FirstQueryExpression, scope, tableVariableColumnCounts);
+                return ProjectedColumns(binary.FirstQueryExpression, scope);
             case QuerySpecification specification:
-                var sources = new List<(string Name, string Alias, int? Columns)>();
+                var sources = new List<(string Name, string Alias, IReadOnlyList<string> Columns)>();
                 foreach (TableReference reference in specification.FromClause?.TableReferences ?? [])
                 {
-                    AddSources(reference, scope, tableVariableColumnCounts, sources);
+                    AddSources(reference, scope, sources);
                 }
 
-                int total = 0;
+                var columns = new List<string>();
                 foreach (SelectElement element in specification.SelectElements)
                 {
-                    int? count = element switch
+                    IReadOnlyList<string> projected = element switch
                     {
-                        SelectStarExpression { Qualifier: null } => sources.Count == 0 ? null : Sum(sources.Select(s => s.Columns)),
+                        SelectStarExpression { Qualifier: null } => sources.Count == 0 ? null : Concat(sources.Select(s => s.Columns)),
                         SelectStarExpression star => sources
                             .Where(s => string.Equals(s.Alias ?? s.Name, star.Qualifier.Identifiers[^1].Value, StringComparison.OrdinalIgnoreCase))
                             .Select(s => s.Columns)
                             .FirstOrDefault(),
-                        _ => 1,
+                        SelectScalarExpression { ColumnName: { } alias } => [alias.Value],
+                        SelectScalarExpression scalar => [ColumnOf(scalar.Expression).Name],
+                        _ => [null],
                     };
-                    if (count == null)
+                    if (projected == null)
                     {
                         return null;
                     }
 
-                    total += count.Value;
+                    columns.AddRange(projected);
                 }
 
-                return total;
+                return columns;
             default:
                 return null;
         }
@@ -209,28 +212,27 @@ internal static class SqlQueryStructuralValidator
 
     private static void AddSources(
         TableReference reference,
-        IReadOnlyDictionary<string, int?> scope,
-        IReadOnlyDictionary<string, int> tableVariableColumnCounts,
-        List<(string Name, string Alias, int? Columns)> sources)
+        IReadOnlyDictionary<string, IReadOnlyList<string>> scope,
+        List<(string Name, string Alias, IReadOnlyList<string> Columns)> sources)
     {
         switch (reference)
         {
             case JoinParenthesisTableReference parenthesis:
-                AddSources(parenthesis.Join, scope, tableVariableColumnCounts, sources);
+                AddSources(parenthesis.Join, scope, sources);
                 break;
             case JoinTableReference join:
-                AddSources(join.FirstTableReference, scope, tableVariableColumnCounts, sources);
-                AddSources(join.SecondTableReference, scope, tableVariableColumnCounts, sources);
+                AddSources(join.FirstTableReference, scope, sources);
+                AddSources(join.SecondTableReference, scope, sources);
                 break;
             case NamedTableReference named:
                 string name = named.SchemaObject.BaseIdentifier.Value;
-                sources.Add((name, named.Alias?.Value, scope.TryGetValue(name, out int? cteColumns) ? cteColumns : null));
+                sources.Add((name, named.Alias?.Value, scope.GetValueOrDefault(name)));
                 break;
             case VariableTableReference variable:
-                sources.Add((variable.Variable.Name, variable.Alias?.Value, tableVariableColumnCounts.TryGetValue(variable.Variable.Name, out int variableColumns) ? variableColumns : null));
+                sources.Add((variable.Variable.Name, variable.Alias?.Value, scope.GetValueOrDefault(variable.Variable.Name)));
                 break;
             case QueryDerivedTable derived:
-                sources.Add((null, derived.Alias?.Value, ProjectedColumnCount(derived.QueryExpression, scope, tableVariableColumnCounts)));
+                sources.Add((null, derived.Alias?.Value, ProjectedColumns(derived.QueryExpression, scope)));
                 break;
             default:
                 sources.Add((null, null, null));
@@ -255,10 +257,8 @@ internal static class SqlQueryStructuralValidator
                 continue;
             }
 
-            bool hasCompartmentPredicate =
-                Collect<NamedTableReference>(specification).Any(t => t.Alias != null && SmartCompartmentAliases.Contains(t.Alias.Value)) ||
-                Collect<BooleanComparisonExpression>(specification).Any(IsResourceIdBoundToVariable);
-            if (!hasCompartmentPredicate)
+            var candidates = new HashSet<string>(fromTables.Where(t => t.Alias != null).Select(t => t.Alias.Value), StringComparer.OrdinalIgnoreCase);
+            if (!Collect<BooleanBinaryExpression>(specification).Any(conjunction => IsCompartmentRootBinding(conjunction, candidates)))
             {
                 violations.Add($"{statementName}: CTE '{cte.ExpressionName.Value}' joins ReferenceSearchParam to Resource (include or chain) without a SMART compartment membership predicate");
             }
@@ -285,14 +285,57 @@ internal static class SqlQueryStructuralValidator
     private static bool IsTable(NamedTableReference reference, string table) =>
         string.Equals(reference.SchemaObject.BaseIdentifier.Value, table, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsResourceIdBoundToVariable(BooleanComparisonExpression comparison) =>
-        comparison.ComparisonType == BooleanComparisonType.Equals &&
-        ((IsResourceIdColumn(comparison.FirstExpression) && comparison.SecondExpression is VariableReference) ||
-         (IsResourceIdColumn(comparison.SecondExpression) && comparison.FirstExpression is VariableReference));
+    private static bool IsCompartmentRootBinding(BooleanBinaryExpression conjunction, IReadOnlySet<string> candidates)
+    {
+        if (conjunction.BinaryExpressionType != BooleanBinaryExpressionType.And ||
+            QualifierEqualTo<ValueExpression>(conjunction.FirstExpression, "ResourceTypeId") is not { } candidate ||
+            !candidates.Contains(candidate))
+        {
+            return false;
+        }
 
-    private static bool IsResourceIdColumn(ScalarExpression expression) =>
-        expression is ColumnReferenceExpression { MultiPartIdentifier.Identifiers: { Count: > 0 } identifiers } &&
-        string.Equals(identifiers[^1].Value, "ResourceId", StringComparison.OrdinalIgnoreCase);
+        return conjunction.SecondExpression switch
+        {
+            BooleanComparisonExpression resourceId => QualifierEqualTo<VariableReference>(resourceId, "ResourceId") == candidate,
+            ExistsPredicate exists => IsCompartmentRootLookup(exists, candidate),
+            _ => false,
+        };
+    }
+
+    private static bool IsCompartmentRootLookup(ExistsPredicate exists, string candidate)
+    {
+        if (exists.Subquery.QueryExpression is not QuerySpecification { FromClause.TableReferences: [NamedTableReference { Alias: { } alias } root] } lookup ||
+            !IsTable(root, "Resource"))
+        {
+            return false;
+        }
+
+        List<BooleanComparisonExpression> comparisons = Collect<BooleanComparisonExpression>(lookup.WhereClause);
+        return comparisons.Any(c => QualifierEqualTo<VariableReference>(c, "ResourceId") == alias.Value) &&
+            comparisons.Any(c =>
+                c.ComparisonType == BooleanComparisonType.Equals &&
+                ColumnOf(c.FirstExpression) == (alias.Value, "ResourceSurrogateId") &&
+                ColumnOf(c.SecondExpression) == (candidate, "ResourceSurrogateId"));
+    }
+
+    private static string QualifierEqualTo<TValue>(BooleanExpression expression, string column)
+        where TValue : ScalarExpression
+    {
+        if (expression is not BooleanComparisonExpression { ComparisonType: BooleanComparisonType.Equals, SecondExpression: TValue } comparison)
+        {
+            return null;
+        }
+
+        (string qualifier, string name) = ColumnOf(comparison.FirstExpression);
+        return string.Equals(name, column, StringComparison.OrdinalIgnoreCase) ? qualifier : null;
+    }
+
+    private static (string Qualifier, string Name) ColumnOf(ScalarExpression expression) => expression switch
+    {
+        ColumnReferenceExpression { MultiPartIdentifier.Identifiers: [.., var qualifier, var name] } => (qualifier.Value, name.Value),
+        ColumnReferenceExpression { MultiPartIdentifier.Identifiers: [var name] } => (null, name.Value),
+        _ => default,
+    };
 
     private static void CheckParameterBinding(TSqlFragment script, IEnumerable<string> parameterNames, List<string> violations)
     {
@@ -323,20 +366,20 @@ internal static class SqlQueryStructuralValidator
         }
     }
 
-    private static int? Sum(IEnumerable<int?> counts)
+    private static IReadOnlyList<string> Concat(IEnumerable<IReadOnlyList<string>> columnLists)
     {
-        int total = 0;
-        foreach (int? count in counts)
+        var columns = new List<string>();
+        foreach (IReadOnlyList<string> list in columnLists)
         {
-            if (count == null)
+            if (list == null)
             {
                 return null;
             }
 
-            total += count.Value;
+            columns.AddRange(list);
         }
 
-        return total;
+        return columns;
     }
 
     private static List<T> Collect<T>(TSqlFragment fragment)

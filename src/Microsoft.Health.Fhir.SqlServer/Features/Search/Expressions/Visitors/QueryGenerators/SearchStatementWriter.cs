@@ -9,7 +9,6 @@ using System.Data;
 using System.Globalization;
 using System.Linq;
 using System.Text;
-using EnsureThat;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.SqlClient.Server;
 using Microsoft.Extensions.Logging;
@@ -67,11 +66,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             bool isAsyncOperation,
             bool enableChainSourceDeduplication)
         {
-            _sb = EnsureArg.IsNotNull(sb, nameof(sb));
-            _parameters = EnsureArg.IsNotNull(parameters, nameof(parameters));
-            _model = EnsureArg.IsNotNull(model, nameof(model));
-            _schemaInfo = EnsureArg.IsNotNull(schemaInfo, nameof(schemaInfo));
-            _ctes = EnsureArg.IsNotNull(ctes, nameof(ctes));
+            _sb = sb;
+            _parameters = parameters;
+            _model = model;
+            _schemaInfo = schemaInfo;
+            _ctes = ctes;
             _reuseQueryPlans = reuseQueryPlans;
             _isAsyncOperation = isAsyncOperation;
             _enableChainSourceDeduplication = enableChainSourceDeduplication;
@@ -79,10 +78,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public HashSet<short> SearchParamIds { get; } = new();
 
-        /// <summary>
-        /// A count over an $includes operation counts the distinct included resources of the whole original search.
-        /// It ignores the includes continuation token (match page, include cursor, page sizes), the limits and the sort.
-        /// </summary>
         public static bool IsIncludesCount(SearchOptions context) => context.CountOnly && context.IsIncludesOperation;
 
         public static bool IsPrimaryKeySort(SearchOptions searchOptions) =>
@@ -104,8 +99,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>Declares the table that carries the search's matches into the include statement. <see cref="PersistMatches"/> fills the same columns.</summary>
-        /// <param name="sortValue">The type of the SortValue column, or null when the search does not carry a sort value.</param>
         public void DeclareFilteredData(SqlMetaData sortValue)
         {
             _sb.Append("DECLARE @FilteredData AS TABLE (").Append(string.Join(", ", _filteredDataColumns.Select(column => column.Name + " " + column.Type)));
@@ -121,14 +114,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _sb.AppendLine(")");
         }
 
-        /// <summary>
-        /// Ends the search statement by persisting its matches into @FilteredData, then opens the include statement over them.
-        /// The include statement cannot reference the search statement's CTEs, so a SMART scope union is replayed into it first.
-        /// </summary>
         public void PersistMatches(bool withSortValue, Action replaySmartScope)
         {
             _ctes.EndBatch();
-            AppendParametersHash(hasCtes: true); // hash is required in upper SQL
+            AppendParametersHash(hasCtes: true);
             _sb.AppendLine($"INSERT INTO @FilteredData SELECT {string.Join(", ", _filteredDataColumns.Select(column => column.Name))}{(withSortValue ? ", SortValue " : " ")}FROM {_ctes.Current.Name}");
 
             bool replaysSmartScope = _ctes.SmartScopeResult != null;
@@ -138,7 +127,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _ctes.ReplaySmartScope(replaySmartScope);
             }
 
-            _ctes.AppendFilteredDataAlias(withSortValue ? CteColumnSet.MatchRowAndSortValue : CteColumnSet.MatchRow);
+            _ctes.AppendFilteredDataAlias();
         }
 
         /// <summary>Marks the parameters added since <paramref name="parametersBefore"/> as SMART scope parameters, which alone hash the include statement.</summary>
@@ -150,7 +139,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>Writes the statement that returns the search results: a count, or the matched and included resources in page order.</summary>
         public void AppendFinalSelect(SqlRootExpression root, SearchOptions context, bool matchesPersisted, bool hasIncludes, bool isSortValueNeeded)
         {
             bool hasCtes = root.SearchParamTableExpressions.Count > 0;
@@ -228,7 +216,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return annotated.ToString();
         }
 
-        /// <summary>Caps an include at the include count and flags a truncated include as partial.</summary>
         public void AppendIncludeLimit(SearchOptions context)
         {
             if (IsIncludesCount(context))
@@ -258,7 +245,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>Combines the matches and the included resources, which exclude the matches, into one result.</summary>
         public void AppendIncludeUnion(SearchOptions context, bool isSortValueNeeded)
         {
             if (IsIncludesCount(context))
@@ -293,7 +279,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _sb.AppendLine();
             }
 
-            // Excluding a cte for matched resources for $includes operation.
             var rootCte = _ctes.MainSelect?.Name;
             var skip = 0;
             if (context.IsIncludesOperation)
@@ -321,10 +306,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>Unions the legs of a UNION ALL expression into one aggregate CTE.</summary>
         public void AppendUnionAllAggregateCte(List<CteId> legs, CteRole role)
         {
-            _ctes.Open(role, members: legs);
+            _ctes.Open(role);
             for (var index = 0; index < legs.Count; index++)
             {
                 using (_sb.Indent())
@@ -343,14 +327,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _ctes.Close();
         }
 
-        /// <summary>Intersects the current union aggregate with <paramref name="previousUnion"/> in a new CTE.</summary>
         public void AppendJoinWithPreviousUnionAggregate(CteId previousUnion)
         {
             var prevUnionAggregateTableName = previousUnion.Name;
             var currentUnionAggregateTableName = _ctes.Current.Name;
 
             _ctes.Open(CteRole.UnionJoin);
-            _ctes.Project(CteColumnSet.Sid);
 
             using (_sb.Indent())
             {
@@ -367,11 +349,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _ctes.Close();
         }
 
-        /// <summary>Selects the rows of <paramref name="table"/> as the chain target T2/Sid2 of the restricting predecessor's T1/Sid1.</summary>
         public void AppendSelectAsChainTargetJoinedTo(Table table, bool joinOnChainTarget)
         {
             _ctes.BindToPredecessor(joinOnChainTarget);
-            _ctes.Project(CteColumnSet.SidAndChainTarget);
             _sb.Append("SELECT T1, Sid1, ")
                 .Append(VLatest.Resource.ResourceTypeId, null).Append(" AS T2, ")
                 .Append(VLatest.Resource.ResourceSurrogateId, null).AppendLine(" AS Sid2")
@@ -453,7 +433,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 (string.IsNullOrEmpty(specialCaseTableName) ||
                  expression.QueryGenerator.Table.TableName.Equals(specialCaseTableName, StringComparison.OrdinalIgnoreCase)))
             {
-                // History clause is not applicable for search param tables except for the special case table like Resource in case of Compartment search
                 return;
             }
 
@@ -490,7 +469,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         /// <summary>Restricts the resource types an include returns to the types the request's SMART scopes allow.</summary>
         public void AppendAllowedResourceTypesByScopeFilter(in IndentedStringBuilder.DelimitedScope delimited, IncludeExpression includeExpression)
         {
-            // If the list contains "All", then we don't add a filter
             // Smart V2 with SP has a special handling for references resources
             if (_ctes.SmartScopeResult != null ||
                 includeExpression.AllowedResourceTypesByScope == null ||
@@ -499,11 +477,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 return;
             }
 
-            // Restrict the reference resource types that are returned to the allowed types by scope
-            // For revinclude that would be ReferenceSearchParam.ResourceTypeId (Resource type that referes the target)
-            // For include that would be ReferenceSearchParam.ReferenceResourceTypeId (Resource type that is refered by the source)
-            // Example: /Patient?_revinclude=*:* and scope Patient/Patient and Patient/Encounter
-            // In this case, we need to filter the resources referring Patient by the allowed types by scope
             Column column = includeExpression.Reversed ? VLatest.ReferenceSearchParam.ResourceTypeId : VLatest.ReferenceSearchParam.ReferenceResourceTypeId;
             delimited.BeginDelimitedElement().Append(column, ReferenceSourceAlias)
                 .Append(" IN (")
@@ -569,7 +542,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // We do this to avoid re-using query plans unless two queries have
                 // the same parameter values. We currently exclude from the hash parameters
                 // that are related to TOP clauses or continuation tokens.
-                // We can exclude more in the future.
 
                 _sb.Append(SqlQueryGenerator.ParametersHashStart);
                 if (smartScopeOnly)
@@ -591,11 +563,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _queryShapePositions.Add((_sb.Length, false));
             }
 
-            _sb.AppendLine(); // do not include EOL into parameters hash line to get same behavior on Windows and Linux
+            _sb.AppendLine();
             return hasParametersHash;
         }
 
-        // TODO: Remove OPTIMIZE FOR UNKNOWN when code starts using TokenSearchParamHighCard table
         private void AppendOptionClause(bool hasIncludes, bool recompile = false)
         {
             // if we have a complex query more than one SearchParemter, one of the parameters is "identifier", and we have an include
@@ -614,10 +585,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void AppendResourceColumns(SearchOptions context, bool hasCtes, bool withSortValue)
         {
-            // When there are no SearchParamTableExpressions, we need TOP on the outer SELECT (after ORDER BY)
-            // to ensure pagination works correctly. Previously TOP was in the inner subquery without ORDER BY,
-            // causing SQL Server to return arbitrary rows before the outer ORDER BY reordered them.
-            // Fix for pagination bug introduced in commit 6dd540c7d.
+            // TOP goes on the outer SELECT so it applies after ORDER BY; in the unordered subquery it would page arbitrary rows.
             if (!hasCtes)
             {
                 _sb.Append("TOP (").Append(_parameters.AddParameter(context.MaxItemCount + 1, includeInHash: false)).Append(") * FROM (");
@@ -637,7 +605,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 .Append(VLatest.Resource.ResourceSurrogateId, ResourceAlias).Append(", ")
                 .Append(VLatest.Resource.RequestMethod, ResourceAlias).Append(", ");
 
-            // If there's a table expression, use the previously selected bit, otherwise everything in the select is considered a match
             _sb.Append(hasCtes ? "CAST(IsMatch AS bit) AS IsMatch, " : "CAST(1 AS bit) AS IsMatch, ");
             _sb.Append(hasCtes ? "CAST(IsPartial AS bit) AS IsPartial, " : "CAST(0 AS bit) AS IsPartial, ");
 
@@ -702,7 +669,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             if (hasIncludes)
             {
-                // ensure the matches appear before includes
                 _sb.Append("IsMatch DESC, ");
             }
 
@@ -764,7 +730,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             AppendOptionClause(hasIncludes);
         }
 
-        // Matched results should be excluded from included CTEs
         private void AppendFromIncludeCteExcludingMatches(string includeCte)
         {
             var mainSelect = _ctes.MainSelect?.Name;
@@ -1026,9 +991,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>
-        /// A visitor to determine if there are any references to a search parameter in an expression.
-        /// </summary>
         internal sealed class ExpressionContainsParameterVisitor : DefaultExpressionVisitor<string, bool>
         {
             public static readonly ExpressionContainsParameterVisitor Instance = new ExpressionContainsParameterVisitor();

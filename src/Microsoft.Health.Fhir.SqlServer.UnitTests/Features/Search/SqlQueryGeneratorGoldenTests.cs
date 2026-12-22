@@ -266,7 +266,10 @@ public class SqlQueryGeneratorGoldenTests : IClassFixture<ModelInfoProviderFixtu
 
         // Known defect on origin/main: the re-emitted second scope joins the first and selects cte0.SortValue, which does not exist.
         Assert.Contains("SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1, cte0.SortValue", sql, StringComparison.Ordinal);
-        Assert.Contains("Union combines 2 column(s) with 3 column(s)", Assert.Single(FindViolations(sql, command)), StringComparison.Ordinal);
+        Assert.Collection(
+            FindViolations(sql, command),
+            v => Assert.Contains("Union combines 2 column(s) with 3 column(s)", v, StringComparison.Ordinal),
+            v => Assert.Contains("'cte0.SortValue' at line 53 is not a column that 'cte0' projects", v, StringComparison.Ordinal));
     }
 
     private static IReadOnlyList<string> FindViolations(string sql, SqlCommand command) =>

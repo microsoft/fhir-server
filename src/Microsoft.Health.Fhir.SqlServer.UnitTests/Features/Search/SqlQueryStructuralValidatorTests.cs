@@ -128,6 +128,35 @@ public class SqlQueryStructuralValidatorTests
         Assert.All(violations, v => Assert.Contains("without a SMART compartment membership predicate", v));
     }
 
+    [Fact]
+    public void GivenIncludeCteWithOnlyOrdinaryResourceIdFilter_WhenSmartCompartmentRequired_ThenUnrestrictedJoinIsReported()
+    {
+        string sql = """
+            ;WITH
+            cte0 AS (
+              SELECT DISTINCT refTarget.ResourceTypeId AS T1, refTarget.ResourceSurrogateId AS Sid1
+              FROM dbo.ReferenceSearchParam refSource
+                   JOIN dbo.Resource refTarget ON refSource.ReferenceResourceId = refTarget.ResourceId
+              WHERE refTarget.ResourceId = @p0
+            )
+            SELECT count_big(*) FROM cte0
+            """;
+
+        AssertSingleViolation(SqlQueryStructuralValidator.FindViolations(sql, ["@p0"], requireSmartCompartmentOnIncludesOrChains: true), "without a SMART compartment membership predicate");
+    }
+
+    [Fact]
+    public void GivenReferenceToColumnTheCteDoesNotProject_WhenValidated_ThenMissingColumnIsReported()
+    {
+        string sql = """
+            ;WITH
+            cte0 AS (SELECT ResourceSurrogateId AS Sid1 FROM dbo.Resource)
+            SELECT cte0.SortValue FROM cte0
+            """;
+
+        AssertSingleViolation(SqlQueryStructuralValidator.FindViolations(sql, []), "'cte0.SortValue' at line 3 is not a column that 'cte0' projects");
+    }
+
     private static void AssertSingleViolation(IReadOnlyList<string> violations, string expected)
     {
         string violation = Assert.Single(violations);

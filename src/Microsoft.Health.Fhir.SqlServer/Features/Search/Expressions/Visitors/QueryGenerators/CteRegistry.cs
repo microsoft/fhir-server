@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using EnsureThat;
 using Microsoft.Health.SqlServer;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators
@@ -29,7 +28,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public CteRegistry(IndentedStringBuilder sb)
         {
-            _sb = EnsureArg.IsNotNull(sb, nameof(sb));
+            _sb = sb;
         }
 
         internal enum CteRole
@@ -54,19 +53,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             FilteredDataAlias,
         }
 
-        internal enum CteColumnSet
-        {
-            None,
-            Sid,
-            SidAndSortValue,
-            SidAndChainTarget,
-            Match,
-            MatchAndSortValue,
-            MatchRow,
-            MatchRowAndSortValue,
-        }
-
-        /// <summary>The most recently allocated CTE.</summary>
         public CteRecord Current => _records[_lastId];
 
         public CteRecord Previous => Find(Current.Id.Previous);
@@ -111,7 +97,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind.ToString()),
         };
 
-        public void Open(CteRole role, int chainLevel = 0, IReadOnlyList<CteId> members = null)
+        public void Open(CteRole role, int chainLevel = 0)
         {
             if (_isOpen)
             {
@@ -125,10 +111,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             CteId? restrictingPredecessor = role == CteRole.Concatenation
                 ? Find(id.Previous)?.RestrictingPredecessor
                 : (id.Value > 0 ? id.Previous : null);
-            var record = new CteRecord(id, role, chainLevel, restrictingPredecessor, members ?? (role == CteRole.Concatenation ? [id.Previous, id] : []));
+            var record = new CteRecord(id, role, chainLevel, restrictingPredecessor);
             if (role is CteRole.UnionAggregate or CteRole.SmartScopeAggregate)
             {
-                record.Columns = record.Members.Select(member => Find(member)?.Columns).FirstOrDefault() ?? CteColumnSet.None;
                 AnyUnion = true;
                 ChainTargetExposedSinceUnion = false;
                 if (role == CteRole.SmartScopeAggregate)
@@ -154,8 +139,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             _sb.Append(')');
         }
 
-        public void Project(CteColumnSet columns) => Current.Columns = columns;
-
         /// <summary>Records whether the current CTE restricts its predecessor's chain target (T2/Sid2) rather than its source (T1/Sid1).</summary>
         public void BindToPredecessor(bool onChainTarget) => Current.RestrictsOnChainTarget = onChainTarget;
 
@@ -165,14 +148,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public void MarkMainSelect() => MainSelect = Current.Id;
 
-        /// <summary>
-        /// The CTEs that every member of a union projects must match.
-        /// Not enforced yet: the include statement's smart scope replay still unions legs with and without SortValue.
-        /// </summary>
-        public bool HasUnionColumnParity(CteId union) =>
-            Find(union).Members.Select(member => Find(member)?.Columns).Distinct().Count() <= 1;
-
-        /// <summary>Ends the current WITH statement. The next CTE opens a new one.</summary>
         public void EndBatch()
         {
             _sb.AppendLine();
@@ -186,8 +161,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         /// </summary>
         public void ReplaySmartScope(Action emit)
         {
-            EnsureArg.IsNotNull(emit, nameof(emit));
-
             int resumeAfter = _lastId;
             _lastId = _smartScopeStart;
             emit();
@@ -195,7 +168,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
         }
 
         /// <summary>Re-exposes the persisted search results in the include statement under the name of the search statement's last CTE.</summary>
-        public void AppendFilteredDataAlias(CteColumnSet columns)
+        public void AppendFilteredDataAlias()
         {
             if (_previousInBatch is null)
             {
@@ -206,7 +179,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 _sb.AppendLine().Append(',');
             }
 
-            var alias = new CteRecord(new CteId(_lastId), CteRole.FilteredDataAlias, 0, null, []) { Columns = columns };
+            var alias = new CteRecord(new CteId(_lastId), CteRole.FilteredDataAlias, 0, null);
             Store(alias);
             _sb.Append(alias.Name).Append(" AS (SELECT * FROM @FilteredData)");
         }
@@ -227,7 +200,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        /// <summary>Replaces the :iterate sources with a snapshot of the include limits of <paramref name="resourceType"/>.</summary>
         public bool UseIncludeLimitsAsIterateSources(string resourceType)
         {
             bool found = _includeLimitsByResourceType.TryGetValue(resourceType, out List<CteId> limits);
@@ -235,7 +207,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return found;
         }
 
-        /// <summary>Adds the include limits of <paramref name="resourceType"/> to the :iterate sources carried over from earlier includes.</summary>
         public void AddIncludeLimitsToIterateSources(string resourceType)
         {
             if (_includeLimitsByResourceType.TryGetValue(resourceType, out List<CteId> limits))
@@ -294,13 +265,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         internal sealed class CteRecord
         {
-            public CteRecord(CteId id, CteRole role, int chainLevel, CteId? restrictingPredecessor, IReadOnlyList<CteId> members)
+            public CteRecord(CteId id, CteRole role, int chainLevel, CteId? restrictingPredecessor)
             {
                 Id = id;
                 Role = role;
                 ChainLevel = chainLevel;
                 RestrictingPredecessor = restrictingPredecessor;
-                Members = members;
             }
 
             public CteId Id { get; }
@@ -311,16 +281,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
             public int ChainLevel { get; }
 
-            /// <summary>Table expressions above chain level 0 project the chain target as T2/Sid2.</summary>
             public bool ExposesChainTarget => ChainLevel > 0;
 
             /// <summary>The CTE whose rows this CTE narrows; null for the first CTE of the search.</summary>
             public CteId? RestrictingPredecessor { get; }
-
-            /// <summary>The CTEs combined with UNION ALL: union legs for an aggregate, the first half and itself for a concatenation.</summary>
-            public IReadOnlyList<CteId> Members { get; }
-
-            public CteColumnSet Columns { get; internal set; }
 
             public bool RestrictsOnChainTarget { get; internal set; }
         }
