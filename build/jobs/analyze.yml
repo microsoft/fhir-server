@@ -193,11 +193,32 @@ steps:
     SourceFolder: '$(Build.SourcesDirectory)'
     Contents: '**\*'
 
-- task: DropValidatorTask@0
-  displayName: 'SBOM Validator and Publisher Task'
-  inputs:
-    BuildDropPath: '$(Agent.TempDirectory)/artifacts/deploy'
-    OutputPath: 'output.json'
-    ValidateSignature: true
-    Verbosity: 'Verbose'
-    continueOnError: true
+- ${{ if eq(parameters.analyzeBinaries, 'true') }}:
+  - pwsh: |
+      $ErrorActionPreference = 'Stop'
+      $tool = Join-Path $env:AGENT_TEMPDIRECTORY 'sbom-tool.exe'
+      $report = Join-Path $env:AGENT_TEMPDIRECTORY 'sbom-validation.json'
+      Invoke-WebRequest -Uri 'https://github.com/microsoft/sbom-tool/releases/download/v4.1.5/sbom-tool-win-x64.exe' -OutFile $tool
+      $hash = (Get-FileHash -Path $tool -Algorithm SHA256).Hash
+      if ($hash -ne '625767b371b7fdd58f40f618b8a86da0247a33c89e419039c86b4edba1dad4b5') {
+        throw 'SBOM tool checksum verification failed.'
+      }
+
+      Write-Warning 'The SBOM is unsigned; signature verification is not performed.'
+      & $tool validate -b (Join-Path $env:AGENT_TEMPDIRECTORY 'artifacts/deploy') -o $report -mi 'SPDX:2.2' -V Verbose
+      $exitCode = $LASTEXITCODE
+      if (Test-Path $report) {
+        Write-Host '##vso[task.setvariable variable=SbomValidationReportAvailable]true'
+      }
+      if ($exitCode -ne 0) {
+        throw "SBOM validation failed with exit code $exitCode."
+      }
+    displayName: 'Validate SBOM'
+
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish SBOM validation report'
+    condition: and(succeededOrFailed(), eq(variables['SbomValidationReportAvailable'], 'true'))
+    inputs:
+      pathToPublish: '$(Agent.TempDirectory)/sbom-validation.json'
+      artifactName: 'SBOMValidation'
+      artifactType: 'container'
