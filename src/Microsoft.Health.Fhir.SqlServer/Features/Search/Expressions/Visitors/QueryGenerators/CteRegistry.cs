@@ -71,6 +71,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public CteRecord Previous => Find(Current.Id.Previous);
 
+        public CteId RestrictingPredecessorOfCurrent =>
+            Current.RestrictingPredecessor ?? throw new InvalidOperationException($"{Current.Name} has no predecessor to restrict.");
+
         public bool AnyUnion { get; private set; }
 
         public CteId? UnionResult { get; private set; }
