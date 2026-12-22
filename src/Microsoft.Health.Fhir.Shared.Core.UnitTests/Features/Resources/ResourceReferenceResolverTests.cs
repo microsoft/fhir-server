@@ -6,16 +6,22 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Claims;
 using System.Threading;
 using Hl7.Fhir.Model;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
+using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security.Authorization;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Resources;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
+using Microsoft.Health.Fhir.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
@@ -32,12 +38,89 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
     {
         private readonly ISearchService _searchService = Substitute.For<ISearchService>();
         private readonly IAuthorizationService<DataActions> _authorizationService = Substitute.For<IAuthorizationService<DataActions>>();
+        private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
         private readonly ResourceReferenceResolver _referenceResolver;
 
         public ResourceReferenceResolverTests()
         {
             _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(ci => ci.Arg<DataActions>());
-            _referenceResolver = new ResourceReferenceResolver(_searchService, new TestQueryStringParser(), _authorizationService, Substitute.For<ILogger<ResourceReferenceResolver>>());
+            _referenceResolver = new ResourceReferenceResolver(_searchService, new TestQueryStringParser(), _authorizationService, _requestContextAccessor, Substitute.For<ILogger<ResourceReferenceResolver>>());
+        }
+
+        public static IEnumerable<object[]> SmartScopeCases()
+        {
+            // Request resource type, granted scopes, whether the Patient lookup is allowed.
+            yield return new object[] { KnownResourceTypes.Observation, new[] { (KnownResourceTypes.Observation, DataActions.Create), (KnownResourceTypes.Patient, DataActions.Search) }, true };
+            yield return new object[] { KnownResourceTypes.Observation, new[] { (KnownResourceTypes.Observation, DataActions.Create | DataActions.Search) }, false };
+            yield return new object[] { null, new[] { (KnownResourceTypes.Observation, DataActions.Create | DataActions.Search) }, false };
+            yield return new object[] { null, new[] { (KnownResourceTypes.Patient, DataActions.Search) }, true };
+        }
+
+        [Fact]
+        public async Task GivenAConditionalReference_WhenAuthorizing_ThenTheSearchedResourceTypeIsAuthorizedAndTheRequestTypeIsRestored()
+        {
+            var requestContext = CreateRequestContext(KnownResourceTypes.Observation);
+            _requestContextAccessor.RequestContext.Returns(requestContext);
+
+            string authorizedResourceType = null;
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(ci =>
+            {
+                authorizedResourceType = requestContext.ResourceType;
+                return ci.Arg<DataActions>();
+            });
+
+            var searchResult = new SearchResult(new[] { GetMockSearchEntry("123", KnownResourceTypes.Patient) }, null, null, new Tuple<string, string>[0]);
+            _searchService.SearchAsync("Patient", Arg.Any<IReadOnlyList<Tuple<string, string>>>(), CancellationToken.None).Returns(searchResult);
+
+            var observation = new Observation { Subject = new ResourceReference("Patient?identifier=12345") };
+            await _referenceResolver.ResolveReferencesAsync(observation, new Dictionary<string, (string resourceId, string resourceType)>(), KnownResourceTypes.Observation, CancellationToken.None);
+
+            Assert.Equal(KnownResourceTypes.Patient, authorizedResourceType);
+            Assert.Equal(KnownResourceTypes.Observation, requestContext.ResourceType);
+            Assert.Equal("Patient/123", observation.Subject.Reference);
+        }
+
+        [Theory]
+        [MemberData(nameof(SmartScopeCases))]
+        public async Task GivenSmartScopes_WhenResolvingAConditionalReference_ThenScopesForTheSearchedResourceTypeApply(string requestResourceType, (string Resource, DataActions Actions)[] scopes, bool expectAllowed)
+        {
+            var requestContext = CreateRequestContext(requestResourceType);
+            requestContext.Principal = new ClaimsPrincipal(new ClaimsIdentity(new[] { new System.Security.Claims.Claim("roles", "smartWriter") }));
+            requestContext.AccessControlContext.ApplyFineGrainedAccessControl = true;
+            foreach ((string resource, DataActions actions) in scopes)
+            {
+                requestContext.AccessControlContext.AllowedResourceActions.Add(new ScopeRestriction(resource, actions, "user1"));
+            }
+
+            _requestContextAccessor.RequestContext.Returns(requestContext);
+
+            var authorizationConfiguration = new AuthorizationConfiguration { RolesClaim = "roles" };
+            authorizationConfiguration.Roles = new List<Role> { new Role("smartWriter", DataActions.Read | DataActions.Search | DataActions.Create | DataActions.Write, "/") };
+            var resolver = new ResourceReferenceResolver(
+                _searchService,
+                new TestQueryStringParser(),
+                new RoleBasedFhirAuthorizationService(authorizationConfiguration, _requestContextAccessor),
+                _requestContextAccessor,
+                Substitute.For<ILogger<ResourceReferenceResolver>>());
+
+            var searchResult = new SearchResult(new[] { GetMockSearchEntry("123", KnownResourceTypes.Patient) }, null, null, new Tuple<string, string>[0]);
+            _searchService.SearchAsync("Patient", Arg.Any<IReadOnlyList<Tuple<string, string>>>(), CancellationToken.None).Returns(searchResult);
+
+            var observation = new Observation { Subject = new ResourceReference("Patient?identifier=12345") };
+            Task resolve = resolver.ResolveReferencesAsync(observation, new Dictionary<string, (string resourceId, string resourceType)>(), KnownResourceTypes.Observation, CancellationToken.None);
+
+            if (expectAllowed)
+            {
+                await resolve;
+                Assert.Equal("Patient/123", observation.Subject.Reference);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<UnauthorizedFhirActionException>(() => resolve);
+                Assert.Empty(_searchService.ReceivedCalls());
+            }
+
+            Assert.Equal(requestResourceType, requestContext.ResourceType);
         }
 
         [Theory]
@@ -249,6 +332,20 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources
         private void SetGrantedActions(DataActions grantedActions)
         {
             _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(ci => ci.Arg<DataActions>() & grantedActions);
+        }
+
+        private static FhirRequestContext CreateRequestContext(string resourceType)
+        {
+            return new FhirRequestContext(
+                method: "POST",
+                uriString: "https://localhost/Observation",
+                baseUriString: "https://localhost/",
+                correlationId: "correlationId",
+                requestHeaders: new Dictionary<string, StringValues>(),
+                responseHeaders: new Dictionary<string, StringValues>())
+            {
+                ResourceType = resourceType,
+            };
         }
 
         private static SearchResultEntry GetMockSearchEntry(string resourceId, string resourceType)

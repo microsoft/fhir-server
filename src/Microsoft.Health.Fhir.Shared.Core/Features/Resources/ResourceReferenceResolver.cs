@@ -13,9 +13,11 @@ using Hl7.Fhir.Model;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Extensions;
+using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Core.Features.Security.Authorization;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Routing;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
@@ -30,17 +32,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Resources
         private readonly ISearchService _searchService;
         private readonly IQueryStringParser _queryStringParser;
         private readonly IAuthorizationService<DataActions> _authorizationService;
+        private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly ILogger<ResourceReferenceResolver> _logger;
 
         public ResourceReferenceResolver(
             ISearchService searchService,
             IQueryStringParser queryStringParser,
             IAuthorizationService<DataActions> authorizationService,
+            RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             ILogger<ResourceReferenceResolver> logger)
         {
             _searchService = EnsureArg.IsNotNull(searchService, nameof(searchService));
             _queryStringParser = EnsureArg.IsNotNull(queryStringParser, nameof(queryStringParser));
             _authorizationService = EnsureArg.IsNotNull(authorizationService, nameof(authorizationService));
+            _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
@@ -107,7 +112,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Resources
             }
 
             // Resolving a conditional reference runs a search, so it requires the same permission as a direct search.
-            await _authorizationService.CheckSearchAccess(cancellationToken);
+            await CheckSearchAccessForResourceType(resourceType, cancellationToken);
 
             IReadOnlyList<Tuple<string, string>> conditionalParameters = _queryStringParser.Parse(conditionalQueries).AsTuples();
 
@@ -119,6 +124,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Resources
                 .ToList();
 
             return matches;
+        }
+
+        // Authorization services evaluate SMART scopes against the request's resource type. The search here targets
+        // resourceType, which can differ from the resource being written (or be unset for a bundle), so authorize it
+        // as a direct search on that type would be authorized.
+        private async System.Threading.Tasks.Task CheckSearchAccessForResourceType(string resourceType, CancellationToken cancellationToken)
+        {
+            IFhirRequestContext requestContext = _requestContextAccessor.RequestContext;
+            if (requestContext == null)
+            {
+                await _authorizationService.CheckSearchAccess(cancellationToken);
+                return;
+            }
+
+            string originalResourceType = requestContext.ResourceType;
+            requestContext.ResourceType = resourceType;
+            try
+            {
+                await _authorizationService.CheckSearchAccess(cancellationToken);
+            }
+            finally
+            {
+                requestContext.ResourceType = originalResourceType;
+            }
         }
     }
 }

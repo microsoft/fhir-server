@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -2000,7 +2000,7 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Resources.Bundle
             var loggerResourceReferenceResolver = Substitute.For<ILogger<ResourceReferenceResolver>>();
 
             searchService ??= Substitute.For<ISearchService>();
-            var resourceReferenceResolver = new ResourceReferenceResolver(searchService, new QueryStringParser(), authorizationService, loggerResourceReferenceResolver);
+            var resourceReferenceResolver = new ResourceReferenceResolver(searchService, new QueryStringParser(), authorizationService, _fhirRequestContextAccessor, loggerResourceReferenceResolver);
 
             var transactionBundleValidatorLogger = Substitute.For<ILogger<TransactionBundleValidator>>();
             var transactionBundleValidator = new TransactionBundleValidator(resourceReferenceResolver, transactionBundleValidatorLogger);
