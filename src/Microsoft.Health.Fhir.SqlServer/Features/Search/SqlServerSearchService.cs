@@ -491,7 +491,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
         /// <summary>
         /// Warns the caller when a token or quantity system, quantity code, or reference base URI search value is at least as
-        /// long as the prefix the data store indexes, so results can be broader or incomplete. The search still runs.
+        /// long as the prefix the data store indexes, or a number or quantity search value needs more decimal places than the
+        /// data store indexes, so results can be broader or incomplete. The search still runs.
         /// </summary>
         /// <param name="expression">The search expression, including any SMART scope restrictions.</param>
         /// <param name="requestContext">The current request context, or <c>null</c> outside of a request.</param>
@@ -512,10 +513,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             }
 
             logger.LogWarning(
-                "Search used system values of at least {SystemLength} characters, quantity codes of at least {QuantityCodeLength} characters, or reference base URIs of at least {BaseUriBytes} UTF-16 code units, the byte width the base URI index compares. SearchParameters={SearchParameters}",
+                "Search used system values of at least {SystemLength} characters, quantity codes of at least {QuantityCodeLength} characters, reference base URIs of at least {BaseUriBytes} UTF-16 code units, the byte width the base URI index compares, or number or quantity values with more than {DecimalScale} decimal places. SearchParameters={SearchParameters}",
                 TruncatedSearchValueFinder.SystemComparedLength,
                 TruncatedSearchValueFinder.QuantityCodeComparedLength,
                 TruncatedSearchValueFinder.BaseUriComparedBytes,
+                TruncatedSearchValueFinder.DecimalScale,
                 string.Join(", ", parameterCodes));
         }
 

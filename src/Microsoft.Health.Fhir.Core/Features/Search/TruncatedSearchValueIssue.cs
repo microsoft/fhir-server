@@ -13,7 +13,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 {
     /// <summary>
     /// The search warning returned when a token or quantity system, quantity code, or reference base URI search value is
-    /// at least as long as the prefix the data store indexes.
+    /// at least as long as the prefix the data store indexes, or a number or quantity search value needs more decimal places
+    /// than the data store indexes.
     /// </summary>
     internal static class TruncatedSearchValueIssue
     {

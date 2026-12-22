@@ -23,9 +23,9 @@ using Task = System.Threading.Tasks.Task;
 namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
 {
     /// <summary>
-    /// SQL Server indexes only a prefix of token systems (255 characters) and reference base URIs (128 bytes). These tests
-    /// pin the documented behavior: searches that use values at or beyond that prefix still run and return a warning that
-    /// names the search parameter but not the value.
+    /// SQL Server indexes only a prefix of token systems (255 characters) and reference base URIs (128 bytes), and only 18
+    /// decimal places of number and quantity values. These tests pin the documented behavior: searches that use values
+    /// beyond those limits still run and return a warning that names the search parameter but not the value.
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
@@ -71,6 +71,27 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
             Bundle bundle = await Client.SearchAsync(ResourceType.Observation, $"performer={HttpUtility.UrlEncode(baseUri + "Patient/p1")}&_tag={tag}");
 
             AssertTruncatedSearchValueWarning(GetAndValidateOperationOutcome(bundle), "performer", baseUri);
+        }
+
+        [Theory]
+        [InlineData("1.5", false)]
+        [InlineData("1.0000000000000000000", true)]
+        [InlineData("gt1.0000000000000000003", true)]
+        public async Task GivenAQuantityValue_WhenSearched_ThenAWarningIsReturnedExactlyWhenItNeedsMoreDecimalPlacesThanTheIndex(string value, bool expectWarning)
+        {
+            // "eq" searches the range implied by the value's precision, so 19 decimal places need bounds with 20.
+            string tag = Guid.NewGuid().ToString();
+
+            Bundle bundle = await Client.SearchAsync(ResourceType.Observation, $"value-quantity={HttpUtility.UrlEncode(value)}&_tag={tag}");
+
+            if (expectWarning)
+            {
+                AssertTruncatedSearchValueWarning(GetAndValidateOperationOutcome(bundle), "value-quantity", value);
+            }
+            else
+            {
+                Assert.DoesNotContain(bundle.Entry, e => e.Resource is OperationOutcome);
+            }
         }
 
         [Fact]
