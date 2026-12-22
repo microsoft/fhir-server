@@ -229,6 +229,36 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
             Assert.Contains(Core.Resources.TooManyParameters, response.Message);
         }
 
+        // Bug 216962. SQL search must return 400 for a continuation token that is not a shape the search writer issues.
+        // [null, surrogateId] is an issued missing-value cursor and is intentionally not included.
+        [Theory]
+        [InlineData("Patient", "[\"x\"]")]
+        [InlineData("Patient", "[true]")]
+        [InlineData("Patient", "[]")]
+        [InlineData("Patient", "[null]")]
+        [InlineData("Patient", "[[1]]")]
+        [InlineData("Patient", "[{}]")]
+        [InlineData("Patient", "[{},12345]")]
+        [InlineData("Patient", "[{},103,12345]")]
+        [Trait(Traits.Priority, Priority.One)]
+        [HttpIntegrationFixtureArgumentSets(dataStores: DataStore.SqlServer)]
+        public async Task GivenAMalformedContinuationToken_WhenSearching_ThenBadRequestIsReturned(string search, string continuationToken)
+        {
+            string encoded = Uri.EscapeDataString(ContinuationTokenEncoder.Encode(continuationToken));
+            string separator = search.Contains('?') ? "&" : "?";
+            string url = $"{search}{separator}{KnownQueryParameterNames.ContinuationToken}={encoded}";
+
+            using FhirClientException ex = await Assert.ThrowsAsync<FhirClientException>(() => Client.SearchAsync(url));
+
+            Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
+
+            OperationOutcome.IssueComponent issue = Assert.Single(ex.OperationOutcome.Issue);
+            Assert.Equal(OperationOutcome.IssueSeverity.Error, issue.Severity);
+            Assert.Equal(OperationOutcome.IssueType.Invalid, issue.Code);
+            Assert.Contains(SqlServer.Resources.InvalidContinuationToken, issue.Diagnostics);
+            TestHelper.AssertSecurityHeaders(ex.Headers);
+        }
+
         [Fact]
         [Trait(Traits.Priority, Priority.One)]
         public async Task GivenAValidFormBody_WhenPostingSearch_ThenTheSearchSucceeds()
