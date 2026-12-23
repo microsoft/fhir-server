@@ -7,10 +7,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
+using Azure.Core.Pipeline;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -383,6 +385,37 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             Assert.Same(failure, actual);
         }
 
+        [Theory]
+        [InlineData(6, true)]
+        [InlineData(13, false)]
+        public async Task GivenBusyBlob_WhenDownloading_ThenRetriesUpToConfiguredLimit(int failures, bool succeeds)
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            using var handler = new BusyBlobHandler(failures);
+            using var http = new HttpClient(handler);
+            var options = IntegrationStoreBlobClientOptions.Create();
+            Assert.Equal(12, options.Retry.MaxRetries);
+            Assert.Equal(TimeSpan.FromMinutes(2), options.Retry.MaxDelay);
+            Assert.Equal(global::Azure.Core.RetryMode.Exponential, options.Retry.Mode);
+            options.Transport = new HttpClientTransport(http);
+            options.Retry.Delay = TimeSpan.Zero;
+            _clientInitializer.GetAuthorizedBlobClientAsync(uri).Returns(new BlobClient(uri, options));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            if (succeeds)
+            {
+                using Stream stream = await client.DownloadResourceAsync(uri, 0, CancellationToken.None);
+                Assert.Equal(failures + 1, handler.RequestCount);
+                using var reader = new StreamReader(stream);
+                Assert.Equal("abc", await reader.ReadToEndAsync());
+            }
+            else
+            {
+                await Assert.ThrowsAsync<RequestFailedException>(() => client.DownloadResourceAsync(uri, 0, CancellationToken.None));
+                Assert.Equal(13, handler.RequestCount);
+            }
+        }
+
         [Fact]
         public async Task GivenInMemorySource_WhenDownloadingResource_ThenStartsAtOffsetWithoutBlobClient()
         {
@@ -628,6 +661,34 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             }
 
             return container;
+        }
+
+        private sealed class BusyBlobHandler : HttpMessageHandler
+        {
+            private readonly int _failures;
+
+            public BusyBlobHandler(int failures) => _failures = failures;
+
+            public int RequestCount { get; private set; }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                RequestCount++;
+                if (RequestCount <= _failures)
+                {
+                    var busy = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    busy.Headers.TryAddWithoutValidation("x-ms-error-code", "ServerBusy");
+                    return Task.FromResult(busy);
+                }
+
+                var response = new HttpResponseMessage(request.Method == HttpMethod.Head ? HttpStatusCode.OK : HttpStatusCode.PartialContent) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("abc")) };
+                response.Headers.TryAddWithoutValidation("ETag", "\"test\"");
+                response.Headers.TryAddWithoutValidation("x-ms-blob-type", "BlockBlob");
+                response.Content.Headers.ContentLength = 3;
+                response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(0, 2, 3);
+                response.Content.Headers.LastModified = DateTimeOffset.UtcNow;
+                return Task.FromResult(response);
+            }
         }
     }
 }
