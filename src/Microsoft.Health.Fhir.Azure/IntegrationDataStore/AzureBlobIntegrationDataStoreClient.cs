@@ -11,6 +11,7 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
+using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -81,9 +82,10 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                                     try
                                     {
                                         BlobContainerClient blobContainer = blobClient.GetBlobContainerClient(containerId);
+                                        Response<BlobContainerInfo> created = await CreateContainerWithRetryAsync(blobContainer, cancellationToken);
 
                                         // Never write import diagnostics to a publicly readable container.
-                                        if (await BlobContainerPublicAccess.CreateIfNotExistsAndCheckPublicAccessAsync(blobContainer, cancellationToken))
+                                        if (await BlobContainerPublicAccess.CheckPublicAccessAsync(blobContainer, created, cancellationToken))
                                         {
                                             _logger.LogWarning("Rejected import errors to a container that allows public access.");
                                             throw new IntegrationDataStoreException(Resources.ImportErrorContainerAllowsPublicAccess, HttpStatusCode.BadRequest);
@@ -106,6 +108,47 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
                 throw new IntegrationDataStoreException(exception, (HttpStatusCode)se.Status);
             }
+        }
+
+        private async Task<Response<BlobContainerInfo>> CreateContainerWithRetryAsync(BlobContainerClient blobContainer, CancellationToken cancellationToken)
+        {
+            const int maxRetryCount = 12;
+            const int maxDelaySeconds = 120;
+
+            for (int retryAttempt = 0; ; retryAttempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                try
+                {
+                    return await blobContainer.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+                }
+                catch (AuthenticationFailedException exception) when (!cancellationToken.IsCancellationRequested && retryAttempt < maxRetryCount && IsManagedIdentityTimeout(exception))
+                {
+                    TimeSpan delay = TimeSpan.FromSeconds(Math.Min(1 << retryAttempt, maxDelaySeconds));
+                    _logger.LogWarning(
+                        exception,
+                        "Managed Identity token acquisition timed out during import error-container creation. Retrying attempt {RetryAttempt} of {MaxRetryCount} after {RetryDelay}.",
+                        retryAttempt + 1,
+                        maxRetryCount,
+                        delay);
+
+                    await Task.Delay(delay, cancellationToken);
+                }
+            }
+        }
+
+        private static bool IsManagedIdentityTimeout(Exception exception)
+        {
+            for (Exception innerException = exception; innerException != null; innerException = innerException.InnerException)
+            {
+                if (innerException is TimeoutException || innerException is TaskCanceledException)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public async Task UploadBlockAsync(Uri resourceUri, Stream stream, string blockId, CancellationToken cancellationToken)
