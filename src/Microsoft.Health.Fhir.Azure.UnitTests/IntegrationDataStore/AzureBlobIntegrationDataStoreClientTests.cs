@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure;
 using Azure.Core.Pipeline;
+using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -514,6 +515,40 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             // Assert
             Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
             await container.DidNotReceive().GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenManagedIdentityTimeout_WhenCreatingContainer_ThenRetriesContainerCreation()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: null);
+            BlobContainerInfo info = BlobsModelFactory.BlobContainerInfo(new ETag("etag"), DateTimeOffset.UtcNow);
+            container.CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>()).Returns(
+                Task.FromException<Response<BlobContainerInfo>>(new AuthenticationFailedException("Managed identity request timed out.", new TimeoutException())),
+                Task.FromResult<Response<BlobContainerInfo>>(Response.FromValue(info, Substitute.For<Response>())));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act
+            Uri result = await client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(new Uri("https://test.blob.core.windows.net/fhirlogs/file.ndjson"), result);
+            await container.Received(2).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenManagedIdentityTimeout_WhenCheckingExistingContainer_ThenDoesNotRetryAccessCheck()
+        {
+            // Arrange
+            BlobContainerClient container = SetupContainer(existingPublicAccess: PublicAccessType.None);
+            container.GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>()).Returns(
+                Task.FromException<Response<BlobContainerProperties>>(new AuthenticationFailedException("Managed identity request timed out.", new TimeoutException())));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            // Act & Assert
+            await Assert.ThrowsAsync<AuthenticationFailedException>(() => client.PrepareResourceAsync("fhirlogs", "file.ndjson", CancellationToken.None));
+            await container.Received(1).CreateIfNotExistsAsync(cancellationToken: Arg.Any<CancellationToken>());
+            await container.Received(1).GetPropertiesAsync(Arg.Any<BlobRequestConditions>(), Arg.Any<CancellationToken>());
         }
 
         [Fact]
