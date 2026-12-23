@@ -107,7 +107,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             await job.ExecuteAsync(jobInfo, CancellationToken.None);
 
             // Assert
-            Assert.Equal($"partition-{partitionA}/42_43.ndjson", names[0]);
+            Assert.Equal($"partition-{partitionA}/Patient42_43.ndjson", names[0]);
             Assert.Equal(names[0], names[1]);
             Assert.NotEqual(names[0], names[2]);
             Assert.Equal("Patient42_43.ndjson", names[3]);
