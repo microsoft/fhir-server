@@ -181,6 +181,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
             var scriptProvider = new ScriptProvider<SchemaVersion>();
             var baseScriptProvider = new BaseScriptProvider();
+            var sqlSortingValidator = new SqlServerSortingValidator(SchemaInformation);
             SqlRetryLogicBaseProvider sqlRetryLogicBaseProvider = SqlConfigurableRetryFactory.CreateFixedRetryProvider(new SqlClientRetryOptions().Settings);
 
             SqlConnectionBuilder = new DefaultSqlConnectionBuilder(SqlServerDataStoreConfiguration, sqlRetryLogicBaseProvider);
@@ -217,7 +218,6 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             Parameters = new ScopedCache<DatabaseParameters>(DatabaseParameterCache, _fhirRequestContextAccessor);
             var schemaVersionCache = new SchemaVersionCache(SqlConnectionBuilder, SqlServerDataStoreConfiguration, SchemaInformation, NullLogger<SchemaVersionCache>.Instance);
             var schemaVersions = new ScopedCache<SchemaInformation>(schemaVersionCache, _fhirRequestContextAccessor);
-            var sqlSortingValidator = new SqlServerSortingValidator(schemaVersionCache, _fhirRequestContextAccessor);
             SqlRetryService = new SqlRetryService(SqlConnectionBuilder, SqlServerDataStoreConfiguration, Options.Create(new SqlRetryServiceOptions()), new SqlRetryServiceDelegateOptions(), Options.Create(new CoreFeatureConfiguration()), _fhirRequestContextAccessor, DatabaseParameterCache);
 
             var sqlServerFhirModel = new SqlServerFhirModel(

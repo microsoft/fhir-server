@@ -7,9 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using EnsureThat;
-using Microsoft.Health.Core.Features.Context;
-using Microsoft.Health.Fhir.Core.Features.Caching;
-using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
@@ -20,8 +17,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
     internal class SqlServerSortingValidator : ISortingValidator
     {
-        private readonly PartitionCache<SchemaInformation> _schemaInformation;
-        private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
+        private readonly SchemaInformation _schemaInformation;
         private readonly HashSet<Uri> _supportedParameterUrisBeforeTablePartitioning;
         private readonly HashSet<Uri> _supportedParameterUrisAfterTablePartitioning;
 
@@ -31,11 +27,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             SearchParamType.String,
         };
 
-        // A singleton, like the search options factory that uses it, so it reads the schema for the request's partition from the partition cache.
-        public SqlServerSortingValidator(PartitionCache<SchemaInformation> schemaInformation, RequestContextAccessor<IFhirRequestContext> requestContextAccessor)
+        public SqlServerSortingValidator(SchemaInformation schemaInformation)
         {
-            _schemaInformation = EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
-            _requestContextAccessor = EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
+            _schemaInformation = schemaInformation;
+            EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
 
             _supportedParameterUrisBeforeTablePartitioning = new HashSet<Uri>()
             {
@@ -62,26 +57,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             };
         }
 
+        internal HashSet<Uri> SupportedParameterUris => _schemaInformation.Current < SchemaVersionConstants.PartitionedTables ? _supportedParameterUrisBeforeTablePartitioning : _supportedParameterUrisAfterTablePartitioning;
+
         public bool ValidateSorting(IReadOnlyList<(SearchParameterInfo searchParameter, SortOrder sortOrder)> sorting, out IReadOnlyList<string> errorMessages)
         {
             EnsureArg.IsNotNull(sorting, nameof(sorting));
-            int? schemaVersion = _schemaInformation.Get(_requestContextAccessor.RequestContext?.Partition).Current;
 
             switch (sorting)
             {
                 case { Count: 0 }:
-                case { Count: 1 } when schemaVersion >= SchemaVersionConstants.AddMinMaxForDateAndStringSearchParamVersion &&
+                case { Count: 1 } when _schemaInformation.Current >= SchemaVersionConstants.AddMinMaxForDateAndStringSearchParamVersion &&
                                         SupportedSortParamTypes.Contains(sorting[0].searchParameter.Type):
                     errorMessages = Array.Empty<string>();
                     return true;
-                case { Count: 1 } when schemaVersion < SchemaVersionConstants.AddMinMaxForDateAndStringSearchParamVersion &&
-                                        GetSupportedParameterUris(schemaVersion).Contains(sorting[0].searchParameter.Url):
+                case { Count: 1 } when _schemaInformation.Current < SchemaVersionConstants.AddMinMaxForDateAndStringSearchParamVersion &&
+                                        SupportedParameterUris.Contains(sorting[0].searchParameter.Url):
                     errorMessages = Array.Empty<string>();
                     return true;
                 case { Count: 1 }:
                     errorMessages = new[] { string.Format(CultureInfo.InvariantCulture, Core.Resources.SearchSortParameterNotSupported, sorting[0].searchParameter.Code) };
                     return false;
-                case { Count: 2 } when schemaVersion >= SchemaVersionConstants.PartitionedTables &&
+                case { Count: 2 } when _schemaInformation.Current >= SchemaVersionConstants.PartitionedTables &&
                                        sorting[0].searchParameter.Url.Equals(SearchParameterNames.ResourceTypeUri) &&
                                        sorting[1].searchParameter.Url.Equals(SearchParameterNames.LastUpdatedUri):
 
@@ -98,7 +94,5 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     return false;
             }
         }
-
-        private HashSet<Uri> GetSupportedParameterUris(int? schemaVersion) => schemaVersion < SchemaVersionConstants.PartitionedTables ? _supportedParameterUrisBeforeTablePartitioning : _supportedParameterUrisAfterTablePartitioning;
     }
 }

@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
@@ -53,7 +54,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Schema
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task GivenAPartitionWhoseVersionCannotBeRead_WhenLoaded_ThenOnlyThatPartitionIsUnavailable(bool async)
+        public async Task GivenAPartitionWhoseVersionCannotBeRead_WhenLoaded_ThenOnlyThatPartitionIsUnavailableAndTheFailureIsNotCached(bool async)
         {
             // Arrange
             _connectionBuilder.GetSqlConnectionAsync(Arg.Any<string>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
@@ -62,8 +63,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Schema
                 .Returns<SqlConnection>(_ => throw new InvalidOperationException("database unavailable"));
             var partition = new SqlPartitionInfo { Id = "a", Database = "database-a" };
 
-            // Act / Assert
+            // Act / Assert: each request tries to read the version again.
             await Assert.ThrowsAsync<ServiceUnavailableException>(async () => _ = async ? await _cache.GetAsync(partition) : _cache.Get(partition));
+            await Assert.ThrowsAsync<ServiceUnavailableException>(async () => _ = async ? await _cache.GetAsync(partition) : _cache.Get(partition));
+            Assert.Equal(2, _connectionBuilder.ReceivedCalls().Count());
             Assert.Same(_applicationSchema, _cache.Get(partition: null));
         }
     }

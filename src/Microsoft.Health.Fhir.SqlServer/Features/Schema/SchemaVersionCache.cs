@@ -29,8 +29,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
     /// The unpartitioned value is the application's <see cref="SchemaInformation"/>, which the shared schema initializer and
     /// job keep current, so single-database behavior is unchanged. A partition's version is the highest completed version
     /// in its <c>dbo.SchemaVersion</c> that this build supports, read the way the shared schema job reads a read-only
-    /// database. A partition whose version is below the minimum supported version, or can't be read, fails with
-    /// <see cref="ServiceUnavailableException"/>; a failed first load isn't cached, so the next request tries again.
+    /// database. The version is reported even when it's below the minimum supported version; blocking such a partition is
+    /// left to per-partition readiness. A partition whose version can't be read, or that has no such completed version (not
+    /// initialized, which the shared schema job also leaves unset), fails with <see cref="ServiceUnavailableException"/>,
+    /// as the application database does before its schema is initialized. A failed first load isn't cached, so the next
+    /// request tries again; a failed refresh keeps the previous version.
     /// </remarks>
     internal sealed class SchemaVersionCache : SqlPartitionCache<SchemaInformation>
     {
@@ -85,9 +88,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Schema
                 throw new ServiceUnavailableException();
             }
 
-            if (current == null || current < _applicationSchema.MinimumSupportedVersion)
+            if (current == null)
             {
-                _logger.LogError("Partition '{PartitionId}' is on schema version {Version}, below the minimum supported version {MinimumVersion}.", partition.Id, current, _applicationSchema.MinimumSupportedVersion);
+                _logger.LogError("Partition '{PartitionId}' has no completed schema version that this build supports.", partition.Id);
                 throw new ServiceUnavailableException();
             }
 

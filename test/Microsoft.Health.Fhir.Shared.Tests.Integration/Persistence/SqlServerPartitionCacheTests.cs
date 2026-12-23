@@ -152,38 +152,41 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         }
 
         [Fact]
-        public async Task GivenTheApplicationDatabaseAsAPartition_WhenItsSchemaVersionChanges_ThenTheSupportedCompletedVersionIsReadAndRefreshedAfterThePollingInterval()
+        public async Task GivenTheApplicationDatabaseAsAPartition_WhenItsSchemaVersionChanges_ThenTheSupportedCompletedVersionIsReportedAndRefreshedAfterThePollingInterval()
         {
             // Uses the application database through a database-qualified name, which is allowed without cross-database queries.
             var time = new FakeTimeProvider();
             var options = new SqlServerDataStoreConfiguration();
             var cache = new SchemaVersionCache(_connectionBuilder, Options.Create(options), new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max), NullLogger<SchemaVersionCache>.Instance, time);
 
-            // Only completed versions this build supports count, so the partition is below the minimum and unavailable.
-            await _databases.ExecuteInApplicationDatabaseAsync(
-                $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min - 1}, 'completed'), ({SchemaVersionConstants.Max}, 'started'), ({SchemaVersionConstants.Max + 1}, 'completed')");
+            // A version that can't be read (no dbo.SchemaVersion yet) fails, and the failure isn't cached.
             Assert.Throws<ServiceUnavailableException>(() => cache.Get(_databases.Application));
 
-            // A failed load isn't cached, so the next request reads the version again.
-            await _databases.ExecuteInApplicationDatabaseAsync($"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min}, 'complete')");
-            Assert.Equal(SchemaVersionConstants.Min, (await cache.GetAsync(_databases.Application)).Current);
+            // No completed version yet means the partition isn't initialized, which also fails without being cached.
+            await _databases.ExecuteInApplicationDatabaseAsync("CREATE TABLE dbo.SchemaVersion (Version int PRIMARY KEY, Status varchar(10))");
+            await Assert.ThrowsAsync<ServiceUnavailableException>(async () => await cache.GetAsync(_databases.Application));
+
+            // Only completed versions this build supports count; one below the minimum is reported, not refused.
+            await _databases.ExecuteInApplicationDatabaseAsync(
+                $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min - 1}, 'complete'), ({SchemaVersionConstants.Max}, 'started'), ({SchemaVersionConstants.Max + 1}, 'completed')");
+            Assert.Equal(SchemaVersionConstants.Min - 1, (await cache.GetAsync(_databases.Application)).Current);
 
             // An upgrade is picked up once the shared schema job's polling interval has passed.
             await _databases.ExecuteInApplicationDatabaseAsync($"UPDATE dbo.SchemaVersion SET Status = 'completed' WHERE Version = {SchemaVersionConstants.Max}");
-            Assert.Equal(SchemaVersionConstants.Min, cache.Get(_databases.Application).Current);
+            Assert.Equal(SchemaVersionConstants.Min - 1, cache.Get(_databases.Application).Current);
             time.Advance(TimeSpan.FromSeconds(options.SchemaOptions.JobPollingFrequencyInSeconds));
             Assert.Equal(SchemaVersionConstants.Max, cache.Get(_databases.Application).Current);
         }
 
         [Fact]
-        public async Task GivenPartitionsOnDifferentSchemaVersions_WhenLoaded_ThenEachPartitionGetsItsOwnVersionAndOnlyAnUnsupportedOneIsUnavailable()
+        public async Task GivenPartitionsOnDifferentSchemaVersions_WhenLoaded_ThenEachPartitionsOwnVersionIsReportedEvenBelowTheMinimum()
         {
             Assert.SkipWhen(_crossDatabaseQueriesUnavailable, CrossDatabaseQueriesUnavailable);
             var applicationSchema = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max };
             var cache = new SchemaVersionCache(_connectionBuilder, Options.Create(new SqlServerDataStoreConfiguration()), applicationSchema, NullLogger<SchemaVersionCache>.Instance);
 
             Assert.Equal(SchemaVersionConstants.Min, (await cache.GetAsync(_alpha)).Current);
-            await Assert.ThrowsAsync<ServiceUnavailableException>(async () => await cache.GetAsync(_beta));
+            Assert.Equal(SchemaVersionConstants.Min - 1, (await cache.GetAsync(_beta)).Current);
             Assert.Same(applicationSchema, cache.Get(null));
         }
 
@@ -288,14 +291,14 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await ExecuteAsync(database, statsProperties);
                 await ExecuteAsync(database, searchParams);
 
-                // Alpha is on the minimum supported version with an upgrade in progress; beta is below it. The application's rows are added by its test.
-                string schemaVersions = parameterValue switch
+                // Alpha is on the minimum supported version with an upgrade in progress; beta is below it. The application's table is created by its test.
+                if (parameterValue.HasValue)
                 {
-                    1 => $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min}, 'completed'), ({SchemaVersionConstants.Max}, 'started')",
-                    2 => $"INSERT INTO dbo.SchemaVersion VALUES ({SchemaVersionConstants.Min - 1}, 'completed')",
-                    _ => string.Empty,
-                };
-                await ExecuteAsync(database, "CREATE TABLE dbo.SchemaVersion (Version int PRIMARY KEY, Status varchar(10)); " + schemaVersions);
+                    string schemaVersions = parameterValue == 1
+                        ? $"({SchemaVersionConstants.Min}, 'completed'), ({SchemaVersionConstants.Max}, 'started')"
+                        : $"({SchemaVersionConstants.Min - 1}, 'completed')";
+                    await ExecuteAsync(database, $"CREATE TABLE dbo.SchemaVersion (Version int PRIMARY KEY, Status varchar(10)); INSERT INTO dbo.SchemaVersion VALUES {schemaVersions}");
+                }
 
                 if (parameterValue.HasValue)
                 {
