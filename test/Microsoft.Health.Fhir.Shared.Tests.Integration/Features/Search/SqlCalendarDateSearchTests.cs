@@ -574,7 +574,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 .AcceptVisitor(UntypedReferenceRewriter.Instance)
                 .AcceptVisitor(new SqlRootExpressionRewriter(factory))
                 .AcceptVisitor(DateTimeTableExpressionCombiner.Instance)
-                .AcceptVisitor(new PartitionEliminationRewriter(model, schema, () => definitions))
+                .AcceptVisitor(new PartitionEliminationRewriter(model, () => definitions))
                 .AcceptVisitor(new SortRewriter(factory), options)
                 .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
                 .AcceptVisitor(MissingSearchParamVisitor.Instance)

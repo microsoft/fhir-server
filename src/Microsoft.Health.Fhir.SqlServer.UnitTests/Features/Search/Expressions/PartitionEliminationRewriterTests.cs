@@ -10,13 +10,11 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
-using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
-using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
@@ -58,7 +56,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
                 _fhirModel.GetResourceTypeName(id).Returns(fieldInfo.Name);
             }
 
-            _rewriter = new PartitionEliminationRewriter(_fhirModel, new SchemaInformation(SchemaVersionConstants.PartitionedTables, SchemaVersionConstants.PartitionedTables), () => _searchParameterDefinitionManager);
+            _rewriter = new PartitionEliminationRewriter(_fhirModel, () => _searchParameterDefinitionManager);
         }
 
         [Fact]

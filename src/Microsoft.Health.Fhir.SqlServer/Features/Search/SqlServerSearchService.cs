@@ -91,7 +91,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly SqlServerDataStoreConfiguration _sqlServerDataStoreConfiguration;
         private readonly FhirSqlServerConfiguration _fhirSqlServerConfiguration;
         private readonly CoreFeatureConfiguration _coreFeatureConfiguration;
-        private readonly SchemaInformation _schemaInformation;
+        private readonly ScopedCache<SchemaInformation> _schemaInformation;
         private readonly ICompressedRawResourceConverter _compressedRawResourceConverter;
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
         private readonly SearchParameterInfo _fakeLastUpdate = new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated);
@@ -163,7 +163,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             ISqlRetryService sqlRetryService,
             IOptions<SqlServerDataStoreConfiguration> sqlServerDataStoreConfiguration,
             FhirSqlServerConfiguration fhirSqlServerConfiguration,
-            SchemaInformation schemaInformation,
+            ScopedCache<SchemaInformation> schemaInformation,
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             ICompressedRawResourceConverter compressedRawResourceConverter,
             ISqlQueryHashCalculator queryHashCalculator,
@@ -267,7 +267,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             AddTruncatedSearchValueWarning(searchOptions.Expression, _requestContextAccessor.RequestContext, _logger);
 
             var isFirstPage = searchOptions.ContinuationToken == null;
-            SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions);
+            SqlSearchOptions sqlSearchOptions = new SqlSearchOptions(searchOptions) { SchemaInformation = await _schemaInformation.GetAsync(cancellationToken) };
 
             if (sqlSearchOptions.IsIncludesOperation)
             {
@@ -656,7 +656,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 stringBuilder,
                                 new HashingSqlQueryParameterManager(new SqlQueryParameterManager(sqlCommand.Parameters)),
                                 _model,
-                                _schemaInformation,
+                                clonedSearchOptions.SchemaInformation,
                                 _queryGeneratorFactory,
                                 canReuseQueryPlan,
                                 sqlSearchOptions.IsAsyncOperation,
@@ -1812,7 +1812,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             {
                 newSearchOptions = searchOptions.CloneSqlSearchOptions();
 
-                if (_schemaInformation.Current < SchemaVersionConstants.PartitionedTables)
+                if (searchOptions.SchemaInformation.Current < SchemaVersionConstants.PartitionedTables)
                 {
                     newSearchOptions.Sort = new (SearchParameterInfo searchParameterInfo, SortOrder sortOrder)[]
                     {
@@ -1848,7 +1848,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return newSearchOptions;
             }
 
-            if (searchOptions.Sort.Count == 1 && searchOptions.Sort[0].searchParameterInfo.Name == SearchParameterNames.LastUpdated && _schemaInformation.Current >= SchemaVersionConstants.PartitionedTables)
+            if (searchOptions.Sort.Count == 1 && searchOptions.Sort[0].searchParameterInfo.Name == SearchParameterNames.LastUpdated && searchOptions.SchemaInformation.Current >= SchemaVersionConstants.PartitionedTables)
             {
                 (short? singleAllowedTypeId, BitArray allowedTypes) = TypeConstraintVisitor.Instance.Visit(searchExpression, _model);
 
@@ -2015,7 +2015,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     FieldName fieldName;
                     object keyValue;
                     SearchParameterInfo parameter;
-                    if (continuationToken.ResourceTypeId == null || _schemaInformation.Current < SchemaVersionConstants.PartitionedTables)
+                    if (continuationToken.ResourceTypeId == null || sqlSearchOptions.SchemaInformation.Current < SchemaVersionConstants.PartitionedTables)
                     {
                         parameter = SqlSearchParameters.ResourceSurrogateIdParameter;
                         fieldName = SqlFieldName.ResourceSurrogateId;
@@ -2142,7 +2142,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                                 stringBuilder,
                                 new HashingSqlQueryParameterManager(new SqlQueryParameterManager(sqlCommand.Parameters)),
                                 _model,
-                                _schemaInformation,
+                                clonedSearchOptions.SchemaInformation,
                                 _queryGeneratorFactory,
                                 canReuseQueryPlan,
                                 sqlSearchOptions.IsAsyncOperation,
@@ -2361,9 +2361,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 afterDateCombiner = afterDateCombiner?.AcceptVisitor(_instantDateTimeRewriter);
             }
 
+            if (searchOptions.SchemaInformation.Current >= SchemaVersionConstants.PartitionedTables)
+            {
+                afterDateCombiner = afterDateCombiner?.AcceptVisitor(_partitionEliminationRewriter);
+            }
+
             return (SqlRootExpression)afterDateCombiner
-                ?.AcceptVisitor(_partitionEliminationRewriter)
-                .AcceptVisitor(_sortRewriter, searchOptions)
+                ?.AcceptVisitor(_sortRewriter, searchOptions)
                 .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
                 .AcceptVisitor(MissingSearchParamVisitor.Instance)
                 .AcceptVisitor(NotExpressionRewriter.Instance)
@@ -2371,7 +2375,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 .AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance)
                 .AcceptVisitor(DateTimeBoundedRangeRewriter.Instance)
                 .AcceptVisitor(
-                    (SqlExpressionRewriterWithInitialContext<object>)(_schemaInformation.Current >= SchemaVersionConstants.PartitionedTables
+                    (SqlExpressionRewriterWithInitialContext<object>)(searchOptions.SchemaInformation.Current >= SchemaVersionConstants.PartitionedTables
                         ? StringOverflowRewriter.Instance
                         : LegacyStringOverflowRewriter.Instance))
                 .AcceptVisitor(NumericRangeRewriter.Instance)

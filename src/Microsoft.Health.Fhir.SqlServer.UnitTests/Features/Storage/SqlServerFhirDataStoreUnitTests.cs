@@ -624,7 +624,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 procedureName);
         }
 
-        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlStoreClient> storeClientLogger = null)
+        [Theory]
+        [InlineData("older", false)]
+        [InlineData("current", true)]
+        public async Task GivenPartitionsOnDifferentSchemaVersions_WhenMergingResources_ThenVectorSearchParametersAreSentOnlyToAPartitionThatSupportsThem(string partitionId, bool expected)
+        {
+            // Arrange: the older partition is supported but predates vector search.
+            using var request = new SqlPartitionTestRequest(partitionId, partitionId);
+            var retryService = Substitute.For<ISqlRetryService>();
+            bool? sentVectorSearchParameters = null;
+            retryService.ExecuteSql(
+                Arg.Any<SqlCommand>(),
+                Arg.Any<Func<SqlCommand, CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>()).Returns(call =>
+                {
+                    sentVectorSearchParameters = call.Arg<SqlCommand>().Parameters.Contains("@VectorSearchParams");
+                    return Task.CompletedTask;
+                });
+            var schemaVersions = new TestPartitionCache<SchemaInformation>((partition, _, _) => new(
+                new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = partition.Id == "older" ? SchemaVersionConstants.VectorSearchVersion - 1 : SchemaVersionConstants.Max }));
+            var store = CreateSqlServerFhirDataStore(retryService, requestContextAccessor: request.Accessor, schemaVersions: schemaVersions);
+
+            // Act
+            await store.MergeResourcesWrapperAsync(1, true, [], false, 0, null, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(expected, sentVectorSearchParameters);
+        }
+
+        private static SqlServerFhirDataStore CreateSqlServerFhirDataStore(ISqlRetryService sqlRetryService, SqlTransactionHandler sqlTransactionHandler = null, RequestContextAccessor<IFhirRequestContext> requestContextAccessor = null, ILogger<SqlStoreClient> storeClientLogger = null, PartitionCache<SchemaInformation> schemaVersions = null)
         {
             sqlTransactionHandler ??= new SqlTransactionHandler();
 
@@ -710,7 +743,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 sqlTransactionHandler,
                 Substitute.For<ICompressedRawResourceConverter>(),
                 NullLogger<SqlServerFhirDataStore>.Instance,
-                schemaInfo,
+                new ScopedCache<SchemaInformation>(schemaVersions ?? TestPartitionCache<SchemaInformation>.Returning(schemaInfo), requestContextAccessor),
                 modelInfoProvider,
                 requestContextAccessor,
                 Substitute.For<IImportErrorSerializer>(),

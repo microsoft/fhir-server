@@ -146,11 +146,12 @@ Caches are loaded at startup and refreshed in the background, so most reads are 
 
 ### 8. Schema version
 - **What it does:** The database schema version, which decides which SQL features and stored procedures can be used.
-- **Loads from:** Schema version tables (shared `Microsoft.Health.SqlServer` package).
-- **When:** Startup.
-- **Refresh:** Polled by the shared schema package.
-- **Code:** `SchemaInformation` (shared package).
-- **Refactor effort:** Medium – the type lives in the shared package. A per-database schema interface is being designed separately.
+- **Loads from:** Application database: the shared `Microsoft.Health.SqlServer` package's schema initializer and schema job (`dbo.UpsertInstanceSchema`). Partition databases: the highest completed version in `dbo.SchemaVersion` that this build supports, read the way the shared schema job reads a read-only database. Partition databases are upgraded outside the app.
+- **When:** Application database at startup. Partitions are preloaded at startup; otherwise on first use.
+- **Refresh:** The shared schema job polls the application database every `SchemaOptions.JobPollingFrequencyInSeconds` (60 seconds by default). A partition's version expires after the same interval and is reloaded on the next read.
+- **Code:** `SchemaVersionCache : SqlPartitionCache<SchemaInformation>` (SqlServer). The unpartitioned value is the application's `SchemaInformation` itself, so single-database behavior is unchanged. The cache reports each partition's version, including one below the minimum supported version; it doesn't block that partition. A partition whose version can't be read, or that has no completed version (not initialized, which the shared schema job also leaves unset), fails with `ServiceUnavailableException`; a failed first load isn't cached, so the next request tries again, and a failed refresh keeps the previous version. `SqlServerSearchService` reads it once per search through `ScopedCache<SchemaInformation>` and carries it in `SqlSearchOptions` to the query generator and rewriters (it applies `PartitionEliminationRewriter` only on partitioned-table schemas). `SqlServerFhirDataStore` reads it once per merge.
+- **Not moved:** Code outside a partition's requests keeps the application's `SchemaInformation`: `SqlServerFhirModel` initialization (moves with #6), `PurgeOperationCapabilityProvider` (capability statement, #9), `GeoReplicationLagWatchdog`, `SqlQueueClient.IsInitialized` (job hosting), and schema initialization and the schema job. `SqlServerSortingValidator` also stays on the application's version: its checks (`PartitionedTables`, V9, and `AddMinMaxForDateAndStringSearchParamVersion`, V18) are far below the minimum supported version, so every supported partition gives the same answer, and a per-partition read would only add a synchronous load on the request thread. `SqlServerFhirResourceChangeDataStore` (change feed procedure version) moves with #17. `SqlStoreClient` and `SqlServerSearchParameterStatusDataStore` take a `SchemaInformation` but don't read it.
+- **Refactor effort:** Medium – done for searches and merges. Follow-ups: the change feed (above), and per-partition readiness (503 for a partition below the minimum version, on every path).
 
 ### 9. Capability statement
 - **What it does:** The built capability statement used to answer checks such as "does this server support update on Patient?", plus the cached answers to those checks.
