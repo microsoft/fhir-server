@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Threading;
@@ -15,7 +14,6 @@ using EnsureThat;
 using Medino;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Audit;
@@ -72,18 +70,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             var definition = jobInfo.DeserializeDefinition<ImportProcessingJobDefinition>();
             var result = new ImportProcessingJobResult();
 
-            var fhirRequestContext = new FhirRequestContext(
+            using var contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "Import",
-                    uriString: definition.UriString,
-                    baseUriString: definition.BaseUriString,
-                    correlationId: jobInfo.GroupId.ToString(),
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-            };
-
-            _contextAccessor.RequestContext = fhirRequestContext;
+                    uri: definition.UriString,
+                    baseUri: definition.BaseUriString,
+                    correlationId: jobInfo.GroupId.ToString());
+            var fhirRequestContext = contextScope.Context;
 
             try
             {
@@ -97,7 +90,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
 
                 // Design of error writes is too complex. We do not need separate init and writes. Also, it leads to adding duplicate error records on job restart.
                 IImportErrorStore importErrorStore;
-                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id);
+                string errorFileName = GetErrorFileName(definition.ResourceType, jobInfo.GroupId, jobInfo.Id, definition.ArtifactPartitionKey);
 
                 if (string.IsNullOrEmpty(definition.ErrorContainerName))
                 {
@@ -253,9 +246,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             }
         }
 
-        private static string GetErrorFileName(string resourceType, long groupId, long jobId)
+        private static string GetErrorFileName(string resourceType, long groupId, long jobId, string artifactPartitionKey)
         {
-            return $"{resourceType}{groupId}_{jobId}.ndjson"; // jobId instead of surrogate id
+            return artifactPartitionKey == null
+                ? $"{resourceType}{groupId}_{jobId}.ndjson"
+                : $"partition-{artifactPartitionKey}/{resourceType}{groupId}_{jobId}.ndjson";
         }
     }
 }

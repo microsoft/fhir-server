@@ -6,6 +6,7 @@
 using System;
 using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -17,6 +18,41 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Context
     [Trait(Traits.Category, Categories.Operations)]
     public class FhirRequestContextAccessorTests
     {
+        [Fact]
+        public async Task GivenBackgroundContextScopes_WhenNestedScopeThrows_ThenPreviousContextsAreRestored()
+        {
+            var partition = Substitute.For<IPartitionInfo>();
+            var original = Substitute.For<IFhirRequestContext>();
+            original.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = original };
+
+            using (var outer = BackgroundFhirRequestContextScope.Begin(accessor, "Import", "https://example.test/import", "https://example.test/", "123"))
+            {
+                Assert.Same(outer.Context, accessor.RequestContext);
+                Assert.Same(partition, outer.Context.Partition);
+                Assert.True(outer.Context.IsBackgroundTask);
+                Assert.Equal("Import", outer.Context.Method);
+                Assert.Equal("123", outer.Context.CorrelationId);
+                Assert.Equal(new Uri("https://example.test/import"), outer.Context.Uri);
+                Assert.Equal(new Uri("https://example.test/"), outer.Context.BaseUri);
+                Assert.Empty(outer.Context.RequestHeaders);
+                Assert.Empty(outer.Context.ResponseHeaders);
+                await Task.Yield();
+                Assert.Same(outer.Context, accessor.RequestContext);
+
+                Action nested = () =>
+                {
+                    using var inner = BackgroundFhirRequestContextScope.Begin(accessor, "Export", "https://example.test/export", "https://example.test/", "456");
+                    Assert.Same(partition, inner.Context.Partition);
+                    throw new InvalidOperationException();
+                };
+                Assert.Throws<InvalidOperationException>(nested);
+                Assert.Same(outer.Context, accessor.RequestContext);
+            }
+
+            Assert.Same(original, accessor.RequestContext);
+        }
+
         [Fact]
         public async Task GivenAFhirRequestContextAccessor_WhenOnDifferentAsyncThreads_TheFhirContextIsDifferent()
         {

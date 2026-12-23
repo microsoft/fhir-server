@@ -13,7 +13,6 @@ using EnsureThat;
 using Hl7.Fhir.Support;
 using Medino;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -65,7 +64,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
         {
             EnsureArg.IsNotNull(jobInfo, nameof(jobInfo));
 
-            IFhirRequestContext existingFhirRequestContext = _contextAccessor.RequestContext;
             var result = new BulkUpdateResult();
 
             try
@@ -74,18 +72,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
 
                 Activity.Current?.SetParentId(definition.ParentRequestId);
 
-                var fhirRequestContext = new FhirRequestContext(
+                using var contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "BulkUpdate",
-                    uriString: definition.Url,
-                    baseUriString: definition.BaseUrl,
-                    correlationId: jobInfo.Id.ToString() + '-' + jobInfo.GroupId.ToString(),
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-                {
-                    IsBackgroundTask = true,
-                };
+                    uri: definition.Url,
+                    baseUri: definition.BaseUrl,
+                    correlationId: jobInfo.Id.ToString() + '-' + jobInfo.GroupId.ToString());
 
-                _contextAccessor.RequestContext = fhirRequestContext;
                 using IScoped<IBulkUpdateService> upsertService = _updateFactory.Invoke();
                 Exception exception = null;
                 uint readUpto = 0;
@@ -174,8 +167,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate
             }
             finally
             {
-                _contextAccessor.RequestContext = existingFhirRequestContext;
-
                 // Get all jobs for the group
                 var jobs = (await _queueClient.GetJobByGroupIdAsync(QueueType.BulkUpdate, jobInfo.GroupId, true, cancellationToken)).ToList();
 

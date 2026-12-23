@@ -16,7 +16,6 @@ using EnsureThat;
 using Medino;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
@@ -136,7 +135,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 StringComparer.Ordinal);
             _omittedIncludeResourceTypes.Clear();
 
-            var existingFhirRequestContext = _contextAccessor.RequestContext;
+            BackgroundFhirRequestContextScope contextScope = null;
             bool destinationConnected = false;
 
             // Don't allow jobs to loop forever if they are failing.
@@ -156,18 +155,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
                 ExportJobConfiguration exportJobConfiguration = _exportJobConfiguration;
 
                 // Add a request context so that bundle issues can be added by the SearchOptionsFactory
-                var fhirRequestContext = new FhirRequestContext(
+                contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "Export",
-                    uriString: "$export",
-                    baseUriString: "$export",
-                    correlationId: _exportJobRecord.Id,
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-                {
-                    IsBackgroundTask = true,
-                };
-
-                _contextAccessor.RequestContext = fhirRequestContext;
+                    uri: "$export",
+                    baseUri: "$export",
+                    correlationId: _exportJobRecord.Id);
 
                 string connectionHash = string.IsNullOrEmpty(_exportJobConfiguration.StorageAccountConnection) ?
                     string.Empty :
@@ -360,7 +353,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
             finally
             {
-                _contextAccessor.RequestContext = existingFhirRequestContext;
+                contextScope?.Dispose();
             }
         }
 

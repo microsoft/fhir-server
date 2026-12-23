@@ -28,6 +28,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.ExportDestinationClient;
 using Microsoft.Health.Fhir.Core.Features.Operations.Export.Models;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Models;
@@ -106,6 +107,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             await _exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
 
             Assert.True(capturedSearch);
+        }
+
+        [Fact]
+        public async Task GivenPartitionedProcessing_WhenSearching_ThenDependencySeesThePartition()
+        {
+            // Arrange
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("partition-a");
+            var context = Substitute.For<IFhirRequestContext>();
+            context.Partition.Returns(partition);
+            _contextAccessor.RequestContext = context;
+            IPartitionInfo observed = null;
+            var record = CreateExportJobRecord(exportJobType: ExportJobType.Patient, maximumNumberOfResourcesPerQuery: 1);
+            SetupExportJobRecordAndOperationDataStore(record);
+            _searchService.SearchAsync(null, Arg.Is(CreateQueryParametersExpression(KnownResourceTypes.Patient)), _cancellationToken, true)
+                .Returns(_ =>
+                {
+                    observed = _contextAccessor.RequestContext?.Partition;
+                    return CreateSearchResult();
+                });
+
+            // Act
+            await _exportJobTask.ExecuteAsync(_exportJobRecord, _weakETag, _cancellationToken);
+
+            // Assert
+            Assert.Same(partition, observed);
         }
 
         [Fact]

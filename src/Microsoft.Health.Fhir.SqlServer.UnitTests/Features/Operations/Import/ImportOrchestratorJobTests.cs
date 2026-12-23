@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -21,6 +22,7 @@ using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import.Models;
+using Microsoft.Health.Fhir.Core.Features.Partitions;
 using Microsoft.Health.Fhir.SqlServer.Features.Operations.Import;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
@@ -36,6 +38,53 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
     [Trait(Traits.Category, Categories.Import)]
     public class ImportOrchestratorJobTests
     {
+        [Theory]
+        [InlineData(null)]
+        [InlineData("0123456789abcdef0123456789abcdef")]
+        public async Task GivenAnImportCoordinator_WhenCreatingProcessingJobs_ThenArtifactNamespaceIsPreserved(string artifactPartitionKey)
+        {
+            // Arrange
+            var definition = new ImportOrchestratorJobDefinition
+            {
+                BaseUri = new Uri("http://dummy"),
+                RequestUri = new Uri("http://dummy/$import"),
+                Input = new[] { new InputResource { Type = "Patient", Url = new Uri("http://dummy/input") } },
+                ArtifactPartitionKey = artifactPartitionKey,
+            };
+            var partition = Substitute.For<IPartitionInfo>();
+            partition.Id.Returns("partition-a");
+            var initialContext = Substitute.For<IFhirRequestContext>();
+            initialContext.Partition.Returns(partition);
+            var accessor = new FhirRequestContextAccessor { RequestContext = initialContext };
+            var observedPartitions = new ConcurrentQueue<IPartitionInfo>();
+            var storage = Substitute.For<IIntegrationDataStoreClient>();
+            storage.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    observedPartitions.Enqueue(accessor.RequestContext?.Partition);
+                    return new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 100L };
+                });
+            var queue = new TestQueueClient();
+            var coordinator = (await queue.EnqueueAsync((byte)QueueType.Import, new[] { JsonConvert.SerializeObject(definition) }, null, false, CancellationToken.None)).Single();
+            var job = new ImportOrchestratorJob(
+                Substitute.For<IMediator>(),
+                accessor,
+                storage,
+                queue,
+                Options.Create(new ImportJobConfiguration()),
+                NullLoggerFactory.Instance,
+                Substitute.For<IAuditLogger>());
+
+            // Act
+            await job.ExecuteAsync(coordinator, CancellationToken.None);
+
+            // Assert
+            var processing = Assert.Single(queue.JobInfos, info => info.Id != coordinator.Id);
+            Assert.Equal(artifactPartitionKey, processing.DeserializeDefinition<ImportProcessingJobDefinition>().ArtifactPartitionKey);
+            Assert.NotEmpty(observedPartitions);
+            Assert.All(observedPartitions, observed => Assert.Same(partition, observed));
+        }
+
         [InlineData(ImportMode.InitialLoad)]
         [InlineData(ImportMode.IncrementalLoad)]
         [Theory]

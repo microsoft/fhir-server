@@ -260,7 +260,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
 
             var logger = NullLogger<JobHosting>.Instance;
 
-            _jobHosting = new JobHosting(_queueClient, _jobFactory, metricFactory, logger);
+            var partitionProvider = Substitute.For<IJobPartitionProvider>();
+            partitionProvider.PartitionIds.Returns(new string[] { null });
+            _jobHosting = new JobHosting(_queueClient, _jobFactory, metricFactory, logger, partitionProvider);
 
             // Configure for faster polling to make tests run quicker
             _jobHosting.PollingFrequencyInSeconds = 1;

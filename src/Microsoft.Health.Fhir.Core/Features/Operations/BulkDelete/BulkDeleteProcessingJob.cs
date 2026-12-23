@@ -11,7 +11,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Medino;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -55,7 +54,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete
         {
             EnsureArg.IsNotNull(jobInfo, nameof(jobInfo));
 
-            IFhirRequestContext existingFhirRequestContext = _contextAccessor.RequestContext;
             var result = new BulkDeleteResult();
 
             try
@@ -64,18 +62,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete
 
                 Activity.Current?.SetParentId(definition.ParentRequestId);
 
-                var fhirRequestContext = new FhirRequestContext(
+                using var contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "BulkDelete",
-                    uriString: definition.Url,
-                    baseUriString: definition.BaseUrl,
-                    correlationId: jobInfo.Id.ToString() + '-' + jobInfo.GroupId.ToString(),
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-                {
-                    IsBackgroundTask = true,
-                };
+                    uri: definition.Url,
+                    baseUri: definition.BaseUrl,
+                    correlationId: jobInfo.Id.ToString() + '-' + jobInfo.GroupId.ToString());
 
-                _contextAccessor.RequestContext = fhirRequestContext;
                 IDictionary<string, long> resourcesDeleted = new Dictionary<string, long>();
                 using IScoped<IDeletionService> deleter = _deleterFactory.Invoke();
                 Exception exception = null;
@@ -166,10 +159,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete
             {
                 result.Issues.Add($"{ex.GetType().Name}: {ex.Message}");
                 throw new JobExecutionException($"Exception encounted while deleting resources: {result.Issues.First()}", result, ex, true);
-            }
-            finally
-            {
-                _contextAccessor.RequestContext = existingFhirRequestContext;
             }
         }
     }

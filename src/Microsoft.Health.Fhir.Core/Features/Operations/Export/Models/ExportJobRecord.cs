@@ -54,7 +54,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export.Models
             int schemaVersion = 2,
             int typeId = (int)JobType.ExportOrchestrator,
             bool smartRequest = false,
-            IReadOnlyCollection<string> authorizedIncludeResourceTypes = null)
+            IReadOnlyCollection<string> authorizedIncludeResourceTypes = null,
+            string artifactPartitionKey = null)
         {
             EnsureArg.IsNotNull(requestUri, nameof(requestUri));
             EnsureArg.IsNotNullOrWhiteSpace(hash, nameof(hash));
@@ -109,6 +110,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export.Models
 
             SmartRequest = smartRequest;
             AuthorizedIncludeResourceTypes = authorizedIncludeResourceTypes;
+            ArtifactPartitionKey = artifactPartitionKey;
 
             if (string.IsNullOrWhiteSpace(storageAccountContainerName))
             {
@@ -247,6 +249,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export.Models
         /// </summary>
         [JsonProperty(JobRecordProperties.AuthorizedIncludeResourceTypes)]
         public IReadOnlyCollection<string> AuthorizedIncludeResourceTypes { get; private set; }
+
+        /// <summary>
+        /// Partition-specific artifact namespace captured at creation; null for legacy jobs.
+        /// </summary>
+        [JsonProperty(JobRecordProperties.ArtifactPartitionKey, NullValueHandling = NullValueHandling.Ignore)]
+        public string ArtifactPartitionKey { get; private set; }
 
         internal ExportJobRecord Clone()
         {

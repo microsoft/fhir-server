@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using Microsoft.Health.JobManagement;
+using Newtonsoft.Json;
 
 namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 {
@@ -73,5 +74,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// Custom container name for error logs. If not specified, the default container will be used.
         /// </summary>
         public string ErrorContainerName { get; set; }
+
+        /// <summary>
+        /// Partition-specific artifact namespace inherited from the coordinator; null for legacy jobs.
+        /// </summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string ArtifactPartitionKey { get; set; }
     }
 }

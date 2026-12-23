@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="Azure.Monitor.OpenTelemetry.AspNetCore" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <!-- Referenced to mitigate GHSA-g94r-2vxg-569j -->
     <PackageReference Include="OpenTelemetry.Api" />
     <!-- SQL connection pool metrics. OpenTelemetry and OpenTelemetry.Extensions.Hosting are referenced so the SDK version matches the API version it requires. -->

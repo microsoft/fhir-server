@@ -44,12 +44,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 
             if (record.Id != record.StorageAccountContainerName)
             {
-                format = $"{ExportFormatTags.Timestamp}-{groupId}/{format}";
+                format = record.ArtifactPartitionKey == null
+                    ? $"{ExportFormatTags.Timestamp}-{groupId}/{format}"
+                    : $"{ExportFormatTags.Timestamp}-{groupId}-{record.ArtifactPartitionKey}/{format}";
             }
             else
             {
                 // Need the export- to make sure the container meets the minimum length requirements of 3 characters.
-                container = $"export-{groupId}";
+                container = record.ArtifactPartitionKey == null
+                    ? $"export-{groupId}"
+                    : $"export-{groupId}-{record.ArtifactPartitionKey}";
             }
 
             var rec = new ExportJobRecord(

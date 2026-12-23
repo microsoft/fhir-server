@@ -83,7 +83,8 @@ public sealed class HostingBackgroundServiceTests
             queueClient,
             Substitute.For<IJobFactory>(),
             Substitute.For<IJobMetricFactory>(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<JobHosting>.Instance);
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<JobHosting>.Instance,
+            Substitute.For<IJobPartitionProvider>());
         var hostingScope = new CountingHostingScope(jobHosting);
         var jobHostingFactory = Substitute.For<IScopeProvider<JobHosting>>();
         jobHostingFactory.Invoke().Returns(hostingScope);

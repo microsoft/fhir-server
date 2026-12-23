@@ -19,7 +19,6 @@ using Medino;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Microsoft.Extensions.Primitives;
 using Microsoft.Health.Core;
 using Microsoft.Health.Core.Features.Audit;
 using Microsoft.Health.Core.Features.Context;
@@ -86,17 +85,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
         public async Task<string> ExecuteAsync(JobInfo jobInfo, CancellationToken cancellationToken)
         {
             var inputData = jobInfo.DeserializeDefinition<ImportOrchestratorJobDefinition>();
-            var fhirRequestContext = new FhirRequestContext(
+            using var contextScope = BackgroundFhirRequestContextScope.Begin(
+                    _contextAccessor,
                     method: "Import",
-                    uriString: inputData.RequestUri.ToString(),
-                    baseUriString: inputData.BaseUri.ToString(),
-                    correlationId: jobInfo.Id.ToString(),
-                    requestHeaders: new Dictionary<string, StringValues>(),
-                    responseHeaders: new Dictionary<string, StringValues>())
-            {
-                IsBackgroundTask = true,
-            };
-            _contextAccessor.RequestContext = fhirRequestContext;
+                    uri: inputData.RequestUri.ToString(),
+                    baseUri: inputData.BaseUri.ToString(),
+                    correlationId: jobInfo.Id.ToString());
+            var fhirRequestContext = contextScope.Context;
 
             var result = new ImportOrchestratorJobResult();
             result.Request = inputData.RequestUri.ToString();
@@ -208,7 +203,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             });
         }
 
-        internal static async Task SendNotification<T>(JobStatus status, JobInfo info, long succeeded, long failed, long bytes, ImportMode importMode, FhirRequestContext context, ILogger<T> logger, IAuditLogger auditLogger, IMediator mediator)
+        internal static async Task SendNotification<T>(JobStatus status, JobInfo info, long succeeded, long failed, long bytes, ImportMode importMode, IFhirRequestContext context, ILogger<T> logger, IAuditLogger auditLogger, IMediator mediator)
         {
             // This statement is used as part of telemetry to indicate how many resources were processed as part of the import job.
             // Please do not remove without checking with the FHIR team.
@@ -338,6 +333,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                     AllowNegativeVersions = coordDefinition.AllowNegativeVersions,
                     EventualConsistency = coordDefinition.EventualConsistency,
                     ErrorContainerName = coordDefinition.ErrorContainerName,
+                    ArtifactPartitionKey = coordDefinition.ArtifactPartitionKey,
                 };
 
                 definitions.Add(importJobPayload);
