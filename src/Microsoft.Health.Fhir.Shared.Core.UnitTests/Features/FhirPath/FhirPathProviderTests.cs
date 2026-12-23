@@ -10,6 +10,7 @@ using System.Threading;
 using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Serialization;
+using Hl7.Fhir.Specification;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Extensions;
@@ -401,6 +402,43 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPath
         }
 
         [Theory]
+        [InlineData(false, "Patient", "Practitioner")]
+        [InlineData(false, "Practitioner", "Patient")]
+        [InlineData(true, "Patient", "Practitioner")]
+        [InlineData(true, "Practitioner", "Patient")]
+        public void GivenDuplicateContainedIds_WhenResolvingFromContainedSibling_ThenFirstResourceWins(
+            bool useIgnixa,
+            string firstResourceType,
+            string secondResourceType)
+        {
+            string json = $$"""
+                {
+                  "resourceType": "CarePlan",
+                  "contained": [
+                    { "resourceType": "{{firstResourceType}}", "id": "PR-123" },
+                    { "resourceType": "{{secondResourceType}}", "id": "PR-123" },
+                    {
+                      "resourceType": "Observation",
+                      "id": "observation-1",
+                      "subject": { "reference": "#PR-123" }
+                    }
+                  ]
+                }
+                """;
+            ScopedNode carePlan = ModelInfoProvider.Instance.ToTypedElement(
+                new RawResource(json, FhirResourceFormat.Json, isMetaSet: false)).ToScopedNode();
+            ITypedElement observation = carePlan.Children("contained")
+                .Single(contained => contained.InstanceType == "Observation");
+            IFhirPathProvider provider = useIgnixa ? CreateIgnixaProvider() : new FirelyFhirPathProvider();
+
+            ITypedElement[] results = provider.Compile("subject.resolve()").Select(observation).ToArray();
+
+            ITypedElement resolved = Assert.Single(results);
+            Assert.Equal(firstResourceType, resolved.InstanceType);
+            Assert.Equal("PR-123", Assert.Single(resolved.Children("id")).Value);
+        }
+
+        [Theory]
         [InlineData(false, "cp1", "p1")]
         [InlineData(false, "cp2", "123")]
         [InlineData(true, "cp1", "p1")]
@@ -452,6 +490,69 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPath
             ITypedElement[] ids = provider.Compile(expression).Select(bundle, context).ToArray();
 
             Assert.Equal(expectedPatientId, Assert.Single(ids).Value);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void GivenDuplicateBundleFullUrls_WhenFirstEntryHasNoResource_ThenFirstValidResourceWins(bool useIgnixa)
+        {
+            const string json = """
+                {
+                  "resourceType": "Bundle",
+                  "type": "transaction",
+                  "entry": [
+                    {
+                      "fullUrl": "urn:uuid:dup",
+                      "request": { "method": "DELETE", "url": "Patient/p0" }
+                    },
+                    {
+                      "fullUrl": "urn:uuid:dup",
+                      "resource": { "resourceType": "Patient", "id": "p1" }
+                    },
+                    {
+                      "fullUrl": "urn:uuid:dup",
+                      "resource": { "resourceType": "Practitioner", "id": "p2" }
+                    },
+                    {
+                      "fullUrl": "urn:uuid:cp1",
+                      "resource": {
+                        "resourceType": "CarePlan",
+                        "id": "cp1",
+                        "subject": { "reference": "urn:uuid:dup" }
+                      }
+                    }
+                  ]
+                }
+                """;
+            ITypedElement bundle = ModelInfoProvider.Instance.ToTypedElement(
+                new RawResource(json, FhirResourceFormat.Json, isMetaSet: false));
+            IFhirPathProvider provider = useIgnixa ? CreateIgnixaProvider() : new FirelyFhirPathProvider();
+
+            ITypedElement[] ids = provider.Compile("Bundle.entry.resource.ofType(CarePlan).subject.resolve().id")
+                .Select(bundle).ToArray();
+
+            Assert.Equal("p1", Assert.Single(ids).Value);
+        }
+
+        [Fact]
+        public void GivenManyContainedReferences_WhenFirelyResolvesEach_ThenContainedResourcesAreEnumeratedOnce()
+        {
+            const int ResourceCount = 20;
+            var carePlan = new CountingTypedElement(new CarePlan
+            {
+                Contained = Enumerable.Range(0, ResourceCount)
+                    .Select(index => (Resource)new CareTeam { Id = $"ct-{index}" }).ToList(),
+                CareTeam = Enumerable.Range(0, ResourceCount)
+                    .Select(index => new ResourceReference($"#ct-{index}")).ToList(),
+            }.ToTypedElement());
+            var provider = new FirelyFhirPathProvider();
+
+            ITypedElement[] results = provider.Compile("CarePlan.careTeam.where(resolve() is CareTeam)")
+                .Select(carePlan).ToArray();
+
+            Assert.Equal(ResourceCount, results.Length);
+            Assert.Equal(1, carePlan.ContainedChildrenCalls);
         }
 
         [Fact]
@@ -1018,6 +1119,38 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPath
         {
             FhirPathProvider.SetProviderFactory(() => _originalAmbientProvider);
             ModelInfoProvider.SetProvider(_originalModelInfoProvider);
+        }
+
+        private sealed class CountingTypedElement : ITypedElement
+        {
+            private readonly ITypedElement _inner;
+
+            public CountingTypedElement(ITypedElement inner)
+            {
+                _inner = inner;
+            }
+
+            public int ContainedChildrenCalls { get; private set; }
+
+            public string Name => _inner.Name;
+
+            public string InstanceType => _inner.InstanceType;
+
+            public object Value => _inner.Value;
+
+            public string Location => _inner.Location;
+
+            public IElementDefinitionSummary Definition => _inner.Definition;
+
+            public IEnumerable<ITypedElement> Children(string name = null)
+            {
+                if (name == "contained")
+                {
+                    ContainedChildrenCalls++;
+                }
+
+                return _inner.Children(name);
+            }
         }
 
         private sealed class CorpusReferenceToElementResolver : IReferenceToElementResolver
