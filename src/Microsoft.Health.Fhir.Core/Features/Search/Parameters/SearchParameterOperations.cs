@@ -280,10 +280,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                         continue;
                     }
 
-                    // check if search param is in cache and add if does not exist
                     if (_searchParameterDefinitionManager.TryGetSearchParameter(searchParam.Uri.OriginalString, out var existingSearchParam))
                     {
-                        // if the previous version of the search parameter exists we should delete the old information currently stored
+                        // The first refresh returns every status; keep unchanged definitions. Composites are always rebuilt so their components re-resolve.
+                        if (!IsComposite(searchParamResource) &&
+                            existingSearchParam.HasSameDefinitionAs(new SearchParameterInfo(new SearchParameterWrapper(searchParamResource))))
+                        {
+                            continue;
+                        }
+
                         DeleteSearchParameter(searchParam.Uri.OriginalString);
                     }
 
