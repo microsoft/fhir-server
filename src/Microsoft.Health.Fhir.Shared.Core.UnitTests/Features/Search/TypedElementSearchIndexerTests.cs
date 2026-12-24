@@ -12,6 +12,7 @@ using Hl7.Fhir.Model;
 using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.FhirPath;
@@ -19,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Converters;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Ignixa;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -424,6 +426,43 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(string.Format(Core.Resources.SearchParameterEvaluationFailed, url), exception.Message);
             Assert.NotNull(exception.InnerException);
             Assert.DoesNotContain("synthetic-", exception.Message);
+        }
+
+        [Theory]
+        [InlineData(false, "Patient/123", "Patient/123")]
+        [InlineData(false, "#PR-123")]
+        [InlineData(true, "Patient/123", "Patient/123")]
+        [InlineData(true, "#PR-123")]
+        public async System.Threading.Tasks.Task GivenDuplicateContainedIds_WhenExtracted_ThenOnlyTheExternalPatientReferenceIsIndexed(bool useIgnixa, string subject, params string[] expected)
+        {
+            var resolver = new LightweightReferenceToElementResolver(
+                new ReferenceSearchValueParser(new FhirRequestContextAccessor(), new FhirServerInstanceConfiguration(), ResourceIdPolicy.Standard),
+                ModelInfoProvider.Instance);
+            _definitionManager.GetSearchParameters("CarePlan").Returns(
+            [
+                new SearchParameterInfo(
+                    "patient",
+                    "patient",
+                    ValueSets.SearchParamType.Reference,
+                    new Uri("http://hl7.org/fhir/SearchParameter/clinical-patient"),
+                    expression: "CarePlan.subject.where(resolve() is Patient)"),
+            ]);
+            var indexer = new TypedElementSearchIndexer(
+                _definitionManager,
+                await GetTypeConverterAsync(),
+                resolver,
+                ModelInfoProvider.Instance,
+                useIgnixa ? new IgnixaFhirPathProvider(new IgnixaSchemaContext(ModelInfoProvider.Instance)) : new FirelyFhirPathProvider(),
+                Substitute.For<ILogger<TypedElementSearchIndexer>>());
+            var carePlan = new CarePlan
+            {
+                Contained = [new Patient { Id = "PR-123" }, new Patient { Id = "PR-123" }],
+                Subject = new ResourceReference(subject),
+            };
+
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(carePlan.ToResourceElement());
+
+            Assert.Equal(expected, entries.Select(entry => entry.Value.ToString()));
         }
 
         [Fact]
