@@ -667,6 +667,32 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             Assert.Equal(familyName, nameSearchValue.String);
          }
 
+        [Theory]
+        [InlineData("Patient/patient-1")]
+        [InlineData("https://example.org/Patient/patient-1")]
+        public void GivenUpdatedReferenceTargetsAtTheSameUrl_WhenExtracting_ThenTheCurrentTargetsAreUsed(string reference)
+        {
+            // Arrange
+            var url = new Uri("http://example.org/SearchParameter/observation-subject");
+            SearchParameterInfo Parameter(string target) => new SearchParameterInfo(
+                "subject",
+                "subject",
+                ValueSets.SearchParamType.Reference,
+                url,
+                expression: "Observation.subject",
+                targetResourceTypes: new[] { target });
+            _definitionManager.GetSearchParameters("Observation").Returns(new[] { Parameter("Patient") }, new[] { Parameter("Practitioner") });
+            var observation = Samples.GetDefaultObservation().ToPoco<Observation>();
+            observation.Subject = new ResourceReference(reference);
+
+            // Act and assert
+            Assert.Single(_searchIndexer.Extract(observation.ToResourceElement()));
+            Assert.Empty(_searchIndexer.Extract(observation.ToResourceElement()));
+
+            observation.Subject = new ResourceReference("Practitioner/practitioner-1");
+            Assert.Single(_searchIndexer.Extract(observation.ToResourceElement()));
+        }
+
         [Fact]
         public async System.Threading.Tasks.Task GivenAnOverlongBareReferenceIdAndASingleTargetType_WhenExtract_ThenTheOverlongIdLengthIsKept()
         {

@@ -149,6 +149,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
                 _dataStoreSearchParameterValidator,
                 _searchService.CreateMockScopeProviderFromScoped(),
                 _scopedDataStore.CreateMockScopeProviderFromScoped(),
+                Options.Create(new OperationsConfiguration()),
                 NullLogger<SearchParameterOperations>.Instance);
 
             // Start background service so it triggers GetAndApplySearchParameterUpdates which signals the TCS.
@@ -904,6 +905,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
 
             await WaitForReindexCompletionAsync(response, cancellationTokenSource);
 
+            // Resource-base reindex also rewrites SearchParameter resources. Their URL index must
+            // survive so cache refresh and subsequent search parameter writes can load definitions.
+            var definitions = await _searchParameterOperations.GetSearchParametersByUrlsAsync(new[] { searchParam.Url }, CancellationToken.None);
+            Assert.True(definitions.ContainsKey(searchParam.Url));
+
             // Now test the actual search functionality
             // Rerun the same search as above
             searchResults = await _searchService.Value.SearchAsync("Patient", queryParams, CancellationToken.None);
@@ -1286,11 +1292,22 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
         {
             SearchParameterInfo searchParamInfo = searchParam.ToInfo();
 
-            // Default extraction result for resources that are not explicitly configured below.
-            // This is important for Resource-base reindex tests where many resource types are processed.
+            // A Resource-base reindex also processes SearchParameter resources. Preserve their URL
+            // index so cache refresh can still materialize the definitions after reindexing.
             _searchIndexer
                 .Extract(Arg.Any<ResourceElement>())
-                .Returns(_ => new List<SearchIndexEntry>());
+                .Returns(callInfo =>
+                {
+                    var resource = callInfo.Arg<ResourceElement>();
+                    var indices = new List<SearchIndexEntry>();
+                    if (resource.InstanceType == KnownResourceTypes.SearchParameter)
+                    {
+                        var urlParameter = _searchParameterDefinitionManager.GetSearchParameter(KnownResourceTypes.SearchParameter, "url");
+                        indices.Add(new SearchIndexEntry(urlParameter, new UriSearchValue(resource.ToPoco<SearchParameter>().Url, false)));
+                    }
+
+                    return indices;
+                });
 
             foreach ((string id, ISearchValue searchValue) in searchValues)
             {
@@ -1442,6 +1459,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Operations.Reindex
                 _dataStoreSearchParameterValidator,
                 _searchService.CreateMockScopeProviderFromScoped(),
                 _scopedDataStore.CreateMockScopeProviderFromScoped(),
+                Options.Create(new OperationsConfiguration()),
                 NullLogger<SearchParameterOperations>.Instance);
         }
 

@@ -5,13 +5,16 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
 using Hl7.Fhir.ElementModel;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Health.Core;
+using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
@@ -33,6 +36,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         private readonly IDataStoreSearchParameterValidator _dataStoreSearchParameterValidator;
         private readonly IScopeProvider<ISearchService> _searchServiceFactory;
         private readonly IScopeProvider<IFhirDataStore> _fhirDataStoreFactory;
+        private readonly bool _packageInstallCacheProofEnabled;
         private readonly ILogger _logger;
         private DateTimeOffset? _searchParamLastUpdated;
         private readonly SemaphoreSlim _refreshSemaphore;
@@ -46,6 +50,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
             IDataStoreSearchParameterValidator dataStoreSearchParameterValidator,
             IScopeProvider<ISearchService> searchServiceFactory,
             IScopeProvider<IFhirDataStore> fhirDataStoreFactory,
+            IOptions<OperationsConfiguration> operationsConfiguration,
             ILogger<SearchParameterOperations> logger)
         {
             EnsureArg.IsNotNull(searchParameterStatusManager, nameof(searchParameterStatusManager));
@@ -55,6 +60,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
             EnsureArg.IsNotNull(dataStoreSearchParameterValidator, nameof(dataStoreSearchParameterValidator));
             EnsureArg.IsNotNull(searchServiceFactory, nameof(searchServiceFactory));
             EnsureArg.IsNotNull(fhirDataStoreFactory, nameof(fhirDataStoreFactory));
+            EnsureArg.IsNotNull(operationsConfiguration?.Value?.FhirPackageInstall, nameof(operationsConfiguration));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
             _searchParameterStatusManager = searchParameterStatusManager;
@@ -64,6 +70,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
             _dataStoreSearchParameterValidator = dataStoreSearchParameterValidator;
             _searchServiceFactory = searchServiceFactory;
             _fhirDataStoreFactory = fhirDataStoreFactory;
+            _packageInstallCacheProofEnabled = operationsConfiguration.Value.FhirPackageInstall.Enabled;
             _logger = logger;
             _refreshSemaphore = new SemaphoreSlim(1, 1);
         }
@@ -212,7 +219,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
         /// </summary>
         /// <param name="cancellationToken">Cancellation token</param>
         /// <param name="zeroWaitForSemaphore">Whether to wait for the semaphore to become available.</param>
-        /// <returns>A task that returns true if the refresh was performed, false if it was skipped due to exceeding the lock interval.</returns>
+        /// <returns>A task that returns true if the refresh was completed, or false if it was skipped or definitions were unavailable.</returns>
         public async Task<bool> GetAndApplySearchParameterUpdates(CancellationToken cancellationToken = default, bool zeroWaitForSemaphore = false)
         {
             if (!await _refreshSemaphore.WaitAsync(TimeSpan.FromSeconds(zeroWaitForSemaphore ? 0 : maxSecondsToWait), cancellationToken))
@@ -226,7 +233,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 else
                 {
                     _logger.LogError(msg);
-                    throw new InvalidOperationException(msg);
+                    throw new SearchParameterCacheRefreshTimeoutException(msg);
                 }
             }
 
@@ -234,6 +241,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
             {
                 var results = await _searchParameterStatusManager.GetSearchParameterStatusUpdates(cancellationToken, _searchParamLastUpdated);
                 var statuses = results.Statuses;
+
+                if (statuses.Any() && _packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
+                {
+                    await _searchParameterStatusManager.InvalidateCacheUpdateProof(cancellationToken);
+                }
 
                 // First process any deletes or disables, then we will do any adds or updates
                 // this way any deleted or params which might have the same code or name as a new
@@ -262,6 +274,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 // Batch fetch all SearchParameter resources in one call
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
+                // Retry live definitions that a replica has not received yet.
+                if (statusesToFetch.Any(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
+                    !searchParamResources.ContainsKey(p.Uri.OriginalString)))
+                {
+                    _logger.LogWarning("Deferring SearchParameter cache refresh until all live definitions are available.");
+                    return false;
+                }
+
                 // Composites resolve their components when added, so add every non-composite first; otherwise a composite
                 // could land in an earlier chunk than a component it references.
                 statusesToFetch = statusesToFetch
@@ -274,9 +294,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 {
                     if (!searchParamResources.TryGetValue(searchParam.Uri.OriginalString, out var searchParamResource))
                     {
-                        _logger.LogInformation(
-                            "Updated SearchParameter status found for SearchParameter: {Url}, but did not find any SearchParameter resources when querying for this url.",
-                            searchParam.Uri);
                         continue;
                     }
 
@@ -320,8 +337,22 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 if (zeroWaitForSemaphore && _searchParamLastUpdated.HasValue) // log only for background
                 {
                     // log for cross-instance cache refresh tracking (SQL only; Cosmos/File are no-ops).
-                    var lastUpdatedText = _searchParamLastUpdated.Value.ToString("yyyy-MM-dd HH:mm:ss.fffffff");
+                    var lastUpdatedText = _searchParamLastUpdated.Value.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
                     await _searchParameterStatusManager.TryLogEvent(_searchParameterStatusManager.SearchParamCacheUpdateProcessName, "Warn", lastUpdatedText, null, cancellationToken);
+
+                    if (_packageInstallCacheProofEnabled && _searchParameterStatusManager.SearchParamCacheUpdateProcessName != null)
+                    {
+                        // Report the actual cache as well as the watermark.
+                        string version = _searchParamLastUpdated.Value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
+                        string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
+                        if (fingerprint == null)
+                        {
+                            _logger.LogWarning("Cannot publish a valid package cache proof: a live composite has stale or unresolved component bindings.");
+                            fingerprint = SearchParameterCacheFingerprint.InvalidFingerprint;
+                        }
+
+                        await _searchParameterStatusManager.TryLogCacheUpdateProof(SearchParameterCacheFingerprint.UpdateProcessName, $"{version}|{fingerprint}", cancellationToken);
+                    }
                 }
             }
             finally
@@ -464,7 +495,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
 
             for (var i = 0; i < searchParameterUrls.Count; i += chunkSize)
             {
-                var urlParam = string.Join(",", searchParameterUrls.Skip(i).Take(chunkSize));
+                var urlParam = string.Join(",", searchParameterUrls.Skip(i).Take(chunkSize).Select(url => url.EscapeSearchParameterValue()));
 
                 // TODO: Remove ContinuationToken when we stop cosmos support.
                 var continuationToken = string.Empty;

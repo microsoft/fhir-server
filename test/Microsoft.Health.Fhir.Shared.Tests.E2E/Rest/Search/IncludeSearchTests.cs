@@ -1342,11 +1342,30 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
 
             Assert.True(bundle != null, "The bundle is null. This is a non-expected scenario for this test. Review the existing test code and flow.");
 
+            var relatedLink = bundle.Link.FirstOrDefault(link => link.Relation.Equals("related", StringComparison.Ordinal))?.Url;
+            if (relatedLink != null)
+            {
+                var outcomeEntry = Assert.Single(bundle.Entry, entry => entry.Search.Mode == Bundle.SearchEntryMode.Outcome);
+                var outcome = Assert.IsType<OperationOutcome>(outcomeEntry.Resource);
+                Assert.Contains(outcome.Issue, issue => issue.Severity == IssueSeverity.Warning && issue.Code == IssueType.Incomplete);
+                bundle.Entry.Remove(outcomeEntry);
+
+                var visitedLinks = new HashSet<string>(StringComparer.Ordinal);
+                while (relatedLink != null)
+                {
+                    Assert.True(visitedLinks.Add(relatedLink), "The includes continuation link was repeated.");
+                    Bundle includedBundle = await Client.SearchAsync(relatedLink);
+                    Assert.All(includedBundle.Entry, entry => Assert.Equal(Bundle.SearchEntryMode.Include, entry.Search.Mode));
+                    bundle.Entry.AddRange(includedBundle.Entry);
+                    relatedLink = includedBundle.NextLink?.AbsoluteUri;
+                }
+            }
+
             ValidateBundle(bundle, expectedResources);
 
             ValidateSearchEntryMode(bundle, resourceType);
 
-            string bundleUrl = bundle.Link[0].Url;
+            string bundleUrl = bundle.Link.Single(link => link.Relation.Equals("self", StringComparison.Ordinal)).Url;
             MatchCollection matches = ContinuationTokenRegex.Matches(bundleUrl);
             if (!matches.Any())
             {
