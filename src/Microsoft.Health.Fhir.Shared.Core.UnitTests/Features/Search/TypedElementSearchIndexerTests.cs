@@ -429,53 +429,40 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async System.Threading.Tasks.Task GivenCarePlanWithDuplicateContainedIds_WhenExtracted_ThenPatientReferenceIsIndexed(bool useIgnixa)
+        [InlineData(false, "Patient/123", "Patient/123")]
+        [InlineData(false, "#PR-123")]
+        [InlineData(true, "Patient/123", "Patient/123")]
+        [InlineData(true, "#PR-123")]
+        public async System.Threading.Tasks.Task GivenDuplicateContainedIds_WhenExtracted_ThenOnlyTheExternalPatientReferenceIsIndexed(bool useIgnixa, string subject, params string[] expected)
         {
-            const string json = """
-                {
-                  "resourceType": "CarePlan",
-                  "contained": [
-                    { "resourceType": "Practitioner", "id": "PR-123" },
-                    { "resourceType": "Practitioner", "id": "PR-123" }
-                  ],
-                  "subject": { "reference": "Patient/123" }
-                }
-                """;
-            var carePlan = new ResourceElement(ModelInfoProvider.Instance.ToTypedElement(
-                new RawResource(json, FhirResourceFormat.Json, isMetaSet: false)));
-            var patientParameter = new SearchParameterInfo(
-                "patient",
-                "patient",
-                ValueSets.SearchParamType.Reference,
-                new Uri("http://hl7.org/fhir/SearchParameter/CarePlan-patient"),
-                expression: "CarePlan.subject.where(resolve() is Patient)",
-                targetResourceTypes: ["Patient"],
-                baseResourceTypes: ["CarePlan"]);
-            _definitionManager.GetSearchParameters("CarePlan").Returns([patientParameter]);
-            var referenceParser = new ReferenceSearchValueParser(
-                new FhirRequestContextAccessor(),
-                new FhirServerInstanceConfiguration(),
-                ResourceIdPolicy.Standard);
-            IFhirPathProvider provider = useIgnixa
-                ? new IgnixaFhirPathProvider(new IgnixaSchemaContext(ModelInfoProvider.Instance))
-                : new FirelyFhirPathProvider();
+            var resolver = new LightweightReferenceToElementResolver(
+                new ReferenceSearchValueParser(new FhirRequestContextAccessor(), new FhirServerInstanceConfiguration(), ResourceIdPolicy.Standard),
+                ModelInfoProvider.Instance);
+            _definitionManager.GetSearchParameters("CarePlan").Returns(
+            [
+                new SearchParameterInfo(
+                    "patient",
+                    "patient",
+                    ValueSets.SearchParamType.Reference,
+                    new Uri("http://hl7.org/fhir/SearchParameter/clinical-patient"),
+                    expression: "CarePlan.subject.where(resolve() is Patient)"),
+            ]);
             var indexer = new TypedElementSearchIndexer(
                 _definitionManager,
                 await GetTypeConverterAsync(),
-                new LightweightReferenceToElementResolver(referenceParser, ModelInfoProvider.Instance),
+                resolver,
                 ModelInfoProvider.Instance,
-                provider,
+                useIgnixa ? new IgnixaFhirPathProvider(new IgnixaSchemaContext(ModelInfoProvider.Instance)) : new FirelyFhirPathProvider(),
                 Substitute.For<ILogger<TypedElementSearchIndexer>>());
+            var carePlan = new CarePlan
+            {
+                Contained = [new Patient { Id = "PR-123" }, new Patient { Id = "PR-123" }],
+                Subject = new ResourceReference(subject),
+            };
 
-            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(carePlan);
+            IReadOnlyCollection<SearchIndexEntry> entries = indexer.Extract(carePlan.ToResourceElement());
 
-            SearchIndexEntry entry = Assert.Single(entries);
-            Assert.Equal("patient", entry.SearchParameter.Code);
-            ReferenceSearchValue value = Assert.IsType<ReferenceSearchValue>(entry.Value);
-            Assert.Equal("Patient", value.ResourceType);
-            Assert.Equal("123", value.ResourceId);
+            Assert.Equal(expected, entries.Select(entry => entry.Value.ToString()));
         }
 
         [Fact]

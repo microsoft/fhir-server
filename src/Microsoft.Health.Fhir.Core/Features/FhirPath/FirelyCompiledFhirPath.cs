@@ -35,7 +35,9 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPath
         public IEnumerable<ITypedElement> Select(ITypedElement input, EvaluationContext context = null)
         {
             ArgumentNullException.ThrowIfNull(input);
-            return _compiledExpression(input.ToScopedNode(), context ?? new EvaluationContext());
+
+            // Avoid ToScopedNode(): Hl7.Fhir.Base 5.11.4's ScopedNode.Resolve builds ReferencedResourceCache via Dictionary.Add and throws on duplicate contained ids or Bundle fullUrls.
+            return _compiledExpression(input, context ?? new EvaluationContext());
         }
     }
 }
