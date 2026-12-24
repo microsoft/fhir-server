@@ -14,6 +14,7 @@ using Medino;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Parameters;
@@ -151,6 +152,108 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
             await _statusDataStore.Received(1).GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>());
             _definitionManager.DidNotReceive().AddNewSearchParameters(Arg.Any<IReadOnlyCollection<ITypedElement>>());
             _statusDataStore.Received(1).SyncStatuses(Arg.Is<IReadOnlyCollection<ResourceSearchParameterStatus>>(s => s.Single() == disabled));
+        }
+
+        [Fact]
+        public async Task GivenACachedSearchParameterWithAnUnchangedDefinition_WhenRefreshing_ThenItIsNotRebuiltAndItsStatusIsApplied()
+        {
+            // Arrange: the first refresh after startup returns statuses for definitions startup already built.
+            var searchParameter = CreateSearchParameter("http://test/SearchParameter/custom", SearchParamType.Token);
+            var status = CreateStatus(searchParameter.Url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled);
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { status });
+            SetupSearchResults(new[] { searchParameter });
+            SetupCachedDefinition(searchParameter);
+
+            // Act
+            await _operations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+
+            // Assert
+            _definitionManager.DidNotReceive().DeleteSearchParameter(searchParameter.Url, Arg.Any<bool>());
+            _definitionManager.DidNotReceive().AddNewSearchParameters(Arg.Any<IReadOnlyCollection<ITypedElement>>());
+            _statusDataStore.Received(1).SyncStatuses(Arg.Is<IReadOnlyCollection<ResourceSearchParameterStatus>>(s => s.Single() == status));
+        }
+
+        [Theory]
+        [InlineData("expression")]
+        [InlineData("description")]
+        [InlineData("base")]
+        [InlineData("target")]
+        public async Task GivenACachedSearchParameterWithAChangedDefinition_WhenRefreshing_ThenItIsReplaced(string changedField)
+        {
+            // Arrange: another instance updated the stored definition after this instance cached it.
+            var stored = CreateSearchParameter("http://test/SearchParameter/custom", SearchParamType.Reference);
+            var cached = CreateSearchParameter(stored.Url, SearchParamType.Reference);
+            switch (changedField)
+            {
+                case "expression":
+                    cached.Expression = "Patient.link";
+                    break;
+                case "description":
+                    cached.Description = new Markdown("previous");
+                    break;
+                case "base":
+#if Stu3 || R4 || R4B
+                    cached.Base = new List<ResourceType?> { ResourceType.Group };
+#else
+                    cached.Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Group };
+#endif
+                    break;
+                case "target":
+#if Stu3 || R4 || R4B
+                    cached.Target = new List<ResourceType?> { ResourceType.Practitioner };
+#else
+                    cached.Target = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Practitioner };
+#endif
+                    break;
+            }
+
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { CreateStatus(stored.Url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled) });
+            SetupSearchResults(new[] { stored });
+            SetupCachedDefinition(cached);
+
+            var added = new List<string>();
+            _definitionManager.AddNewSearchParameters(Arg.Do<IReadOnlyCollection<ITypedElement>>(chunk => added.AddRange(chunk.Select(e => e.GetStringScalar("url")))));
+
+            // Act
+            await _operations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+
+            // Assert
+            _definitionManager.Received(1).DeleteSearchParameter(stored.Url, false);
+            Assert.Equal(new[] { stored.Url }, added);
+        }
+
+        [Fact]
+        public async Task GivenACachedCompositeSearchParameter_WhenRefreshing_ThenItIsReplacedSoItsComponentsAreResolvedAgain()
+        {
+            // Arrange
+            var composite = CreateSearchParameter("http://test/SearchParameter/composite", SearchParamType.Composite);
+            _statusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[] { CreateStatus(composite.Url, SearchParameterStatus.Enabled, SortParameterStatus.Disabled) });
+            SetupSearchResults(new[] { composite });
+            SetupCachedDefinition(composite);
+
+            var added = new List<string>();
+            _definitionManager.AddNewSearchParameters(Arg.Do<IReadOnlyCollection<ITypedElement>>(chunk => added.AddRange(chunk.Select(e => e.GetStringScalar("url")))));
+
+            // Act
+            await _operations.GetAndApplySearchParameterUpdates(CancellationToken.None);
+
+            // Assert
+            _definitionManager.Received(1).DeleteSearchParameter(composite.Url, false);
+            Assert.Equal(new[] { composite.Url }, added);
+        }
+
+        private void SetupCachedDefinition(SearchParameter searchParameter)
+        {
+            var rawResource = new RawResource(new FhirJsonSerializer().SerializeToString(searchParameter), FhirResourceFormat.Json, false);
+            var cached = new SearchParameterInfo(new SearchParameterWrapper(rawResource.ToITypedElement(ModelInfoProvider.Instance)));
+            _definitionManager.TryGetSearchParameter(searchParameter.Url, out Arg.Any<SearchParameterInfo>()).Returns(x =>
+            {
+                x[1] = cached;
+                return true;
+            });
         }
 
         private void SetupSearchResults(IReadOnlyCollection<SearchParameter> searchParameters)
