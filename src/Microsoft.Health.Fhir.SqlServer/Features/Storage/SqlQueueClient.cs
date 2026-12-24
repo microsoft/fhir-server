@@ -20,26 +20,87 @@ using Microsoft.Health.SqlServer.Features.Client;
 using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.SqlServer.Features.Storage;
 using JobStatus = Microsoft.Health.JobManagement.JobStatus;
+using QueueType = Microsoft.Health.Fhir.Core.Features.Operations.QueueType;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 {
     public class SqlQueueClient : IQueueClient
     {
+        private static CachedParameter<SqlQueueClient> _numberOfShardsParameter;
+        private static readonly object _numberOfShardsLocker = new object();
         private readonly SchemaInformation _schemaInformation;
         private readonly ISqlRetryService _sqlRetryService;
+        private readonly ISqlRetryService _centralSqlRetryService;
         private readonly ILogger<SqlQueueClient> _logger;
 
         public SqlQueueClient(SchemaInformation schemaInformation, ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
             _schemaInformation = EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _centralSqlRetryService = _sqlRetryService;
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
         }
 
         public SqlQueueClient(ISqlRetryService sqlRetryService, ILogger<SqlQueueClient> logger)
         {
             _sqlRetryService = EnsureArg.IsNotNull(sqlRetryService, nameof(sqlRetryService));
+            _centralSqlRetryService = _sqlRetryService;
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
+        }
+
+        private SqlQueueClient(SqlQueueClient source, ISqlRetryService sqlRetryService, int shardId)
+        {
+            _schemaInformation = source._schemaInformation;
+            _sqlRetryService = sqlRetryService;
+            _centralSqlRetryService = source._centralSqlRetryService;
+            _logger = source._logger;
+            ShardId = shardId;
+        }
+
+        public int ShardId { get; }
+
+        public byte NumberOfShards
+        {
+            get
+            {
+                if (_numberOfShardsParameter == null)
+                {
+                    lock (_numberOfShardsLocker)
+                    {
+                        _numberOfShardsParameter ??= new CachedParameter<SqlQueueClient>("NumberOfShards", 1, _logger, throwOnFirstReadFailure: true);
+                    }
+                }
+
+                double count = _numberOfShardsParameter.GetValue(_centralSqlRetryService);
+                if (!double.IsFinite(count) || count < 1 || count > byte.MaxValue || count != Math.Truncate(count))
+                {
+                    throw new InvalidOperationException("NumberOfShards must be an integer between 1 and 255.");
+                }
+
+                return (byte)count;
+            }
+        }
+
+        public bool IsShardedQueue(byte queueType) => queueType == (byte)QueueType.Import;
+
+        public IQueueClient ForShard(int shardId)
+        {
+            if (shardId < 0 || shardId >= NumberOfShards)
+            {
+                throw new ArgumentOutOfRangeException(nameof(shardId));
+            }
+
+            if (shardId == 0)
+            {
+                return _sqlRetryService == _centralSqlRetryService ? this : new SqlQueueClient(this, _centralSqlRetryService, 0);
+            }
+
+            if (_centralSqlRetryService is not SqlRetryService retryService)
+            {
+                throw new InvalidOperationException("Shard routing requires SqlRetryService.");
+            }
+
+            return new SqlQueueClient(this, retryService.ForShard(shardId), shardId);
         }
 
         public async Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)

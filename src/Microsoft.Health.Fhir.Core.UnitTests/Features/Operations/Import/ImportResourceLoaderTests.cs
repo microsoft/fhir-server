@@ -25,6 +25,44 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
     public class ImportResourceLoaderTests
     {
         [Fact]
+        public async Task GivenFilter_WhenLoadingResources_ThenOnlySelectedResourcesAndErrorsAreReturned()
+        {
+            using var stream = new MemoryStream();
+            using var writer = new StreamWriter(stream);
+            await writer.WriteAsync("skip\nselected\nbad\n");
+            await writer.FlushAsync();
+            stream.Position = 0;
+
+            var store = Substitute.For<IIntegrationDataStoreClient>();
+            store.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(stream);
+            store.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(string.Empty);
+            var parser = Substitute.For<IImportResourceParser>();
+            var wrapper = new ResourceWrapper("selected", "1", "Patient", new RawResource("{}", Core.Models.FhirResourceFormat.Json, true), new ResourceRequest("POST"), DateTimeOffset.UtcNow, false, null, null, null, "SearchParam");
+            parser.Parse(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), "selected", Arg.Any<ImportMode>())
+                .Returns(call => new ImportResource((long)call[0], (long)call[1], (int)call[2], false, false, false, wrapper));
+            var serializer = Substitute.For<IImportErrorSerializer>();
+            serializer.Serialize(Arg.Any<long>(), Arg.Any<Exception>(), Arg.Any<long>()).Returns(call => $"error at {call[0]}");
+            var loader = new ImportResourceLoader(store, parser, serializer, NullLogger<ImportResourceLoader>.Instance);
+
+            string Select(string line) => line == "skip" ? null : line == "bad" ? throw new FormatException("bad id") : line;
+            var (channel, loadTask) = loader.LoadResources("http://dummy", 0, 100, null, ImportMode.InitialLoad, CancellationToken.None, Select);
+            var results = new List<ImportResource>();
+            await foreach (var resource in channel.Reader.ReadAllAsync())
+            {
+                results.Add(resource);
+            }
+
+            await loadTask;
+
+            Assert.Equal(2, results.Count);
+            Assert.Equal(2, results[0].Index);
+            Assert.Equal("selected", results[0].ResourceWrapper.ResourceId);
+            Assert.Equal(3, results[1].Index);
+            Assert.Equal("error at 3", results[1].ImportError);
+            parser.Received(1).Parse(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>());
+        }
+
+        [Fact]
         public async Task GivenResourceLoader_WhenLoadResources_ThenAllResoruceShouldBeLoad()
         {
             await VerifyResourceLoaderAsync(1234, 21, 0);
