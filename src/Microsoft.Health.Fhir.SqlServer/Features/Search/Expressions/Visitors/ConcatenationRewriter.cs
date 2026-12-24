@@ -5,6 +5,7 @@
 
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using EnsureThat;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 
@@ -75,8 +76,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 {
                     EnsureAllocatedAndPopulated(ref newTableExpressions, expression.SearchParamTableExpressions, i);
 
-                    newTableExpressions.Add(searchParamTableExpression);
-                    newTableExpressions.Add((SearchParamTableExpression)searchParamTableExpression.AcceptVisitor(this, context));
+                    if (searchParamTableExpression.HasUnionAllExpression())
+                    {
+                        // A union is generated as one group of CTEs, so its concatenation is expressed as additional union legs.
+                        newTableExpressions.Add(ConcatenateUnionLegs(searchParamTableExpression, context));
+                    }
+                    else
+                    {
+                        newTableExpressions.Add(searchParamTableExpression);
+                        newTableExpressions.Add((SearchParamTableExpression)searchParamTableExpression.AcceptVisitor(this, context));
+                    }
                 }
                 else
                 {
@@ -90,6 +99,103 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             }
 
             return new SqlRootExpression(newTableExpressions, expression.ResourceTableExpressions);
+        }
+
+        private SearchParamTableExpression ConcatenateUnionLegs(SearchParamTableExpression carrier, object context)
+        {
+            UnionExpression union = carrier.Predicate as UnionExpression
+                ?? ((IExpressionsContainer)carrier.Predicate).Expressions.OfType<UnionExpression>().Single();
+
+            var legs = new List<Expression>(union.Expressions.Count * 2);
+            foreach (Expression leg in union.Expressions)
+            {
+                legs.AddRange(ConcatenateLeg(leg, union.IsSmartV2UnionExpressionForScopesSearchParameters, context));
+            }
+
+            var concatenatedUnion = new UnionExpression(union.Operator, legs)
+            {
+                IsSmartV2UnionExpressionForScopesSearchParameters = union.IsSmartV2UnionExpressionForScopesSearchParameters,
+            };
+
+            Expression predicate = concatenatedUnion;
+            if (carrier.Predicate is MultiaryExpression container)
+            {
+                predicate = new MultiaryExpression(
+                    container.MultiaryOperation,
+                    container.Expressions.Select(e => ReferenceEquals(e, union) ? concatenatedUnion : e).ToList())
+                {
+                    IsSmartV2UnionExpressionForScopesSearchParameters = container.IsSmartV2UnionExpressionForScopesSearchParameters,
+                };
+            }
+
+            return new SearchParamTableExpression(carrier.QueryGenerator, predicate, carrier.Kind, carrier.ChainLevel);
+        }
+
+        // SMART AND legs emit one CTE per child, so splitting each rewritten child into an in-place UnionExpression stays linear in k instead of 2^k legs.
+        private Expression[] ConcatenateLeg(Expression leg, bool isSmartUnion, object context)
+        {
+            if (isSmartUnion && leg is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } and)
+            {
+                var children = new List<Expression>(and.Expressions.Count);
+                if (!AppendConcatenatedAndChildren(and, children, context))
+                {
+                    return new[] { leg };
+                }
+
+                return new Expression[]
+                {
+                    new MultiaryExpression(MultiaryOperator.And, children)
+                    {
+                        IsSmartV2UnionExpressionForScopesSearchParameters = and.IsSmartV2UnionExpressionForScopesSearchParameters,
+                    },
+                };
+            }
+
+            Expression rewritten = leg.AcceptVisitor(this, context);
+            return ReferenceEquals(rewritten, leg) ? new[] { leg } : new[] { leg, rewritten };
+        }
+
+        private bool AppendConcatenatedAndChildren(MultiaryExpression and, List<Expression> target, object context)
+        {
+            bool changed = false;
+
+            foreach (Expression child in and.Expressions)
+            {
+                if (child is MultiaryExpression { MultiaryOperation: MultiaryOperator.And } nestedAnd)
+                {
+                    var flattened = new List<Expression>(nestedAnd.Expressions.Count);
+                    if (AppendConcatenatedAndChildren(nestedAnd, flattened, context))
+                    {
+                        target.AddRange(flattened);
+                        changed = true;
+                    }
+                    else
+                    {
+                        target.Add(child);
+                    }
+
+                    continue;
+                }
+
+                if (child is MultiaryExpression { MultiaryOperation: MultiaryOperator.Or })
+                {
+                    target.Add(child);
+                    continue;
+                }
+
+                Expression rewritten = child.AcceptVisitor(this, context);
+                if (ReferenceEquals(rewritten, child))
+                {
+                    target.Add(child);
+                }
+                else
+                {
+                    target.Add(Expression.Or(child, rewritten));
+                    changed = true;
+                }
+            }
+
+            return changed;
         }
 
         public override Expression VisitTable(SearchParamTableExpression searchParamTableExpression, object context)

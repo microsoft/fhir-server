@@ -67,7 +67,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return new SearchParamTableExpression(
                 tableExpression.QueryGenerator,
                 visitedPredicate,
-                SearchParamTableExpressionKind.NotExists);
+                SearchParamTableExpressionKind.NotExists,
+                tableExpression.ChainLevel);
         }
 
         public override Expression VisitNotExpression(NotExpression expression, object context)

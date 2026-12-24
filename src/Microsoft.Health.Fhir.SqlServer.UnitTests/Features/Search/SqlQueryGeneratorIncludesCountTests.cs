@@ -224,6 +224,64 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.DoesNotContain("SELECT * FROM cte3 WHERE", sql, StringComparison.Ordinal);
         }
 
+        [Theory]
+        [InlineData(true, 4, 5, 6, "cte2", "cte3")]
+        [InlineData(false, 6, 8, 10, "cte3", "cte5")]
+        public void GivenImplicitTargetReverseIteration_WhenSqlGenerated_ThenSubsequentIterationReadsTheSharedSourceList(
+            bool includesCount,
+            int forwardBranch,
+            int reverseBranch,
+            int followingBranch,
+            string subjectSource,
+            string focusSource)
+        {
+            // Arrange: subject and focus each seed Patient. The three iterations all require Patient;
+            // none produces it, so no dependency reorders them.
+            var expression = CreateIncludesExpression(
+                includesCount ? IncludesOperationRewriter.Instance : IncludeRewriter.Instance,
+                CreateInclude("Observation", "Patient", reversed: false, iterate: false, code: "subject"),
+                CreateInclude("Observation", "Patient", reversed: false, iterate: false, code: "focus"),
+                CreateInclude("Patient", "Organization", reversed: false, iterate: true, code: "organization"),
+                CreateInclude("AllergyIntolerance", "Patient", reversed: true, iterate: true, code: "patient", explicitTarget: false),
+                CreateInclude("Patient", "Practitioner", reversed: false, iterate: true, code: "general-practitioner"));
+            var options = CreateOptions(includesCount, includesCount ? PagedIncludesToken : null, 10, 11);
+            options.Sort = [(new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Ascending)];
+
+            // Act
+            (string sql, _) = Generate(expression, options);
+
+            // Counts read the raw include CTEs. Ordinary searches read their per-include limit CTEs.
+            string[] branches = Regex.Replace(sql, @"\s+", " ").Split(",cte", StringSplitOptions.None);
+            AssertSources(forwardBranch, "refSource", subjectSource, focusSource);
+            AssertSources(reverseBranch, "refTarget", subjectSource, focusSource);
+
+            // Assert the distinct source CTEs rather than pinning exact UNION ALL multiplicity, since
+            // deduplicating the shared registry list is an independent cleanup.
+            AssertDistinctSources(followingBranch, "refSource", subjectSource, focusSource);
+
+            void AssertSources(int cte, string alias, params string[] sources)
+            {
+                string branch = Assert.Single(branches, b => b.StartsWith($"{cte} AS ", StringComparison.Ordinal));
+                string expected = string.Join(" UNION ALL ", sources.Select(s => $"SELECT * FROM {s} WHERE {alias}.ResourceTypeId = T1 AND {alias}.ResourceSurrogateId = Sid1"));
+                Assert.Contains($"EXISTS ({expected})", branch, StringComparison.Ordinal);
+            }
+
+            void AssertDistinctSources(int cte, string alias, params string[] expectedSources)
+            {
+                string branch = Assert.Single(branches, b => b.StartsWith($"{cte} AS ", StringComparison.Ordinal));
+                Match existsMatch = Regex.Match(branch, @"EXISTS \((?<inner>[^)]+)\)", RegexOptions.CultureInvariant);
+                Assert.True(existsMatch.Success, $"Expected EXISTS clause in cte{cte}: {branch}");
+                string[] actualSources = Regex.Matches(
+                        existsMatch.Groups["inner"].Value,
+                        $@"SELECT \* FROM (?<source>cte\d+) WHERE {alias}\.ResourceTypeId = T1 AND {alias}\.ResourceSurrogateId = Sid1",
+                        RegexOptions.CultureInvariant)
+                    .Select(m => m.Groups["source"].Value)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                Assert.Equal(expectedSources, actualSources);
+            }
+        }
+
         [Fact]
         public void GivenIncludesCountWithIterateAndWildcardIncludes_WhenSqlGenerated_ThenAllIncludeCtesAreCountedWithoutTruncation()
         {
@@ -294,7 +352,10 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             };
         }
 
-        private static SqlRootExpression CreateIncludesExpression(params IncludeExpression[] includes)
+        private static SqlRootExpression CreateIncludesExpression(params IncludeExpression[] includes) =>
+            CreateIncludesExpression(IncludesOperationRewriter.Instance, includes);
+
+        private static SqlRootExpression CreateIncludesExpression(IncludeRewriter rewriter, params IncludeExpression[] includes)
         {
             var tables = new List<SearchParamTableExpression>
             {
@@ -303,14 +364,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             };
             tables.AddRange(includes.Select(i => new SearchParamTableExpression(IncludeQueryGenerator.Instance, i, SearchParamTableExpressionKind.Include)));
 
-            return (SqlRootExpression)new SqlRootExpression(tables, []).AcceptVisitor(IncludesOperationRewriter.Instance, null);
+            return (SqlRootExpression)new SqlRootExpression(tables, []).AcceptVisitor(rewriter, null);
         }
 
-        private static IncludeExpression CreateInclude(string sourceType, string targetType, bool reversed, bool iterate)
+        private static IncludeExpression CreateInclude(string sourceType, string targetType, bool reversed, bool iterate, string code = "reference", bool explicitTarget = true)
         {
-            var parameter = new SearchParameterInfo("reference", "reference", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/reference"), null, null, [targetType]);
+            var parameter = new SearchParameterInfo(code, code, SearchParamType.Reference, new Uri($"http://hl7.org/fhir/SearchParameter/{code}"), null, null, [targetType]);
 
-            return new IncludeExpression([sourceType], parameter, sourceType, targetType, null, wildCard: false, reversed: reversed, iterate: iterate);
+            return new IncludeExpression([sourceType], parameter, sourceType, explicitTarget ? targetType : null, null, wildCard: false, reversed: reversed, iterate: iterate);
         }
 
         private static IncludeExpression CreateWildcardInclude(string sourceType, bool reversed)

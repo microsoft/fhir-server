@@ -1040,5 +1040,21 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     return false;
             }
         }
+
+        [Fact]
+        public async Task GivenPagedIncludesRequestWithIterativeInclude_WhenSearched_ThenRejectedBeforeSql()
+        {
+            // Arrange - a search never returns a $includes link for iterative includes, so only a hand-built request gets here.
+            var options = CreateIncludesCountOptions(
+                CreateIncludesExpression(
+                    CreateInclude("Patient", "Observation", reversed: false, iterate: false),
+                    CreateInclude("Observation", "Practitioner", reversed: false, iterate: true)),
+                countOnly: false);
+            options.ContainsIterativeInclude = true;
+
+            // Act and Assert
+            await Assert.ThrowsAsync<BadRequestException>(() => _searchService.SearchAsync(options, CancellationToken.None));
+            Assert.Empty(_sqlRetryService.ReceivedCalls());
+        }
     }
 }

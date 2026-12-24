@@ -141,5 +141,120 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             Assert.Equal(inputExpression.SearchParamTableExpressions[0].ChainLevel, visitedExpression.SearchParamTableExpressions[0].ChainLevel);
             Assert.Same(inputExpression.SearchParamTableExpressions[1], visitedExpression.SearchParamTableExpressions[1]);
         }
+
+        [Fact]
+        public void GivenSeedAllExpressionAndIdPredicate_WhenRewritten_OnlyAllExpressionCarriesIdPredicate()
+        {
+            // MissingSearchParamVisitor seeds a leading :missing=true expression (or the missing-value phase of a sort) with an All expression.
+            var notExistsExpression = new SearchParamTableExpression(null, new SearchParameterExpression(new SearchParameterInfo("myParam", "myParam"), Expression.Equals(FieldName.String, null, "foo")), SearchParamTableExpressionKind.NotExists);
+            var inputExpression = new SqlRootExpression(
+                new List<SearchParamTableExpression>
+                {
+                    new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
+                    notExistsExpression,
+                },
+                new List<SearchParameterExpressionBase>
+                {
+                    new SearchParameterExpression(new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType), Expression.Equals(FieldName.String, null, "Observation")),
+                    new SearchParameterExpression(new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id), Expression.Equals(FieldName.String, null, "myid")),
+                });
+
+            var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance);
+
+            Assert.Collection(
+                visitedExpression.SearchParamTableExpressions,
+                e =>
+                {
+                    Assert.Equal(SearchParamTableExpressionKind.All, e.Kind);
+                    Assert.Equal(Expression.And(inputExpression.ResourceTableExpressions).ToString(), e.Predicate.ToString());
+                },
+                e => Assert.Equal(SearchParamTableExpressionKind.NotExists, e.Kind));
+        }
+
+        [Fact]
+        public void GivenIdPredicateWithLeadingNotSeedAndNoType_WhenRewritten_ThenNullSeedIsDroppedAndConcatenationRewritersSucceed()
+        {
+            // System-level ?_id=myid&_tag:not=x: NotExpressionRewriter prepends a Normal(null) seed before NotExists.
+            var notPredicate = new SearchParameterExpression(new SearchParameterInfo("_tag", "_tag"), Expression.StringEquals(FieldName.TokenCode, null, "x", false));
+            var inputExpression = new SqlRootExpression(
+                new List<SearchParamTableExpression>
+                {
+                    new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.Normal),
+                    new SearchParamTableExpression(null, notPredicate, SearchParamTableExpressionKind.NotExists),
+                },
+                new List<SearchParameterExpressionBase>
+                {
+                    new SearchParameterExpression(new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id), Expression.Equals(FieldName.String, null, "myid")),
+                });
+
+            var afterPushdown = (SqlRootExpression)inputExpression.AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance);
+            var afterDate = (SqlRootExpression)afterPushdown.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance);
+            var afterNumeric = (SqlRootExpression)afterDate.AcceptVisitor(NumericRangeRewriter.Instance);
+
+            Assert.Collection(
+                afterNumeric.SearchParamTableExpressions,
+                e =>
+                {
+                    Assert.Equal(SearchParamTableExpressionKind.All, e.Kind);
+                    Assert.NotNull(e.Predicate);
+                },
+                e =>
+                {
+                    Assert.Equal(SearchParamTableExpressionKind.NotExists, e.Kind);
+                    Assert.Same(notPredicate, e.Predicate);
+                });
+        }
+
+        [Fact]
+        public void GivenChainedNotExistsExpression_WhenRewritten_ThenSourceTypePredicateIsNotPushedOntoTarget()
+        {
+            var chainLink = new SqlChainLinkExpression(
+                new[] { "Observation" },
+                new SearchParameterInfo("subject", "subject"),
+                new[] { "Patient" },
+                reversed: false);
+            var targetNotExists = new SearchParamTableExpression(
+                null,
+                new SearchParameterExpression(new SearchParameterInfo("identifier", "identifier"), Expression.StringEquals(FieldName.TokenCode, null, "x", false)),
+                SearchParamTableExpressionKind.NotExists,
+                chainLevel: 1);
+            var inputExpression = new SqlRootExpression(
+                new List<SearchParamTableExpression>
+                {
+                    new SearchParamTableExpression(null, chainLink, SearchParamTableExpressionKind.Chain, chainLevel: 1),
+                    targetNotExists,
+                },
+                new List<SearchParameterExpressionBase>
+                {
+                    new SearchParameterExpression(new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType), Expression.Equals(FieldName.String, null, "Observation")),
+                });
+
+            var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance);
+
+            Assert.Equal(inputExpression.ResourceTableExpressions[0], ((SqlChainLinkExpression)visitedExpression.SearchParamTableExpressions[0].Predicate).ExpressionOnSource);
+            Assert.Same(targetNotExists, visitedExpression.SearchParamTableExpressions[1]);
+        }
+
+        [Fact]
+        public void GivenIdPredicateAndNoExtractableResourceColumnExpression_WhenRewritten_TableExpressionPredicateIsKept()
+        {
+            // A system-level search such as ?_id=myid&_tag=foo has no _type predicate to add to the table expressions.
+            var inputExpression = new SqlRootExpression(
+                new List<SearchParamTableExpression>
+                {
+                    new SearchParamTableExpression(null, new SearchParameterExpression(new SearchParameterInfo("myParam", "myParam"), Expression.Equals(FieldName.String, null, "foo")), SearchParamTableExpressionKind.Normal),
+                },
+                new List<SearchParameterExpressionBase>
+                {
+                    new SearchParameterExpression(new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id), Expression.Equals(FieldName.String, null, "myid")),
+                });
+
+            var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance);
+
+            Assert.Collection(
+                visitedExpression.SearchParamTableExpressions,
+                e => Assert.Equal(SearchParamTableExpressionKind.All, e.Kind),
+                e => Assert.Same(inputExpression.SearchParamTableExpressions[0].Predicate, e.Predicate));
+        }
     }
 }

@@ -6,19 +6,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
-using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
-using Microsoft.Health.Fhir.SqlServer;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
@@ -35,20 +30,25 @@ using Microsoft.Health.SqlServer.Features.Storage;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
-using Xunit.Sdk;
+using SqlParameter = Microsoft.Data.SqlClient.SqlParameter;
+using SqlParameterCollection = Microsoft.Data.SqlClient.SqlParameterCollection;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search;
 
+/// <summary>
+/// Shared fixture, helpers, and coordinator tests for <see cref="SqlQueryGenerator"/>: query-shape annotation and hashing, reference predicates, chain links, and chained sort.
+/// </summary>
 [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
 [Trait(Traits.Category, Categories.Search)]
 [Collection(ModelInfoProviderSerialCollection.Name)]
-public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
+public partial class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
 {
     private readonly ISqlServerFhirModel _fhirModel;
     private readonly SearchParamTableExpressionQueryGeneratorFactory _queryGeneratorFactory;
     private readonly SchemaInformation _schemaInformation = new(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
     private readonly IndentedStringBuilder _strBuilder = new(new StringBuilder());
     private readonly SqlQueryGenerator _queryGenerator;
+    private readonly SqlParameterCollection _sqlParameters;
 
     public SqlQueryGeneratorTests(ModelInfoProviderFixture modelInfoProviderFixture)
     {
@@ -62,6 +62,7 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         _schemaInformation.Current = SchemaVersionConstants.Max;
 
         using Data.SqlClient.SqlCommand command = new();
+        _sqlParameters = command.Parameters;
         HashingSqlQueryParameterManager parameters = new(new SqlQueryParameterManager(command.Parameters));
 
         _queryGenerator = new(
@@ -72,89 +73,6 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
             _queryGeneratorFactory,
             false,
             false);
-    }
-
-    [Fact]
-    public void GivenASearchTypeLatestResources_WhenSqlGenerated_ThenSqlFiltersForLatestOnly()
-    {
-        Expression predicate = Expression.And([new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Patient", false))]);
-        SqlRootExpression sqlExpression = new([new(null, predicate, SearchParamTableExpressionKind.All)], new List<SearchParameterExpressionBase>());
-        SearchOptions searchOptions = new()
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        Assert.Contains("IsHistory = 0", _strBuilder.ToString());
-        Assert.Contains("IsDeleted = 0", _strBuilder.ToString());
-    }
-
-    [Fact]
-    public void GivenASearchTypeForSoftDeletedOnly_WhenSqlGenerated_ThenFilterForSoftDeletedInSql()
-    {
-        Expression predicate = Expression.And([new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Patient", false))]);
-        SqlRootExpression sqlExpression = new([new(null, predicate, SearchParamTableExpressionKind.All)], new List<SearchParameterExpressionBase>());
-        SearchOptions searchOptions = new()
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.SoftDeleted,
-        };
-
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        Assert.Contains("IsDeleted = 1", _strBuilder.ToString());
-    }
-
-    [Fact]
-    public void GivenASearchTypeForHistoryOnly_WhenSqlGenerated_ThenFilterForHistoryInSql()
-    {
-        Expression predicate = Expression.And([new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Patient", false))]);
-        SqlRootExpression sqlExpression = new([new(null, predicate, SearchParamTableExpressionKind.All)], new List<SearchParameterExpressionBase>());
-        SearchOptions searchOptions = new()
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.History,
-        };
-
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        Assert.Contains("History = 1", _strBuilder.ToString());
-    }
-
-    [Fact]
-    public void GivenASearchTypeForLatestHistorySoftDeleted_WhenSqlGenerated_ThenFiltersArentInSql()
-    {
-        Expression predicate = Expression.And([new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Patient", false))]);
-        SqlRootExpression sqlExpression = new([new(null, predicate, SearchParamTableExpressionKind.All)], new List<SearchParameterExpressionBase>());
-        SearchOptions searchOptions = new()
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest | ResourceVersionType.History | ResourceVersionType.SoftDeleted,
-        };
-
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        Assert.DoesNotContain("IsHistory =", _strBuilder.ToString());
-        Assert.DoesNotContain("IsDeleted =", _strBuilder.ToString());
-    }
-
-    [Fact]
-    public void GivenASearchTypeForHistorySoftDeleted_WhenSqlGenerated_ThenSqlFiltersOutLatest()
-    {
-        Expression predicate = Expression.And([new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Patient", false))]);
-        SqlRootExpression sqlExpression = new([new(null, predicate, SearchParamTableExpressionKind.All)], new List<SearchParameterExpressionBase>());
-        SearchOptions searchOptions = new()
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.History | ResourceVersionType.SoftDeleted,
-        };
-
-        var output = _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        Assert.Contains("IsHistory = 1", _strBuilder.ToString());
-        Assert.Contains("IsDeleted = 1", _strBuilder.ToString());
     }
 
     [Fact]
@@ -479,6 +397,52 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Equal(expected, options.EnableChainSourceDeduplication);
     }
 
+    [Fact]
+    public void GivenChainedSort_WhenSqlGenerated_ThenItIsRejected()
+    {
+        // Arrange
+        (SqlRootExpression expression, SearchOptions options) = CreateChainedSortQuery(SearchParamTableExpressionKind.Sort);
+
+        // Act / Assert
+        var error = Assert.Throws<InvalidOperationException>(() => _queryGenerator.VisitSqlRoot(expression, options));
+        Assert.Equal("Multiple chain level is not possible.", error.Message);
+    }
+
+    [Fact]
+    public void GivenChainedSortWithFilter_WhenSqlGenerated_ThenTheChainTargetIsBound()
+    {
+        // Arrange
+        (SqlRootExpression expression, SearchOptions options) = CreateChainedSortQuery(SearchParamTableExpressionKind.SortWithFilter);
+
+        // Act
+        _queryGenerator.VisitSqlRoot(expression, options);
+
+        // Assert
+        string sql = _strBuilder.ToString();
+        Assert.Contains("Text AS SortValue", sql);
+        Assert.Contains("IsMax = 1", sql);
+        Assert.Contains("EXISTS (SELECT * FROM cte0 WHERE ResourceTypeId = T2 AND ResourceSurrogateId = Sid2)", sql);
+        Assert.Equal(new object[] { "smith", "stone", 42L }, _sqlParameters.Cast<SqlParameter>().Select(p => p.Value));
+        string boundary = _sqlParameters[1].ParameterName;
+        string tieBreaker = _sqlParameters[2].ParameterName;
+        Assert.Contains($"((Text = {boundary} AND ResourceSurrogateId > {tieBreaker}) OR Text < {boundary})", sql);
+    }
+
+    private static (SqlRootExpression Expression, SearchOptions Options) CreateChainedSortQuery(SearchParamTableExpressionKind sortKind)
+    {
+        var reference = new SearchParameterInfo("subject", "subject", SearchParamType.Reference, new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"));
+        var name = new SearchParameterInfo("name", "name", SearchParamType.String, new Uri("http://hl7.org/fhir/SearchParameter/Patient-name"));
+        var chain = new SqlChainLinkExpression(["Observation"], reference, ["Patient"], reversed: false);
+        var filter = Expression.SearchParameter(name, Expression.StringEquals(FieldName.String, null, "smith", false));
+        SqlRootExpression expression = new(
+            [
+                new(ChainLinkQueryGenerator.Instance, chain, SearchParamTableExpressionKind.Chain, chainLevel: 1),
+                new(StringQueryGenerator.Instance, filter, sortKind, chainLevel: 1),
+            ],
+            []);
+        return (expression, new SearchOptions { Sort = [(name, SortOrder.Descending)], ContinuationToken = "[\"stone\",42]" });
+    }
+
     [Theory]
     [InlineData(1, false)]
     [InlineData(1, true)]
@@ -607,426 +571,6 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         {
             Assert.Contains($"JOIN cte{i} ON {alias}.ResourceTypeId = T2 AND {alias}.ResourceSurrogateId = Sid2", sql);
         }
-    }
-
-    private (SqlQueryGenerator Generator, string Sql) GenerateSqlWithHashedParameter(
-        string parameterValue,
-        bool reuseQueryPlans = false,
-        string preamble = "",
-        bool withCtes = true,
-        bool countOnly = false)
-    {
-        var stringBuilder = new IndentedStringBuilder(new StringBuilder(preamble));
-        using Data.SqlClient.SqlCommand command = new();
-        var parameters = new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters));
-        if (parameterValue != null)
-        {
-            parameters.AddParameter(parameterValue, includeInHash: true);
-        }
-
-        var queryGenerator = new SqlQueryGenerator(
-            stringBuilder,
-            parameters,
-            _fhirModel,
-            _schemaInformation,
-            _queryGeneratorFactory,
-            reuseQueryPlans,
-            isAsyncOperation: false);
-        var sqlExpression = new SqlRootExpression(
-            withCtes ? [new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All)] : [],
-            new List<SearchParameterExpressionBase>());
-        var searchOptions = new SearchOptions
-        {
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-            CountOnly = countOnly,
-        };
-
-        queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-        SqlCommandSimplifier.RemoveRedundantParameters(stringBuilder, command.Parameters, NullLogger.Instance);
-
-        return (queryGenerator, stringBuilder.ToString());
-    }
-
-    [Theory]
-    [InlineData(null, 11)]
-    [InlineData("[10,100,300,null,null,false]", 11)]
-    [InlineData("[10,100,300,null,null,false,null,null,3]", 3)]
-    public void GivenMatchPageScope_WhenSqlGenerated_ThenOnlyReplayedIncludesOmitTheLookaheadRow(string includesToken, int expectedLimit)
-    {
-        // Arrange
-        using Data.SqlClient.SqlCommand command = new();
-        var generator = new SqlQueryGenerator(
-            _strBuilder,
-            new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters)),
-            _fhirModel,
-            _schemaInformation,
-            _queryGeneratorFactory,
-            false,
-            false);
-        SqlRootExpression expression = new(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.Top),
-            ],
-            []);
-        SearchOptions options = new()
-        {
-            MaxItemCount = 10,
-            IncludesContinuationToken = includesToken,
-            Sort = [(new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Ascending)],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-
-        // Act
-        generator.VisitSqlRoot(expression, options);
-
-        // Assert
-        var top = Regex.Match(_strBuilder.ToString(), @"SELECT DISTINCT TOP \((@\w+)\)");
-        Assert.True(top.Success);
-        Assert.Equal(expectedLimit, command.Parameters[top.Groups[1].Value].Value);
-    }
-
-    [Theory]
-    [InlineData(null, false)]
-    [InlineData("[11,100,300,null,null,false]", false)]
-    [InlineData("[11,100,300,10,250,false]", true)]
-    [InlineData("[11,100,300,12,250,false]", true)]
-    public void GivenTypedReverseInclude_WhenSqlGenerated_ThenSourceTypeIsRestrictedRegardlessOfContinuationToken(string includesToken, bool hasCursor)
-    {
-        // Arrange
-        var parameter = new SearchParameterInfo(
-            "patient",
-            "patient",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/clinical-patient"),
-            null,
-            null,
-            ["Patient"]);
-        var include = new IncludeExpression(["Patient"], parameter, "Observation", "Patient", null, false, true, false);
-        SqlRootExpression expression = new(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.Top),
-                new SearchParamTableExpression(IncludeQueryGenerator.Instance, include, SearchParamTableExpressionKind.Include),
-            ],
-            []);
-        expression = (SqlRootExpression)expression.AcceptVisitor(
-            includesToken == null ? IncludeRewriter.Instance : IncludesOperationRewriter.Instance,
-            null);
-
-        var options = new SearchOptions
-        {
-            IncludesContinuationToken = includesToken,
-            IncludeCount = 1,
-            MaxItemCount = 1,
-            Sort = [(new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Ascending)],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-        _fhirModel.GetResourceTypeId("Observation").Returns((short)10);
-        _fhirModel.GetResourceTypeId("Patient").Returns((short)11);
-        _fhirModel.GetSearchParamId(parameter.Url).Returns((short)40);
-        using Data.SqlClient.SqlCommand command = new();
-        var generator = new SqlQueryGenerator(
-            _strBuilder,
-            new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters)),
-            _fhirModel,
-            _schemaInformation,
-            _queryGeneratorFactory,
-            false,
-            false);
-
-        // Act
-        generator.VisitSqlRoot(expression, options);
-
-        // Assert
-        string sql = _strBuilder.ToString();
-        Assert.Contains("AND refSource.ResourceTypeId = 10", sql);
-        if (hasCursor)
-        {
-            var token = IncludesContinuationToken.FromString(includesToken);
-            Assert.Contains(
-                $"AND (refSource.ResourceTypeId > {token.IncludeResourceTypeId} OR (refSource.ResourceTypeId = {token.IncludeResourceTypeId} AND refSource.ResourceSurrogateId > {token.IncludeResourceSurrogateId}))",
-                sql);
-        }
-        else
-        {
-            Assert.DoesNotContain("refSource.ResourceSurrogateId >", sql);
-        }
-    }
-
-    [Theory]
-    [InlineData(false, "refTarget")]
-    [InlineData(true, "refSource")]
-    public void GivenSmartCompartmentInclude_WhenSqlGenerated_ThenCandidateMembershipIsCheckedBeforeBranchLimit(
-        bool reversed,
-        string candidateAlias)
-    {
-        // Arrange
-        var includeParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
-        var membershipParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/DiagnosticReport-subject");
-        var includeParameter = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            includeParameterUrl,
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var includeExpression = new IncludeExpression(
-            ["Observation"],
-            includeParameter,
-            "Observation",
-            "Patient",
-            null,
-            false,
-            reversed,
-            false);
-        var membership = new SmartCompartmentMembershipContext(
-            "Patient",
-            "patient-a",
-            ["Practitioner"],
-            [new SmartCompartmentMembershipRule("DiagnosticReport", [membershipParameterUrl])]);
-        SqlRootExpression sqlExpression = new(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(IncludeQueryGenerator.Instance, includeExpression, SearchParamTableExpressionKind.Include),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
-            ],
-            [],
-            membership);
-        SearchOptions searchOptions = new()
-        {
-            IncludeCount = 1,
-            MaxItemCount = 10,
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-
-        ConfigureResourceTypeIds();
-        _fhirModel.GetSearchParamId(includeParameterUrl).Returns((short)40);
-        _fhirModel.GetSearchParamId(membershipParameterUrl).Returns((short)41);
-
-        // Act
-        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        // Assert
-        string generatedSql = _strBuilder.ToString();
-        Assert.Contains("smartCompartmentMembership", generatedSql);
-        Assert.Contains($"smartCompartmentMembership.ResourceTypeId = {candidateAlias}.ResourceTypeId", generatedSql);
-        Assert.Contains($"smartCompartmentMembership.ResourceSurrogateId = {candidateAlias}.ResourceSurrogateId", generatedSql);
-        Assert.Contains("smartCompartmentMembership.BaseUri IS NULL", generatedSql);
-        Assert.DoesNotContain("OPTION (RECOMPILE)", generatedSql);
-        _fhirModel.Received(1).GetSearchParamId(membershipParameterUrl);
-    }
-
-    [Theory]
-    [InlineData(false, "refSource.ReferenceResourceTypeId = T1 AND refTarget.ResourceSurrogateId = Sid1")]
-    [InlineData(true, "refSource.ResourceTypeId = T1 AND refSource.ResourceSurrogateId = Sid1")]
-    public void GivenWildcardScopeWithSearchParameterUnionAndInclude_WhenSqlGenerated_ThenCandidateIsFilteredBySmartScopeUnionCte(
-        bool reversed,
-        string expectedScopeJoinClause)
-    {
-        // Arrange: a wildcard SMART scope with search parameters (e.g. patient/*.read?_tag=allowed) sets
-        // AllowedResourceTypesByScope to ["all"] AND emits a SMART v2 union expression. The include CTE must
-        // still join against _smartv2ScopeUnionCTE so "all" is not treated as unconstrained.
-        var includeParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
-        var tagParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Resource-tag");
-        var includeParameter = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            includeParameterUrl,
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var tagParameter = new SearchParameterInfo(
-            "_tag",
-            "_tag",
-            SearchParamType.Token,
-            tagParameterUrl,
-            null,
-            "Resource.meta.tag",
-            ["Resource"]);
-        var includeExpression = new IncludeExpression(
-            [reversed ? "Patient" : "Observation"],
-            includeParameter,
-            "Observation",
-            "Patient",
-            null,
-            false,
-            reversed,
-            false,
-            allowedResourceTypesByScope: [KnownResourceTypes.All]);
-
-        var individualAnd = Expression.And(Expression.SearchParameter(tagParameter, Expression.StringEquals(FieldName.TokenCode, null, "allowed", false)));
-        individualAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
-        var scopeAnd = Expression.And(individualAnd);
-        scopeAnd.IsSmartV2UnionExpressionForScopesSearchParameters = true;
-        var smartUnion = Expression.Union(UnionOperator.All, [scopeAnd]);
-        smartUnion.IsSmartV2UnionExpressionForScopesSearchParameters = true;
-
-        SqlRootExpression sqlExpression = new(
-            [
-                new SearchParamTableExpression(TokenQueryGenerator.Instance, Expression.And(smartUnion), SearchParamTableExpressionKind.Normal),
-                new SearchParamTableExpression(IncludeQueryGenerator.Instance, includeExpression, SearchParamTableExpressionKind.Include),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
-            ],
-            []);
-        SearchOptions searchOptions = new()
-        {
-            IncludeCount = 10,
-            MaxItemCount = 10,
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-
-        ConfigureResourceTypeIds();
-        _fhirModel.GetResourceTypeId("Patient").Returns((short)1);
-        _fhirModel.GetSearchParamId(includeParameterUrl).Returns((short)40);
-        _fhirModel.GetSearchParamId(tagParameterUrl).Returns((short)42);
-
-        // Act
-        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        // Assert
-        string generatedSql = _strBuilder.ToString();
-        Assert.Contains("refSource.SearchParamId = 40", generatedSql, StringComparison.Ordinal);
-        Assert.Contains("refSource.ReferenceResourceTypeId = 1", generatedSql, StringComparison.Ordinal);
-        Assert.Contains($"EXISTS (SELECT * FROM cte1 WHERE {expectedScopeJoinClause})", generatedSql, StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GivenIncludeWithoutSmartCompartmentMembership_WhenSqlGenerated_ThenNoCandidatePredicateIsEmitted(bool reversed)
-    {
-        // Arrange - same include shape as the SMART compartment test, but no membership attached
-        // (non-SMART request). The candidate authorization predicate must not appear.
-        var includeParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
-        var includeParameter = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            includeParameterUrl,
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var includeExpression = new IncludeExpression(
-            ["Observation"],
-            includeParameter,
-            "Observation",
-            "Patient",
-            null,
-            false,
-            reversed,
-            false);
-        SqlRootExpression sqlExpression = new(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(IncludeQueryGenerator.Instance, includeExpression, SearchParamTableExpressionKind.Include),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
-            ],
-            []);
-        SearchOptions searchOptions = new()
-        {
-            IncludeCount = 1,
-            MaxItemCount = 10,
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
-        };
-
-        ConfigureResourceTypeIds();
-        _fhirModel.GetSearchParamId(includeParameterUrl).Returns((short)40);
-
-        // Act
-        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        // Assert
-        string generatedSql = _strBuilder.ToString();
-        Assert.DoesNotContain("smartCompartmentMembership", generatedSql);
-        Assert.DoesNotContain("smartCompartmentRoot", generatedSql);
-    }
-
-    [Theory]
-    [InlineData(false, "refTarget", 1)]
-    [InlineData(true, "refSource", 1)]
-    [InlineData(false, "refTarget", 2)]
-    [InlineData(true, "refSource", 2)]
-    public void GivenSmartCompartmentChainOrHas_WhenSqlGenerated_ThenEveryChainLinkCandidateIsMembershipChecked(
-        bool reversed,
-        string candidateAlias,
-        int chainDepth)
-    {
-        // Arrange - a patient-compartment token issuing a chained search (subject:Patient.x=...) or
-        // _has (_has:Observation:subject:x=...). Each link pulls in a new resource (refTarget for a forward
-        // chain, refSource for _has) that must be inside the caller's compartment. Depth 2 is a connected
-        // chain: DiagnosticReport.result -> Observation.subject -> Patient.
-        var referenceUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
-        var resultUrl = new Uri("http://hl7.org/fhir/SearchParameter/DiagnosticReport-result");
-        var membershipParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject-membership");
-        var reference = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            referenceUrl,
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var result = new SearchParameterInfo(
-            "result",
-            "result",
-            SearchParamType.Reference,
-            resultUrl,
-            null,
-            "DiagnosticReport.result",
-            ["Observation"]);
-        var subjectLink = new SqlChainLinkExpression(["Observation"], reference, ["Patient"], reversed);
-        var resultLink = new SqlChainLinkExpression(["DiagnosticReport"], result, ["Observation"], reversed);
-
-        // Forward: DiagnosticReport?result:Observation.subject:Patient.x  (result hop, then subject hop).
-        // Reverse: Patient?_has:Observation:subject:_has:DiagnosticReport:result:x  (subject hop, then result hop).
-        SqlChainLinkExpression[] links = chainDepth == 1
-            ? [subjectLink]
-            : reversed ? [subjectLink, resultLink] : [resultLink, subjectLink];
-        var membership = new SmartCompartmentMembershipContext(
-            "Patient",
-            "patient-a",
-            ["Practitioner"],
-            [new SmartCompartmentMembershipRule("Observation", [membershipParameterUrl])]);
-        var tables = new List<SearchParamTableExpression>
-        {
-            new(null, null, SearchParamTableExpressionKind.All),
-        };
-        for (int level = 1; level <= links.Length; level++)
-        {
-            tables.Add(new SearchParamTableExpression(
-                ChainLinkQueryGenerator.Instance,
-                links[level - 1],
-                SearchParamTableExpressionKind.Chain,
-                chainLevel: level));
-        }
-
-        ConfigureResourceTypeIds();
-        _fhirModel.GetSearchParamId(referenceUrl).Returns((short)40);
-        _fhirModel.GetSearchParamId(resultUrl).Returns((short)42);
-        _fhirModel.GetSearchParamId(membershipParameterUrl).Returns((short)41);
-
-        // Act
-        _queryGenerator.VisitSqlRoot(
-            new SqlRootExpression(tables, [], membership),
-            new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
-
-        // Assert
-        string generatedSql = _strBuilder.ToString();
-        string membershipCheck = $"smartCompartmentMembership.ResourceSurrogateId = {candidateAlias}.ResourceSurrogateId";
-        int occurrences = (generatedSql.Length - generatedSql.Replace(membershipCheck, string.Empty, StringComparison.Ordinal).Length) / membershipCheck.Length;
-        Assert.Equal(chainDepth, occurrences);
-        Assert.Contains($"smartCompartmentMembership.ResourceTypeId = {candidateAlias}.ResourceTypeId", generatedSql);
-        Assert.Contains("smartCompartmentMembership.BaseUri IS NULL", generatedSql);
     }
 
     [Fact]
@@ -1335,411 +879,43 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         });
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GivenChainWithoutSmartCompartmentMembership_WhenSqlGenerated_ThenNoCandidatePredicateIsEmitted(bool reversed)
+    private (SqlQueryGenerator Generator, string Sql) GenerateSqlWithHashedParameter(
+        string parameterValue,
+        bool reuseQueryPlans = false,
+        string preamble = "",
+        bool withCtes = true,
+        bool countOnly = false)
     {
-        // Arrange
-        var reference = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"),
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        ConfigureResourceTypeIds();
-        _fhirModel.GetSearchParamId(reference.Url).Returns((short)40);
+        var stringBuilder = new IndentedStringBuilder(new StringBuilder(preamble));
+        using Data.SqlClient.SqlCommand command = new();
+        var parameters = new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters));
+        if (parameterValue != null)
+        {
+            parameters.AddParameter(parameterValue, includeInHash: true);
+        }
 
-        // Act
-        _queryGenerator.VisitSqlRoot(
-            new SqlRootExpression(
-                [
-                    new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                    new SearchParamTableExpression(
-                        ChainLinkQueryGenerator.Instance,
-                        new SqlChainLinkExpression(["Observation"], reference, ["Patient"], reversed),
-                        SearchParamTableExpressionKind.Chain,
-                        chainLevel: 1),
-                ],
-                []),
-            new SearchOptions { Sort = [], CountOnly = true, ResourceVersionTypes = ResourceVersionType.Latest });
-
-        // Assert
-        string generatedSql = _strBuilder.ToString();
-        Assert.DoesNotContain("smartCompartmentMembership", generatedSql);
-        Assert.DoesNotContain("smartCompartmentRoot", generatedSql);
-    }
-
-    [Fact]
-    public void GivenSmartCompartmentSearchWithChainButMembershipDropped_WhenSqlGenerated_ThenGenerationFailsClosed()
-    {
-        // Arrange
-        var reference = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"),
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var searchOptions = new SqlSearchOptions(new SearchOptions
+        var queryGenerator = new SqlQueryGenerator(
+            stringBuilder,
+            parameters,
+            _fhirModel,
+            _schemaInformation,
+            _queryGeneratorFactory,
+            reuseQueryPlans,
+            isAsyncOperation: false);
+        var sqlExpression = new SqlRootExpression(
+            withCtes ? [new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All)] : [],
+            new List<SearchParameterExpressionBase>());
+        var searchOptions = new SearchOptions
         {
             Sort = [],
-            SearchParameters = [],
-            UnsupportedSearchParams = [],
-            CountOnly = true,
             ResourceVersionTypes = ResourceVersionType.Latest,
-        })
-        {
-            IsSmartCompartmentSearch = true,
-        };
-        SqlRootExpression sqlExpression = new(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(
-                    ChainLinkQueryGenerator.Instance,
-                    new SqlChainLinkExpression(["Observation"], reference, ["Patient"], reversed: true),
-                    SearchParamTableExpressionKind.Chain,
-                    chainLevel: 1),
-            ],
-            []);
-
-        // Act & Assert
-        Assert.Throws<InvalidOperationException>(() => _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions));
-    }
-
-    [Fact]
-    public void GivenObservationCompartmentDefinition_WhenMembershipCreated_ThenFocusIsNotAMembershipParameter()
-    {
-        // Arrange
-        var subject = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject"),
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var focus = new SearchParameterInfo(
-            "focus",
-            "focus",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Observation-focus"),
-            null,
-            "Observation.focus",
-            ["Patient"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "Observation",
-            ["subject"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["subject"] = subject,
-                ["focus"] = focus,
-            });
-
-        // Act
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            Expression.SmartCompartmentSearch("Patient", "patient-a", "Observation"),
-            rewriter,
-            CreateSmartRewriter());
-
-        // Assert
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal("Observation", rule.ResourceType);
-        Assert.Equal(subject.Url, Assert.Single(rule.SearchParameterUrls));
-        Assert.DoesNotContain(focus.Url, rule.SearchParameterUrls);
-    }
-
-    [Fact]
-    public void GivenACompartmentParameterWithASiblingReferenceParameter_WhenMembershipCreated_ThenOnlyTheFormalParameterIsUsed()
-    {
-        // Arrange - Condition-subject is a supported reference parameter targeting Patient, but the Patient
-        // CompartmentDefinition nominates only `patient` for Condition. Membership must follow the formal
-        // definition and must not absorb sibling parameters, which would widen the compartment.
-        var clinicalPatient = new SearchParameterInfo(
-            "patient",
-            "patient",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/clinical-patient"),
-            null,
-            "Condition.subject.where(resolve() is Patient)",
-            ["Patient"]);
-        var subject = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Condition-subject"),
-            null,
-            "Condition.subject",
-            ["Patient"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "Condition",
-            ["patient"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["patient"] = clinicalPatient,
-                ["subject"] = subject,
-            });
-
-        // Act
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            Expression.SmartCompartmentSearch("Patient", "patient-a", "Condition"),
-            rewriter,
-            CreateSmartRewriter());
-
-        // Assert
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal(clinicalPatient.Url, Assert.Single(rule.SearchParameterUrls));
-        Assert.DoesNotContain(subject.Url, rule.SearchParameterUrls);
-    }
-
-    [Fact]
-    public void GivenClinicalPatientParameter_WhenMembershipCreated_ThenFormalParameterIsUsed()
-    {
-        // Arrange
-        var clinicalPatient = new SearchParameterInfo(
-            "patient",
-            "patient",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/clinical-patient"),
-            null,
-            "AllergyIntolerance.patient",
-            ["Patient"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "AllergyIntolerance",
-            ["patient"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["patient"] = clinicalPatient,
-            });
-
-        // Act
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            Expression.SmartCompartmentSearch("Patient", "patient-a", "AllergyIntolerance"),
-            rewriter,
-            CreateSmartRewriter());
-
-        // Assert
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal(clinicalPatient.Url, Assert.Single(rule.SearchParameterUrls));
-    }
-
-    [Fact]
-    public void GivenPractitionerCompartmentEncounter_WhenMembershipCreated_ThenOnlyTheFormalParameterIsUsed()
-    {
-        // Arrange - Encounter-participant is a supported reference parameter targeting Practitioner, but the
-        // Practitioner CompartmentDefinition nominates only `practitioner` for Encounter. Membership must
-        // follow the formal definition; absorbing `participant` would also admit RelatedPerson-keyed rows.
-        var practitioner = new SearchParameterInfo(
-            "practitioner",
-            "practitioner",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Encounter-practitioner"),
-            null,
-            "Encounter.participant.individual.where(resolve() is Practitioner)",
-            ["Practitioner"]);
-        var participant = new SearchParameterInfo(
-            "participant",
-            "participant",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Encounter-participant"),
-            null,
-            "Encounter.participant.individual",
-            ["Practitioner", "RelatedPerson"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "Encounter",
-            ["practitioner"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["practitioner"] = practitioner,
-                ["participant"] = participant,
-            },
-            CompartmentType.Practitioner);
-
-        // Act
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            Expression.SmartCompartmentSearch("Practitioner", "practitioner-a", "Encounter"),
-            rewriter,
-            CreateSmartRewriter());
-
-        // Assert
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal("Encounter", rule.ResourceType);
-        Assert.Equal(practitioner.Url, Assert.Single(rule.SearchParameterUrls));
-        Assert.DoesNotContain(participant.Url, rule.SearchParameterUrls);
-    }
-
-    [Fact]
-    public void GivenEpisodeOfCareCareManager_WhenPractitionerMembershipCreated_ThenFormalParameterIsUsed()
-    {
-        // Arrange - EpisodeOfCare-care-manager is the sole Practitioner compartment parameter for
-        // EpisodeOfCare. It is resolve()-based, which the indexer evaluates via
-        // LightweightReferenceToElementResolver, so it is materialized like any other reference parameter.
-        var careManager = new SearchParameterInfo(
-            "care-manager",
-            "care-manager",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/EpisodeOfCare-care-manager"),
-            null,
-            "EpisodeOfCare.careManager.where(resolve() is Practitioner)",
-            ["Practitioner"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "EpisodeOfCare",
-            ["care-manager"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["care-manager"] = careManager,
-            },
-            CompartmentType.Practitioner);
-
-        // Act
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            Expression.SmartCompartmentSearch("Practitioner", "practitioner-a", "EpisodeOfCare"),
-            rewriter,
-            CreateSmartRewriter());
-
-        // Assert
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal(careManager.Url, Assert.Single(rule.SearchParameterUrls));
-    }
-
-    [Fact]
-    public void GivenSmartCompartmentExpressionInsideAndTree_WhenMembershipCreatedAndSqlGenerated_ThenIncludeCandidatePredicateIsEmitted()
-    {
-        // Canary for the SMART include enforcement chain. SqlServerSearchService derives the membership
-        // context by locating the SmartCompartmentSearchExpression inside the core expression tree and
-        // attaching the result to the SqlRootExpression; the query generator emits the candidate
-        // authorization predicate only when that context is present. If any link breaks — the compartment
-        // expression gets wrapped in a node the factory cannot traverse, a rewriter drops the attached
-        // context, or the generator stops honoring it — include CTEs silently revert to the pre-fix
-        // cross-compartment leak. This test exercises the factory -> attach -> generate chain end to end
-        // with the same tree shape SearchOptionsFactory produces (smart node as a child of the top-level And).
-        var includeParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/Observation-subject");
-        var membershipParameterUrl = new Uri("http://hl7.org/fhir/SearchParameter/DiagnosticReport-subject");
-        var membershipParameter = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            membershipParameterUrl,
-            null,
-            "DiagnosticReport.subject",
-            ["Patient"]);
-        SqlCompartmentSearchRewriter rewriter = CreateCompartmentRewriter(
-            "DiagnosticReport",
-            ["subject"],
-            new Dictionary<string, SearchParameterInfo>
-            {
-                ["subject"] = membershipParameter,
-            });
-
-        Expression coreExpression = Expression.And(
-            new SearchParameterExpression(new SearchParameterInfo("_type", "_type"), new StringExpression(StringOperator.Equals, FieldName.String, null, "Observation", false)),
-            Expression.SmartCompartmentSearch("Patient", "patient-a", "Observation"));
-
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(coreExpression, rewriter, CreateSmartRewriter());
-
-        Assert.NotNull(membership);
-        Assert.Equal("Patient", membership.CompartmentResourceType);
-        Assert.Equal("patient-a", membership.CompartmentResourceId);
-        SmartCompartmentMembershipRule rule = Assert.Single(membership.MembershipRules);
-        Assert.Equal("DiagnosticReport", rule.ResourceType);
-        Assert.Equal(membershipParameterUrl, Assert.Single(rule.SearchParameterUrls));
-
-        var includeParameter = new SearchParameterInfo(
-            "subject",
-            "subject",
-            SearchParamType.Reference,
-            includeParameterUrl,
-            null,
-            "Observation.subject",
-            ["Patient"]);
-        var includeExpression = new IncludeExpression(
-            ["Observation"],
-            includeParameter,
-            "Observation",
-            "Patient",
-            null,
-            false,
-            false,
-            false);
-        SqlRootExpression sqlExpression = new SqlRootExpression(
-            [
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.All),
-                new SearchParamTableExpression(IncludeQueryGenerator.Instance, includeExpression, SearchParamTableExpressionKind.Include),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeLimit),
-                new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.IncludeUnionAll),
-            ],
-            []).WithSmartCompartmentMembership(membership);
-        SearchOptions searchOptions = new()
-        {
-            IncludeCount = 1,
-            MaxItemCount = 10,
-            Sort = [],
-            ResourceVersionTypes = ResourceVersionType.Latest,
+            CountOnly = countOnly,
         };
 
-        ConfigureResourceTypeIds();
-        _fhirModel.GetSearchParamId(includeParameterUrl).Returns((short)40);
-        _fhirModel.GetSearchParamId(membershipParameterUrl).Returns((short)41);
+        queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
+        SqlCommandSimplifier.RemoveRedundantParameters(stringBuilder, command.Parameters, NullLogger.Instance);
 
-        _queryGenerator.VisitSqlRoot(sqlExpression, searchOptions);
-
-        string generatedSql = _strBuilder.ToString();
-        Assert.Contains("smartCompartmentMembership.ResourceTypeId = refTarget.ResourceTypeId", generatedSql);
-        Assert.Contains("smartCompartmentMembership.ResourceSurrogateId = refTarget.ResourceSurrogateId", generatedSql);
-        Assert.Contains("smartCompartmentMembership.BaseUri IS NULL", generatedSql);
-        _fhirModel.Received(1).GetSearchParamId(membershipParameterUrl);
-    }
-
-    [Fact]
-    public void GivenTheDeviceRestrictionCannotBeEnforced_WhenMembershipCreated_ThenDeviceAuthorizesNothing()
-    {
-        // Fail-closed canary for the SQL include/revinclude path. When Device.patient is unavailable the
-        // "unassigned device" leg cannot be trusted, so GetConditionalCompartmentRules emits a Never rule.
-        // Never must be dropped from ConditionalRules (SqlQueryGenerator would otherwise treat any
-        // non-HasNoReference visibility as EXISTS and authorize every Device with a patient index row)
-        // while still being counted when subtracting conditionally visible types from the shared types.
-        // Dropping the rule outright instead would put Device back in SharedResourceTypes — universally
-        // visible, the opposite of fail closed.
-        SqlCompartmentSearchRewriter compartmentRewriter = CreateCompartmentRewriter(
-            "DiagnosticReport",
-            ["subject"],
-            new Dictionary<string, SearchParameterInfo>(StringComparer.Ordinal));
-
-        Expression coreExpression = Expression.SmartCompartmentSearch("Patient", "patient-a", "DomainResource");
-
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            coreExpression,
-            compartmentRewriter,
-            CreateDeviceRestrictedSmartRewriter(devicePatientParameterIsSearchable: false));
-
-        Assert.NotNull(membership);
-        Assert.Empty(membership.ConditionalRules);
-        Assert.DoesNotContain("Device", membership.SharedResourceTypes, StringComparer.Ordinal);
-    }
-
-    [Fact]
-    public void GivenTheDeviceRestrictionIsEnforceable_WhenMembershipCreated_ThenDeviceIsAuthorizedOnlyConditionally()
-    {
-        SqlCompartmentSearchRewriter compartmentRewriter = CreateCompartmentRewriter(
-            "DiagnosticReport",
-            ["subject"],
-            new Dictionary<string, SearchParameterInfo>(StringComparer.Ordinal));
-
-        Expression coreExpression = Expression.SmartCompartmentSearch("Patient", "patient-a", "DomainResource");
-
-        SmartCompartmentMembershipContext membership = SmartCompartmentMembershipContextFactory.Create(
-            coreExpression,
-            compartmentRewriter,
-            CreateDeviceRestrictedSmartRewriter(devicePatientParameterIsSearchable: true));
-
-        Assert.NotNull(membership);
-        Assert.DoesNotContain("Device", membership.SharedResourceTypes, StringComparer.Ordinal);
-        Assert.All(membership.ConditionalRules, rule => Assert.Equal("Device", rule.ResourceType));
-        Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference);
-        Assert.Contains(membership.ConditionalRules, rule => rule.Visibility == SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot);
+        return (queryGenerator, stringBuilder.ToString());
     }
 
     private static MultiaryExpression CreateSmartScopeAnd(Expression predicate)
@@ -1803,59 +979,5 @@ public class SqlQueryGeneratorTests : IClassFixture<ModelInfoProviderFixture>
         return new SqlCompartmentSearchRewriter(
             new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
             new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-    }
-
-    // Production always supplies a SmartCompartmentSearchRewriter to the factory, so the parameter is
-    // required. The SMART Device conditional-visibility rules are exercised end to end in
-    // SmartCompartmentSearchRewriterTests; these membership tests assert only formal compartment
-    // membership parameters, so the Device restriction is disabled here to keep the conditional-rule
-    // set empty (preserving each test's original configuration and expectations).
-    private static SmartCompartmentSearchRewriter CreateSmartRewriter()
-    {
-        ISearchParameterDefinitionManager searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-        ICompartmentDefinitionManager compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-
-        var compartmentRewriter = new SqlCompartmentSearchRewriter(
-            new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-            new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-
-        return new SmartCompartmentSearchRewriter(
-            compartmentRewriter,
-            new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-            Options.Create(new CoreFeatureConfiguration { EnableSmartCompartmentDeviceRestriction = false }));
-    }
-
-    private static SmartCompartmentSearchRewriter CreateDeviceRestrictedSmartRewriter(bool devicePatientParameterIsSearchable)
-    {
-        var devicePatientParameter = new SearchParameterInfo(
-            "patient",
-            "patient",
-            SearchParamType.Reference,
-            new Uri("http://hl7.org/fhir/SearchParameter/Device-patient"),
-            null,
-            "Device.patient",
-            ["Patient"])
-        {
-            IsSearchable = devicePatientParameterIsSearchable,
-        };
-
-        ISearchParameterDefinitionManager searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-        searchParameterDefinitionManager.TryGetSearchParameter("Device", "patient", out Arg.Any<SearchParameterInfo>())
-            .Returns(call =>
-            {
-                call[2] = devicePatientParameter;
-                return true;
-            });
-
-        ICompartmentDefinitionManager compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-
-        var compartmentRewriter = new SqlCompartmentSearchRewriter(
-            new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-            new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-
-        return new SmartCompartmentSearchRewriter(
-            compartmentRewriter,
-            new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-            Options.Create(new CoreFeatureConfiguration { EnableSmartCompartmentDeviceRestriction = true }));
     }
 }
