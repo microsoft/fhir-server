@@ -275,7 +275,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 var searchParamResources = await GetSearchParametersByUrlsAsync(statusesToFetch.Select(p => p.Uri.OriginalString).ToList(), cancellationToken);
 
                 // Retry live definitions that a replica has not received yet.
-                if (statusesToFetch.Any(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
+                if (_packageInstallCacheProofEnabled && statusesToFetch.Any(p => (p.Status == SearchParameterStatus.Enabled || p.Status == SearchParameterStatus.Supported) &&
                     !searchParamResources.ContainsKey(p.Uri.OriginalString)))
                 {
                     _logger.LogWarning("Deferring SearchParameter cache refresh until all live definitions are available.");
@@ -294,6 +294,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                 {
                     if (!searchParamResources.TryGetValue(searchParam.Uri.OriginalString, out var searchParamResource))
                     {
+                        _logger.LogWarning(
+                            "Updated SearchParameter status found for SearchParameter: {Url}, but did not find any SearchParameter resources when querying for this url.",
+                            searchParam.Uri);
                         continue;
                     }
 

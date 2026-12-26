@@ -55,6 +55,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
         private readonly FhirPackageEntry _entryA = new FhirPackageEntry("package/a.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackageEntry _entryB = new FhirPackageEntry("package/b.json", KnownResourceTypes.SearchParameter, "{}");
         private readonly FhirPackage _package;
+        private readonly IServiceProvider _services;
         private readonly FhirPackageInstallJob _job;
 
         public FhirPackageInstallJobTests()
@@ -74,7 +75,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
                     Arg.Any<bool>())
                 .Returns(new[] { new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified) });
 
-            var services = new ServiceCollection()
+            _services = new ServiceCollection()
                 .AddSingleton(_acquirer)
                 .AddSingleton(_installer)
                 .AddSingleton(_verifier)
@@ -85,7 +86,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
                 FhirPackageInstall = _configuration,
             };
             _job = new FhirPackageInstallJob(
-                services,
+                _services,
                 _statusManager,
                 _sqlRetryService,
                 Options.Create(operations),
@@ -128,9 +129,60 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.FhirPackages
             // Assert
             Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
             await _statusManager.Received(1).CheckCacheConsistencyAsync(
-                sqlNow, sqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+                sqlNow, sqlNow.AddSeconds(-18), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
             await _statusManager.Received(1).CheckCacheConsistencyAsync(
-                sqlNow, nextSqlNow.AddSeconds(-16), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+                sqlNow, nextSqlNow.AddSeconds(-18), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
+        }
+
+        [Fact]
+        public async Task GivenMinimumHostWindow_WhenWaitingForTwoProofs_ThenTheEarlierProofIsRetained()
+        {
+            // Arrange
+            DateTime firstPoll = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified);
+            DateTime firstProof = firstPoll.AddMilliseconds(500);
+            DateTime secondProof = firstProof.AddSeconds(1);
+            DateTime secondPoll = firstPoll.AddSeconds(2);
+            _configuration.ActiveHostsEventsMultiplier = 1;
+            _configuration.CacheUpdateMaxWaitMultiplier = 3;
+            var job = new FhirPackageInstallJob(
+                _services,
+                _statusManager,
+                _sqlRetryService,
+                Options.Create(new OperationsConfiguration { FhirPackageInstall = _configuration }),
+                Options.Create(new CoreFeatureConfiguration { SearchParameterCacheRefreshIntervalSeconds = 1, SearchParameterCacheRefreshMaxInitialDelaySeconds = 0 }),
+                NullLogger<FhirPackageInstallJob>.Instance);
+            _verifier.InspectAsync(_package, Arg.Any<CancellationToken>()).Returns(Installed());
+            _sqlRetryService.ExecuteReaderAsync(
+                    Arg.Any<SqlCommand>(),
+                    Arg.Any<Func<SqlDataReader, DateTime>>(),
+                    Arg.Any<ILogger>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>(),
+                    false)
+                .Returns(new[] { firstPoll }, new[] { secondPoll });
+            string proof = LastUpdated.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture) +
+                "|" + SearchParameterCacheFingerprint.Calculate(_definitions);
+            int calls = 0;
+            _statusManager.CheckCacheConsistencyAsync(
+                    Arg.Any<DateTime>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<CancellationToken>(),
+                    SearchParameterCacheFingerprint.UpdateProcessName)
+                .Returns(call => new CacheConsistencyResult
+                {
+                    IsConsistent = ++calls > 1 && call.ArgAt<DateTime>(1) < firstProof && call.ArgAt<DateTime>(0) < firstProof,
+                    SearchParameterVersion = proof,
+                });
+
+            // Act
+            var result = JsonConvert.DeserializeObject<FhirPackageInstallJobResult>(await job.ExecuteAsync(Job(), CancellationToken.None));
+
+            // Assert
+            Assert.True(secondProof < secondPoll);
+            Assert.Equal(FhirPackageInstallJobState.Converged, result.State);
+            Assert.Equal(2, calls);
+            await _statusManager.Received(1).CheckCacheConsistencyAsync(
+                firstPoll, secondPoll.AddSeconds(-3), Arg.Any<CancellationToken>(), SearchParameterCacheFingerprint.UpdateProcessName);
         }
 
         [Fact]

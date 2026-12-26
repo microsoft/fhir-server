@@ -239,7 +239,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.FhirPackages
             string target = targetVersion.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
             var interval = TimeSpan.FromSeconds(_refreshIntervalSeconds);
             var timeout = TimeSpan.FromSeconds((double)_refreshIntervalSeconds * _configuration.CacheUpdateMaxWaitMultiplier);
-            var activeHostWindow = TimeSpan.FromSeconds(((double)_refreshIntervalSeconds * _configuration.ActiveHostsEventsMultiplier) + _maxInitialDelaySeconds);
+            var activeHostWindow = TimeSpan.FromSeconds(((double)_refreshIntervalSeconds * Math.Max(3, _configuration.ActiveHostsEventsMultiplier)) + _maxInitialDelaySeconds);
             var stopwatch = Stopwatch.StartNew();
 
             while (stopwatch.Elapsed < timeout)

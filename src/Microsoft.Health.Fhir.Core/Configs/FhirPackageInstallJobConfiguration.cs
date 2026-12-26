@@ -27,6 +27,7 @@ namespace Microsoft.Health.Fhir.Core.Configs
 
         /// <summary>
         /// Gets or sets the active-host lookback as a multiple of the SearchParameter cache refresh interval.
+        /// The effective minimum is three intervals, plus the configured initial refresh delay.
         /// </summary>
         public int ActiveHostsEventsMultiplier { get; set; } = 9;
     }
