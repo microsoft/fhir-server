@@ -34,6 +34,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// Defaults to search (<see cref="DataActions.Read"/> | <see cref="DataActions.Search"/>); direct reads by id pass
         /// <see cref="DataActions.Read"/> | <see cref="DataActions.ReadById"/>.
         /// </param>
+        /// <param name="usePrimary">Whether SQL searches must read from the primary instead of a read replica.</param>
         /// <returns>A <see cref="SearchResult"/> representing the result.</returns>
         Task<SearchResult> SearchAsync(
             string resourceType,
@@ -43,7 +44,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             ResourceVersionType resourceVersionTypes = ResourceVersionType.Latest,
             bool onlyIds = false,
             bool isIncludesOperation = false,
-            DataActions scopeDataActions = DataActions.Read | DataActions.Search);
+            DataActions scopeDataActions = DataActions.Read | DataActions.Search,
+            bool usePrimary = false);
 
         /// <summary>
         /// Searches the resources using the <paramref name="searchOptions"/>.

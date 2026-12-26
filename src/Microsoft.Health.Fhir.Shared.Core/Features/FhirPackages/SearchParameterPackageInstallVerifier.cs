@@ -256,7 +256,7 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                         parameters.Add(Tuple.Create(KnownQueryParameterNames.ContinuationToken, ContinuationTokenEncoder.Encode(continuationToken)));
                     }
 
-                    SearchResult result = await search.Value.SearchAsync(KnownResourceTypes.SearchParameter, parameters, cancellationToken);
+                    SearchResult result = await search.Value.SearchAsync(KnownResourceTypes.SearchParameter, parameters, cancellationToken, usePrimary: true);
                     if (result == null || result.UnsupportedSearchParameters.Count > 0)
                     {
                         throw new InvalidOperationException("Unable to verify package SearchParameters using the URL search.");

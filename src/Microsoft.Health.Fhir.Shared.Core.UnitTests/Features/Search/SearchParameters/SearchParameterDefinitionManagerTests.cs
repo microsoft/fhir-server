@@ -204,7 +204,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             }
             else
             {
-                _searchService.SearchAsync(KnownResourceTypes.SearchParameter, Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>())
+                _searchService.SearchAsync(KnownResourceTypes.SearchParameter, Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>(), usePrimary: true)
                     .Returns(result);
                 await _searchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
             }
@@ -807,6 +807,57 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             SearchParameterInfo compositeInfo = manager.GetSearchParameter(compositeUrl);
             Assert.Same(componentInfo, Assert.Single(compositeInfo.Component).ResolvedSearchParameter);
             Assert.Contains(manager.GetSearchParameters("Patient"), parameter => ReferenceEquals(parameter, compositeInfo));
+        }
+
+        [Fact]
+        public async Task GivenPackageProofsEnabled_WhenStarting_ThenPriorProofIsInvalidatedBeforeLoadingDefinitions()
+        {
+            // Arrange
+            bool invalidated = false;
+            _searchParameterStatusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _searchParameterStatusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>()).Returns(_ =>
+            {
+                invalidated = true;
+                return Task.CompletedTask;
+            });
+            _searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>()).Returns(call =>
+            {
+                Assert.True(invalidated);
+                Assert.True(call.ArgAt<SearchOptions>(0).UsePrimary);
+                return Task.FromResult<SearchResult>(null);
+            });
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance, _mediator, _searchService.CreateMockScopeProvider(), _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()),
+                Options.Create(new OperationsConfiguration { FhirPackageInstall = new FhirPackageInstallJobConfiguration { Enabled = true } }));
+
+            // Act
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            // Assert
+            await _searchParameterStatusDataStore.Received(1).InvalidateCacheUpdateProof(Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenProofInvalidationFails_WhenStarting_ThenDefinitionsAreNotLoaded()
+        {
+            // Arrange
+            _searchParameterStatusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _searchParameterStatusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>())
+                .Returns(Task.FromException(new InvalidOperationException("Invalidation failed")));
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance, _mediator, _searchService.CreateMockScopeProvider(), _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()),
+                Options.Create(new OperationsConfiguration { FhirPackageInstall = new FhirPackageInstallJobConfiguration { Enabled = true } }));
+
+            // Act and assert
+            _searchService.ClearReceivedCalls();
+            _mediator.ClearReceivedCalls();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.EnsureInitializedAsync(CancellationToken.None));
+            await _searchService.DidNotReceive().SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>());
+            await _mediator.DidNotReceive().PublishAsync(Arg.Any<Messages.Search.SearchParameterDefinitionManagerInitialized>(), Arg.Any<CancellationToken>());
         }
 
         [Fact]

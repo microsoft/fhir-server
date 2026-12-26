@@ -402,7 +402,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                 Arg.Any<ResourceVersionType>(),
                 Arg.Any<bool>(),
                 Arg.Any<bool>(),
-                Arg.Any<DataActions>());
+                Arg.Any<DataActions>(),
+                usePrimary: true);
         }
 
         private static SearchParameter Parameter(string url, string code) => new SearchParameter
@@ -474,7 +475,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
                     Arg.Any<ResourceVersionType>(),
                     Arg.Any<bool>(),
                     Arg.Any<bool>(),
-                    Arg.Any<DataActions>())
+                    Arg.Any<DataActions>(),
+                    usePrimary: true)
                 .Returns(results[0], results.Skip(1).ToArray());
 
         private SearchResult Result(string continuationToken, params SearchParameter[] parameters)

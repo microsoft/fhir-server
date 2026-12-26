@@ -515,7 +515,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Parameters
                         queryParams.Add(Tuple.Create(KnownQueryParameterNames.ContinuationToken, ContinuationTokenEncoder.Encode(continuationToken)));
                     }
 
-                    var searchResult = await search.Value.SearchAsync(KnownResourceTypes.SearchParameter, queryParams, cancellationToken);
+                    var searchResult = await search.Value.SearchAsync(KnownResourceTypes.SearchParameter, queryParams, cancellationToken, usePrimary: true);
                     if (searchResult?.Results != null)
                     {
                         foreach (var entry in searchResult.Results)

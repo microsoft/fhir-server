@@ -48,6 +48,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         private readonly ISearchParameterComparer<SearchParameterInfo> _searchParameterComparer;
         private readonly IScopeProvider<ISearchParameterStatusDataStore> _searchParameterStatusDataStoreFactory;
         private readonly IScopeProvider<IFhirDataStore> _fhirDataStoreFactory;
+        private readonly bool _packageInstallCacheProofEnabled;
         private readonly ILogger _logger;
 
         private bool _initialized = false;
@@ -60,7 +61,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             IScopeProvider<ISearchParameterStatusDataStore> searchParameterStatusDataStoreFactory,
             IScopeProvider<IFhirDataStore> fhirDataStoreFactory,
             ILogger<SearchParameterDefinitionManager> logger,
-            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration)
+            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
+            IOptions<OperationsConfiguration> operationsConfiguration = null)
         {
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             EnsureArg.IsNotNull(mediator, nameof(mediator));
@@ -80,6 +82,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             _searchParameterComparer = searchParameterComparer;
             _searchParameterStatusDataStoreFactory = searchParameterStatusDataStoreFactory;
             _fhirDataStoreFactory = fhirDataStoreFactory;
+            _packageInstallCacheProofEnabled = operationsConfiguration?.Value?.FhirPackageInstall?.Enabled == true;
             _logger = logger;
 
             var bundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters("search-parameters.json", _modelInfoProvider);
@@ -117,6 +120,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         {
             try
             {
+                if (_packageInstallCacheProofEnabled)
+                {
+                    using IScoped<ISearchParameterStatusDataStore> statusDataStore = _searchParameterStatusDataStoreFactory.Invoke();
+                    if (statusDataStore.Value.SearchParamCacheUpdateProcessName != null)
+                    {
+                        await statusDataStore.Value.InvalidateCacheUpdateProof(cancellationToken);
+                    }
+                }
+
                 _initialized = true;
                 await LoadSearchParamsFromDataStore(cancellationToken);
 
@@ -427,6 +439,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                     searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
                     searchOptions.MaxItemCount = 10;
                     searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
+                    searchOptions.UsePrimary = _packageInstallCacheProofEnabled;
                     if (continuationToken != null)
                     {
                         searchOptions.ContinuationToken = continuationToken;

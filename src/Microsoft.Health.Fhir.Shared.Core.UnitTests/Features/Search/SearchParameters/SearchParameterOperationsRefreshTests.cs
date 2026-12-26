@@ -609,7 +609,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search.SearchParameters
                     Arg.Any<ResourceVersionType>(),
                     Arg.Any<bool>(),
                     Arg.Any<bool>(),
-                    Arg.Any<Microsoft.Health.Fhir.Core.Features.Security.DataActions>())
+                    Arg.Any<Microsoft.Health.Fhir.Core.Features.Security.DataActions>(),
+                    usePrimary: true)
                 .Returns(new SearchResult(entries, null, null, new List<Tuple<string, string>>()));
         }
 

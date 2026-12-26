@@ -76,6 +76,25 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
         }
 
         [Fact]
+        public async Task GivenAPrimaryRead_WhenSearching_ThenTheSearchOptionsRequireThePrimary()
+        {
+            // Arrange
+            var options = new SearchOptions();
+            _searchOptionsFactory.Create("SearchParameter", _queryParameters).Returns(options);
+            _searchService.SearchImplementation = actual =>
+            {
+                Assert.True(actual.UsePrimary);
+                return SearchResult.Empty(_unsupportedQueryParameters);
+            };
+
+            // Act
+            await _searchService.SearchAsync("SearchParameter", _queryParameters, CancellationToken.None, usePrimary: true);
+
+            // Assert
+            Assert.True(options.UsePrimary);
+        }
+
+        [Fact]
         public async Task GivenCompartmentSearching_WhenSearched_ThenCorrectOptionIsUsedAndCorrectSearchResultsReturned()
         {
             const string compartmentType = "Patient";
