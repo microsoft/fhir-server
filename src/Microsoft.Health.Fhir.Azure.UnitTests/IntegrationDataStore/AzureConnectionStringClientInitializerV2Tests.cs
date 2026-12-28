@@ -72,6 +72,52 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             await Assert.ThrowsAsync<ArgumentNullException>(() => initializer.GetAuthorizedBlockBlobClientAsync(null));
         }
 
+        [Theory]
+        [InlineData("DefaultEndpointsProtocol=https;AccountName=configuredaccount;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net", "https://otheraccount.blob.core.windows.net/secrets/data.ndjson")]
+        [InlineData("DefaultEndpointsProtocol=https;AccountName=configuredaccount;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net", "https://attacker.example/configuredaccount/data.ndjson")]
+        [InlineData("UseDevelopmentStorage=true", "https://otheraccount.blob.core.windows.net/secrets/data.ndjson")]
+        public async Task GivenBlobUriOutsideConfiguredAccount_WhenGettingAuthorizedClients_ThenRequestIsRejected(string connectionString, string blobUri)
+        {
+            // Arrange
+            var config = Options.Create(new IntegrationDataStoreConfiguration
+            {
+                StorageAccountConnection = connectionString,
+            });
+            var initializer = new AzureConnectionStringClientInitializerV2(config, _logger);
+            var foreignBlob = new Uri(blobUri);
+
+            // Act
+            var blobException = await Assert.ThrowsAsync<IntegrationDataStoreClientInitializerException>(() => initializer.GetAuthorizedBlobClientAsync(foreignBlob));
+            var blockBlobException = await Assert.ThrowsAsync<IntegrationDataStoreClientInitializerException>(() => initializer.GetAuthorizedBlockBlobClientAsync(foreignBlob, config.Value));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, blobException.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, blockBlobException.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("DefaultEndpointsProtocol=https;AccountName=configuredaccount;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net", "https://configuredaccount.blob.core.windows.net/container/data.ndjson")]
+        [InlineData("BlobEndpoint=https://custom.example.org/storage;DefaultEndpointsProtocol=https;AccountName=configuredaccount;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net", "https://custom.example.org/storage/container/data.ndjson")]
+        [InlineData("UseDevelopmentStorage=true", "http://127.0.0.1:10000/devstoreaccount1/container/data.ndjson")]
+        public async Task GivenBlobUriInConfiguredAccount_WhenGettingAuthorizedClients_ThenClientsAreReturned(string connectionString, string blobUri)
+        {
+            // Arrange
+            var config = Options.Create(new IntegrationDataStoreConfiguration
+            {
+                StorageAccountConnection = connectionString,
+            });
+            var initializer = new AzureConnectionStringClientInitializerV2(config, _logger);
+            var uri = new Uri(blobUri);
+
+            // Act
+            BlobClient blobClient = await initializer.GetAuthorizedBlobClientAsync(uri);
+            BlockBlobClient blockBlobClient = await initializer.GetAuthorizedBlockBlobClientAsync(uri);
+
+            // Assert
+            Assert.Equal(uri, blobClient.Uri);
+            Assert.Equal(uri, blockBlobClient.Uri);
+        }
+
         [Fact]
         public async Task GivenEmptyConnectionString_WhenGettingAuthorizedClient_ThenThrowsException()
         {

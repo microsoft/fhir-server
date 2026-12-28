@@ -44,6 +44,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
         private readonly RequestContextAccessor<IFhirRequestContext> _contextAccessor;
         private readonly IQueueClient _queueClient;
         private ImportJobConfiguration _importConfiguration;
+        private readonly IntegrationDataStoreConfiguration _integrationDataStoreConfiguration;
         private ILogger<ImportOrchestratorJob> _logger;
         private IIntegrationDataStoreClient _integrationDataStoreClient;
         private readonly IAuditLogger _auditLogger;
@@ -59,6 +60,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             IIntegrationDataStoreClient integrationDataStoreClient,
             IQueueClient queueClient,
             IOptions<ImportJobConfiguration> importConfiguration,
+            IOptions<IntegrationDataStoreConfiguration> integrationDataStoreConfiguration,
             ILoggerFactory loggerFactory,
             IAuditLogger auditLogger)
         {
@@ -67,6 +69,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             EnsureArg.IsNotNull(integrationDataStoreClient, nameof(integrationDataStoreClient));
             EnsureArg.IsNotNull(queueClient, nameof(queueClient));
             EnsureArg.IsNotNull(importConfiguration?.Value, nameof(importConfiguration));
+            EnsureArg.IsNotNull(integrationDataStoreConfiguration?.Value, nameof(integrationDataStoreConfiguration));
             EnsureArg.IsNotNull(loggerFactory, nameof(loggerFactory));
             EnsureArg.IsNotNull(auditLogger, nameof(auditLogger));
 
@@ -75,6 +78,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
             _integrationDataStoreClient = integrationDataStoreClient;
             _queueClient = queueClient;
             _importConfiguration = importConfiguration.Value;
+            _integrationDataStoreConfiguration = integrationDataStoreConfiguration.Value;
             _logger = loggerFactory.CreateLogger<ImportOrchestratorJob>();
             _auditLogger = auditLogger;
 
@@ -192,6 +196,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 if (input.Url == null || !input.Url.IsAbsoluteUri)
                 {
                     var errorResult = new ImportJobErrorResult { ErrorMessage = "Input blob URI must be a valid absolute URI.", HttpStatusCode = HttpStatusCode.BadRequest };
+                    throw new JobExecutionException(errorResult.ErrorMessage, errorResult, true);
+                }
+
+                // Job definitions are persisted, so re-check the source against the configured account
+                // before the server's storage credential is used on it.
+                if (!string.Equals(input.Url.Scheme, IntegrationDataStoreClientConstants.InMemoryTestSourceScheme, StringComparison.OrdinalIgnoreCase)
+                    && !IntegrationDataStoreStorageAccount.IsInConfiguredStorageAccount(input.Url, _integrationDataStoreConfiguration))
+                {
+                    var errorResult = new ImportJobErrorResult { ErrorMessage = "Input blob URI must belong to the configured integration storage account.", HttpStatusCode = HttpStatusCode.BadRequest };
                     throw new JobExecutionException(errorResult.ErrorMessage, errorResult, true);
                 }
 

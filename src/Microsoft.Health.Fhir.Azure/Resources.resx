@@ -155,6 +155,9 @@
   <data name="InvalidStorageUri" xml:space="preserve">
     <value>The given storage uri is invalid</value>
   </data>
+  <data name="BlobUriOutsideConfiguredStorageAccount" xml:space="preserve">
+    <value>The blob URI must belong to the configured integration storage account.</value>
+  </data>
   <data name="StorageAccountNotFound" xml:space="preserve">
     <value>The storage account not found.</value>
   </data>

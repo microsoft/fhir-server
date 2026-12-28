@@ -36,25 +36,25 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri)
         {
-            EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential()));
+            return GetAuthorizedBlobClientAsync(blobUri, _integrationDataStoreConfiguration);
         }
 
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
+            EnsureBlobInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration);
             return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential()));
         }
 
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri)
         {
-            EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential()));
+            return GetAuthorizedBlockBlobClientAsync(blobUri, _integrationDataStoreConfiguration);
         }
 
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
+            EnsureBlobInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration);
             return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential()));
         }
 
@@ -84,6 +84,16 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
                 _logger.LogError(atp, "Unable to get access token");
 
                 throw new IntegrationDataStoreClientInitializerException(Resources.CannotGetAccessToken, HttpStatusCode.Unauthorized);
+            }
+        }
+
+        private void EnsureBlobInConfiguredStorageAccount(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
+        {
+            // The server's managed identity must only ever be presented to the configured storage account.
+            if (!IntegrationDataStoreStorageAccount.IsInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration ?? _integrationDataStoreConfiguration))
+            {
+                _logger.LogWarning("Rejected blob access outside the configured integration storage account.");
+                throw new IntegrationDataStoreClientInitializerException(Resources.BlobUriOutsideConfiguredStorageAccount, HttpStatusCode.BadRequest);
             }
         }
 

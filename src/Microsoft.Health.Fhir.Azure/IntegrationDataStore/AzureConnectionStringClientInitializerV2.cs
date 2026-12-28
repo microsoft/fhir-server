@@ -44,6 +44,8 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
+            integrationDataStoreConfiguration ??= _integrationDataStoreConfiguration;
+            EnsureBlobInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration);
             return Task.FromResult(new BlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection)));
         }
 
@@ -55,6 +57,8 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
+            integrationDataStoreConfiguration ??= _integrationDataStoreConfiguration;
+            EnsureBlobInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration);
             return Task.FromResult(new BlockBlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection)));
         }
 
@@ -83,6 +87,38 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             }
 
             return Task.FromResult(blobClient);
+        }
+
+        private void EnsureBlobInConfiguredStorageAccount(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
+        {
+            // The account key must only ever be presented to the configured storage account. Besides the
+            // account derived from AccountName, the blob endpoint the connection string resolves to is
+            // allowed, because server-generated URIs (e.g. import error files) are built from it.
+            if (IntegrationDataStoreStorageAccount.IsInConfiguredStorageAccount(blobUri, integrationDataStoreConfiguration)
+                || IntegrationDataStoreStorageAccount.IsInStorageAccount(blobUri, GetConnectionStringBlobEndpoint(integrationDataStoreConfiguration.StorageAccountConnection)))
+            {
+                return;
+            }
+
+            _logger.LogWarning("Rejected blob access outside the configured integration storage account.");
+            throw new IntegrationDataStoreClientInitializerException(Resources.BlobUriOutsideConfiguredStorageAccount, HttpStatusCode.BadRequest);
+        }
+
+        private static Uri GetConnectionStringBlobEndpoint(string connectionString)
+        {
+            if (string.IsNullOrWhiteSpace(connectionString))
+            {
+                return null;
+            }
+
+            try
+            {
+                return new BlobServiceClient(connectionString).Uri;
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is FormatException)
+            {
+                return null;
+            }
         }
 
         private static StorageSharedKeyCredential CreateSharedKeyCredential(string connectionString)
