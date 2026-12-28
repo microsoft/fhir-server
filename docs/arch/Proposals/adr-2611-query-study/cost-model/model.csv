@@ -1,0 +1,76 @@
+category,bucket,strategy,shards_touched,seq_rts,merge_cursor,transactions,consistency,compute_N10,p50_N10,p99_N10,p99_hedged_N10,compute_N50,p50_N50,p99_N50,p99_hedged_N50,compute_N200,p50_N200,p99_N200,p99_hedged_N200
+PC-SEARCH,PC,PC-seq,k,2.0,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,1.4,1.34,1.22,1.16,1.4,1.34,1.22,1.16,1.4,1.34,1.22,1.16
+PC-SEARCH,PC,PC,k,2.0,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,1.4,1.34,1.22,1.16,1.4,1.34,1.22,1.16,1.4,1.34,1.22,1.16
+PC-SEARCH,PC,PC-opt,1,1.05,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,1.05,1.02,1.04,1.01,1.05,1.02,1.04,1.01,1.05,1.02,1.04,1.01
+PC-SEARCH,PC,G,N,1.0,"k-way merge of N x _count rows; global cursor (default sort), per-shard cursor (_sort)",n/a (read),strong,4.75,1.06,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+PC-SEARCH,PC,G+,k/N,2.0,re-sort ids from GSI; fetch by key; cursor = GSI position,n/a (read),GSI eventually consistent: no read-your-writes; deletes/re-links filtered at fetch,3.98,1.63,1.42,1.26,10.54,1.89,1.62,1.32,14.3,2.01,1.69,1.33
+PC-ENCOUNTER,PC,PC-seq,N,1.0,k-way merge of N x _count rows (encounter is not a routable parameter as built),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.6,1.74,0.8,95.0,2.72,2.3,0.96
+PC-ENCOUNTER,PC,PC,N,1.0,k-way merge of N x _count rows (encounter is not a routable parameter as built),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.6,1.74,0.8,95.0,2.72,2.3,0.96
+PC-ENCOUNTER,PC,PC-opt,1,1.5,none (routed to the encounter's home shard),n/a (read),strong,1.15,1.16,1.1,1.08,1.15,1.16,1.1,1.08,1.15,1.16,1.1,1.08
+PC-ENCOUNTER,PC,G,N,1.0,k-way merge of N x _count rows (encounter is not a routable parameter as built),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.6,1.74,0.8,95.0,2.72,2.3,0.96
+PC-ENCOUNTER,PC,G+,N,1.0,k-way merge of N x _count rows (encounter is not a routable parameter as built),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.6,1.74,0.8,95.0,2.72,2.3,0.96
+PC-INCLUDE,PC,PC-seq,k,2.74,none on home shard; k-way merge + per-shard cursor when pointer shards are hit; includes local on the home shard (cross-shard only with pointer shards),n/a (read),strong,1.77,1.3,3.18,3.61,1.77,1.3,3.18,3.61,1.77,1.3,3.18,3.61
+PC-INCLUDE,PC,PC,k,2.26,none on home shard; k-way merge + per-shard cursor when pointer shards are hit; includes local on the home shard (cross-shard only with pointer shards),n/a (read),strong,1.7,1.3,1.46,1.39,1.91,1.3,1.5,1.4,2.01,1.3,1.49,1.42
+PC-INCLUDE,PC,PC-opt,k,1.26,none on home shard; k-way merge + per-shard cursor when pointer shards are hit; includes local on the home shard (cross-shard only with pointer shards),n/a (read),strong,1.39,1.03,1.37,1.3,1.56,1.03,1.37,1.31,1.66,1.03,1.37,1.28
+PC-INCLUDE,PC,G,N,2.0,"k-way merge of N x _count rows; global cursor (default sort), per-shard cursor (_sort); cross-shard include completion",n/a (read),strong,6.14,1.42,1.2,0.81,28.34,2.24,1.86,0.99,102.53,3.46,2.51,1.17
+PC-INCLUDE,PC,G+,k/N,3.2,re-sort ids from GSI; fetch by key; cursor = GSI position; cross-shard include completion,n/a (read),GSI eventually consistent: no read-your-writes; deletes/re-links filtered at fetch,5.68,1.93,1.42,1.24,16.08,2.38,1.74,1.36,30.31,2.65,2.05,1.39
+PC-EVERYTHING,PC,PC-seq,k,2.0,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,2.95,1.55,1.64,1.21,2.95,1.55,1.64,1.21,2.95,1.55,1.64,1.21
+PC-EVERYTHING,PC,PC,k,2.0,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,2.95,1.55,1.64,1.21,2.95,1.55,1.64,1.21,2.95,1.55,1.64,1.21
+PC-EVERYTHING,PC,PC-opt,k,1.6,none on home shard; k-way merge + per-shard cursor when pointer shards are hit,n/a (read),strong,1.43,1.25,1.12,1.09,1.43,1.25,1.12,1.09,1.43,1.25,1.12,1.09
+PC-EVERYTHING,PC,G,N,2.0,"k-way merge of N x _count rows; global cursor (default sort), per-shard cursor (_sort)",n/a (read),strong,11.32,2.46,2.62,1.47,29.99,2.5,2.23,1.09,97.86,3.56,2.54,1.15
+PC-EVERYTHING,PC,G+,k/N,3.0,re-sort ids from GSI; fetch by key; cursor = GSI position,n/a (read),GSI eventually consistent: no read-your-writes; deletes/re-links filtered at fetch,3.82,1.75,1.32,1.26,10.0,2.05,1.51,1.32,15.69,2.21,1.57,1.33
+PC-WRITE-BUNDLE,PC,PC-seq,k,2.3,none,"single shard: batch = one local merge; transaction = local transaction (atomic, no 2PC)",strong,1.78,1.18,1.07,1.05,3.39,1.26,1.1,1.07,8.44,1.34,1.19,1.06
+PC-WRITE-BUNDLE,PC,PC,k,2.3,none,"single shard: batch = one local merge; transaction = local transaction (atomic, no 2PC)",strong,1.78,1.18,1.07,1.05,3.39,1.26,1.1,1.07,8.44,1.34,1.19,1.06
+PC-WRITE-BUNDLE,PC,PC-opt,k,2.3,none,"single shard: batch = one local merge; transaction = local transaction (atomic, no 2PC)",strong,1.47,1.13,1.04,1.03,1.77,1.15,1.05,1.05,1.9,1.16,1.02,1.02
+PC-WRITE-BUNDLE,PC,G,k,2.42,none,"batch (86%): parallel per-shard merges, no atomicity needed; transaction (14%): elastic 2PC across ~min(13, N) participants, P(single shard) = (1/N)^12; locks held until commit",strong,4.61,1.26,1.35,1.32,8.05,1.43,1.62,1.54,13.57,1.54,1.71,1.63
+PC-WRITE-BUNDLE,PC,G+,k,2.42,none,"batch (86%): parallel per-shard merges, no atomicity needed; transaction (14%): elastic 2PC across ~min(13, N) participants, P(single shard) = (1/N)^12; locks held until commit",GSI async: bundle contents not visible to patient search until indexed; conditional entries must broadcast (an async index would create duplicates),4.61,1.26,1.35,1.32,8.05,1.43,1.62,1.54,13.57,1.54,1.71,1.63
+ID-READ,NEUTRAL,PC-seq,1,1.67,none; locator hop for compartment types (67% of reads),n/a (read),strong,1.67,1.44,1.51,1.43,1.67,1.44,1.51,1.43,1.67,1.44,1.51,1.43
+ID-READ,NEUTRAL,PC,1,1.67,none; locator hop for compartment types (67% of reads),n/a (read),strong,1.67,1.44,1.51,1.43,1.67,1.44,1.51,1.43,1.67,1.44,1.51,1.43
+ID-READ,NEUTRAL,PC-opt,1,1.34,none; locator hop only for client-assigned ids not in the id->shard cache (~33%),n/a (read),strong,1.34,1.18,1.32,1.32,1.34,1.18,1.32,1.32,1.34,1.18,1.32,1.32
+ID-READ,NEUTRAL,G,1,1.0,"none; shard computed from (type, id)",n/a (read),strong,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+ID-READ,NEUTRAL,G+,1,1.0,"none; shard computed from (type, id)",n/a (read),strong,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+ID-WRITE,NEUTRAL,PC-seq,k,1.88,none,single shard; reference types written to every shard (repair queue on failure),strong,1.96,1.29,1.27,1.19,5.51,1.31,1.74,1.45,18.8,1.31,2.35,2.02
+ID-WRITE,NEUTRAL,PC,k,1.88,none,single shard; reference types written to every shard (repair queue on failure),strong,1.96,1.29,1.27,1.19,5.51,1.31,1.74,1.45,18.8,1.31,2.35,2.02
+ID-WRITE,NEUTRAL,PC-opt,k,1.49,none,single shard; reference types written to every shard (repair queue on failure),strong,1.46,1.14,1.09,1.08,3.29,1.14,1.48,1.43,10.17,1.14,2.08,1.97
+ID-WRITE,NEUTRAL,G,k,1.1,none,single shard,strong,1.34,1.0,1.06,0.94,3.07,1.01,1.28,1.0,9.55,1.01,1.62,1.04
+ID-WRITE,NEUTRAL,G+,k,1.1,none,single shard,data strong; GSI entry async,1.34,1.0,1.06,0.94,3.07,1.01,1.28,1.0,9.55,1.01,1.62,1.04
+NPC-COHORT,NPC,PC-seq,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.93,2.44,1.32,50.0,3.23,3.63,1.63,200.0,6.13,4.95,2.13
+NPC-COHORT,NPC,PC,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.93,2.44,1.32,50.0,3.23,3.63,1.63,200.0,6.13,4.95,2.13
+NPC-COHORT,NPC,PC-opt,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.93,2.44,1.32,50.0,3.23,3.63,1.63,200.0,6.13,4.95,2.13
+NPC-COHORT,NPC,G,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.93,2.44,1.32,50.0,3.23,3.63,1.63,200.0,6.13,4.95,2.13
+NPC-COHORT,NPC,G+,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.93,2.44,1.32,50.0,3.23,3.63,1.63,200.0,6.13,4.95,2.13
+NPC-ENTITY,NPC,PC-seq,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-ENTITY,NPC,PC,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-ENTITY,NPC,PC-opt,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-ENTITY,NPC,G,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-ENTITY,NPC,G+,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-IDENT,NPC,PC-seq,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,7.37,1.33,1.73,0.99,36.88,1.94,2.5,1.17,147.5,3.16,3.28,1.38
+NPC-IDENT,NPC,PC,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,7.37,1.33,1.73,0.99,36.88,1.94,2.5,1.17,147.5,3.16,3.28,1.38
+NPC-IDENT,NPC,PC-opt,k,1.99,"identifier index seek, then read by id; broadcast for unindexed systems (index on every type's identifier; ADR 2611 proposes Patient only = 23% of lookups)",n/a (read),strong,1.56,1.43,1.3,1.21,1.85,1.43,1.35,1.21,2.96,1.43,1.4,1.21
+NPC-IDENT,NPC,G,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,7.37,1.33,1.73,0.99,36.88,1.94,2.5,1.17,147.5,3.16,3.28,1.38
+NPC-IDENT,NPC,G+,k,1.99,"identifier index seek, then read by id; broadcast for unindexed systems",n/a (read),"identifier GSI eventually consistent: 76% of lookups are dedup-before-upsert, so lag means duplicate creates",1.56,1.43,1.3,1.21,1.85,1.43,1.35,1.21,2.96,1.43,1.4,1.21
+NPC-REF,NPC,PC-seq,1,1.0,none; catalog shard 0 (single hot shard for all reference searches),n/a (read),strong,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+NPC-REF,NPC,PC,1,1.0,none; catalog shard 0 (single hot shard for all reference searches),n/a (read),strong,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+NPC-REF,NPC,PC-opt,1,1.0,none; local replica (stale until repaired),n/a (read),strong,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+NPC-REF,NPC,G,N,1.0,k-way merge of N x _count rows,n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-REF,NPC,G+,N,1.0,k-way merge of N x _count rows,n/a (read),strong,4.75,1.05,1.2,0.67,23.75,1.61,1.74,0.8,95.0,2.73,2.3,0.96
+NPC-SYNC,NPC,PC-seq,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,125.0,4.19,3.19,1.45
+NPC-SYNC,NPC,PC,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,125.0,4.19,3.19,1.45
+NPC-SYNC,NPC,PC-opt,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,125.0,4.19,3.19,1.45
+NPC-SYNC,NPC,G,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,125.0,4.19,3.19,1.45
+NPC-SYNC,NPC,G+,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,125.0,4.19,3.19,1.45
+NPC-SCAN,NPC,PC-seq,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,200.0,6.81,5.13,2.35
+NPC-SCAN,NPC,PC,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,200.0,6.81,5.13,2.35
+NPC-SCAN,NPC,PC-opt,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,200.0,6.81,5.13,2.35
+NPC-SCAN,NPC,G,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,200.0,6.81,5.13,2.35
+NPC-SCAN,NPC,G+,N,1.0,k-way merge of N x _count rows; global cursor (default sort),n/a (read),strong,10.0,1.96,2.45,1.33,50.0,3.4,3.67,1.69,200.0,6.81,5.13,2.35
+NPC-BULK,NPC,PC-seq,N,1.0,"per-shard parallel export, no merge",n/a (read),strong,1.0,1.15,1.09,1.09,1.0,0.47,0.41,0.41,1.0,0.34,0.27,0.27
+NPC-BULK,NPC,PC,N,1.0,"per-shard parallel export, no merge",n/a (read),strong,1.0,1.15,1.09,1.09,1.0,0.47,0.41,0.41,1.0,0.34,0.27,0.27
+NPC-BULK,NPC,PC-opt,N,1.0,"per-shard parallel export, no merge",n/a (read),strong,1.0,1.15,1.09,1.09,1.0,0.47,0.41,0.41,1.0,0.34,0.27,0.27
+NPC-BULK,NPC,G,N,1.0,"per-shard parallel export, no merge",n/a (read),strong,1.0,1.15,1.09,1.09,1.0,0.47,0.41,0.41,1.0,0.34,0.27,0.27
+NPC-BULK,NPC,G+,N,1.0,"per-shard parallel export, no merge",n/a (read),strong,1.0,1.15,1.09,1.09,1.0,0.47,0.41,0.41,1.0,0.34,0.27,0.27
+NPC-MULTI-WRITE,NPC,PC-seq,k/N,5.3,none,"batch: per-shard; transaction: elastic 2PC across min(entries, N) participants (limit ~100 DBs); + locator reservations",strong,4.6,1.19,1.09,1.02,13.2,1.66,1.76,1.7,18.13,1.86,2.19,2.08
+NPC-MULTI-WRITE,NPC,PC,k/N,5.3,none,"batch: per-shard; transaction: elastic 2PC across min(entries, N) participants (limit ~100 DBs); + locator reservations",strong,4.6,1.19,1.09,1.02,13.2,1.66,1.76,1.7,18.13,1.86,2.19,2.08
+NPC-MULTI-WRITE,NPC,PC-opt,k/N,5.3,none,"batch: per-shard; transaction: elastic 2PC across min(entries, N) participants (limit ~100 DBs); + locator reservations",strong,4.6,1.19,1.09,1.02,13.2,1.66,1.76,1.7,18.13,1.86,2.19,2.08
+NPC-MULTI-WRITE,NPC,G,k/N,4.3,none,"batch: per-shard; transaction: elastic 2PC across min(entries, N) participants (limit ~100 DBs)",strong,4.23,1.08,1.07,1.0,12.01,1.45,1.76,1.67,16.47,1.66,2.12,2.0
+NPC-MULTI-WRITE,NPC,G+,k/N,4.3,none,"batch: per-shard; transaction: elastic 2PC across min(entries, N) participants (limit ~100 DBs)",strong,4.23,1.08,1.07,1.0,12.01,1.45,1.76,1.67,16.47,1.66,2.12,2.0

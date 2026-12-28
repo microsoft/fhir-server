@@ -603,6 +603,8 @@ read-only while it moves, which pauses writes for the patients in that bucket on
     would span shards (section 5).
 
   Plain hash remains the fallback if the spike shows the bookkeeping for pointers and the locator costs more than it saves.
+  The [query study](adr-2611-query-study/README.md) compares the two placements across production, customer and published
+  query mixes.
 - **Eventually consistent search indexes** (Google, AWS). This would decouple writes from index updates across shards, but
   it gives up read-your-writes for search, which the server provides today. It is not proposed.
 - **A sharding layer in front of the FHIR server** (the earlier shim approach). Rejected: it cannot support standard FHIR
@@ -838,6 +840,8 @@ Next steps.
 4. How often are resources re-assigned to a different patient (merges, `Patient.link`, corrections)? This sets the re-home
    job's load and how far data drifts.
 5. What fraction of production searches are single-patient vs. cross-patient (from search telemetry)? This sets the real cost of broadcast.
+   *Studied in the [query study](adr-2611-query-study/README.md). It finds that this fraction matters less than whether
+   bundles are single-patient and how cheaply a read by id finds its shard. Its proposed ADR updates are not yet applied.*
 6. What fraction of transaction bundles span patients or update reference types? This sets the expected load of distributed
    commits and their lock contention.
 7. What fraction of resources belong to more than one patient, and how much Linkage data do large customers have? This sets
@@ -861,6 +865,7 @@ Next steps.
    after `Complete()`, and fail over one database. Measure latency and lock duration against single-shard transactions, and
    confirm with the Azure SQL team that this configuration is supported.
 3. Analyze telemetry for the single-patient vs. cross-patient search mix and for transaction bundles that span patients.
+   (Done for the search and bundle mix; see the [query study](adr-2611-query-study/README.md).)
 4. Write companion ADRs: raw resource and history offload to Blob; catalog dictionary synchronization.
 5. Validate at 32–64 shards: broadcast latency against the F^N model under correlated load, catalog and connection
    load, and import throughput per shard and per app replica.

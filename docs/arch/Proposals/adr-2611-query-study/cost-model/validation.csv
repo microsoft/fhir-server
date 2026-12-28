@@ -1,0 +1,15 @@
+case,measured_lo,measured_hi,spike-c32,spike-c32-skew
+Read by id,0.9,1.5,1.99,2.26
+Create/update,0.9,1.5,1.92,2.18
+Same-patient transaction bundle,0.9,0.9,1.93,2.31
+Compartment search,2,4,2.04,2.32
+$everything,2,4,2.2,2.57
+_sort (cross-patient),2,4,3.63,5.26
+_total (cross-patient),2,4,2.54,4.1
+Identifier lookup,2,4,3.16,4.93
+_revinclude onto Coverage,36,36,79.01,103.44
+Observation _include subject,32,32,34.92,38.14
+Secondary-patient compartment,23,23,2.73,7.67
+Coverage by subscriber,14,14,2.73,7.67
+External reference,11,11,1.09,3.56
+Group?member,8,8,2.73,7.67
