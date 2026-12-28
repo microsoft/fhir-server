@@ -38,18 +38,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
 
         public int ChannelMaxCapacity { get; set; } = DefaultChannelMaxCapacity;
 
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, string etag, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotEmptyOrWhiteSpace(resourceLocation, nameof(resourceLocation));
 
             var outputChannel = Channel.CreateBounded<ImportResource>(ChannelMaxCapacity);
 
-            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
+            var loadTask = Task.Run(async () => await LoadResourcesInternalAsync(outputChannel, resourceLocation, etag, offset, bytesToRead, resourceType, importMode, cancellationToken), cancellationToken);
 
             return (outputChannel, loadTask);
         }
 
-        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
+        private async Task LoadResourcesInternalAsync(Channel<ImportResource> outputChannel, string resourceLocation, string etag, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken)
         {
             string leaseId = null;
             long currentIndex = 0;
@@ -61,7 +61,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
                 // Try to acquire lease to block change on the blob.
                 leaseId = await _integrationDataStoreClient.TryAcquireLeaseAsync(new Uri(resourceLocation), Guid.NewGuid().ToString("N"), cancellationToken);
 
-                using var stream = await _integrationDataStoreClient.DownloadResourceAsync(new Uri(resourceLocation), offset, cancellationToken);
+                using var stream = await _integrationDataStoreClient.DownloadResourceAsync(new Uri(resourceLocation), offset, etag, cancellationToken);
                 using var reader = new StreamReader(stream);
 
                 foreach (var item in ReadLines(offset, bytesToRead, reader))

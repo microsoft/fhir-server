@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -327,7 +327,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
             // Act & Assert
-            await Assert.ThrowsAsync<ArgumentNullException>(() => client.DownloadResourceAsync(null, 0, CancellationToken.None));
+            await Assert.ThrowsAsync<ArgumentNullException>(() => client.DownloadResourceAsync(null, 0, null, CancellationToken.None));
         }
 
         [Fact]
@@ -345,7 +345,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             });
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
-            using (Stream stream = await client.DownloadResourceAsync(uri, 5, cancellation.Token))
+            using (Stream stream = await client.DownloadResourceAsync(uri, 5, null, cancellation.Token))
             {
                 var bytes = new byte[3];
                 Assert.Equal(3, await stream.ReadAsync(bytes, 0, bytes.Length, cancellation.Token));
@@ -357,6 +357,23 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
         }
 
         [Fact]
+        public async Task GivenEtag_WhenDownloadingResource_ThenOpensWithIfMatchCondition()
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            const string etag = "\"0x8DC0000000000001\"";
+            var blob = Substitute.For<BlobClient>();
+            _clientInitializer.GetAuthorizedBlobClientAsync(uri).Returns(blob);
+            blob.OpenReadAsync(Arg.Any<BlobOpenReadOptions>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult<Stream>(new MemoryStream()));
+            var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
+
+            using Stream stream = await client.DownloadResourceAsync(uri, 5, etag, CancellationToken.None);
+
+            await blob.Received(1).OpenReadAsync(
+                Arg.Is<BlobOpenReadOptions>(options => options.Position == 5 && options.Conditions != null && options.Conditions.IfMatch == new ETag(etag)),
+                CancellationToken.None);
+        }
+
+        [Fact]
         public async Task GivenCancelledToken_WhenDownloadingResource_ThenDoesNotCreateBlobClient()
         {
             var uri = new Uri("https://example.com/container/blob");
@@ -364,7 +381,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             cancellation.Cancel();
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.DownloadResourceAsync(uri, 0, cancellation.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.DownloadResourceAsync(uri, 0, null, cancellation.Token));
             await _clientInitializer.DidNotReceive().GetAuthorizedBlobClientAsync(Arg.Any<Uri>());
         }
 
@@ -378,7 +395,7 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             blob.OpenReadAsync(Arg.Any<BlobOpenReadOptions>(), Arg.Any<CancellationToken>()).Returns(Task.FromException<Stream>(failure));
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
-            var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => client.DownloadResourceAsync(uri, 0, CancellationToken.None));
+            var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => client.DownloadResourceAsync(uri, 0, null, CancellationToken.None));
 
             Assert.Same(failure, actual);
         }
@@ -389,8 +406,8 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             var uri = new Uri("inmemorytest://test");
             var client = new AzureBlobIntegrationDataStoreClient(_clientInitializer, _configuration, _logger);
 
-            using Stream initial = await client.DownloadResourceAsync(uri, 0, CancellationToken.None);
-            using Stream offset = await client.DownloadResourceAsync(uri, 5, CancellationToken.None);
+            using Stream initial = await client.DownloadResourceAsync(uri, 0, null, CancellationToken.None);
+            using Stream offset = await client.DownloadResourceAsync(uri, 5, null, CancellationToken.None);
             initial.Position = 5;
             Assert.Equal(initial.ReadByte(), offset.ReadByte());
             await _clientInitializer.DidNotReceive().GetAuthorizedBlobClientAsync(Arg.Any<Uri>());

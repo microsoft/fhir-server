@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -117,7 +117,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             IAuditLogger auditLogger = Substitute.For<IAuditLogger>();
             IQueueClient queueClient = Substitute.For<IQueueClient>();
 
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns(callInfo =>
                 {
                     Channel<ImportResource> resourceChannel = Channel.CreateUnbounded<ImportResource>();
@@ -165,7 +165,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             // Arrange
             var canceled = new OperationCanceledException(CancellationToken.None);
             var loader = Substitute.For<IImportResourceLoader>();
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns((Channel.CreateUnbounded<ImportResource>(), fromLoadTask ? Task.FromException(canceled) : Task.CompletedTask));
             var importer = Substitute.For<IImporter>();
             importer.Import(Arg.Any<Channel<ImportResource>>(), Arg.Any<IImportErrorStore>(), Arg.Any<ImportMode>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
@@ -232,7 +232,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             using var cancellationSource = new CancellationTokenSource();
             var loader = Substitute.For<IImportResourceLoader>();
             var canceled = new OperationCanceledException(cancellationSource.Token);
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns(_ =>
                     {
                         cancellationSource.Cancel();
@@ -278,7 +278,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             // Arrange
             var failure = JobFailureTestData.CreateException(scenario);
             var loader = Substitute.For<IImportResourceLoader>();
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns((Channel.CreateUnbounded<ImportResource>(), Task.FromException(failure)));
             var job = CreateProcessingJob(loader);
 
@@ -299,7 +299,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 // Arrange
                 var failure = JobFailureTestData.CreateException(scenario);
                 var loader = Substitute.For<IImportResourceLoader>();
-                loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+                loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                     .Returns((Channel.CreateUnbounded<ImportResource>(), fromLoadTask ? Task.FromException(failure) : Task.CompletedTask));
                 var importer = Substitute.For<IImporter>();
                 importer.Import(Arg.Any<Channel<ImportResource>>(), Arg.Any<IImportErrorStore>(), Arg.Any<ImportMode>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
@@ -327,6 +327,31 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                     Assert.NotEmpty(errorLogs);
                 }
             }
+        }
+
+        [Fact]
+        public async Task GivenBlobModifiedAfterValidation_WhenProcessingExecutes_ThenFailureIsCustomerCausedBadRequest()
+        {
+            // Arrange
+            const string etag = "\"0x8DC0000000000001\"";
+            var input = GetInputData();
+            input.Etag = etag;
+            var preconditionFailed = new RequestFailedException((int)HttpStatusCode.PreconditionFailed, "The condition specified using HTTP conditional header(s) is not met.");
+            var loader = Substitute.For<IImportResourceLoader>();
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+                .Returns((Channel.CreateUnbounded<ImportResource>(), Task.FromException(preconditionFailed)));
+            var job = CreateProcessingJob(loader);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(GetJobInfo(input, null), CancellationToken.None));
+
+            // Assert
+            loader.Received(1).LoadResources(input.ResourceLocation, etag, input.Offset, Arg.Any<int>(), input.ResourceType, Arg.Any<ImportMode>(), Arg.Any<CancellationToken>());
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Same(preconditionFailed, exception.InnerException);
+            var error = Assert.IsType<ImportJobErrorResult>(exception.Error);
+            Assert.Equal(HttpStatusCode.BadRequest, error.HttpStatusCode);
+            Assert.Equal(ImportProcessingJob.InputFileModifiedErrorMessage, error.ErrorMessage);
         }
 
         private static ImportProcessingJob CreateProcessingJob(IImportResourceLoader loader = null, IImporter importer = null, ILoggerFactory loggerFactory = null)
@@ -364,7 +389,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var resourceChannel = Channel.CreateUnbounded<ImportResource>();
             resourceChannel.Writer.Complete();
 
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns((resourceChannel, Task.CompletedTask));
             importErrorStoreFactory.InitializeAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
                 .Returns(importErrorStore);
@@ -509,7 +534,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             IQueueClient queueClient = Substitute.For<IQueueClient>();
 
             // Setup the mock loader to return a channel and task
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns(callInfo =>
                 {
                     Channel<ImportResource> resourceChannel = Channel.CreateUnbounded<ImportResource>();
@@ -570,7 +595,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             IQueueClient queueClient = Substitute.For<IQueueClient>();
 
             // Setup the mock loader to return a channel and task
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns(callInfo =>
                 {
                     Channel<ImportResource> resourceChannel = Channel.CreateUnbounded<ImportResource>();
@@ -631,7 +656,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             IAuditLogger auditLogger = Substitute.For<IAuditLogger>();
             IQueueClient queueClient = Substitute.For<IQueueClient>();
 
-            loader.LoadResources(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
+            loader.LoadResources(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<ImportMode>(), Arg.Any<CancellationToken>())
                 .Returns(callInfo =>
                 {
                     Channel<ImportResource> resourceChannel = Channel.CreateUnbounded<ImportResource>();

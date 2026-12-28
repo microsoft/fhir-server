@@ -18,11 +18,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         /// Load import resource to channel.
         /// </summary>
         /// <param name="resourceLocation">resource location</param>
+        /// <param name="etag">Expected ETag of the resource file; when set, reads fail if the file has changed. Null or empty to read without a condition.</param>
         /// <param name="offset">offset in resource blob/file.</param>
         /// <param name="bytesToRead">number of bytes to read.</param>
         /// <param name="resourceType">FHIR resource type.</param>
         /// <param name="importMode">import mode.</param>
         /// <param name="cancellationToken">Cancellation Token. </param>
-        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken);
+        public (Channel<ImportResource> resourceChannel, Task loadTask) LoadResources(string resourceLocation, string etag, long offset, int bytesToRead, string resourceType, ImportMode importMode, CancellationToken cancellationToken);
     }
 }
