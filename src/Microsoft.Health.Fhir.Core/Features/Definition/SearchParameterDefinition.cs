@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using Hl7.Fhir.ElementModel;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
@@ -46,6 +47,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
     {
         internal static SearchParameterDefinition Create(ITypedElement searchParameter) => Create(new SearchParameterWrapper(searchParameter));
 
+        // The collections are immutable because the built-in definitions are shared by every manager.
         internal static SearchParameterDefinition Create(SearchParameterWrapper wrapper) => new(
             wrapper.Url,
             wrapper.Name,
@@ -53,9 +55,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             wrapper.Type,
             wrapper.Expression,
             wrapper.Description,
-            wrapper.Base,
-            wrapper.Target,
-            wrapper.Component.Select(component => (GetComponentDefinition(component), component.Scalar("expression")?.ToString())).ToArray(),
+            wrapper.Base.ToImmutableArray(),
+            wrapper.Target.ToImmutableArray(),
+            wrapper.Component.Select(component => (GetComponentDefinition(component), component.Scalar("expression")?.ToString())).ToImmutableArray(),
             wrapper.HasVectorSearchConfig);
 
         // In Stu3 the URL is under 'definition.reference'.
