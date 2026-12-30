@@ -44,7 +44,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
         {
             _searchService = Substitute.For<ISearchService>();
             _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>(), resourceVersionTypes: Arg.Any<ResourceVersionType>())
-                .Returns(Task.FromResult(new SearchResult(5, new List<Tuple<string, string>>())));
+                .Returns(Task.FromResult(CreateSearchResult(1)));
             _queueClient = Substitute.For<IQueueClient>();
             _deleter = Substitute.For<IDeletionService>();
             _processingJob = new BulkDeleteProcessingJob(_deleter.CreateMockScopeProvider(), Substitute.For<RequestContextAccessor<IFhirRequestContext>>(), Substitute.For<IMediator>(), _searchService.CreateMockScopeProvider(), _queueClient);
@@ -365,6 +365,33 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             {
                 Assert.Contains("InvalidOperationException: Storage failure.", result.Issues);
             }
+        }
+
+        private static SearchResult CreateSearchResult(int resultCount)
+        {
+            var entry = new SearchResultEntry(
+                new ResourceWrapper(
+                    "1234",
+                    "1",
+                    "Patient",
+                    new RawResource(
+                        "data",
+                        FhirResourceFormat.Unknown,
+                        isMetaSet: false),
+                    new ResourceRequest("POST"),
+                    DateTimeOffset.UtcNow,
+                    false,
+                    null,
+                    null,
+                    null));
+
+            return new SearchResult(
+                Enumerable.Repeat(entry, resultCount),
+                null,
+                null,
+                Array.Empty<Tuple<string, string>>(),
+                null,
+                null);
         }
     }
 }
