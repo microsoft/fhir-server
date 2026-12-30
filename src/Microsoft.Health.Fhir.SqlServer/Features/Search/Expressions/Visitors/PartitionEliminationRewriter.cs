@@ -11,9 +11,7 @@ using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
-using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
-using Microsoft.Health.SqlServer.Features.Schema;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
@@ -23,26 +21,23 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
     ///    rather that leaving the search. (The SQL optimizer does not always employ partition elimination otherwise)
     /// 2. It expands out a primary key continuation token (<see cref="PrimaryKeyValue"/>) into a <see cref="PrimaryKeyRange"/>,
     ///    which includes the primary key but enumerates the subsequent resource types (depending on the sort order).
+    /// Applied only to databases on <see cref="Schema.SchemaVersionConstants.PartitionedTables"/> or later.
     /// </summary>
     internal class PartitionEliminationRewriter : SqlExpressionRewriterWithInitialContext<object>
     {
         private readonly ISqlServerFhirModel _model;
-        private readonly SchemaInformation _schemaInformation;
         private readonly ISearchParameterDefinitionManager.SearchableSearchParameterDefinitionManagerResolver _searchParameterDefinitionManagerResolver;
         private SearchParameterInfo _resourceTypeSearchParameter;
         private SearchParameterExpression _allTypesExpression;
 
         public PartitionEliminationRewriter(
             ISqlServerFhirModel model,
-            SchemaInformation schemaInformation,
             ISearchParameterDefinitionManager.SearchableSearchParameterDefinitionManagerResolver searchParameterDefinitionManagerResolver)
         {
             EnsureArg.IsNotNull(model, nameof(model));
-            EnsureArg.IsNotNull(schemaInformation, nameof(schemaInformation));
             EnsureArg.IsNotNull(searchParameterDefinitionManagerResolver, nameof(searchParameterDefinitionManagerResolver));
 
             _model = model;
-            _schemaInformation = schemaInformation;
             _searchParameterDefinitionManagerResolver = searchParameterDefinitionManagerResolver;
         }
 
@@ -79,11 +74,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
         public override Expression VisitSqlRoot(SqlRootExpression expression, object context)
         {
-            if (_schemaInformation.Current < SchemaVersionConstants.PartitionedTables)
-            {
-                return expression;
-            }
-
             // Look for primary key continuation token (PrimaryKeyParameter) or _type parameters
 
             int primaryKeyValueIndex = -1;

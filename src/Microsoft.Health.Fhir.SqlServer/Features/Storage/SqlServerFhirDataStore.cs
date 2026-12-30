@@ -73,7 +73,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly SqlTransactionHandler _sqlTransactionHandler;
         private readonly ICompressedRawResourceConverter _compressedRawResourceConverter;
         private readonly ILogger<SqlServerFhirDataStore> _logger;
-        private readonly SchemaInformation _schemaInformation;
+        private readonly ScopedCache<SchemaInformation> _schemaInformation;
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly IImportErrorSerializer _importErrorSerializer;
         private readonly ScopedCache<DatabaseParameters> _databaseParameters;
@@ -88,7 +88,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             SqlTransactionHandler sqlTransactionHandler,
             ICompressedRawResourceConverter compressedRawResourceConverter,
             ILogger<SqlServerFhirDataStore> logger,
-            SchemaInformation schemaInformation,
+            ScopedCache<SchemaInformation> schemaInformation,
             IModelInfoProvider modelInfoProvider,
             RequestContextAccessor<IFhirRequestContext> requestContextAccessor,
             IImportErrorSerializer importErrorSerializer,
@@ -895,6 +895,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
             try
             {
                 var sw = Stopwatch.StartNew();
+                SchemaInformation schemaInformation = await _schemaInformation.GetAsync(cancellationToken);
                 using var cmd = new SqlCommand();
                 //// Do not use auto generated tvp generator as it does not allow to skip compartment tvp and paramters with default values
                 cmd.CommandType = CommandType.StoredProcedure;
@@ -927,7 +928,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 new NumberSearchParamListTableValuedParameterDefinition("@NumberSearchParams").AddParameter(cmd.Parameters, new NumberSearchParamListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));
                 new QuantitySearchParamListTableValuedParameterDefinition("@QuantitySearchParams").AddParameter(cmd.Parameters, new QuantitySearchParamListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));
                 new DateTimeSearchParamListTableValuedParameterDefinition("@DateTimeSearchParms").AddParameter(cmd.Parameters, new DateTimeSearchParamListRowGenerator(_model, _searchParameterTypeMap).GenerateRows(mergeWrappers));
-                if (_schemaInformation.Current >= SchemaVersionConstants.VectorSearchVersion)
+                if (schemaInformation.Current >= SchemaVersionConstants.VectorSearchVersion)
                 {
                     new VectorSearchParamListTableValuedParameterDefinition("@VectorSearchParams").AddParameter(cmd.Parameters, new VectorSearchParamListRowGenerator().GenerateRows(mergeWrappers));
                 }
