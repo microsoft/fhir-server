@@ -2361,7 +2361,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 afterDateCombiner = afterDateCombiner?.AcceptVisitor(_instantDateTimeRewriter);
             }
 
-            if (searchOptions.SchemaInformation.Current >= SchemaVersionConstants.PartitionedTables)
+            if (searchOptions.SchemaInformation.Current is not < SchemaVersionConstants.PartitionedTables)
             {
                 afterDateCombiner = afterDateCombiner?.AcceptVisitor(_partitionEliminationRewriter);
             }

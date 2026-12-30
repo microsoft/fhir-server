@@ -532,6 +532,51 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GivenPartitionsOnDifferentSchemaVersions_WhenSearchSqlIsGenerated_ThenEachPartitionsSchemaIsUsed(bool includesOperation)
+        {
+            // Arrange
+            var schemas = new Dictionary<string, SchemaInformation>
+            {
+                ["partition-a"] = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max },
+                ["partition-b"] = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.SearchParameterHashSchemaVersion - 1 },
+            };
+            var schemaCache = new ScopedCache<SchemaInformation>(
+                new TestPartitionCache<SchemaInformation>((partition, _, _) => new ValueTask<SchemaInformation>(schemas[partition.Id])),
+                _requestContextAccessor);
+            var service = CreateSearchService(CreateConcreteModel(_sqlRetryService), schemaInformation: schemaCache);
+            service.StoredProcedureLayerIsEnabled = false;
+            ExecuteSqlCallbacks();
+            string generatedSql = null;
+            _queryHashCalculator.CalculateHash(Arg.Any<string>()).Returns(call =>
+            {
+                generatedSql = call.Arg<string>();
+                throw new OperationCanceledException("Query captured before database execution.");
+            });
+
+            var sqlByPartition = new Dictionary<string, string>();
+            foreach (string partitionId in schemas.Keys)
+            {
+                var context = Substitute.For<IFhirRequestContext>();
+                context.Partition.Returns(new SqlPartitionInfo { Id = partitionId, Database = partitionId.Replace("partition", "database", StringComparison.Ordinal) });
+                _requestContextAccessor.RequestContext.Returns(context);
+                var options = includesOperation
+                    ? CreateIncludesCountOptions(CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false)), countOnly: false)
+                    : new SearchOptions { MaxItemCount = 10, Sort = [], UnsupportedSearchParams = [], ResourceVersionTypes = ResourceVersionType.Latest };
+
+                // Act
+                generatedSql = null;
+                await Assert.ThrowsAsync<OperationCanceledException>(() => service.SearchAsync(options, CancellationToken.None));
+                sqlByPartition[partitionId] = generatedSql;
+            }
+
+            // Assert: the SearchParamHash column exists only from SearchParameterHashSchemaVersion on.
+            Assert.Contains("SearchParamHash", sqlByPartition["partition-a"], StringComparison.Ordinal);
+            Assert.DoesNotContain("SearchParamHash", sqlByPartition["partition-b"], StringComparison.Ordinal);
+        }
+
         private void ExecuteSqlCallbacks()
         {
             _sqlRetryService.ExecuteSql(
@@ -725,7 +770,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Equal(expected, isLongRunning);
         }
 
-        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ScopedCache<CustomQueryProcedures> customQueries = null, ScopedCache<SkewedSearchParameters> skewedSearchParameters = null)
+        private SqlServerSearchService CreateSearchService(
+            ISqlServerFhirModel model,
+            ScopedCache<CustomQueryProcedures> customQueries = null,
+            ScopedCache<SkewedSearchParameters> skewedSearchParameters = null,
+            ScopedCache<SchemaInformation> schemaInformation = null)
         {
             var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
             var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
@@ -758,7 +807,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _sqlRetryService,
                 Options.Create(new SqlServerDataStoreConfiguration { CommandTimeout = TimeSpan.FromSeconds(30) }),
                 new FhirSqlServerConfiguration(),
-                new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(_schemaInformation), _requestContextAccessor),
+                schemaInformation ?? new ScopedCache<SchemaInformation>(TestPartitionCache<SchemaInformation>.Returning(_schemaInformation), _requestContextAccessor),
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
                 _queryHashCalculator,
