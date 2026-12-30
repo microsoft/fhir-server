@@ -214,7 +214,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
             }
             catch (Exception ex)
             {
-                _result.IsCustomerCaused = IsSearchParameterEvaluationFailure(ex);
+                _result.IsCustomerCaused = ex is SearchParameterEvaluationException;
                 var message = $"Reindex processing job error occurred. Exception: {ex.Message}.";
                 if (_result.IsCustomerCaused)
                 {
@@ -228,24 +228,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
                 _result.Error = ex.Message;
                 throw new JobExecutionSoftFailureException(_result.Error, _result, ex, _result.IsCustomerCaused);
             }
-        }
-
-        private static bool IsSearchParameterEvaluationFailure(Exception ex)
-        {
-            for (var current = ex; current != null; current = current.InnerException)
-            {
-                if (current is SearchParameterEvaluationException)
-                {
-                    return true;
-                }
-
-                if (current is AggregateException aggregate)
-                {
-                    return aggregate.InnerExceptions.Count > 0 && aggregate.InnerExceptions.All(IsSearchParameterEvaluationFailure);
-                }
-            }
-
-            return false;
         }
 
         /// <summary>

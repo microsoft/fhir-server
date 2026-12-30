@@ -580,27 +580,10 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
         }
 
         [Fact]
-        public async Task GivenWrappedEvaluationFailure_WhenProcessingResources_ThenSoftFailureIsCustomerCaused()
+        public async Task GivenNonEvaluationFailureFromIndexing_WhenProcessingResources_ThenSoftFailureIsNotCustomerCaused()
         {
-            var evaluationException = new SearchParameterEvaluationException(new Uri("http://example.org/SearchParameter/evaluation-test"), new InvalidOperationException("Internal evaluation details."));
-
-            var exception = await ExecuteWithResourceUpdateFailureAsync(new InvalidOperationException("wrapper", evaluationException));
-
-            Assert.True(exception.IsCustomerCaused);
-        }
-
-        [Fact]
-        public async Task GivenAggregateWithNonEvaluationFailure_WhenProcessingResources_ThenSoftFailureIsNotCustomerCaused()
-        {
-            var evaluationException = new SearchParameterEvaluationException(new Uri("http://example.org/SearchParameter/evaluation-test"), new InvalidOperationException("Internal evaluation details."));
-
-            var exception = await ExecuteWithResourceUpdateFailureAsync(new AggregateException(evaluationException, new InvalidOperationException("other")));
-
-            Assert.False(exception.IsCustomerCaused);
-        }
-
-        private async Task<JobExecutionSoftFailureException> ExecuteWithResourceUpdateFailureAsync(Exception thrown)
-        {
+            // Arrange
+            var indexingException = new InvalidOperationException("indexing failed");
             var definition = new ReindexProcessingJobDefinition
             {
                 MaximumNumberOfResourcesPerQuery = 100,
@@ -624,10 +607,16 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
                 .Returns(new SearchResult(new[] { CreateSearchResultEntry("1", "Patient") }, null, null, new List<Tuple<string, string>>()));
             _resourceWrapperFactory
                 .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
-                .Do(_ => throw thrown);
+                .Do(_ => throw indexingException);
 
-            return await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
                 () => _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            var result = Assert.IsType<ReindexProcessingJobResult>(exception.Error);
+            Assert.False(exception.IsCustomerCaused);
+            Assert.Null(JObject.Parse(JsonConvert.SerializeObject(result))["isCustomerCaused"]);
         }
 
         [Fact]

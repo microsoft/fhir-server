@@ -673,7 +673,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
                         _result.FailedResources += def.ResourceCount.Count - succeededResourceCount;
 
                         var msg = $"Reindex: processing job = {job.Id} failed. Resource type = {def.ResourceType}{(result == null ? "." : " Error = " + result.Error)}";
-                        _logger.LogJobError(_jobInfo, msg);
+                        if (result?.IsCustomerCaused == true)
+                        {
+                            _logger.LogJobWarning(_jobInfo, msg);
+                        }
+                        else
+                        {
+                            _logger.LogJobError(_jobInfo, msg);
+                        }
+
                         AddErrorResult(OperationOutcomeConstants.IssueSeverity.Error, OperationOutcomeConstants.IssueType.Exception, msg);
 
                         throw new JobExecutionException(msg, _result, result?.IsCustomerCaused == true);
