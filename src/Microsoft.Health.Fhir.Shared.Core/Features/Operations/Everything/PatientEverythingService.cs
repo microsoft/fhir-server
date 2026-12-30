@@ -22,6 +22,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Routing;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
+using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Scoping;
 using CompartmentType = Microsoft.Health.Fhir.ValueSets.CompartmentType;
@@ -48,7 +49,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
         private readonly IReferenceSearchValueParser _referenceSearchValueParser;
         private readonly IResourceDeserializer _resourceDeserializer;
         private readonly IUrlResolver _urlResolver;
+
+        // Retained so tests can inject a store and a future versioned read does not need a constructor change.
+        // Seealso authorization does not read it. A historical version cannot be authorized through this store.
+#pragma warning disable CS0414, IDE0052
         private readonly IScopeProvider<IFhirDataStore> _fhirDataStoreFactory;
+#pragma warning restore CS0414, IDE0052
+
         private readonly RequestContextAccessor<IFhirRequestContext> _contextAccessor;
 
         private IReadOnlyList<string> _includes = new[] { "general-practitioner", "organization" };
@@ -113,11 +120,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
                 : ContinuationTokenEncoder.Encode(token.InternalContinuationToken);
             IReadOnlyList<string> types = string.IsNullOrEmpty(type) ? new List<string>() : type.SplitByOrSeparator();
 
-            // We will need to store the id of the patient that links to this one if we are processing a "seealso" link
+            // The id in the URL is the only patient whose links may be followed. A token cannot name a different one.
             var parentPatientId = resourceId;
 
-            // If we are currently processing a "seealso" link, set the resource id to the id of the link.
-            resourceId = token.IsProcessingSeeAlsoLink ? token.CurrentSeeAlsoLinkId : resourceId;
+            // Read that patient the same way as GET Patient/{id}, on every page. Honor a seealso id from the token
+            // only when this current-version read contains it. If the patient cannot be read, keep searching the
+            // URL id so the caller's compartment filter applies, and do not switch onto the token id.
+            ResourceWrapper authorizedParent = await ReadAuthorizedCurrentPatientAsync(parentPatientId, cancellationToken);
+            List<string> authorizedSeeAlsoLinkIds = GetAuthorizedSeeAlsoLinkIds(authorizedParent, parentPatientId);
+            if (token.IsProcessingSeeAlsoLink && authorizedSeeAlsoLinkIds.Contains(token.CurrentSeeAlsoLinkId))
+            {
+                resourceId = token.CurrentSeeAlsoLinkId;
+            }
 
             var phase = token.Phase;
             switch (phase)
@@ -199,7 +213,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
             }
             else
             {
-                nextContinuationToken = await CheckForNextSeeAlsoLinkAndSetToken(parentPatientId, token, cancellationToken);
+                nextContinuationToken = CheckForNextSeeAlsoLinkAndSetToken(authorizedSeeAlsoLinkIds, token);
 
                 // If the last phase returned no results and there are links to process
                 if (!searchResult.Results.Any() && nextContinuationToken != null)
@@ -246,9 +260,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
                 if (parentPatientResource.Resource != null)
                 {
                     CheckForReplacedByLinks(parentPatientId, parentPatientResource.Resource);
-
-                    // Store the version of the parent patient in the token to ensure we fetch the same version when processing "seealso" links.
-                    token.ParentPatientVersionId = parentPatientResource.Resource.Version;
                 }
             }
 
@@ -326,53 +337,60 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
             return parentPatient.Link;
         }
 
-        private async Task<string> CheckForNextSeeAlsoLinkAndSetToken(
-            string parentPatientId,
-            EverythingOperationContinuationToken token,
-            CancellationToken cancellationToken)
+        private async Task<ResourceWrapper> ReadAuthorizedCurrentPatientAsync(string patientId, CancellationToken cancellationToken)
         {
-            ResourceWrapper parentPatientResource;
-
-            using (IScoped<IFhirDataStore> store = _fhirDataStoreFactory.Invoke())
+            var query = new List<Tuple<string, string>>
             {
-                // Get the version of the parent patient we recorded in the first $everything operation API call.
-                parentPatientResource = await store.Value.GetAsync(new ResourceKey(KnownResourceTypes.Patient, parentPatientId, token.ParentPatientVersionId), cancellationToken);
+                Tuple.Create(SearchParameterNames.Id, patientId),
+            };
+
+            // Same scope selection as GetResourceHandler: a direct read is authorized by read or read-by-id, not search.
+            SearchOptions searchOptions = _searchOptionsFactory.Create(
+                KnownResourceTypes.Patient,
+                query,
+                scopeDataActions: DataActions.Read | DataActions.ReadById);
+
+            using IScoped<ISearchService> search = _searchServiceFactory.Invoke();
+            SearchResult searchResult = await search.Value.SearchAsync(searchOptions, cancellationToken);
+
+            // Search returns current versions only. A deleted or historical wrapper is not a patient that can be read,
+            // and a result that is not the requested patient is not an answer to this read.
+            return searchResult?.Results?
+                .Select(entry => entry.Resource)
+                .FirstOrDefault(resource =>
+                    resource != null &&
+                    !resource.IsDeleted &&
+                    !resource.IsHistory &&
+                    string.Equals(resource.ResourceId, patientId, StringComparison.Ordinal) &&
+                    string.Equals(resource.ResourceTypeName, KnownResourceTypes.Patient, StringComparison.Ordinal));
+        }
+
+        private List<string> GetAuthorizedSeeAlsoLinkIds(ResourceWrapper authorizedParent, string parentPatientId)
+        {
+            if (authorizedParent == null)
+            {
+                return new List<string>();
             }
 
-            // If it wasn't found, it means the parent patient doesn't exist in the database.
-            if (parentPatientResource == null)
-            {
-                // There are no links to extract since there is no parent patient resource.
-                return null;
-            }
-
-            List<Patient.LinkComponent> links = ExtractLinksFromParentPatient(parentPatientResource);
-
+            List<Patient.LinkComponent> links = ExtractLinksFromParentPatient(authorizedParent);
             if (links == null)
             {
-                return null;
+                return new List<string>();
             }
 
-            var seeAlsoLinkIdsHash = new HashSet<string>();
-
-            // Walk through the links, storing the "seealso" links to a hash set.
-            // This will allow us to avoid:
-            // 1. Links that aren't "seealso" links
-            // 2. Links that don't point to Patient resources
-            // 3. Duplicates
+            var seeAlsoLinkIds = new HashSet<string>();
             foreach (Patient.LinkComponent link in links)
             {
-                ReferenceSearchValue referenceSearchValue = _referenceSearchValueParser.Parse(link.Other.Reference);
-
                 if (link.Type != Patient.LinkType.Seealso)
                 {
                     continue;
                 }
 
-                // If the link points back to the parent patient
+                ReferenceSearchValue referenceSearchValue = _referenceSearchValueParser.Parse(link.Other.Reference);
+
+                // If the link points back to the parent patient, ignore it to avoid running $everything on it again.
                 if (string.Equals(referenceSearchValue.ResourceId, parentPatientId, StringComparison.Ordinal))
                 {
-                    // Ignore it to avoid running patient $everything on the same patient again.
                     continue;
                 }
 
@@ -380,38 +398,52 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
                 // Note: we plan to include RelatedPerson resources in the result set in AB#85142.
                 if (string.Equals(referenceSearchValue.ResourceType, KnownResourceTypes.Patient, StringComparison.Ordinal))
                 {
-                    if (!seeAlsoLinkIdsHash.Contains(referenceSearchValue.ResourceId))
-                    {
-                        seeAlsoLinkIdsHash.Add(referenceSearchValue.ResourceId);
-                    }
+                    seeAlsoLinkIds.Add(referenceSearchValue.ResourceId);
                 }
             }
 
-            if (seeAlsoLinkIdsHash.Count == 0)
+            // Sort the list to ensure that it is in the same order each time we access it.
+            var seeAlsoLinkIdsSorted = seeAlsoLinkIds.ToList();
+            seeAlsoLinkIdsSorted.Sort();
+            return seeAlsoLinkIdsSorted;
+        }
+
+        private static string CheckForNextSeeAlsoLinkAndSetToken(
+            List<string> authorizedSeeAlsoLinkIds,
+            EverythingOperationContinuationToken token)
+        {
+            if (authorizedSeeAlsoLinkIds == null || authorizedSeeAlsoLinkIds.Count == 0)
             {
-                // The parent patient has links, but no "seealso" patient links.
                 return null;
             }
 
-            // Sort the list to ensure that it is in the same order each time we access it.
-            var seeAlsoLinkIdsSorted = seeAlsoLinkIdsHash.ToList();
-            seeAlsoLinkIdsSorted.Sort();
-
-            // If we haven't processed any "seealso" links yet
+            // If we haven't processed any "seealso" links yet, the next one is the first in the list.
             if (token.CurrentSeeAlsoLinkId == null)
             {
-                // Then the next "seealso" link we process will be the first in the list.
-                token.CurrentSeeAlsoLinkId = seeAlsoLinkIdsSorted.First();
+                token.CurrentSeeAlsoLinkId = authorizedSeeAlsoLinkIds[0];
             }
             else
             {
-                // Otherwise, the next "seealso" link we process will be the one that follows the current one in the sorted list.
-                int indexOfCurrent = seeAlsoLinkIdsSorted.FindIndex(id => id == token.CurrentSeeAlsoLinkId);
-                int indexOfNext = indexOfCurrent + 1;
-
-                if (indexOfNext < seeAlsoLinkIdsSorted.Count)
+                // A token id that this read does not contain is not a cursor. Missing must not select the first link.
+                int indexOfCurrent = -1;
+                for (int i = 0; i < authorizedSeeAlsoLinkIds.Count; i++)
                 {
-                    token.CurrentSeeAlsoLinkId = seeAlsoLinkIdsSorted[indexOfNext];
+                    if (authorizedSeeAlsoLinkIds[i] == token.CurrentSeeAlsoLinkId)
+                    {
+                        indexOfCurrent = i;
+                        break;
+                    }
+                }
+
+                if (indexOfCurrent < 0)
+                {
+                    return null;
+                }
+
+                int indexOfNext = indexOfCurrent + 1;
+                if (indexOfNext < authorizedSeeAlsoLinkIds.Count)
+                {
+                    token.CurrentSeeAlsoLinkId = authorizedSeeAlsoLinkIds[indexOfNext];
                 }
                 else
                 {
