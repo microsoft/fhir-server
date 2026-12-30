@@ -564,56 +564,55 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             var created = new List<Resource>();
             string marker = NewMarker();
 
-            try
-            {
-                string practitioner = $"Practitioner/{TestApplications.SmartPractitionerA.ClientId}";
-                Patient robin = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient =>
-                    {
-                        patient.Name = new List<HumanName> { new HumanName { Text = marker + "-robin" } };
-                        patient.BirthDate = "1980-01-01";
-                        patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
-                    });
-                Patient alias = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient =>
-                    {
-                        patient.Name = new List<HumanName>
+            await RunAndCleanupAsync(
+                async () =>
+                {
+                    string practitioner = $"Practitioner/{TestApplications.SmartPractitionerA.ClientId}";
+                    Patient robin = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient =>
                         {
-                            new HumanName { Use = HumanName.NameUse.Anonymous, Text = marker + "-alias" },
-                        };
-                        patient.Link = SeeAlso(robin.Id);
-                    });
-                Patient hidden = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient => patient.Name = new List<HumanName> { new HumanName { Text = marker + "-hidden" } });
-                Patient control = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient => patient.Link = SeeAlso(hidden.Id));
+                            patient.Name = new List<HumanName> { new HumanName { Text = marker + "-robin" } };
+                            patient.BirthDate = "1980-01-01";
+                            patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
+                        });
+                    Patient alias = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient =>
+                        {
+                            patient.Name = new List<HumanName>
+                            {
+                                new HumanName { Use = HumanName.NameUse.Anonymous, Text = marker + "-alias" },
+                            };
+                            patient.Link = SeeAlso(robin.Id);
+                        });
+                    Patient hidden = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient => patient.Name = new List<HumanName> { new HumanName { Text = marker + "-hidden" } });
+                    Patient control = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient => patient.Link = SeeAlso(hidden.Id));
 
-                using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPractitionerA, "user/*.read");
-                (HttpStatusCode aliasStatus, _) = await GetAsync(client, $"Patient/{alias.Id}");
-                (HttpStatusCode robinStatus, _) = await GetAsync(client, $"Patient/{robin.Id}");
-                Assert.Equal(HttpStatusCode.NotFound, aliasStatus);
-                Assert.Equal(HttpStatusCode.OK, robinStatus);
+                    using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPractitionerA, "user/*.read");
+                    (HttpStatusCode aliasStatus, _) = await GetAsync(client, $"Patient/{alias.Id}");
+                    (HttpStatusCode robinStatus, _) = await GetAsync(client, $"Patient/{robin.Id}");
+                    Assert.Equal(HttpStatusCode.NotFound, aliasStatus);
+                    Assert.Equal(HttpStatusCode.OK, robinStatus);
 
-                (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(client, $"Patient/{alias.Id}/$everything?_type=Patient");
-                Assert.Equal(HttpStatusCode.OK, everythingStatus);
-                AssertNotDisclosed(everythingBody, robin.Id, marker + "-robin");
+                    (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(client, $"Patient/{alias.Id}/$everything?_type=Patient");
+                    Assert.Equal(HttpStatusCode.OK, everythingStatus);
+                    AssertNotDisclosed(everythingBody, robin.Id, marker + "-robin");
 
-                (HttpStatusCode controlStatus, string controlBody) = await GetAsync(client, $"Patient/{control.Id}/$everything?_type=Patient");
-                Assert.Equal(HttpStatusCode.OK, controlStatus);
-                AssertNotDisclosed(controlBody, hidden.Id, marker + "-hidden");
-            }
-            finally
-            {
-                await CleanupAsync(admin, created);
-            }
+                    (HttpStatusCode controlStatus, string controlBody) = await GetAsync(client, $"Patient/{control.Id}/$everything?_type=Patient");
+                    Assert.Equal(HttpStatusCode.OK, controlStatus);
+                    AssertNotDisclosed(controlBody, hidden.Id, marker + "-hidden");
+                },
+                admin,
+                created);
         }
 
         [Fact]
@@ -627,53 +626,52 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             string marker = NewMarker();
             string patientA = TestApplications.SmartPatientA.ClientId;
 
-            try
-            {
-                Patient alias = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient => patient.Name = new List<HumanName>
-                    {
-                        new HumanName { Use = HumanName.NameUse.Anonymous, Text = marker + "-alias" },
-                    });
-                Patient bo = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient =>
-                    {
-                        patient.Name = new List<HumanName> { new HumanName { Text = marker + "-bo" } };
-                        patient.Link = SeeAlso(alias.Id);
-                    });
-                using FhirResponse<Communication> notice = await admin.UpdateAsync(new Communication
+            await RunAndCleanupAsync(
+                async () =>
                 {
-                    Id = NewId(),
-                    Status = EventStatus.Completed,
-                    Subject = new ResourceReference($"Patient/{alias.Id}"),
-                    Recipient = new List<ResourceReference> { new ResourceReference($"Patient/{patientA}") },
-                    Payload = new List<Communication.PayloadComponent>
+                    Patient alias = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient => patient.Name = new List<HumanName>
+                        {
+                            new HumanName { Use = HumanName.NameUse.Anonymous, Text = marker + "-alias" },
+                        });
+                    Patient bo = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient =>
+                        {
+                            patient.Name = new List<HumanName> { new HumanName { Text = marker + "-bo" } };
+                            patient.Link = SeeAlso(alias.Id);
+                        });
+                    using FhirResponse<Communication> notice = await admin.UpdateAsync(new Communication
                     {
-                        new Communication.PayloadComponent { Content = new FhirString(marker + "-notice") },
-                    },
-                });
-                created.Add(notice.Resource);
+                        Id = NewId(),
+                        Status = EventStatus.Completed,
+                        Subject = new ResourceReference($"Patient/{alias.Id}"),
+                        Recipient = new List<ResourceReference> { new ResourceReference($"Patient/{patientA}") },
+                        Payload = new List<Communication.PayloadComponent>
+                        {
+                            new Communication.PayloadComponent { Content = new FhirString(marker + "-notice") },
+                        },
+                    });
+                    created.Add(notice.Resource);
 
-                using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPatientA, "patient/*.read");
-                (HttpStatusCode boStatus, _) = await GetAsync(client, $"Patient/{bo.Id}");
-                (HttpStatusCode noticeStatus, string noticeBody) = await GetAsync(client, $"Communication/{notice.Resource.Id}");
-                Assert.Equal(HttpStatusCode.NotFound, boStatus);
-                Assert.Equal(HttpStatusCode.OK, noticeStatus);
-                Assert.Contains(marker + "-notice", noticeBody, StringComparison.Ordinal);
+                    using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPatientA, "patient/*.read");
+                    (HttpStatusCode boStatus, _) = await GetAsync(client, $"Patient/{bo.Id}");
+                    (HttpStatusCode noticeStatus, string noticeBody) = await GetAsync(client, $"Communication/{notice.Resource.Id}");
+                    Assert.Equal(HttpStatusCode.NotFound, boStatus);
+                    Assert.Equal(HttpStatusCode.OK, noticeStatus);
+                    Assert.Contains(marker + "-notice", noticeBody, StringComparison.Ordinal);
 
-                (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(
-                    client,
-                    $"Patient/{bo.Id}/$everything?_type=Communication");
-                Assert.Equal(HttpStatusCode.OK, everythingStatus);
-                AssertNotDisclosed(everythingBody, alias.Id, notice.Resource.Id, marker + "-notice", marker + "-alias");
-            }
-            finally
-            {
-                await CleanupAsync(admin, created);
-            }
+                    (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(
+                        client,
+                        $"Patient/{bo.Id}/$everything?_type=Communication");
+                    Assert.Equal(HttpStatusCode.OK, everythingStatus);
+                    AssertNotDisclosed(everythingBody, alias.Id, notice.Resource.Id, marker + "-notice", marker + "-alias");
+                },
+                admin,
+                created);
         }
 
         [Theory]
@@ -689,70 +687,69 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             string marker = NewMarker();
             string patientA = TestApplications.SmartPatientA.ClientId;
 
-            try
-            {
-                Patient secret = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient => patient.Name = new List<HumanName> { new HumanName { Text = marker + "-secret" } });
-                Patient refused = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient => patient.Link = SeeAlso(secret.Id));
-                string parentVersionId = refused.Meta.VersionId;
+            await RunAndCleanupAsync(
+                async () =>
+                {
+                    Patient secret = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient => patient.Name = new List<HumanName> { new HumanName { Text = marker + "-secret" } });
+                    Patient refused = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient => patient.Link = SeeAlso(secret.Id));
+                    string parentVersionId = refused.Meta.VersionId;
 
-                // The last phase must return something the caller can already see, or the server follows the link
-                // internally and never puts the target id in a client-visible token. Before R5 that phase is the
-                // Device revinclude. In R5 it is the non-date compartment search.
-                string baitId;
-                string scope;
-                int phase;
+                    // The last phase must return something the caller can already see, or the server follows the link
+                    // internally and never puts the target id in a client-visible token. Before R5 that phase is the
+                    // Device revinclude. In R5 it is the non-date compartment search.
+                    string baitId;
+                    string scope;
+                    int phase;
 #if Stu3 || R4 || R4B
-                var device = new Device { Id = NewId() }.AssignPatient(new ResourceReference($"Patient/{patientA}"));
-                using (FhirResponse<Device> deviceResponse = await admin.UpdateAsync(device))
-                {
-                    created.Add(deviceResponse.Resource);
-                    baitId = deviceResponse.Resource.Id;
-                }
+                    var device = new Device { Id = NewId() }.AssignPatient(new ResourceReference($"Patient/{patientA}"));
+                    using (FhirResponse<Device> deviceResponse = await admin.UpdateAsync(device))
+                    {
+                        created.Add(deviceResponse.Resource);
+                        baitId = deviceResponse.Resource.Id;
+                    }
 
-                scope = "patient/Device.read";
-                phase = 3;
+                    scope = "patient/Device.read";
+                    phase = 3;
 #else
-                using (FhirResponse<Communication> bait = await admin.UpdateAsync(new Communication
-                {
-                    Id = NewId(),
-                    Status = EventStatus.Completed,
-                    Recipient = new List<ResourceReference> { new ResourceReference($"Patient/{patientA}") },
-                }))
-                {
-                    created.Add(bait.Resource);
-                    baitId = bait.Resource.Id;
-                }
+                    using (FhirResponse<Communication> bait = await admin.UpdateAsync(new Communication
+                    {
+                        Id = NewId(),
+                        Status = EventStatus.Completed,
+                        Recipient = new List<ResourceReference> { new ResourceReference($"Patient/{patientA}") },
+                    }))
+                    {
+                        created.Add(bait.Resource);
+                        baitId = bait.Resource.Id;
+                    }
 
-                scope = "patient/*.read";
-                phase = 2;
+                    scope = "patient/*.read";
+                    phase = 2;
 #endif
-                if (deletedParent)
-                {
-                    await admin.DeleteAsync(refused);
-                }
+                    if (deletedParent)
+                    {
+                        await admin.DeleteAsync(refused);
+                    }
 
-                using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPatientA, scope);
-                (HttpStatusCode baitStatus, _) = await GetAsync(client, $"{(phase == 3 ? "Device" : "Communication")}/{baitId}");
-                Assert.Equal(HttpStatusCode.OK, baitStatus);
+                    using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPatientA, scope);
+                    (HttpStatusCode baitStatus, _) = await GetAsync(client, $"{(phase == 3 ? "Device" : "Communication")}/{baitId}");
+                    Assert.Equal(HttpStatusCode.OK, baitStatus);
 
-                string token = EncodeEverythingToken(phase, patientA, parentVersionId);
-                (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(
-                    client,
-                    $"Patient/{refused.Id}/$everything?ct={Uri.EscapeDataString(token)}");
-                Assert.Equal(HttpStatusCode.OK, everythingStatus);
-                AssertNotDisclosed(everythingBody, secret.Id, marker + "-secret");
-                Assert.DoesNotContain(baitId, everythingBody, StringComparison.Ordinal);
-            }
-            finally
-            {
-                await CleanupAsync(admin, created);
-            }
+                    string token = EncodeEverythingToken(phase, patientA, parentVersionId);
+                    (HttpStatusCode everythingStatus, string everythingBody) = await GetAsync(
+                        client,
+                        $"Patient/{refused.Id}/$everything?ct={Uri.EscapeDataString(token)}");
+                    Assert.Equal(HttpStatusCode.OK, everythingStatus);
+                    AssertNotDisclosed(everythingBody, secret.Id, marker + "-secret");
+                    Assert.DoesNotContain(baitId, everythingBody, StringComparison.Ordinal);
+                },
+                admin,
+                created);
         }
 
         [Fact]
@@ -765,51 +762,50 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             var created = new List<Resource>();
             string marker = NewMarker();
 
-            try
-            {
-                string practitioner = $"Practitioner/{TestApplications.SmartPractitionerA.ClientId}";
-                Patient linked = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient =>
-                    {
-                        patient.Name = new List<HumanName> { new HumanName { Text = marker + "-linked" } };
-                        patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
-                    });
-                Patient parent = await PutPatientAsync(
-                    admin,
-                    created,
-                    patient =>
-                    {
-                        patient.Name = new List<HumanName> { new HumanName { Text = marker + "-parent" } };
-                        patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
-                        patient.Link = SeeAlso(linked.Id);
-                    });
-
-                using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPractitionerA, "user/*.read");
-                var returnedPatientIds = new List<string>();
-                string url = $"Patient/{parent.Id}/$everything?_type=Patient";
-                for (int page = 0; page < 8 && !string.IsNullOrEmpty(url); page++)
+            await RunAndCleanupAsync(
+                async () =>
                 {
-                    (HttpStatusCode status, string body) = await GetAsync(client, url);
-                    Assert.Equal(HttpStatusCode.OK, status);
-                    Bundle bundle = new FhirJsonParser().Parse<Bundle>(body);
-                    returnedPatientIds.AddRange(
-                        bundle.Entry?
-                            .Select(entry => entry.Resource)
-                            .OfType<Patient>()
-                            .Select(patient => patient.Id)
-                        ?? Enumerable.Empty<string>());
-                    url = bundle.NextLink?.ToString();
-                }
+                    string practitioner = $"Practitioner/{TestApplications.SmartPractitionerA.ClientId}";
+                    Patient linked = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient =>
+                        {
+                            patient.Name = new List<HumanName> { new HumanName { Text = marker + "-linked" } };
+                            patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
+                        });
+                    Patient parent = await PutPatientAsync(
+                        admin,
+                        created,
+                        patient =>
+                        {
+                            patient.Name = new List<HumanName> { new HumanName { Text = marker + "-parent" } };
+                            patient.GeneralPractitioner = new List<ResourceReference> { new ResourceReference(practitioner) };
+                            patient.Link = SeeAlso(linked.Id);
+                        });
 
-                // The parent's link.other.reference also contains this id. Require the linked Patient entry.
-                Assert.Contains(linked.Id, returnedPatientIds);
-            }
-            finally
-            {
-                await CleanupAsync(admin, created);
-            }
+                    using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPractitionerA, "user/*.read");
+                    var returnedPatientIds = new List<string>();
+                    string url = $"Patient/{parent.Id}/$everything?_type=Patient";
+                    for (int page = 0; page < 8 && !string.IsNullOrEmpty(url); page++)
+                    {
+                        (HttpStatusCode status, string body) = await GetAsync(client, url);
+                        Assert.Equal(HttpStatusCode.OK, status);
+                        Bundle bundle = new FhirJsonParser().Parse<Bundle>(body);
+                        returnedPatientIds.AddRange(
+                            bundle.Entry?
+                                .Select(entry => entry.Resource)
+                                .OfType<Patient>()
+                                .Select(patient => patient.Id)
+                            ?? Enumerable.Empty<string>());
+                        url = bundle.NextLink?.ToString();
+                    }
+
+                    // The parent's link.other.reference also contains this id. Require the linked Patient entry.
+                    Assert.Contains(linked.Id, returnedPatientIds);
+                },
+                admin,
+                created);
         }
 
         private static async Task SeedDotSegmentObservationsAsync(TestFhirClient writer, List<Resource> resources)
@@ -963,17 +959,32 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
             return null;
         }
 
-        private static async Task CleanupAsync(TestFhirClient admin, List<Resource> created)
+        private static async Task RunAndCleanupAsync(Func<Task> test, TestFhirClient admin, List<Resource> created)
         {
-            for (int i = created.Count - 1; i >= 0; i--)
+            var failures = new List<Exception>();
+            Exception testFailure = await Record.ExceptionAsync(test);
+            if (testFailure != null)
             {
-                try
+                failures.Add(testFailure);
+            }
+
+            foreach (Resource resource in created.AsEnumerable().Reverse())
+            {
+                Exception cleanupFailure = await Record.ExceptionAsync(() => admin.HardDeleteAsync(resource));
+                if (cleanupFailure != null)
                 {
-                    await admin.HardDeleteAsync(created[i]);
+                    failures.Add(cleanupFailure);
                 }
-                catch (FhirClientException)
-                {
-                }
+            }
+
+            if (failures.Count == 1)
+            {
+                ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            }
+
+            if (failures.Count > 1)
+            {
+                throw new AggregateException("Test and/or resource cleanup failed.", failures);
             }
         }
 
