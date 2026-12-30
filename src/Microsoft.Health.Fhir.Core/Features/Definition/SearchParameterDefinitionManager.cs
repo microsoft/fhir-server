@@ -48,6 +48,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
         private readonly IScopeProvider<ISearchParameterStatusDataStore> _searchParameterStatusDataStoreFactory;
         private readonly IScopeProvider<IFhirDataStore> _fhirDataStoreFactory;
         private readonly ILogger _logger;
+        private readonly SearchParameterInfo _resourceTypeSearchParameter = SearchParameterInfo.CreateResourceTypeSearchParameter();
 
         private bool _initialized = false;
 
@@ -59,7 +60,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             IScopeProvider<ISearchParameterStatusDataStore> searchParameterStatusDataStoreFactory,
             IScopeProvider<IFhirDataStore> fhirDataStoreFactory,
             ILogger<SearchParameterDefinitionManager> logger,
-            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration)
+            IOptions<CoreFeatureConfiguration> coreFeatureConfiguration,
+            BuiltInSearchParameterCache builtInSearchParameterCache)
         {
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             EnsureArg.IsNotNull(mediator, nameof(mediator));
@@ -69,6 +71,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             EnsureArg.IsNotNull(fhirDataStoreFactory, nameof(fhirDataStoreFactory));
             EnsureArg.IsNotNull(logger, nameof(logger));
             EnsureArg.IsNotNull(coreFeatureConfiguration, nameof(coreFeatureConfiguration));
+            EnsureArg.IsNotNull(builtInSearchParameterCache, nameof(builtInSearchParameterCache));
 
             _modelInfoProvider = modelInfoProvider;
             _mediator = mediator;
@@ -81,16 +84,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             _fhirDataStoreFactory = fhirDataStoreFactory;
             _logger = logger;
 
-            var bundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters("search-parameters.json", _modelInfoProvider);
-            var msBundle = SearchParameterDefinitionBuilder.ReadEmbeddedSearchParameters("ms-search-parameters.json", _modelInfoProvider);
-
-            var searchParamResources = bundle.Entries.Select(e => e.Resource).ToList();
-            searchParamResources.AddRange(msBundle.Entries.Select(e => e.Resource));
-
+            // The built-in values are shared; the search parameter objects built from them are not, as they hold this database's statuses.
             SearchParameterDefinitionBuilder.Build(
-                searchParamResources,
+                builtInSearchParameterCache.Get(),
                 UrlLookup,
                 TypeLookup,
+                _resourceTypeSearchParameter,
                 _modelInfoProvider,
                 _searchParameterComparer,
                 _logger,
@@ -255,6 +254,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 searchParameters,
                 UrlLookup,
                 TypeLookup,
+                _resourceTypeSearchParameter,
                 _modelInfoProvider,
                 _searchParameterComparer,
                 _logger);
@@ -389,7 +389,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                 var searchOptions = new SearchOptions();
                 searchOptions.Sort = new List<(SearchParameterInfo, SortOrder)>();
                 searchOptions.UnsupportedSearchParams = new List<Tuple<string, string>>();
-                searchOptions.Expression = Expression.SearchParameter(SearchParameterInfo.ResourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
+                searchOptions.Expression = Expression.SearchParameter(_resourceTypeSearchParameter, Expression.StringEquals(FieldName.TokenCode, null, KnownResourceTypes.SearchParameter, false));
                 searchOptions.MaxItemCount = 10;
                 searchOptions.ResourceVersionTypes = ResourceVersionType.Latest;
                 if (continuationToken != null)
@@ -410,6 +410,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
                                 new List<ITypedElement>() { searchParam },
                                 UrlLookup,
                                 TypeLookup,
+                                _resourceTypeSearchParameter,
                                 _modelInfoProvider,
                                 _searchParameterComparer,
                                 _logger);

@@ -9,11 +9,9 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using EnsureThat;
-using Hl7.Fhir.ElementModel;
 using Hl7.Fhir.Utility;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Definition.BundleWrappers;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Registry;
 using Microsoft.Health.Fhir.ValueSets;
@@ -23,7 +21,11 @@ namespace Microsoft.Health.Fhir.Core.Models
     [DebuggerDisplay("{Name}, Type: {Type}")]
     public class SearchParameterInfo : IEquatable<SearchParameterInfo>
     {
-        public static readonly SearchParameterInfo ResourceTypeSearchParameter = new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType, SearchParamType.Token, SearchParameterNames.ResourceTypeUri, null, "Resource.type().name", null);
+        /// <summary>
+        /// A <c>_type</c> search parameter for building search expressions. It isn't registered in any
+        /// <see cref="SearchParameterDefinitionManager"/>, as each one has its own (see <see cref="CreateResourceTypeSearchParameter"/>), so no status is set on it.
+        /// </summary>
+        public static readonly SearchParameterInfo ResourceTypeSearchParameter = CreateResourceTypeSearchParameter();
 
         public SearchParameterInfo(
             string name,
@@ -56,21 +58,24 @@ namespace Microsoft.Health.Fhir.Core.Models
         }
 
         internal SearchParameterInfo(SearchParameterWrapper wrapper)
+            : this(SearchParameterDefinition.Create(wrapper))
         {
-            var components = wrapper.Component
-                .Select(x => new SearchParameterComponentInfo(
-                    new Uri(GetComponentDefinition(x)),
-                    x.Scalar("expression")?.ToString()))
+        }
+
+        internal SearchParameterInfo(SearchParameterDefinition definition)
+        {
+            var components = definition.Component
+                .Select(x => new SearchParameterComponentInfo(new Uri(x.Definition), x.Expression))
                 .ToArray();
 
-            SearchParamType searchParamType = EnumUtility.ParseLiteral<SearchParamType>(wrapper.Type)
+            SearchParamType searchParamType = EnumUtility.ParseLiteral<SearchParamType>(definition.Type)
                 .GetValueOrDefault();
 
-            Name = wrapper.Name;
-            Code = wrapper.Code;
+            Name = definition.Name;
+            Code = definition.Code;
             Type = searchParamType;
-            Url = new Uri(wrapper.Url);
-            IsLegacyVectorParameter = Type == SearchParamType.Special && wrapper.HasVectorSearchConfig;
+            Url = new Uri(definition.Url);
+            IsLegacyVectorParameter = Type == SearchParamType.Special && definition.HasVectorSearchConfig;
             if (IsLegacyVectorParameter)
             {
                 // A definition can be visible between materialization and applying its persisted status.
@@ -78,22 +83,15 @@ namespace Microsoft.Health.Fhir.Core.Models
                 IsSearchable = false;
             }
 
-            Expression = wrapper.Expression;
-            Description = wrapper.Description;
+            Expression = definition.Expression;
+            Description = definition.Description;
             Component = components;
-            TargetResourceTypes = wrapper.Target;
-            BaseResourceTypes = wrapper.Base;
-
-            string GetComponentDefinition(ITypedElement component)
-            {
-                // In Stu3 the Url is under 'definition.reference'
-                return component.Scalar("definition.reference")?.ToString() ??
-                   component.Scalar("definition")?.ToString();
-            }
+            TargetResourceTypes = definition.Target;
+            BaseResourceTypes = definition.Base;
         }
 
-        internal SearchParameterInfo(SearchParameterWrapper wrapper, IModelInfoProvider modelInfoProvider)
-            : this(wrapper)
+        internal SearchParameterInfo(SearchParameterDefinition definition, IModelInfoProvider modelInfoProvider)
+            : this(definition)
         {
             EnsureArg.IsNotNull(modelInfoProvider, nameof(modelInfoProvider));
             TemporalType = SearchParameterTemporalTypeClassifier.Classify(this, modelInfoProvider);
@@ -160,6 +158,20 @@ namespace Microsoft.Health.Fhir.Core.Models
         /// Returns true if this parameter is defined by the FHIR specification (out-of-the-box) and should not be modified or deleted by users
         /// </summary>
         public bool IsSystemDefined { get; set; }
+
+        /// <summary>
+        /// Creates the <c>_type</c> search parameter, which the built-in definition files lack or define with another type.
+        /// </summary>
+        /// <remarks>
+        /// It's always system-defined, so <see cref="SearchParameterStatusManager"/> never makes it unsearchable (which would
+        /// throw <c>SearchParameterNotSupportedException</c> in background tasks that have no HTTP request context).
+        /// </remarks>
+        /// <returns>A new <c>_type</c> search parameter.</returns>
+        internal static SearchParameterInfo CreateResourceTypeSearchParameter() =>
+            new(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType, SearchParamType.Token, SearchParameterNames.ResourceTypeUri, null, "Resource.type().name", null)
+            {
+                IsSystemDefined = true,
+            };
 
         internal SearchParameterStatus GetEffectiveStatus(SearchParameterStatus storedStatus) =>
             IsLegacyVectorParameter && storedStatus is SearchParameterStatus.Supported or SearchParameterStatus.Enabled

@@ -647,7 +647,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                Options.Create(new CoreFeatureConfiguration()));
+                Options.Create(new CoreFeatureConfiguration()),
+                TestBuiltInSearchParameterCache.Create(modelInfoProvider));
             FilebasedSearchParameterStatusDataStore statusStore = new FilebasedSearchParameterStatusDataStore(defManager, modelInfoProvider);
 
             var securityConfiguration = new SecurityConfiguration { PrincipalClaims = { "oid" } };

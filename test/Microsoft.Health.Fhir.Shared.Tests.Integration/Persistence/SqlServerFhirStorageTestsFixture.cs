@@ -204,7 +204,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 statusDataStore.CreateMockScopeProvider(),
                 fhirDataStore.CreateMockScopeProvider(),
                 NullLogger<SearchParameterDefinitionManager>.Instance,
-                _options);
+                _options,
+                TestBuiltInSearchParameterCache.Create(ModelInfoProvider.Instance));
 
             _filebasedSearchParameterStatusDataStore = new FilebasedSearchParameterStatusDataStore(_searchParameterDefinitionManager, ModelInfoProvider.Instance);
 

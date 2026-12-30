@@ -81,8 +81,9 @@ Caches are loaded at startup and refreshed in the background, so most reads are 
 - **When:** App startup.
 - **Refresh:** Never. Spec parameters are treated as always enabled for every partition, so they need no per-partition status or reindex. Today each database also stores a status for every spec parameter (new ones start as `Supported` until reindex); that per-database status stops being used.
 - **Used by:** Search, indexing, sorting, capability statement.
-- **Code:** `SearchParameterDefinitionManager` (Core).
-- **Refactor effort:** Medium – today all search parameters live in the same dictionaries, and statuses are stored on the shared objects. Spec parameters need to be split out.
+- **Code:** `BuiltInSearchParameterCache : GlobalCache<IReadOnlyList<SearchParameterDefinition>>` (Core) holds compact, immutable values (URL, code, type, expression, base, targets, components, ...) read from the embedded `search-parameters.json` and `ms-search-parameters.json` files; both are the same for every partition. Registered as a required cache, so the files are parsed once while the app starts and the parse trees are freed after loading (retained memory: about 23 MB before, under 2 MB now, for R4 and R5). `SearchParameterDefinitionManager` builds its search parameters from these values, through the same code as custom search parameters.
+- **Not moved yet:** Each `SearchParameterDefinitionManager` still builds its own `SearchParameterInfo` objects, including its own `_type`, from the shared values, because they hold per-database state (status, searchable, supported, sort status). Sharing the built spec parameters waits for the per-partition search parameter cache (#5).
+- **Refactor effort:** Medium – the values read from the files are shared; the built search parameters still live in the same dictionaries as custom ones, with statuses stored on the objects. Spec parameters need to be split out.
 
 ### 2. Built-in reference data
 - **What it does:** Compartment definitions, resource path to code system map, compiled FHIRPath expressions, FHIR spec package used by the validator.

@@ -1662,7 +1662,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
                     statusDataStore.CreateMockScopeProvider(),
                     fhirDataStore.CreateMockScopeProvider(),
                     logger,
-                    Options.Create(new CoreFeatureConfiguration()));
+                    Options.Create(new CoreFeatureConfiguration()),
+                    TestBuiltInSearchParameterCache.Create(modelInfoProvider));
             }
 
             public ISearchParameterDefinitionManager SearchParameterDefinitionManager { get; }
