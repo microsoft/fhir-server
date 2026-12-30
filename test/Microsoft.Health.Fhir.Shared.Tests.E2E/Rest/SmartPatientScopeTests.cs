@@ -787,17 +787,24 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
                     });
 
                 using HttpClient client = await CreateSmartClientAsync(TestApplications.SmartPractitionerA, "user/*.read");
-                var seen = new StringBuilder();
+                var returnedPatientIds = new List<string>();
                 string url = $"Patient/{parent.Id}/$everything?_type=Patient";
                 for (int page = 0; page < 8 && !string.IsNullOrEmpty(url); page++)
                 {
                     (HttpStatusCode status, string body) = await GetAsync(client, url);
                     Assert.Equal(HttpStatusCode.OK, status);
-                    seen.Append(body);
-                    url = new FhirJsonParser().Parse<Bundle>(body).NextLink?.ToString();
+                    Bundle bundle = new FhirJsonParser().Parse<Bundle>(body);
+                    returnedPatientIds.AddRange(
+                        bundle.Entry?
+                            .Select(entry => entry.Resource)
+                            .OfType<Patient>()
+                            .Select(patient => patient.Id)
+                        ?? Enumerable.Empty<string>());
+                    url = bundle.NextLink?.ToString();
                 }
 
-                Assert.Contains(linked.Id, seen.ToString(), StringComparison.Ordinal);
+                // The parent's link.other.reference also contains this id. Require the linked Patient entry.
+                Assert.Contains(linked.Id, returnedPatientIds);
             }
             finally
             {
