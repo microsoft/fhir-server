@@ -516,6 +516,16 @@ namespace Microsoft.Health.Fhir.Api.UnitTests.Features.Smart
             await AssertScopeThrowsBadRequest(scopes);
         }
 
+        [Fact]
+        public async Task GivenSmartScopeThatTimesOutDuringMatchEnumeration_WhenInvoked_ThenBadRequestIsReturned()
+        {
+            // A long whitespace run makes each candidate start position re-scan the rest of the input, so the
+            // regex exceeds its match timeout while the lazily evaluated MatchCollection is being enumerated.
+            string scopes = "patient/Observation.read" + new string(' ', 200_000) + "x";
+
+            await AssertScopeThrowsBadRequest(scopes);
+        }
+
         private async Task AssertScopeThrowsBadRequest(string scopes)
         {
             HttpContext httpContext = new DefaultHttpContext();

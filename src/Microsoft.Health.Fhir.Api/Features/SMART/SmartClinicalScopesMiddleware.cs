@@ -359,7 +359,11 @@ namespace Microsoft.Health.Fhir.Api.Features.Smart
                     MatchCollection matches;
                     try
                     {
+                        // MatchCollection is evaluated lazily; reading Count runs the regex over the whole input
+                        // here so a RegexMatchTimeoutException is handled below instead of escaping from the
+                        // foreach loop as an unhandled 500.
                         matches = ClinicalScopeRegEx.Matches(scopeClaims);
+                        _ = matches.Count;
                     }
                     catch (RegexMatchTimeoutException ex)
                     {
