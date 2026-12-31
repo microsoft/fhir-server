@@ -22,46 +22,35 @@ steps:
       & dotnet pack $(Build.SourcesDirectory) --output $(Build.ArtifactStagingDirectory)/nupkgs --no-build --configuration=Release -p:PackageVersion=$(nuGetVersion)
     name: PackNugets
 
-  # Publish artifacts
-  - task: PublishBuildArtifacts@1
-    displayName: 'publish web artifacts'
-    inputs:
-      pathToPublish: '$(build.artifactStagingDirectory)/web'
-      artifactName: 'deploy'
-      artifactType: 'container'
+  - bash: |
+      set -euo pipefail
+      deploy="$AGENT_TEMPDIRECTORY/deploy-$SYSTEM_JOBID"
+      cp -a "$BUILD_ARTIFACTSTAGINGDIRECTORY/web/." "$deploy/"
+      cp -a "$BUILD_SOURCESDIRECTORY/samples/." "$deploy/"
+      cp -a "$BUILD_SOURCESDIRECTORY/testauthenvironment.json" "$BUILD_SOURCESDIRECTORY/global.json" "$deploy/"
+      cp -a "$BUILD_SOURCESDIRECTORY/test/Configuration/." "$deploy/"
+      cp -a "$BUILD_SOURCESDIRECTORY/release/." "$deploy/"
+
+      curl --fail --location --silent --show-error --retry 3 \
+        --output "$AGENT_TEMPDIRECTORY/sbom-tool" \
+        https://github.com/microsoft/sbom-tool/releases/download/v4.1.5/sbom-tool-linux-x64
+      echo "bf5d4f99bc98c119d549d08fc02ae92598a7a42772f17317c01031a92632e05b  $AGENT_TEMPDIRECTORY/sbom-tool" | sha256sum --check
+      chmod +x "$AGENT_TEMPDIRECTORY/sbom-tool"
+      "$AGENT_TEMPDIRECTORY/sbom-tool" generate \
+        -b "$deploy" \
+        -bc "$BUILD_SOURCESDIRECTORY" \
+        -pn "Microsoft FHIR Server" \
+        -pv "$PACKAGE_VERSION" \
+        -ps "Microsoft" \
+        -nsb "https://github.com/microsoft/fhir-server"
+    displayName: 'Stage deploy artifacts and generate SBOM'
+    env:
+      PACKAGE_VERSION: $(majorMinorPatch)
 
   - task: PublishBuildArtifacts@1
-    displayName: 'publish samples'
+    displayName: 'Publish deploy artifacts'
     inputs:
-      pathToPublish: './samples/'
-      artifactName: 'deploy'
-      artifactType: 'container'
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'publish testauthenvironment.json'
-    inputs:
-      pathToPublish: './testauthenvironment.json'
-      artifactName: 'deploy'
-      artifactType: 'container'
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'publish global.json'
-    inputs:
-      pathToPublish: './global.json'
-      artifactName: 'deploy'
-      artifactType: 'container'
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'publish test configuration jsons'
-    inputs:
-      pathToPublish: './test/Configuration/'
-      artifactName: 'deploy'
-      artifactType: 'container'
-
-  - task: PublishBuildArtifacts@1
-    displayName: 'publish release directory'
-    inputs:
-      pathToPublish: './release/'
+      pathToPublish: '$(Agent.TempDirectory)/deploy-$(System.JobId)'
       artifactName: 'deploy'
       artifactType: 'container'
 
