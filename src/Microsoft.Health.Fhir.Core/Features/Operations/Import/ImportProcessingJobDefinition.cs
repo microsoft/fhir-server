@@ -17,6 +17,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Import
         public string ResourceLocation { get; set; }
 
         /// <summary>
+        /// ETag of the input file supplied by the caller and verified by the orchestrator.
+        /// When set, the input file is read only if its ETag still matches, so content cannot change between validation and processing.
+        /// </summary>
+        public string Etag { get; set; }
+
+        /// <summary>
         /// Offset to read input blob/file from
         /// </summary>
         public long Offset { get; set; }

@@ -196,16 +196,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 }
 
                 Dictionary<string, object> properties = await _integrationDataStoreClient.GetPropertiesAsync(input.Url, cancellationToken);
-                if (!string.IsNullOrEmpty(input.Etag))
-                {
-                    if (!input.Etag.Equals(properties[IntegrationDataStoreClientConstants.BlobPropertyETag]))
-                    {
-                        var errorMessage = string.Format("Input file Etag not match. {0}", input.Url);
-                        var errorResult = new ImportJobErrorResult { ErrorMessage = errorMessage, HttpStatusCode = HttpStatusCode.BadRequest };
-                        throw new JobExecutionException(errorMessage, errorResult, true);
-                    }
-                }
+                EnsureEtagMatches(input, properties);
             });
+        }
+
+        private static void EnsureEtagMatches(InputResource input, Dictionary<string, object> properties)
+        {
+            if (!string.IsNullOrEmpty(input.Etag) && !input.Etag.Equals(properties[IntegrationDataStoreClientConstants.BlobPropertyETag]))
+            {
+                var errorMessage = string.Format("Input file Etag not match. {0}", input.Url);
+                var errorResult = new ImportJobErrorResult { ErrorMessage = errorMessage, HttpStatusCode = HttpStatusCode.BadRequest };
+                throw new JobExecutionException(errorMessage, errorResult, true);
+            }
         }
 
         internal static async Task SendNotification<T>(JobStatus status, JobInfo info, long succeeded, long failed, long bytes, ImportMode importMode, FhirRequestContext context, ILogger<T> logger, IAuditLogger auditLogger, IMediator mediator)
@@ -283,7 +285,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // split blobs by size
                 await Parallel.ForEachAsync(coordDefinition.Input, new ParallelOptions { MaxDegreeOfParallelism = 16 }, async (input, cancel) =>
                 {
-                    var blobLength = (long)(await _integrationDataStoreClient.GetPropertiesAsync(input.Url, cancellationToken))[IntegrationDataStoreClientConstants.BlobPropertyLength];
+                    // Re-check the ETag so the length used for splitting belongs to the validated version of the blob.
+                    Dictionary<string, object> properties = await _integrationDataStoreClient.GetPropertiesAsync(input.Url, cancellationToken);
+                    EnsureEtagMatches(input, properties);
+                    var blobLength = (long)properties[IntegrationDataStoreClientConstants.BlobPropertyLength];
                     result.TotalBytes += blobLength;
 
                     foreach (var offset in GetOffsets(blobLength, bytesToRead))
@@ -328,6 +333,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 {
                     TypeId = (int)JobType.ImportProcessing,
                     ResourceLocation = input.Url.ToString(),
+                    Etag = string.IsNullOrEmpty(input.Etag) ? null : input.Etag,
                     Offset = input.Offset,
                     BytesToRead = input.BytesToRead,
                     UriString = coordDefinition.RequestUri.ToString(),

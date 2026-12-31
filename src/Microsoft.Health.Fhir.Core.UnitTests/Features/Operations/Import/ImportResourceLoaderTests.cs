@@ -1,4 +1,4 @@
-﻿// -------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
@@ -37,15 +37,30 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             var failure = new InvalidOperationException("open failed");
             var client = Substitute.For<IIntegrationDataStoreClient>();
             client.TryAcquireLeaseAsync(uri, Arg.Any<string>(), CancellationToken.None).Returns("lease-id");
-            client.DownloadResourceAsync(uri, 5, CancellationToken.None).Returns(Task.FromException<Stream>(failure));
+            client.DownloadResourceAsync(uri, 5, null, CancellationToken.None).Returns(Task.FromException<Stream>(failure));
             var loader = new ImportResourceLoader(client, Substitute.For<IImportResourceParser>(), Substitute.For<IImportErrorSerializer>(), NullLogger<ImportResourceLoader>.Instance);
 
-            (Channel<ImportResource> channel, Task loadTask) = loader.LoadResources(uri.ToString(), 5, 100, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> channel, Task loadTask) = loader.LoadResources(uri.ToString(), null, 5, 100, null, ImportMode.InitialLoad, CancellationToken.None);
             var actual = await Assert.ThrowsAsync<InvalidOperationException>(() => loadTask);
 
             Assert.Same(failure, actual);
             await client.Received(1).TryReleaseLeaseAsync(uri, "lease-id", CancellationToken.None);
             Assert.True(channel.Reader.Completion.IsCompletedSuccessfully);
+        }
+
+        [Fact]
+        public async Task GivenEtag_WhenLoadingResources_ThenEtagIsPassedToDownload()
+        {
+            var uri = new Uri("https://example.com/container/blob");
+            const string etag = "\"0x8DC0000000000001\"";
+            var client = Substitute.For<IIntegrationDataStoreClient>();
+            client.DownloadResourceAsync(uri, 0, etag, CancellationToken.None).Returns(Task.FromResult<Stream>(new MemoryStream()));
+            var loader = new ImportResourceLoader(client, Substitute.For<IImportResourceParser>(), Substitute.For<IImportErrorSerializer>(), NullLogger<ImportResourceLoader>.Instance);
+
+            (Channel<ImportResource> _, Task loadTask) = loader.LoadResources(uri.ToString(), etag, 0, 100, null, ImportMode.InitialLoad, CancellationToken.None);
+            await loadTask;
+
+            await client.Received(1).DownloadResourceAsync(uri, 0, etag, CancellationToken.None);
         }
 
         [Fact]
@@ -72,7 +87,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = 0;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -92,7 +107,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
 
             var loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
 
             int errorCount = 0;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
@@ -118,7 +133,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = 0;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -140,7 +155,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             Func<long, long> idGenerator = (i) => i;
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, "DummyType", ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, 0, (int)1e9, "DummyType", ImportMode.InitialLoad, CancellationToken.None);
 
             int errorCount = 0;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
@@ -166,7 +181,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = 0;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -201,7 +216,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             Func<long, long> idGenerator = (i) => i;
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
 
             int errorCount = 0;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
@@ -233,7 +248,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             ManualResetEvent resetEvent2 = new ManualResetEvent(false);
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -258,7 +273,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
             CancellationTokenSource cancellationTokenSource = new CancellationTokenSource();
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, null, ImportMode.InitialLoad, cancellationTokenSource.Token);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, 0, (int)1e9, null, ImportMode.InitialLoad, cancellationTokenSource.Token);
 
             resetEvent1.WaitOne();
             cancellationTokenSource.Cancel();
@@ -316,7 +331,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = startIndex == 0 ? 0 : startIndex - 1;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -328,7 +343,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
             // should be 120 bytes
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", startIndex, bytesToLoad, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, startIndex, bytesToLoad, null, ImportMode.InitialLoad, CancellationToken.None);
 
             long actualResourceCount = 0;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
@@ -380,7 +395,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = startIndex == 0 ? 0 : startIndex - 1;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -392,7 +407,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
             // should be 120 bytes
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", startIndex, bytesToLoad, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, startIndex, bytesToLoad, null, ImportMode.InitialLoad, CancellationToken.None);
 
             long actualResourceCount = 0;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())
@@ -422,7 +437,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
             stream.Position = 0;
 
             IIntegrationDataStoreClient integrationDataStoreClient = Substitute.For<IIntegrationDataStoreClient>();
-            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
+            integrationDataStoreClient.DownloadResourceAsync(Arg.Any<Uri>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(stream);
             integrationDataStoreClient.TryAcquireLeaseAsync(Arg.Any<Uri>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ReturnsForAnyArgs(string.Empty);
 
             IImportResourceParser importResourceParser = Substitute.For<IImportResourceParser>();
@@ -450,7 +465,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Import
 
             ImportResourceLoader loader = new ImportResourceLoader(integrationDataStoreClient, importResourceParser, serializer, NullLogger<ImportResourceLoader>.Instance);
 
-            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
+            (Channel<ImportResource> outputChannel, Task importTask) = loader.LoadResources("http://dummy", null, 0, (int)1e9, null, ImportMode.InitialLoad, CancellationToken.None);
 
             long currentIndex = startIndex;
             await foreach (ImportResource resource in outputChannel.Reader.ReadAllAsync())

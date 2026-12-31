@@ -341,6 +341,58 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             }
         }
 
+        [Fact]
+        public async Task GivenSuppliedEtag_WhenOrchestratorEnqueuesProcessingJobs_ThenEtagIsPinnedInDefinitions()
+        {
+            // Arrange
+            const string etag = "\"0x8DC0000000000001\"";
+            var client = Substitute.For<IIntegrationDataStoreClient>();
+            client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyETag] = etag, [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L });
+            string[] enqueued = null;
+            var queue = Substitute.For<IQueueClient>();
+            queue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns<Task<IReadOnlyList<JobInfo>>>(call =>
+                {
+                    enqueued = call.ArgAt<string[]>(1);
+                    throw new InvalidOperationException("stop after enqueue");
+                });
+            var input = CreateInput();
+            input.Input[0].Etag = etag;
+            var job = CreateOrchestratorJob(client, queue);
+
+            // Act
+            await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(new JobInfo { Definition = JsonConvert.SerializeObject(input) }, CancellationToken.None));
+
+            // Assert
+            Assert.NotNull(enqueued);
+            Assert.All(enqueued, definition => Assert.Equal(etag, JsonConvert.DeserializeObject<ImportProcessingJobDefinition>(definition).Etag));
+        }
+
+        [Fact]
+        public async Task GivenBlobModifiedAfterValidation_WhenOrchestratorSplitsInput_ThenJobFailsWithBadRequestAndNothingIsEnqueued()
+        {
+            // Arrange
+            const string etag = "\"0x8DC0000000000001\"";
+            var client = Substitute.For<IIntegrationDataStoreClient>();
+            client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(
+                    new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyETag] = etag, [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L },
+                    new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyETag] = "\"0x8DC0000000000002\"", [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L });
+            var queue = Substitute.For<IQueueClient>();
+            var input = CreateInput();
+            input.Input[0].Etag = etag;
+            var job = CreateOrchestratorJob(client, queue);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(new JobInfo { Definition = JsonConvert.SerializeObject(input) }, CancellationToken.None));
+
+            // Assert
+            Assert.True(exception.IsCustomerCaused);
+            Assert.Equal(HttpStatusCode.BadRequest, Assert.IsType<ImportJobErrorResult>(exception.Error).HttpStatusCode);
+            await queue.DidNotReceive().EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        }
+
         private static ImportOrchestratorJobDefinition CreateInput()
         {
             return new ImportOrchestratorJobDefinition

@@ -34,6 +34,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
     public class ImportProcessingJob : IJob
     {
         internal const string DefaultCallerAgent = "Microsoft.Health.Fhir.Server";
+        internal const string InputFileModifiedErrorMessage = "Input file was modified after the import request was validated. Import processing operation failed.";
         internal const string SurrogateIdsErrorMessage = "Unable to generate internal IDs. If the lastUpdated meta element is provided as input, reduce the number of resources with the same up to millisecond lastUpdated below 10,000.";
 
         private readonly IMediator _mediator;
@@ -115,7 +116,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 // This design was driven from assumption that worker/processing job deals with entire large file.
                 // This is not true anymore, as worker deals with just small portion of file accessing it by offset.
                 // We should just open reader and walk through all needed records in a single thread.
-                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken);
+                (Channel<ImportResource> importResourceChannel, Task loadTask) = _importResourceLoader.LoadResources(definition.ResourceLocation, definition.Etag, definition.Offset, definition.BytesToRead, definition.ResourceType, definition.ImportMode, cancellationToken);
 
                 // Import to data store
                 var importProgress = await _importer.Import(importResourceChannel, importErrorStore, definition.ImportMode, definition.AllowNegativeVersions, definition.EventualConsistency, cancellationToken);
@@ -154,6 +155,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Operations.Import
                 {
                     _logger.LogJobInformation(ex, jobInfo, "Input file deleted, renamed, or moved during job. Import processing operation failed.");
                     var error = new ImportJobErrorResult() { ErrorMessage = "Input file deleted, renamed, or moved during job. Import processing operation failed.", HttpStatusCode = HttpStatusCode.BadRequest };
+                    throw new JobExecutionException(ex.Message, error, ex, true);
+                }
+                catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.PreconditionFailed)
+                {
+                    _logger.LogJobInformation(ex, jobInfo, "Input file was modified after its ETag was validated. Import processing operation failed.");
+                    var error = new ImportJobErrorResult() { ErrorMessage = InputFileModifiedErrorMessage, HttpStatusCode = HttpStatusCode.BadRequest };
                     throw new JobExecutionException(ex.Message, error, ex, true);
                 }
                 catch (IntegrationDataStoreException ex)

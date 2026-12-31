@@ -21,9 +21,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations
         /// </summary>
         /// <param name="resourceUri">Resource URI</param>
         /// <param name="startOffset">Start offset in the file</param>
+        /// <param name="etag">Expected ETag of the resource; when set, reads fail with HTTP 412 if the resource has changed. Null or empty to read without a condition.</param>
         /// <param name="cancellationToken">Cancellation Token</param>
         /// <returns>A stream owned by the caller.</returns>
-        public Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, CancellationToken cancellationToken);
+        public Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, string etag, CancellationToken cancellationToken);
 
         /// <summary>
         /// Prepare for new resource

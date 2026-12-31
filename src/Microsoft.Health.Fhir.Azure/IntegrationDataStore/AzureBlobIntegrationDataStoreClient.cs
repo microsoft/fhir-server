@@ -44,7 +44,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             _logger = logger;
         }
 
-        public async Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, CancellationToken cancellationToken)
+        public async Task<Stream> DownloadResourceAsync(Uri resourceUri, long startOffset, string etag, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNull(resourceUri, nameof(resourceUri));
 
@@ -55,7 +55,11 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
             cancellationToken.ThrowIfCancellationRequested();
             BlobClient client = await _integrationDataStoreClientInitializer.GetAuthorizedBlobClientAsync(resourceUri);
-            var options = new BlobOpenReadOptions(allowModifications: true) { Position = startOffset };
+
+            // With an ETag, every ranged read carries If-Match, so the read fails with 412 instead of returning content from a different blob version.
+            var options = string.IsNullOrEmpty(etag)
+                ? new BlobOpenReadOptions(allowModifications: true) { Position = startOffset }
+                : new BlobOpenReadOptions(allowModifications: false) { Position = startOffset, Conditions = new BlobRequestConditions { IfMatch = new ETag(etag) } };
             return await client.OpenReadAsync(options, cancellationToken);
         }
 
