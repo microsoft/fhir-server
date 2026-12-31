@@ -229,30 +229,32 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest
 
         [Fact]
         [Trait(Traits.Priority, Priority.One)]
-        public async Task GivenPatientWithSeeAlsoLinkRemovedMidOperation_WhenRunningPatientEverything_ThenPatientEverythingShouldRunOnLink()
+        public async Task GivenPatientWithSeeAlsoLinkRemovedMidOperation_WhenRunningPatientEverything_ThenRemovedLinkIsNotFollowed()
         {
             string searchUrl = $"Patient/{Fixture.PatientWithSeeAlsoLinkToRemove.Id}/$everything";
 
             FhirResponse<Bundle> firstBundle = await Client.SearchAsync(searchUrl);
             ValidateBundle(firstBundle, Fixture.PatientWithSeeAlsoLinkToRemove);
 
-            // Remove the "seealso" link from the patient after the first $everything API call has been completed.
+            // The link is removed from the current version. Later pages must not follow a historical version.
             Fixture.PatientWithSeeAlsoLinkToRemove.Link.Clear();
             await Fixture.UpdatePatient(Fixture.PatientWithSeeAlsoLinkToRemove);
 
-            var nextLink = firstBundle.Resource.NextLink.ToString();
-            FhirResponse<Bundle> secondBundle = await Client.SearchAsync(nextLink);
+            string removedPatientId = Fixture.PatientReferencedByRemovedSeeAlsoLink.Id;
+            Assert.NotNull(firstBundle.Resource.NextLink);
+            FhirResponse<Bundle> secondBundle = await Client.SearchAsync(firstBundle.Resource.NextLink.ToString());
             ValidateBundle(secondBundle, Fixture.ObservationOfPatientWithSeeAlsoLinkToRemove);
+            Assert.DoesNotContain(secondBundle.Resource.Entry, entry => entry.Resource?.Id == removedPatientId);
 
-            // Subsequent $everything API calls use the version of the patient passed in on the first API call.
-            // The update to remove the "seealso" link is not recognized.
-            nextLink = secondBundle.Resource.NextLink.ToString();
-            FhirResponse<Bundle> thirdBundle = await Client.SearchAsync(nextLink);
-            ValidateBundle(thirdBundle, Fixture.PatientReferencedByRemovedSeeAlsoLink);
-
-            nextLink = thirdBundle.Resource.NextLink.ToString();
-            FhirResponse<Bundle> fourthBundle = await Client.SearchAsync(nextLink);
-            Assert.Empty(fourthBundle.Resource.Entry);
+            string nextLink = secondBundle.Resource.NextLink?.ToString();
+            int pages = 0;
+            while (nextLink != null)
+            {
+                FhirResponse<Bundle> bundle = await Client.SearchAsync(nextLink);
+                Assert.DoesNotContain(bundle.Resource.Entry, entry => entry.Resource?.Id == removedPatientId);
+                nextLink = bundle.Resource.NextLink?.ToString();
+                Assert.True(++pages <= 5, "Paging did not terminate after the seealso link was removed.");
+            }
         }
 
         [Fact]

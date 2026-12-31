@@ -419,6 +419,140 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
             Assert.Null(actualResult.ContinuationToken);
         }
 
+        [Fact]
+        public async Task GivenParentCannotBeRead_WhenTokenNamesSeeAlsoLink_ThenLinkIsNotFollowed()
+        {
+            var searchOptions = new SearchOptions();
+            StubSearch(searchOptions, new SearchResult(Enumerable.Empty<SearchResultEntry>(), null, null, Array.Empty<Tuple<string, string>>()));
+
+            string token = ContinuationTokenEncoder.Encode("{\"Phase\":3,\"CurrentSeeAlsoLinkId\":\"bait\",\"ParentPatientVersionId\":\"9\"}");
+            SearchResult result = await _patientEverythingService.SearchAsync("refused", null, null, null, null, token, CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Null(result.ContinuationToken);
+            AssertLinkWasNotSearched("bait");
+        }
+
+        [Fact]
+        public async Task GivenAuthorizedParent_WhenTokenNamesLinkThePatientDoesNotContain_ThenThatLinkIsNotFollowed()
+        {
+            ResourceWrapper parent = CreateResourceWrapper(new Patient
+            {
+                Id = "parent",
+                Link = new List<Patient.LinkComponent>
+                {
+                    new() { Other = new ResourceReference("Patient/linked"), Type = Patient.LinkType.Seealso },
+                },
+            }.ToResourceElement());
+            _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(x =>
+            {
+                var wrapper = x.Arg<ResourceWrapper>();
+                return new Patient
+                {
+                    Id = wrapper.ResourceId,
+                    Link = wrapper.ResourceId == "parent"
+                        ? new List<Patient.LinkComponent>
+                        {
+                            new() { Other = new ResourceReference("Patient/linked"), Type = Patient.LinkType.Seealso },
+                        }
+                        : new List<Patient.LinkComponent>(),
+                }.ToResourceElement();
+            });
+            _referenceSearchValueParser.Parse("Patient/linked")
+                .Returns(new ReferenceSearchValue(ReferenceKind.Internal, null, KnownResourceTypes.Patient, "linked"));
+
+            var searchOptions = new SearchOptions();
+            StubSearch(searchOptions, new SearchResult(new[] { new SearchResultEntry(parent) }, null, null, Array.Empty<Tuple<string, string>>()));
+
+            string token = ContinuationTokenEncoder.Encode("{\"Phase\":3,\"CurrentSeeAlsoLinkId\":\"bait\",\"ParentPatientVersionId\":\"1\"}");
+            SearchResult result = await _patientEverythingService.SearchAsync("parent", null, null, null, null, token, CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Null(result.ContinuationToken);
+            AssertLinkWasNotSearched("bait");
+            AssertLinkWasNotSearched("linked");
+        }
+
+        [Theory]
+        [InlineData(0, null)]
+        [InlineData(2, "stale-cursor")]
+        public async Task GivenSeeAlsoContinuation_WhenCurrentPatientNoLongerContainsThatLink_ThenParentIsNotReplayed(int phase, string internalToken)
+        {
+            ResourceWrapper parent = CreateResourceWrapper(new Patient { Id = "parent" }.ToResourceElement());
+            _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(x =>
+            {
+                var wrapper = x.Arg<ResourceWrapper>();
+                return new Patient
+                {
+                    Id = wrapper.ResourceId,
+                    Link = wrapper.ResourceId == "parent"
+                        ? new List<Patient.LinkComponent>
+                        {
+                            new() { Other = new ResourceReference("Patient/later"), Type = Patient.LinkType.Seealso },
+                        }
+                        : new List<Patient.LinkComponent>(),
+                }.ToResourceElement();
+            });
+            _referenceSearchValueParser.Parse("Patient/later")
+                .Returns(new ReferenceSearchValue(ReferenceKind.Internal, null, KnownResourceTypes.Patient, "later"));
+
+            var searchOptions = new SearchOptions();
+            StubSearch(searchOptions, new SearchResult(new[] { new SearchResultEntry(parent) }, null, null, Array.Empty<Tuple<string, string>>()));
+
+            string json = internalToken == null
+                ? $"{{\"Phase\":{phase},\"CurrentSeeAlsoLinkId\":\"removed\"}}"
+                : $"{{\"Phase\":{phase},\"CurrentSeeAlsoLinkId\":\"removed\",\"InternalContinuationToken\":\"{internalToken}\"}}";
+            string token = ContinuationTokenEncoder.Encode(json);
+
+            SearchResult result = await _patientEverythingService.SearchAsync("parent", null, null, null, null, token, CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Null(result.ContinuationToken);
+            AssertLinkWasNotSearched("removed");
+            AssertLinkWasNotSearched("later");
+            await _searchService.Received(1).SearchAsync(searchOptions, CancellationToken.None);
+        }
+
+        private void StubSearch(SearchOptions searchOptions, SearchResult searchResult)
+        {
+            _searchOptionsFactory.Create(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>())
+                .Returns(searchOptions);
+            _searchOptionsFactory.Create(
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<bool>(),
+                Arg.Any<ResourceVersionType>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<DataActions>())
+                .Returns(searchOptions);
+            _searchOptionsFactory.Create(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>())
+                .Returns(searchOptions);
+            _searchService.SearchAsync(Arg.Any<SearchOptions>(), CancellationToken.None).Returns(searchResult);
+        }
+
+        private void AssertLinkWasNotSearched(string linkId)
+        {
+            _searchOptionsFactory.DidNotReceive().Create(
+                Arg.Any<string>(),
+                Arg.Is<IReadOnlyList<Tuple<string, string>>>(parameters => parameters.Any(parameter => parameter.Item2 == linkId)),
+                Arg.Any<bool>(),
+                Arg.Any<ResourceVersionType>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<DataActions>());
+            _searchOptionsFactory.DidNotReceive().Create(
+                Arg.Any<string>(),
+                linkId,
+                Arg.Any<string>(),
+                Arg.Any<IReadOnlyList<Tuple<string, string>>>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<ResourceVersionType>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>());
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -442,6 +576,14 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
             _searchOptionsFactory.Create(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>()).Returns(new SearchOptions());
             _searchOptionsFactory.Create(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>()).Returns(new SearchOptions());
             _searchOptionsFactory.Create(KnownResourceTypes.Patient, Arg.Is<IReadOnlyList<Tuple<string, string>>>(p => p.Contains(Tuple.Create(SearchParameterNames.Id, "123")))).Returns(parentOptions);
+            _searchOptionsFactory.Create(
+                KnownResourceTypes.Patient,
+                Arg.Is<IReadOnlyList<Tuple<string, string>>>(p => p.Contains(Tuple.Create(SearchParameterNames.Id, "123"))),
+                Arg.Any<bool>(),
+                Arg.Any<ResourceVersionType>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<DataActions>()).Returns(parentOptions);
             _searchOptionsFactory.Create(KnownResourceTypes.Patient, Arg.Is<IReadOnlyList<Tuple<string, string>>>(p => p.Contains(Tuple.Create(SearchParameterNames.Id, "456")))).Returns(linkedOptions);
             _referenceSearchValueParser.Parse("Patient/456").Returns(new ReferenceSearchValue(ReferenceKind.Internal, null, KnownResourceTypes.Patient, "456"));
             var lifetimes = new List<(WeakReference Payload, StrongBox<int> Disposals)>();
@@ -458,13 +600,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
                 lifetimes.Add((new WeakReference(search), disposals));
                 return search;
             });
-            services.AddScoped<IFhirDataStore>(_ =>
-            {
-                var disposals = new StrongBox<int>();
-                var store = new DisposableDataStore(parent, disposals);
-                lifetimes.Add((new WeakReference(store), disposals));
-                return store;
-            });
+            services.AddScoped<IFhirDataStore>(_ => Substitute.For<IFhirDataStore>());
             services.AddSingleton(_modelInfoProvider);
             services.AddSingleton(_searchOptionsFactory);
             services.AddSingleton(_searchParameterDefinitionManager);
@@ -581,36 +717,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
             public Task<IEnumerable<string>> GetFeedRanges(CancellationToken cancellationToken) => throw new NotSupportedException();
 
             public bool IsValidResourceType(string resourceType) => throw new NotSupportedException();
-        }
-
-        private sealed class DisposableDataStore(ResourceWrapper parent, StrongBox<int> disposals) : IFhirDataStore, IDisposable
-        {
-            public Task<ResourceWrapper> GetAsync(ResourceKey key, CancellationToken cancellationToken)
-            {
-                Assert.Equal(0, disposals.Value);
-                Assert.Equal(parent.ToResourceKey(), key);
-                return Task.FromResult(parent);
-            }
-
-            public void Dispose() => disposals.Value++;
-
-            public Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<MergeOutcome> MergeAsync(IReadOnlyList<ResourceWrapperOperation> resources, MergeOptions mergeOptions, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<IReadOnlyList<ResourceWrapper>> GetAsync(IReadOnlyList<ResourceKey> keys, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<UpsertOutcome> UpsertAsync(ResourceWrapperOperation resource, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task HardDeleteAsync(ResourceKey key, bool keepCurrentVersion, bool allowPartialSuccess, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<IReadOnlyList<string>> BulkUpdateSearchParameterIndicesAsync(IReadOnlyCollection<ResourceWrapper> resources, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<ResourceWrapper> UpdateSearchParameterIndicesAsync(ResourceWrapper resourceWrapper, CancellationToken cancellationToken) => throw new NotSupportedException();
-
-            public Task<int?> GetProvisionedDataStoreCapacityAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
         }
     }
 }
