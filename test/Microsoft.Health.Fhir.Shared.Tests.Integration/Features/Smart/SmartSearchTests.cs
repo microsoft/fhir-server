@@ -694,7 +694,62 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
             }
         }
 
-        private static Observation CreateQuantityObservation(string id, string category, ObservationStatus status)
+        [Fact]
+        [FhirStorageTestsFixtureArgumentSets(DataStore.SqlServer)]
+        public async Task GivenAQuantityPredicateInsideASmartScopeLeg_WhenSearchingWithMoreFilters_ThenEveryScopeAndQueryFilterIsEnforced()
+        {
+            Assert.SkipWhen(
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
+                ModelInfoProvider.Instance.Version != FhirSpecification.R4B,
+                "This test is only valid for R4 and R4B");
+
+            // Arrange: the first scope leg has a quantity predicate, which the numeric range rewriter splits in two; the
+            // query filters that follow the scope union must still restrict the union result.
+            string labHighId = CreateSmartV2TestResourceId("scope-quantity-lab-high");
+            string labLowId = CreateSmartV2TestResourceId("scope-quantity-lab-low");
+            string vitalId = CreateSmartV2TestResourceId("scope-quantity-vital");
+            string labHighOtherStatusId = CreateSmartV2TestResourceId("scope-quantity-lab-high-other-status");
+            string otherCategoryId = CreateSmartV2TestResourceId("scope-quantity-other-category");
+            string[] ids = { labHighId, labLowId, vitalId, labHighOtherStatusId, otherCategoryId };
+
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labHighId, "laboratory", ObservationStatus.Final));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labLowId, "laboratory", ObservationStatus.Final, value: 1));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(vitalId, "vital-signs", ObservationStatus.Final, value: 1));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(labHighOtherStatusId, "laboratory", ObservationStatus.EnteredInError));
+            await _smartFixture.UpsertResource(CreateQuantityObservation(otherCategoryId, "therapy", ObservationStatus.Final));
+
+            var query = new List<Tuple<string, string>>
+            {
+                Tuple.Create("_id", string.Join(",", ids)),
+                Tuple.Create("status", "final"),
+                Tuple.Create("code", "1234-5"),
+            };
+
+            try
+            {
+                ConfigureFhirRequestContext(
+                    _contextAccessor,
+                    new List<ScopeRestriction>
+                    {
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("category", "laboratory"), ("value-quantity", "gt3"))),
+                        new ScopeRestriction(KnownResourceTypes.Observation, Core.Features.Security.DataActions.Search, "system", CreateSearchParams(("category", "vital-signs"))),
+                    },
+                    applyFineGrainedAccessControlWithSearchParameters: true);
+
+                // Act
+                SearchResult results = await _searchService.Value.SearchAsync(KnownResourceTypes.Observation, query, CancellationToken.None);
+
+                // Assert
+                string[] returnedIds = results.Results.Select(r => r.Resource.ResourceId).ToArray();
+                Assert.Equal(new[] { labHighId, vitalId }.OrderBy(id => id), returnedIds.OrderBy(id => id));
+            }
+            finally
+            {
+                await DeleteObservationsAsync(ids);
+            }
+        }
+
+        private static Observation CreateQuantityObservation(string id, string category, ObservationStatus status, decimal value = 5)
         {
             return new Observation
             {
@@ -702,7 +757,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
                 Status = status,
                 Category = new List<CodeableConcept> { new CodeableConcept("http://terminology.hl7.org/CodeSystem/observation-category", category) },
                 Code = new CodeableConcept("http://loinc.org", "1234-5"),
-                Value = new Quantity(5, "mg"),
+                Value = new Quantity(value, "mg"),
             };
         }
 

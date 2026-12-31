@@ -753,8 +753,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 // cannot be looked up by CTE index; reuse the input of the Normal half it was split from instead.
                 bool splitFromPreviousNormal = searchParamTableExpression.Kind == SearchParamTableExpressionKind.Concatenation
                     && _lastNormalCteIndex == _tableExpressionCounter - 1;
+
+                // For the same reason, after a union a Normal must restrict the CTE emitted just before it; looking it up by CTE
+                // index can land on a Concatenation entry and skip a filter. The first CTE of a SMART scope leg is excluded: it
+                // starts a new leg and does not intersect with its predecessor.
+                bool normalAfterUnion = _unionVisited
+                    && searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal
+                    && !context.SkipAppendIntersectionWithPredecessor;
                 int predecessorIndex = _smartUnionLegPredecessorIndex
-                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex : FindRestrictingPredecessorTableExpressionIndex());
+                    ?? (splitFromPreviousNormal ? _lastNormalPredecessorIndex
+                        : normalAfterUnion ? _tableExpressionCounter - 1
+                        : FindRestrictingPredecessorTableExpressionIndex());
 
                 if (searchParamTableExpression.Kind == SearchParamTableExpressionKind.Normal)
                 {
@@ -892,10 +901,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         private void HandleTableKindAll(SearchParamTableExpression searchParamTableExpression, SearchOptions context)
         {
-            int predecessorIndex = FindRestrictingPredecessorTableExpressionIndex();
+            // After a union, CTE indexes no longer line up with table expressions, so restrict the CTE emitted just before this one.
+            int predecessorIndex = _unionVisited && searchParamTableExpression.ChainLevel == 0
+                ? _tableExpressionCounter - 1
+                : FindRestrictingPredecessorTableExpressionIndex();
 
-            // In the case the query contains a UNION operator, the following CTE must join the latest Union CTE
-            // where all data is aggregated.
+            // After a union, join that predecessor CTE through the Resource table.
             if (_unionVisited && predecessorIndex > 0 && searchParamTableExpression.ChainLevel == 0)
             {
                 var cte = TableExpressionName(predecessorIndex);

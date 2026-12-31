@@ -11,7 +11,9 @@ using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
-    /// An abstract rewriter to rewrite a table expression into a concatenation of two table expressions.
+    /// An abstract rewriter to rewrite a table expression into a concatenation of two table expressions,
+    /// or, when <see cref="RewrittenPredicateSubsumesOriginal"/> is true and the table expression contains a SMART v2
+    /// scope union, to replace it with its rewritten form.
     /// </summary>
     internal abstract class ConcatenationRewriter : SqlExpressionRewriterWithInitialContext<object>
     {
@@ -29,6 +31,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             EnsureArg.IsNotNull(scout, nameof(scout));
             _rewritingScout = scout;
         }
+
+        /// <summary>
+        /// Gets a value indicating whether the rewritten predicate matches every row the original predicate matches.
+        /// When true, a table expression containing a SMART v2 scope union is replaced by its rewritten form instead of
+        /// being split into an original and a concatenation table expression.
+        /// </summary>
+        protected virtual bool RewrittenPredicateSubsumesOriginal => false;
 
         public override Expression VisitSqlRoot(SqlRootExpression expression, object context)
         {
@@ -75,8 +84,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 {
                     EnsureAllocatedAndPopulated(ref newTableExpressions, expression.SearchParamTableExpressions, i);
 
-                    newTableExpressions.Add(searchParamTableExpression);
-                    newTableExpressions.Add((SearchParamTableExpression)searchParamTableExpression.AcceptVisitor(this, context));
+                    if (RewrittenPredicateSubsumesOriginal
+                        && searchParamTableExpression.HasUnionAllExpression()
+                        && searchParamTableExpression.HasSmartV2UnionExpression())
+                    {
+                        // A SMART scope union is emitted as its own set of CTEs rather than as a concatenation,
+                        // so keeping both copies would generate a set of CTEs that is never referenced.
+                        newTableExpressions.Add(RewriteTable(searchParamTableExpression, searchParamTableExpression.Kind, context));
+                    }
+                    else
+                    {
+                        newTableExpressions.Add(searchParamTableExpression);
+                        newTableExpressions.Add(RewriteTable(searchParamTableExpression, SearchParamTableExpressionKind.Concatenation, context));
+                    }
                 }
                 else
                 {
@@ -94,14 +114,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
         public override Expression VisitTable(SearchParamTableExpression searchParamTableExpression, object context)
         {
+            return RewriteTable(searchParamTableExpression, SearchParamTableExpressionKind.Concatenation, context);
+        }
+
+        private SearchParamTableExpression RewriteTable(SearchParamTableExpression searchParamTableExpression, SearchParamTableExpressionKind kind, object context)
+        {
             var predicate = searchParamTableExpression.Predicate.AcceptVisitor(this, context);
 
-            Debug.Assert(predicate != searchParamTableExpression.Predicate, "expecting table expression to have been rewritten for concatenation");
+            Debug.Assert(predicate != searchParamTableExpression.Predicate, "expecting table expression to have been rewritten");
 
             return new SearchParamTableExpression(
                 searchParamTableExpression.QueryGenerator,
                 predicate,
-                SearchParamTableExpressionKind.Concatenation,
+                kind,
                 searchParamTableExpression.ChainLevel);
         }
     }
