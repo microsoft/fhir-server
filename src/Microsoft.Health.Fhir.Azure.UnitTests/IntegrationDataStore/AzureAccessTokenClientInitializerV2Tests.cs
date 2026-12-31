@@ -72,6 +72,49 @@ namespace Microsoft.Health.Fhir.Azure.UnitTests.IntegrationDataStore
             await Assert.ThrowsAsync<ArgumentNullException>(() => initializer.GetAuthorizedBlockBlobClientAsync(null));
         }
 
+        [Theory]
+        [InlineData("https://otheraccount.blob.core.windows.net/secrets/data.ndjson")]
+        [InlineData("https://configuredaccount.blob.core.windows.net.attacker.example/secrets/data.ndjson")]
+        [InlineData("http://configuredaccount.blob.core.windows.net/secrets/data.ndjson")]
+        public async Task GivenBlobUriOutsideConfiguredAccount_WhenGettingAuthorizedClients_ThenRequestIsRejected(string blobUri)
+        {
+            // Arrange
+            var config = Options.Create(new IntegrationDataStoreConfiguration
+            {
+                StorageAccountUri = "https://configuredaccount.blob.core.windows.net",
+            });
+            var initializer = new AzureAccessTokenClientInitializerV2(config, _logger);
+            var foreignBlob = new Uri(blobUri);
+
+            // Act
+            var blobException = await Assert.ThrowsAsync<IntegrationDataStoreClientInitializerException>(() => initializer.GetAuthorizedBlobClientAsync(foreignBlob));
+            var blockBlobException = await Assert.ThrowsAsync<IntegrationDataStoreClientInitializerException>(() => initializer.GetAuthorizedBlockBlobClientAsync(foreignBlob, config.Value));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, blobException.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, blockBlobException.StatusCode);
+        }
+
+        [Fact]
+        public async Task GivenBlobUriInConfiguredAccount_WhenGettingAuthorizedClients_ThenClientsAreReturned()
+        {
+            // Arrange
+            var config = Options.Create(new IntegrationDataStoreConfiguration
+            {
+                StorageAccountUri = "https://configuredaccount.blob.core.windows.net",
+            });
+            var initializer = new AzureAccessTokenClientInitializerV2(config, _logger);
+            var blobUri = new Uri("https://ConfiguredAccount.blob.core.windows.net/container/data.ndjson");
+
+            // Act
+            BlobClient blobClient = await initializer.GetAuthorizedBlobClientAsync(blobUri);
+            BlockBlobClient blockBlobClient = await initializer.GetAuthorizedBlockBlobClientAsync(blobUri);
+
+            // Assert
+            Assert.Equal(blobUri, blobClient.Uri);
+            Assert.Equal(blobUri, blockBlobClient.Uri);
+        }
+
         [Fact]
         public async Task GivenEmptyStorageUri_WhenGettingAuthorizedClient_ThenThrowsException()
         {

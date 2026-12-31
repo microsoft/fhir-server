@@ -75,6 +75,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 integrationDataStoreClient,
                 testQueueClient,
                 Options.Create(new ImportJobConfiguration()),
+                Options.Create(new IntegrationDataStoreConfiguration { StorageAccountUri = "http://dummy" }),
                 loggerFactory,
                 auditLogger);
 
@@ -341,6 +342,30 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             }
         }
 
+        [Fact]
+        public async Task GivenInputUrlOutsideConfiguredAccount_WhenOrchestratorExecutes_ThenJobFailsWithoutAccessingBlob()
+        {
+            // Arrange
+            var foreignBlob = new Uri("https://otheraccount.blob.core.windows.net/secrets/data.ndjson");
+            var input = CreateInput();
+            input.Input[0].Url = foreignBlob;
+            var client = Substitute.For<IIntegrationDataStoreClient>();
+            client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L });
+            var queue = Substitute.For<IQueueClient>();
+            var job = CreateOrchestratorJob(client, queue);
+            var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(input) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+
+            // Assert
+            Assert.Equal(HttpStatusCode.BadRequest, ((ImportJobErrorResult)exception.Error).HttpStatusCode);
+            Assert.True(exception.IsCustomerCaused);
+            await client.DidNotReceive().GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>());
+            await queue.DidNotReceive().EnqueueAsync(Arg.Any<byte>(), Arg.Is<string[]>(d => d.Any(x => x.Contains("otheraccount"))), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        }
+
         private static ImportOrchestratorJobDefinition CreateInput()
         {
             return new ImportOrchestratorJobDefinition
@@ -359,6 +384,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 client,
                 queue,
                 Options.Create(new ImportJobConfiguration()),
+                Options.Create(new IntegrationDataStoreConfiguration { StorageAccountUri = "http://dummy" }),
                 NullLoggerFactory.Instance,
                 Substitute.For<IAuditLogger>());
         }
@@ -398,6 +424,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 integrationDataStoreClient,
                 testQueueClient,
                 Options.Create(new ImportJobConfiguration()),
+                Options.Create(new IntegrationDataStoreConfiguration { StorageAccountUri = "http://dummy" }),
                 loggerFactory,
                 auditLogger);
 

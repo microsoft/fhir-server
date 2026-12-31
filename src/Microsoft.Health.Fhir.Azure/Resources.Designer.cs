@@ -160,6 +160,15 @@ namespace Microsoft.Health.Fhir.Azure {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to The blob URI must belong to the configured integration storage account..
+        /// </summary>
+        internal static string BlobUriOutsideConfiguredStorageAccount {
+            get {
+                return ResourceManager.GetString("BlobUriOutsideConfiguredStorageAccount", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to The given storage uri is invalid.
         /// </summary>
         internal static string InvalidStorageUri {
