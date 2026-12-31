@@ -124,11 +124,18 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Everything
             var parentPatientId = resourceId;
 
             // Read that patient the same way as GET Patient/{id}, on every page. Honor a seealso id from the token
-            // only when this current-version read contains it. If the patient cannot be read, keep searching the
-            // URL id so the caller's compartment filter applies, and do not switch onto the token id.
+            // only when this current-version read contains it. A continuation issued for a link this read does not
+            // contain keeps that link's phase and cursor. Do not run those against the URL patient, and do not select
+            // a different link. End the operation. If the token does not name a link and the patient cannot be read,
+            // keep searching the URL id so the caller's compartment filter applies.
             ResourceWrapper authorizedParent = await ReadAuthorizedCurrentPatientAsync(parentPatientId, cancellationToken);
             List<string> authorizedSeeAlsoLinkIds = GetAuthorizedSeeAlsoLinkIds(authorizedParent, parentPatientId);
-            if (token.IsProcessingSeeAlsoLink && authorizedSeeAlsoLinkIds.Contains(token.CurrentSeeAlsoLinkId))
+            if (token.IsProcessingSeeAlsoLink && !authorizedSeeAlsoLinkIds.Contains(token.CurrentSeeAlsoLinkId))
+            {
+                return new SearchResult(Enumerable.Empty<SearchResultEntry>(), null, null, Array.Empty<Tuple<string, string>>());
+            }
+
+            if (token.IsProcessingSeeAlsoLink)
             {
                 resourceId = token.CurrentSeeAlsoLinkId;
             }

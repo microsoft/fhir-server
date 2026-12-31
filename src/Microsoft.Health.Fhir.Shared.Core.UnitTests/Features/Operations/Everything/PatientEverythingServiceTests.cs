@@ -467,10 +467,50 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
             string token = ContinuationTokenEncoder.Encode("{\"Phase\":3,\"CurrentSeeAlsoLinkId\":\"bait\",\"ParentPatientVersionId\":\"1\"}");
             SearchResult result = await _patientEverythingService.SearchAsync("parent", null, null, null, null, token, CancellationToken.None);
 
-            Assert.DoesNotContain(result.Results, entry => entry.Resource.ResourceId == "bait" || entry.Resource.ResourceId == "linked");
-            Assert.True(result.ContinuationToken == null || (!result.ContinuationToken.Contains("bait", StringComparison.Ordinal) && !result.ContinuationToken.Contains("linked", StringComparison.Ordinal)));
+            Assert.Empty(result.Results);
+            Assert.Null(result.ContinuationToken);
             AssertLinkWasNotSearched("bait");
             AssertLinkWasNotSearched("linked");
+        }
+
+        [Theory]
+        [InlineData(0, null)]
+        [InlineData(2, "stale-cursor")]
+        public async Task GivenSeeAlsoContinuation_WhenCurrentPatientNoLongerContainsThatLink_ThenParentIsNotReplayed(int phase, string internalToken)
+        {
+            ResourceWrapper parent = CreateResourceWrapper(new Patient { Id = "parent" }.ToResourceElement());
+            _resourceDeserializer.Deserialize(Arg.Any<ResourceWrapper>()).Returns(x =>
+            {
+                var wrapper = x.Arg<ResourceWrapper>();
+                return new Patient
+                {
+                    Id = wrapper.ResourceId,
+                    Link = wrapper.ResourceId == "parent"
+                        ? new List<Patient.LinkComponent>
+                        {
+                            new() { Other = new ResourceReference("Patient/later"), Type = Patient.LinkType.Seealso },
+                        }
+                        : new List<Patient.LinkComponent>(),
+                }.ToResourceElement();
+            });
+            _referenceSearchValueParser.Parse("Patient/later")
+                .Returns(new ReferenceSearchValue(ReferenceKind.Internal, null, KnownResourceTypes.Patient, "later"));
+
+            var searchOptions = new SearchOptions();
+            StubSearch(searchOptions, new SearchResult(new[] { new SearchResultEntry(parent) }, null, null, Array.Empty<Tuple<string, string>>()));
+
+            string json = internalToken == null
+                ? $"{{\"Phase\":{phase},\"CurrentSeeAlsoLinkId\":\"removed\"}}"
+                : $"{{\"Phase\":{phase},\"CurrentSeeAlsoLinkId\":\"removed\",\"InternalContinuationToken\":\"{internalToken}\"}}";
+            string token = ContinuationTokenEncoder.Encode(json);
+
+            SearchResult result = await _patientEverythingService.SearchAsync("parent", null, null, null, null, token, CancellationToken.None);
+
+            Assert.Empty(result.Results);
+            Assert.Null(result.ContinuationToken);
+            AssertLinkWasNotSearched("removed");
+            AssertLinkWasNotSearched("later");
+            await _searchService.Received(1).SearchAsync(searchOptions, CancellationToken.None);
         }
 
         private void StubSearch(SearchOptions searchOptions, SearchResult searchResult)
