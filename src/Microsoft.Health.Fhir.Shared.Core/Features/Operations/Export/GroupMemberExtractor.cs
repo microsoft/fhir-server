@@ -14,6 +14,7 @@ using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Scoping;
 
@@ -106,14 +107,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
 
             foreach (Group.MemberComponent member in groupContents)
             {
-                var fhirGroupMembershipTime = new FhirDateTime(groupMembershipTime);
-                if (
-                    (member.Inactive == null
-                    || member.Inactive == false)
-                    && (member.Period?.EndElement == null
-                    || member.Period?.EndElement > fhirGroupMembershipTime)
-                    && (member.Period?.StartElement == null
-                    || member.Period?.StartElement < fhirGroupMembershipTime))
+                if (member.Inactive != true && IsInPeriod(member.Period, groupMembershipTime))
                 {
                     var element = _referenceToElementResolver.Resolve(member.Entity.Reference);
                     string id = (string)element.Children("id").First().Value;
@@ -124,6 +118,39 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Export
             }
 
             return members;
+        }
+
+        /// <summary>
+        /// Determines whether a point in time falls within a FHIR Period.
+        /// </summary>
+        /// <remarks>
+        /// FHIR dateTime values may be partial (year, year-month or date). A partial value covers its whole range,
+        /// so it is expanded with <see cref="DateTimeSearchValue"/>: the period starts at the beginning of the start
+        /// value's range and ends at the end of the end value's range. Both boundaries are inclusive, as defined for Period.
+        /// The Firely FhirDateTime comparison operators are not used because they throw when operands of different
+        /// precision are equal at the coarser precision (for example 2026-12-01 compared with 2026-12-01T22:07:04Z).
+        /// </remarks>
+        /// <param name="period">The period. A null period, start or end is unbounded.</param>
+        /// <param name="time">The point in time to check.</param>
+        /// <returns>True if the time is within the period.</returns>
+        private static bool IsInPeriod(Period period, DateTimeOffset time)
+        {
+            if (period == null)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(period.Start) && DateTimeSearchValue.Parse(period.Start).Start > time)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(period.End) && DateTimeSearchValue.Parse(period.End).End < time)
+            {
+                return false;
+            }
+
+            return true;
         }
     }
 }

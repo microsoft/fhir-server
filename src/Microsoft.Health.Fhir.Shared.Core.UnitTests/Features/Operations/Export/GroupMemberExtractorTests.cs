@@ -210,6 +210,41 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Export
             Assert.Equal(numberOfResources, groupMembers.Count);
         }
 
+        [Theory]
+        [InlineData("2026-12-01", null, true)]
+        [InlineData(null, "2026-12-01", true)]
+        [InlineData("2026-12", "2026-12", true)]
+        [InlineData("2026", "2026", true)]
+        [InlineData("2026-12-01T22:07:04Z", "2026-12-01T22:07:04Z", true)]
+        [InlineData("2026-12-01T10:00:00+05:00", null, true)]
+        [InlineData("2026-12-02", null, false)]
+        [InlineData(null, "2026-11-30", false)]
+        [InlineData("2026-12-01T23:00:00Z", null, false)]
+        [InlineData(null, "2026-12-01T22:00:00Z", false)]
+        [InlineData("2027", null, false)]
+        [InlineData(null, "2026-11", false)]
+        public async System.Threading.Tasks.Task GivenAMemberPeriodWithPartialDates_WhenGroupMembersAreRequested_ThenPartialDatesAreComparedAsRanges(string start, string end, bool expectedMember)
+        {
+            SetUpGroupMock();
+            _resourceElement = new ResourceElement(
+                Substitute.For<ITypedElement>(),
+                new Group
+                {
+                    Member = new List<Group.MemberComponent>
+                    {
+                        new Group.MemberComponent
+                        {
+                            Entity = new ResourceReference { Reference = _patientReference },
+                            Period = new Period { Start = start, End = end },
+                        },
+                    },
+                });
+
+            var groupMembers = await _groupMemberExtractor.GetGroupMembers("group", new DateTimeOffset(2026, 12, 1, 22, 7, 4, TimeSpan.Zero), _cancellationToken);
+
+            Assert.Equal(expectedMember ? 1 : 0, groupMembers.Count);
+        }
+
         private void SetUpGroupMock()
         {
             var structureDefinitionSummaryProvider = new PocoStructureDefinitionSummaryProvider();
