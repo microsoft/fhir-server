@@ -212,6 +212,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.Reindex
             {
                 throw;
             }
+            catch (SearchParameterEvaluationException ex)
+            {
+                _logger.LogJobWarning(ex, _jobInfo, $"Reindex processing job error occurred. SearchParameterEvaluationException: {ex.Message}.");
+                _result.Error = ex.Message;
+                _result.IsCustomerCaused = true;
+                throw new JobExecutionSoftFailureException(_result.Error, _result, ex, isCustomerCaused: true);
+            }
             catch (Exception ex)
             {
                 _logger.LogJobError(ex, _jobInfo, $"Reindex processing job error occurred. Exception: {ex.Message}.");

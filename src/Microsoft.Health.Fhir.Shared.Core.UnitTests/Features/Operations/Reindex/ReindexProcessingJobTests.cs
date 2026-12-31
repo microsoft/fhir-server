@@ -575,7 +575,48 @@ namespace Microsoft.Health.Fhir.Shared.Core.UnitTests.Features.Operations.Reinde
             var persistedResult = JsonConvert.DeserializeObject<ReindexProcessingJobResult>(JsonConvert.SerializeObject(result));
             Assert.Equal(evaluationException.Message, persistedResult.Error);
             Assert.Same(evaluationException, exception.InnerException);
+            Assert.True(exception.IsCustomerCaused);
+            Assert.True((bool)JObject.Parse(JsonConvert.SerializeObject(result))["isCustomerCaused"]);
+        }
+
+        [Fact]
+        public async Task GivenNonEvaluationFailureFromIndexing_WhenProcessingResources_ThenSoftFailureIsNotCustomerCaused()
+        {
+            // Arrange
+            var indexingException = new InvalidOperationException("indexing failed");
+            var definition = new ReindexProcessingJobDefinition
+            {
+                MaximumNumberOfResourcesPerQuery = 100,
+                MaximumNumberOfResourcesPerWrite = 100,
+                ResourceType = "Patient",
+                ResourceCount = new SearchResultReindex { Count = 1, StartResourceSurrogateId = 1, EndResourceSurrogateId = 100 },
+                SearchParameterHash = "patientHash",
+                TypeId = (int)JobType.ReindexProcessing,
+            };
+            var jobInfo = new JobInfo
+            {
+                Id = 1,
+                GroupId = 1,
+                Definition = JsonConvert.SerializeObject(definition),
+                QueueType = (byte)QueueType.Reindex,
+                CreateDate = DateTime.UtcNow,
+                Status = JobStatus.Running,
+            };
+            _searchParameterOperations.GetSearchParameterHash("Patient").Returns(definition.SearchParameterHash);
+            _searchService.SearchBySurrogateIdRange(Arg.Any<string>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<CancellationToken>())
+                .Returns(new SearchResult(new[] { CreateSearchResultEntry("1", "Patient") }, null, null, new List<Tuple<string, string>>()));
+            _resourceWrapperFactory
+                .When(factory => factory.Update(Arg.Any<ResourceWrapper>()))
+                .Do(_ => throw indexingException);
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionSoftFailureException>(
+                () => _reindexProcessingJobTaskFactory().ExecuteAsync(jobInfo, _cancellationToken));
+
+            // Assert
+            var result = Assert.IsType<ReindexProcessingJobResult>(exception.Error);
             Assert.False(exception.IsCustomerCaused);
+            Assert.Null(JObject.Parse(JsonConvert.SerializeObject(result))["isCustomerCaused"]);
         }
 
         [Fact]
