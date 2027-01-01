@@ -151,6 +151,15 @@ namespace Microsoft.Health.Fhir.SqlServer {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Iterative include results cannot be paged with the $includes operation, please narrow your search..
+        /// </summary>
+        internal static string IncludesOperationDoesNotSupportIterativeInclude {
+            get {
+                return ResourceManager.GetString("IncludesOperationDoesNotSupportIterativeInclude", resourceCulture);
+            }
+        }
+
+        /// <summary>
         ///   Looks up a localized string similar to The provided continuation token for $includes operation is not valid..
         /// </summary>
         internal static string InvalidIncludesContinuationToken {

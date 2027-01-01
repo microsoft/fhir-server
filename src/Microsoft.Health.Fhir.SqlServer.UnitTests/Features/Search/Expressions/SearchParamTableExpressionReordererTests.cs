@@ -11,6 +11,7 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
@@ -19,7 +20,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
 {
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
-    public class SearchParamTableExpressionReordererTests
+    public class SearchParamTableExpressionReordererTests : IClassFixture<ModelInfoProviderFixture>
     {
         private static readonly SearchParameterExpression NormalExpression = new SearchParameterExpression(new SearchParameterInfo("TestParam", "TestParam"), Expression.Equals(FieldName.TokenCode, null, "TestValue"));
         private static readonly SearchParameterExpression NotExpression = new SearchParameterExpression(NormalExpression.Parameter, Expression.Not(NormalExpression.Expression));
@@ -102,6 +103,26 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             var inputExpression = SqlRootExpression.WithSearchParamTableExpressions(tableExpressions);
             var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(SearchParamTableExpressionReorderer.Instance);
             Assert.Collection(visitedExpression.SearchParamTableExpressions, new[] { 1, 0 }.Select<int, Action<SearchParamTableExpression>>(x => e => Assert.Equal(tableExpressions[x], e)).ToArray());
+        }
+
+        [Fact]
+        public void GivenChainWithNotExpressionAndSort_WhenReordered_ChainReturnedBeforeSort()
+        {
+            // A chain CTE projects T1, Sid1, T2 and Sid2, so it cannot carry the SortValue that every CTE after the sort must project.
+            var tableExpressions = new List<SearchParamTableExpression>
+            {
+                new SearchParamTableExpression(null, NormalExpression, SearchParamTableExpressionKind.Normal),
+                new SearchParamTableExpression(
+                    ChainLinkQueryGenerator.Instance,
+                    Expression.Chained(new[] { "Observation" }, new SearchParameterInfo("subject", "subject"), new[] { "Patient" }, false, NotExpression),
+                    SearchParamTableExpressionKind.Chain,
+                    1),
+                new SearchParamTableExpression(null, new SortExpression(NormalExpression.Parameter), SearchParamTableExpressionKind.Sort),
+            };
+
+            var inputExpression = SqlRootExpression.WithSearchParamTableExpressions(tableExpressions);
+            var visitedExpression = (SqlRootExpression)inputExpression.AcceptVisitor(SearchParamTableExpressionReorderer.Instance);
+            Assert.Collection(visitedExpression.SearchParamTableExpressions, new[] { 0, 1, 2 }.Select<int, Action<SearchParamTableExpression>>(x => e => Assert.Equal(tableExpressions[x], e)).ToArray());
         }
     }
 }

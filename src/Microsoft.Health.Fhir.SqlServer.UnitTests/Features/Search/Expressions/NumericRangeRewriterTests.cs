@@ -407,5 +407,70 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
 
             return new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
         }
+
+        [Fact]
+        public void GivenSmartScopeUnionWithQuantityComparison_WhenRewritten_ThenRangeSplitsInPlaceInsideTheSameLeg()
+        {
+            // Arrange - scope Observation?value-quantity=gt5: a union with one leg.
+            MultiaryExpression scopeParameters = Expression.And(Expression.GreaterThan(FieldName.Quantity, null, 5.0m));
+            scopeParameters.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            MultiaryExpression scope = Expression.And(scopeParameters);
+            scope.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            UnionExpression union = Expression.Union(UnionOperator.All, new Expression[] { scope });
+            union.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var sqlRoot = CreateSqlRootWithExpression(Expression.And(union));
+
+            // Act
+            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(NumericRangeRewriter.Instance, null);
+
+            // Assert - stays a single table expression and a single leg whose quantity predicate splits into an in-place 2-branch Or.
+            SearchParamTableExpression tableExpression = Assert.Single(result.SearchParamTableExpressions);
+            Assert.Equal(SearchParamTableExpressionKind.Normal, tableExpression.Kind);
+            Assert.True(tableExpression.SplitExpressions(out UnionExpression rewrittenUnion, out _));
+            Assert.True(rewrittenUnion.IsSmartV2UnionExpressionForScopesSearchParameters);
+            MultiaryExpression rewrittenLeg = Assert.IsType<MultiaryExpression>(Assert.Single(rewrittenUnion.Expressions));
+            MultiaryExpression splitChild = Assert.IsType<MultiaryExpression>(Assert.Single(rewrittenLeg.Expressions));
+            Assert.Equal(MultiaryOperator.Or, splitChild.MultiaryOperation);
+            Assert.Collection(
+                splitChild.Expressions,
+                branch => Assert.Equal(FieldName.Quantity, Assert.IsType<BinaryExpression>(branch).FieldName),
+                branch => Assert.Equal(SqlFieldName.QuantityHigh, Assert.IsType<BinaryExpression>(branch).FieldName));
+        }
+
+        [Fact]
+        public void GivenSmartScopeUnionWithManyQuantityComparisons_WhenRewritten_ThenSizeGrowsLinearlyInsteadOfExponentially()
+        {
+            // Arrange - k=8 quantity comparisons in one SMART scope leg (Cartesian leg multiplication would produce 2^8 = 256 legs).
+            var comparisons = new System.Collections.Generic.List<Expression>();
+            for (int i = 1; i <= 8; i++)
+            {
+                comparisons.Add(i % 2 == 1
+                    ? Expression.GreaterThan(FieldName.Quantity, null, i)
+                    : Expression.LessThan(FieldName.Quantity, null, i + 10));
+            }
+
+            MultiaryExpression scopeParameters = Expression.And(comparisons);
+            scopeParameters.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            MultiaryExpression scope = Expression.And(scopeParameters);
+            scope.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            UnionExpression union = Expression.Union(UnionOperator.All, new Expression[] { scope });
+            union.IsSmartV2UnionExpressionForScopesSearchParameters = true;
+            var sqlRoot = CreateSqlRootWithExpression(Expression.And(union));
+
+            // Act
+            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(NumericRangeRewriter.Instance, null);
+
+            // Assert - 1 leg with 8 local 2-branch Or children (O(k), not 2^k).
+            SearchParamTableExpression tableExpression = Assert.Single(result.SearchParamTableExpressions);
+            Assert.True(tableExpression.SplitExpressions(out UnionExpression rewrittenUnion, out _));
+            MultiaryExpression rewrittenLeg = Assert.IsType<MultiaryExpression>(Assert.Single(rewrittenUnion.Expressions));
+            Assert.Equal(8, rewrittenLeg.Expressions.Count);
+            Assert.All(rewrittenLeg.Expressions, child =>
+            {
+                MultiaryExpression splitChild = Assert.IsType<MultiaryExpression>(child);
+                Assert.Equal(MultiaryOperator.Or, splitChild.MultiaryOperation);
+                Assert.Equal(2, splitChild.Expressions.Count);
+            });
+        }
     }
 }

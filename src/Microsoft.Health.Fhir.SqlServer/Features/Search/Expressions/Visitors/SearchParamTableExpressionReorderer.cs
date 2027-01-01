@@ -55,6 +55,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 }
             }).ToList();
 
+            // Chain CTEs do not carry SortValue, so every chain must be generated before the Sort table expression.
+            int sortIndex = reorderedExpressions.FindIndex(t => t.Kind is SearchParamTableExpressionKind.Sort or SearchParamTableExpressionKind.SortWithFilter);
+            if (sortIndex >= 0)
+            {
+                List<SearchParamTableExpression> chainsAfterSort = reorderedExpressions
+                    .Skip(sortIndex + 1)
+                    .Where(t => t.Kind == SearchParamTableExpressionKind.Chain)
+                    .ToList();
+                if (chainsAfterSort.Count > 0)
+                {
+                    reorderedExpressions.RemoveAll(t => chainsAfterSort.Contains(t));
+                    reorderedExpressions.InsertRange(sortIndex, chainsAfterSort);
+                }
+            }
+
             return new SqlRootExpression(reorderedExpressions, expression.ResourceTableExpressions);
         }
 
