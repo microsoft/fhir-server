@@ -1,0 +1,9 @@
+-- SearchParamIds: 
+-- IsSortValueNeeded: False
+
+
+SELECT count_big(*)
+FROM dbo.Resource r WITH (INDEX(IX_Resource_ResourceTypeId_ResourceSurrgateId))
+WHERE ResourceTypeId = 1
+    AND IsHistory = 0 
+    AND IsDeleted = 0 

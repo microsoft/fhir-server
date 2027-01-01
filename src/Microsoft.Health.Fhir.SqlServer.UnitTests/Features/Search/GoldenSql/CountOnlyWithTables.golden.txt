@@ -1,0 +1,16 @@
+-- SearchParamIds: 40
+-- IsSortValueNeeded: False
+-- @p0 VarChar(256) = 'final'
+
+DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE SearchParamId = 40
+        AND Code = @p0
+)
+/* HASH v3Rnb5uRRk6yyLSJPEgXD+XzM4zg8ZNUxZyMdh8ZowA= params=@p0 */
+SELECT count_big(DISTINCT Sid1)
+FROM cte0

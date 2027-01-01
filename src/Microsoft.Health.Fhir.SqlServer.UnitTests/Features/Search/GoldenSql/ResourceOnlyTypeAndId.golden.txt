@@ -1,0 +1,13 @@
+-- SearchParamIds: 
+-- IsSortValueNeeded: False
+-- @p0 Int(0) = 11
+-- @p1 VarChar(128) = 'patient-a'
+
+
+SELECT TOP (@p0) * FROM (SELECT r.ResourceTypeId, r.ResourceId, r.Version, r.IsDeleted, r.ResourceSurrogateId, r.RequestMethod, CAST(1 AS bit) AS IsMatch, CAST(0 AS bit) AS IsPartial, r.IsRawResourceMetaSet, r.SearchParamHash, r.RawResource
+FROM dbo.Resource r
+WHERE ResourceTypeId = 1
+    AND ResourceId = @p1
+    AND IsHistory = 0 
+    AND IsDeleted = 0 
+) AS t ORDER BY t.ResourceSurrogateId ASC

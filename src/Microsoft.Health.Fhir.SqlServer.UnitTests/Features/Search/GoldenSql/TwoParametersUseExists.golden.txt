@@ -1,0 +1,36 @@
+-- SearchParamIds: 40, 41
+-- IsSortValueNeeded: False
+-- @p0 VarChar(256) = 'final'
+-- @p1 VarChar(256) = 'alpha'
+-- @p2 Int(0) = 11
+
+DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE SearchParamId = 40
+        AND Code = @p0
+)
+,cte1 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE EXISTS (SELECT * FROM cte0 WHERE ResourceTypeId = T1 AND ResourceSurrogateId = Sid1)
+        AND SearchParamId = 41
+        AND Code = @p1
+)
+,cte2 AS
+(
+    SELECT DISTINCT TOP (@p2) T1, Sid1, 1 AS IsMatch, 0 AS IsPartial 
+    FROM cte1
+    ORDER BY Sid1 ASC
+)
+/* HASH ltpdsOES3ZJcVLL7x71NYy/Evm91QN7sWn9SYfxCcLg= params=@p0,@p1 */
+SELECT * FROM (SELECT DISTINCT r.ResourceTypeId, r.ResourceId, r.Version, r.IsDeleted, r.ResourceSurrogateId, r.RequestMethod, CAST(IsMatch AS bit) AS IsMatch, CAST(IsPartial AS bit) AS IsPartial, r.IsRawResourceMetaSet, r.SearchParamHash, r.RawResource
+FROM dbo.Resource r
+     JOIN cte2 ON r.ResourceTypeId = cte2.T1 AND r.ResourceSurrogateId = cte2.Sid1
+WHERE IsHistory = 0 
+    AND IsDeleted = 0 
+) AS t ORDER BY t.ResourceSurrogateId ASC

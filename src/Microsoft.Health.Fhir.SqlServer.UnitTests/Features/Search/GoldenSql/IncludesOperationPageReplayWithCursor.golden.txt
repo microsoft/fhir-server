@@ -1,0 +1,61 @@
+-- SearchParamIds: 40
+-- IsSortValueNeeded: False
+-- @p0 VarChar(256) = 'final'
+-- @p1 Int(0) = 3
+-- @p2 Int(0) = 6
+-- @p3 Int(0) = 6
+-- @p4 Int(0) = 5
+
+DECLARE @FilteredData AS TABLE (T1 smallint, Sid1 bigint, IsMatch bit, IsPartial bit, Row int)
+;WITH
+cte0 AS
+(
+    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
+    FROM dbo.TokenSearchParam
+    WHERE SearchParamId = 40
+        AND Code = @p0
+)
+,cte1 AS
+(
+    SELECT row_number() OVER (ORDER BY Sid1 ASC) AS Row, *
+    FROM
+    (
+        SELECT DISTINCT TOP (@p1) T1, Sid1, 1 AS IsMatch, 0 AS IsPartial 
+        FROM cte0
+        ORDER BY Sid1 ASC
+    ) t
+)
+/* HASH v3Rnb5uRRk6yyLSJPEgXD+XzM4zg8ZNUxZyMdh8ZowA= params=@p0 */
+INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row FROM cte1
+;WITH cte1 AS (SELECT * FROM @FilteredData)
+,cte2 AS
+(
+    SELECT DISTINCT TOP (@p2) refTarget.ResourceTypeId AS T1, refTarget.ResourceSurrogateId AS Sid1, 0 AS IsMatch, 0 AS IsPartial 
+    FROM dbo.ReferenceSearchParam refSource
+         JOIN dbo.Resource refTarget ON refSource.ReferenceResourceTypeId = refTarget.ResourceTypeId AND refSource.ReferenceResourceId = refTarget.ResourceId
+    WHERE refSource.SearchParamId = 49
+        AND refSource.ReferenceResourceTypeId = 1
+        AND refTarget.IsHistory = 0 
+        AND refTarget.IsDeleted = 0 
+        AND refSource.ResourceTypeId IN (3)
+        AND (refTarget.ResourceTypeId > 1 OR (refTarget.ResourceTypeId = 1 AND refTarget.ResourceSurrogateId > 250))
+        AND EXISTS (SELECT * FROM cte1 WHERE refSource.ResourceTypeId = T1 AND refSource.ResourceSurrogateId = Sid1)
+    ORDER BY T1 ASC, Sid1 ASC
+)
+,cte3 AS
+(
+    SELECT T1, Sid1, IsMatch, IsPartial 
+    FROM cte2
+)
+,cte4 AS
+(
+    SELECT DISTINCT TOP (@p3) T1, Sid1, IsMatch, CASE WHEN count_big(*) over() > @p4 THEN 1 ELSE 0 END AS IsPartial 
+    FROM cte3
+    ORDER BY T1 ASC, Sid1 ASC
+)
+SELECT * FROM (SELECT DISTINCT r.ResourceTypeId, r.ResourceId, r.Version, r.IsDeleted, r.ResourceSurrogateId, r.RequestMethod, CAST(IsMatch AS bit) AS IsMatch, CAST(IsPartial AS bit) AS IsPartial, r.IsRawResourceMetaSet, r.SearchParamHash, r.RawResource
+FROM dbo.Resource r
+     JOIN cte4 ON r.ResourceTypeId = cte4.T1 AND r.ResourceSurrogateId = cte4.Sid1
+WHERE IsHistory = 0 
+    AND IsDeleted = 0 
+) AS t ORDER BY IsMatch DESC, (CASE WHEN IsMatch = 1 THEN t.ResourceSurrogateId ELSE NULL END) ASC, (CASE WHEN IsMatch = 0 THEN t.ResourceTypeId ELSE NULL END) ASC, (CASE WHEN IsMatch = 0 THEN t.ResourceSurrogateId ELSE NULL END) ASC 
