@@ -47,6 +47,7 @@ using Microsoft.Health.SqlServer.Features.Storage;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
 using Xunit;
+using SortOrder = Microsoft.Health.Fhir.Core.Features.Search.SortOrder;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 {
@@ -129,6 +130,238 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _queryPlanReuseChecker,
                 Options.Create(_coreFeatureConfiguration),
                 NullLogger<SqlServerSearchService>.Instance);
+        }
+
+        [Theory]
+        [InlineData(SortOrder.Ascending, 10L, 20L)]
+        [InlineData(SortOrder.Descending, 40L, 30L)]
+        public void GivenShardRecords_WhenMerged_ThenGlobalOrderAndPageSizeArePreserved(SortOrder order, long first, long second)
+        {
+            // Arrange
+            var options = CreateShardSearchOptions(order: order);
+            var shards = new[] { CreateShardResult(30, 10), CreateShardResult(40, 20) };
+
+            // Act
+            var result = _searchService.MergeShardQueryResults(options, shards);
+
+            // Assert
+            Assert.Equal(new[] { first, second }, result.MatchedResources.Select(entry => entry.Resource.ResourceSurrogateId));
+            Assert.All(result.MatchedResources, entry => Assert.Contains(entry, shards.SelectMany(shard => shard.MatchedResources)));
+            Assert.Empty(result.IncludedResources);
+            Assert.False(result.MoreResults);
+            Assert.Equal(first, result.MatchedResourceSurrogateIdStart);
+            Assert.Equal(second, result.ContinuationResourceSurrogateId);
+        }
+
+        [Fact]
+        public void GivenDefaultTypeSort_WhenShardsAreMerged_ThenResourceTypePrecedesSurrogateId()
+        {
+            // Arrange
+            _model.GetResourceTypeId("Patient").Returns((short)2);
+            _model.GetResourceTypeId("Observation").Returns((short)1);
+            var options = CreateShardSearchOptions();
+            options.Sort = [
+                (SearchParameterInfo.ResourceTypeSearchParameter, SortOrder.Ascending),
+                (new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Ascending)];
+            var patient = new SearchResultEntry(CreateResourceWrapper("Patient", "p", "1", 10));
+            var observation = new SearchResultEntry(CreateResourceWrapper("Observation", "o", "1", 100));
+            var shards = new[]
+            {
+                new SqlServerSearchService.SqlSearchQueryResult { MatchedResources = [patient] },
+                new SqlServerSearchService.SqlSearchQueryResult { MatchedResources = [observation] },
+            };
+
+            // Act
+            var result = _searchService.MergeShardQueryResults(options, shards);
+
+            // Assert
+            Assert.Equal(new[] { observation, patient }, result.MatchedResources);
+        }
+
+        [Fact]
+        public void GivenEqualSurrogateIds_WhenShardsAreMerged_ThenShardOrderBreaksTies()
+        {
+            // Arrange
+            var options = CreateShardSearchOptions(pageSize: 1);
+            var shards = new[] { CreateShardResult(10), CreateShardResult(10) };
+
+            // Act
+            var result = _searchService.MergeShardQueryResults(options, shards);
+
+            // Assert
+            Assert.Same(shards[0].MatchedResources[0].Resource, Assert.Single(result.MatchedResources).Resource);
+        }
+
+        [Fact]
+        public void GivenEmptyShards_WhenMerged_ThenNoRecordsAreReturned()
+        {
+            // Arrange
+            var options = CreateShardSearchOptions();
+            var shards = new[] { CreateShardResult(), CreateShardResult() };
+
+            // Act
+            var result = _searchService.MergeShardQueryResults(options, shards);
+
+            // Assert
+            Assert.Empty(result.MatchedResources);
+            Assert.Null(result.ContinuationResourceTypeId);
+            Assert.Null(result.ContinuationResourceSurrogateId);
+            Assert.Null(result.MatchedResourceSurrogateIdStart);
+        }
+
+        [Theory]
+        [InlineData(10, 20, 30)]
+        [InlineData(0, 0, 0)]
+        [InlineData(int.MaxValue, 0, int.MaxValue)]
+        public void GivenShardCounts_WhenMerged_ThenCountsAreSummed(int first, int second, int expected)
+        {
+            // Arrange
+            var options = CreateShardSearchOptions(countOnly: true);
+            var shards = new[]
+            {
+                new SqlServerSearchService.SqlSearchQueryResult { TotalCount = first },
+                new SqlServerSearchService.SqlSearchQueryResult { TotalCount = second },
+            };
+
+            // Act
+            var result = _searchService.MergeShardQueryResults(options, shards);
+
+            // Assert
+            Assert.Equal(expected, result.TotalCount);
+        }
+
+        [Fact]
+        public void GivenShardCountOverflow_WhenMerged_ThenInvalidSearchIsReported()
+        {
+            // Arrange
+            var options = CreateShardSearchOptions(countOnly: true);
+            var shards = new[]
+            {
+                new SqlServerSearchService.SqlSearchQueryResult { TotalCount = int.MaxValue },
+                new SqlServerSearchService.SqlSearchQueryResult { TotalCount = 1 },
+            };
+
+            // Act and Assert
+            Assert.Throws<InvalidSearchOperationException>(() => _searchService.MergeShardQueryResults(options, shards));
+        }
+
+        [Fact]
+        public void GivenMissingShardCount_WhenMerged_ThenSearchFails()
+        {
+            // Arrange
+            var options = CreateShardSearchOptions(countOnly: true);
+
+            // Act and Assert
+            Assert.Throws<InvalidOperationException>(() => _searchService.MergeShardQueryResults(options, [CreateShardResult()]));
+        }
+
+        [Fact]
+        public void GivenGeneratedCommand_WhenClonedForShard_ThenParametersAreIndependentAndConnectionIsNotShared()
+        {
+            // Arrange
+            using var connection = new SqlConnection();
+            using var original = connection.CreateCommand();
+            original.CommandText = "dbo.GetResourcesByTokens";
+            original.CommandType = System.Data.CommandType.StoredProcedure;
+            original.CommandTimeout = 123;
+            original.Parameters.AddWithValue("@Top", 3);
+
+            // Act
+            using var clone = SqlServerSearchService.CloneSearchCommand(original);
+            clone.Parameters["@Top"].Value = 5;
+
+            // Assert
+            Assert.Null(clone.Connection);
+            Assert.Same(connection, original.Connection);
+            Assert.Equal(original.CommandText, clone.CommandText);
+            Assert.Equal(original.CommandType, clone.CommandType);
+            Assert.Equal(123, clone.CommandTimeout);
+            Assert.Equal(3, original.Parameters["@Top"].Value);
+            Assert.Equal(5, clone.Parameters["@Top"].Value);
+        }
+
+        [Theory]
+        [InlineData("include")]
+        [InlineData("chain")]
+        public void GivenCrossShardJoin_WhenValidated_ThenSearchIsRejected(string shape)
+        {
+            // Arrange
+            var options = CreateShardSearchOptions();
+            options.Expression = CreateGuardTestExpression(shape);
+
+            // Act and Assert
+            Assert.Throws<BadRequestException>(() => SqlServerSearchService.ValidateShardedSearch(options));
+        }
+
+        [Theory]
+        [InlineData("continuation")]
+        [InlineData("includes")]
+        [InlineData("async")]
+        [InlineData("hints")]
+        [InlineData("sort")]
+        public void GivenUnsupportedShardOperation_WhenValidated_ThenSearchIsRejected(string operation)
+        {
+            // Arrange
+            var options = CreateShardSearchOptions();
+            switch (operation)
+            {
+                case "continuation":
+                    options.ContinuationToken = "token";
+                    break;
+                case "includes":
+                    options.IncludesContinuationToken = "token";
+                    break;
+                case "async":
+                    options.IsAsyncOperation = true;
+                    break;
+                case "hints":
+                    options.QueryHints = [("hint", "value")];
+                    break;
+                case "sort":
+                    options.Sort = [(SearchParameterInfo.ResourceTypeSearchParameter, SortOrder.Ascending)];
+                    break;
+            }
+
+            // Act and Assert
+            Assert.Throws<BadRequestException>(() => SqlServerSearchService.ValidateShardedSearch(options));
+        }
+
+        private static SqlSearchOptions CreateShardSearchOptions(int pageSize = 2, bool countOnly = false, SortOrder order = SortOrder.Ascending)
+        {
+            return new SqlSearchOptions(new SearchOptions
+            {
+                MaxItemCount = pageSize,
+                CountOnly = countOnly,
+                SearchParameters = [],
+                UnsupportedSearchParams = [],
+                Sort = [(new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), order)],
+            });
+        }
+
+        private static SqlServerSearchService.SqlSearchQueryResult CreateShardResult(params long[] ids)
+        {
+            return new SqlServerSearchService.SqlSearchQueryResult
+            {
+                MatchedResources = ids.Select(id => new SearchResultEntry(CreateResourceWrapper("Patient", id.ToString(), "1", id))).ToList(),
+                IncludedResources = [],
+                MoreResults = true,
+            };
+        }
+
+        private static ResourceWrapper CreateResourceWrapper(string resourceType, string resourceId, string version, long resourceSurrogateId)
+        {
+            return new ResourceWrapper(
+                resourceId,
+                version,
+                resourceType,
+                new RawResource($"{{\"resourceType\":\"{resourceType}\",\"id\":\"{resourceId}\"}}", FhirResourceFormat.Json, isMetaSet: false),
+                request: null,
+                DateTimeOffset.MinValue,
+                deleted: false,
+                searchIndices: null,
+                compartmentIndices: null,
+                lastModifiedClaims: null,
+                resourceSurrogateId: resourceSurrogateId);
         }
 
         [Theory]

@@ -6,7 +6,6 @@
 using System;
 using System.Net;
 using System.Threading.Tasks;
-using Azure.Core;
 using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Specialized;
@@ -37,25 +36,25 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential()));
+            return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential(), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential()));
+            return Task.FromResult(new BlobClient(blobUri, CreateManagedIdentityCredential(), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential()));
+            return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential(), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential()));
+            return Task.FromResult(new BlockBlobClient(blobUri, CreateManagedIdentityCredential(), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public async Task<BlobServiceClient> GetAuthorizedClientAsync()
@@ -77,7 +76,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
 
             try
             {
-                return Task.FromResult(new BlobServiceClient(storageAccountUri, CreateManagedIdentityCredential()));
+                return Task.FromResult(new BlobServiceClient(storageAccountUri, CreateManagedIdentityCredential(), IntegrationStoreBlobClientOptions.Create()));
             }
             catch (AccessTokenProviderException atp)
             {

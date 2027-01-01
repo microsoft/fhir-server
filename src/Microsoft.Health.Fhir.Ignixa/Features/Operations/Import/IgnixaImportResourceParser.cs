@@ -4,50 +4,86 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EnsureThat;
 using Ignixa.Abstractions;
-using Ignixa.Extensions.FirelySdk;
 using Ignixa.FhirPath.Evaluation;
 using Ignixa.Serialization;
 using Ignixa.Serialization.Extensions;
 using Ignixa.Serialization.Models;
 using Ignixa.Serialization.SourceNodes;
+using Ignixa.Validation;
+using Ignixa.Validation.Abstractions;
 using Microsoft.Health.Core.Extensions;
+using Microsoft.Health.Core.Features.Context;
+using Microsoft.Health.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Extensions;
+using Microsoft.Health.Fhir.Core.Features;
+using Microsoft.Health.Fhir.Core.Features.Compartment;
+using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations.Import;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.Ignixa.Features.Search;
 
 namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
 {
     /// <summary>
-    /// Ignixa based implementation of <see cref="IImportResourceParser"/> that parses raw NDJSON
-    /// resource content into <see cref="ImportResource"/> instances for the $import operation.
+    /// Ignixa implementation of <see cref="IImportResourceParser"/> that parses raw NDJSON
+    /// resource content via Ignixa's <see cref="ResourceJsonNode"/>, extracts search and compartment
+    /// indices natively over <see cref="IElement"/>, and serializes persistence JSON directly.
     /// </summary>
     public sealed class IgnixaImportResourceParser : IImportResourceParser
     {
         private const int MaxSoftDeleteExtensionRemovals = 1000;
 
-        private readonly IResourceWrapperFactory _resourceFactory;
+        // Native JSON parsing alone misses structural errors that Firely rejects. Compatibility checks
+        // catch those errors without imposing full FHIR validation or overriding ResourceIdPolicy for the root id.
+        private static readonly ValidationSettings ImportValidationSettings = new()
+        {
+            Depth = ValidationDepth.Compatibility,
+            SkipTerminologyValidation = true,
+        };
+
         private readonly IgnixaSchemaContext _schemaContext;
+        private readonly IIgnixaElementSearchIndexer _searchIndexer;
+        private readonly ICompartmentIndexer _compartmentIndexer;
+        private readonly ISearchParameterDefinitionManager _searchParameterDefinitionManager;
+        private readonly RequestContextAccessor<IFhirRequestContext> _fhirRequestContextAccessor;
+        private readonly IClaimsExtractor _claimsExtractor;
         private readonly ResourceIdPolicy _resourceIdPolicy;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaImportResourceParser"/> class.
         /// </summary>
-        /// <param name="resourceFactory">The factory used to create resource wrappers.</param>
         /// <param name="schemaContext">The Ignixa generated schema for the current FHIR version.</param>
+        /// <param name="searchIndexer">The native Ignixa element search indexer.</param>
+        /// <param name="compartmentIndexer">The compartment indexer.</param>
+        /// <param name="searchParameterDefinitionManager">The search parameter definition manager.</param>
+        /// <param name="fhirRequestContextAccessor">The FHIR request context accessor.</param>
+        /// <param name="claimsExtractor">The claims extractor.</param>
         /// <param name="resourceIdPolicy">The resource id policy.</param>
-        public IgnixaImportResourceParser(IResourceWrapperFactory resourceFactory, IgnixaSchemaContext schemaContext, ResourceIdPolicy resourceIdPolicy)
+        public IgnixaImportResourceParser(
+            IgnixaSchemaContext schemaContext,
+            IIgnixaElementSearchIndexer searchIndexer,
+            ICompartmentIndexer compartmentIndexer,
+            ISearchParameterDefinitionManager searchParameterDefinitionManager,
+            RequestContextAccessor<IFhirRequestContext> fhirRequestContextAccessor,
+            IClaimsExtractor claimsExtractor,
+            ResourceIdPolicy resourceIdPolicy)
         {
-            EnsureArg.IsNotNull(resourceFactory, nameof(resourceFactory));
-            EnsureArg.IsNotNull(schemaContext, nameof(schemaContext));
-
-            _resourceFactory = resourceFactory;
-            _schemaContext = schemaContext;
+            _schemaContext = EnsureArg.IsNotNull(schemaContext, nameof(schemaContext));
+            _searchIndexer = EnsureArg.IsNotNull(searchIndexer, nameof(searchIndexer));
+            _compartmentIndexer = EnsureArg.IsNotNull(compartmentIndexer, nameof(compartmentIndexer));
+            _searchParameterDefinitionManager = EnsureArg.IsNotNull(searchParameterDefinitionManager, nameof(searchParameterDefinitionManager));
+            _fhirRequestContextAccessor = EnsureArg.IsNotNull(fhirRequestContextAccessor, nameof(fhirRequestContextAccessor));
+            _claimsExtractor = EnsureArg.IsNotNull(claimsExtractor, nameof(claimsExtractor));
             _resourceIdPolicy = EnsureArg.IsNotNull(resourceIdPolicy, nameof(resourceIdPolicy));
         }
 
@@ -56,35 +92,75 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
         {
             ResourceJsonNode resource = ParseResourceJson(rawResource);
 
-            ImportResourceIdValidator.Validate(resource.Id, _resourceIdPolicy);
-            CheckConditionalReferenceInResource(resource, importMode);
+            string resourceType = GetResourceType(resource);
+            if (!_schemaContext.IsConcreteResourceType(resourceType))
+            {
+                throw new FormatException($"Unknown or missing FHIR resourceType '{resourceType ?? string.Empty}'.");
+            }
 
-            var lastUpdatedIsNull = importMode == ImportMode.InitialLoad || resource.Meta.LastUpdatedOffset == null;
-            var lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : resource.Meta.LastUpdatedOffset.Value;
-            resource.Meta.LastUpdatedOffset = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
-            if (!lastUpdatedIsNull && resource.Meta.LastUpdatedOffset.Value > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
+            ImportResourceIdValidator.Validate(GetResourceId(resource), _resourceIdPolicy);
+
+            IElement initialElement = resource.ToElement(_schemaContext.Schema);
+            ValidateResource(initialElement, resourceType);
+            CheckConditionalReferenceInResource(initialElement, importMode);
+
+            // Firely parses the supplied timestamp even on InitialLoad, which replaces it with server time
+            // and resets the version to 1. A malformed instant must still fail the import.
+            DateTimeOffset? inputLastUpdated = resource.Meta.LastUpdated is string value ? ImportInstant.Parse(value) : null;
+            bool lastUpdatedIsNull = importMode == ImportMode.InitialLoad || inputLastUpdated == null;
+            DateTimeOffset lastUpdated = lastUpdatedIsNull ? Clock.UtcNow : inputLastUpdated.Value;
+            var truncatedLastUpdated = new DateTimeOffset(lastUpdated.DateTime.TruncateToMillisecond(), lastUpdated.Offset);
+            if (!lastUpdatedIsNull && truncatedLastUpdated > Clock.UtcNow.AddSeconds(10)) // 10 sec is the max for the computers in the domain
             {
                 throw new NotSupportedException("LastUpdated in the resource cannot be in the future.");
             }
 
-            var keepVersion = true;
-            if (lastUpdatedIsNull || string.IsNullOrEmpty(resource.Meta.VersionId) || !int.TryParse(resource.Meta.VersionId, out var _))
+            resource.Meta.LastUpdated = ImportInstant.Format(truncatedLastUpdated);
+            JsonObject root = ((IMutableJsonNode)resource).MutableNode;
+            JsonObject meta = root["meta"].AsObject();
+            meta.Remove("_lastUpdated");
+
+            bool keepVersion = true;
+            string versionId = resource.Meta.VersionId;
+            if (lastUpdatedIsNull || string.IsNullOrEmpty(versionId) || !int.TryParse(versionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
-                resource.Meta.VersionId = "1";
+                versionId = "1";
+                resource.Meta.VersionId = versionId;
+                meta.Remove("_versionId");
                 keepVersion = false;
             }
 
-            var element = resource.ToElement(_schemaContext.Schema);
-            var isDeleted = IsSoftDeleted(element);
+            // SqlServerFhirDataStore (GetJsonValue / SyncVersionIdAndLastUpdatedInMeta) updates RawResource.Data
+            // using plain substring IndexOf for the first "versionId":" and "lastUpdated":" without parsing JSON.
+            // Place versionId and lastUpdated first inside root meta, and move root meta ahead of any nested
+            // objects/arrays (e.g. _id, contained, Bundle.entry, meta.extension valueMeta) so SQL never rewrites
+            // a nested field instead of root meta.
+            if (meta.IndexOf("versionId") != 0 || meta.IndexOf("lastUpdated") != 1)
+            {
+                meta.Remove("versionId", out JsonNode version);
+                meta.Remove("lastUpdated", out JsonNode updated);
+                meta.Insert(0, "versionId", version);
+                meta.Insert(1, "lastUpdated", updated);
+            }
+
+            int metaIndex = root.IndexOf("meta");
+            for (int i = 0; i < metaIndex; i++)
+            {
+                if (root.GetAt(i).Value is JsonObject or JsonArray)
+                {
+                    root.Remove("meta");
+                    root.Insert(i, "meta", meta);
+                    break;
+                }
+            }
+
+            resource.InvalidateCaches();
+            IElement element = resource.ToElement(_schemaContext.Schema);
+            bool isDeleted = IsSoftDeleted(element);
 
             if (isDeleted)
             {
-                // SourceNodeExtensions.RemoveExtension only removes one matching extension per call - loop
-                // until none remain, mirroring Firely's Meta.RemoveExtension (which removes every extension
-                // matching the URL, regardless of value). Each call rescans the (shrinking) extension array
-                // from the start, so this is O(n^2) in the number of matching extensions; MaxSoftDeleteExtensionRemovals
-                // bounds the cost against a resource crafted with a pathological number of duplicates.
-                var softDeleteExtensionsRemoved = 0;
+                int softDeleteExtensionsRemoved = 0;
                 while (SourceNodeExtensions.RemoveExtension(resource.Meta, KnownFhirPaths.AzureSoftDeletedExtensionUrl))
                 {
                     if (++softDeleteExtensionsRemoved > MaxSoftDeleteExtensionRemovals)
@@ -94,117 +170,146 @@ namespace Microsoft.Health.Fhir.Ignixa.Features.Operations.Import
                     }
                 }
 
-                // ResourceJsonNode caches its converted IElement internally (per node instance); InvalidateCaches()
-                // clears that cache so the next ToElement() call reflects the mutation above instead of silently
-                // returning the stale pre-mutation element.
                 resource.InvalidateCaches();
                 element = resource.ToElement(_schemaContext.Schema);
             }
 
-            // The one-argument ResourceElement constructor leaves ResourceInstance unset, so RawResourceFactory
-            // cannot use the native ResourceJsonNode and falls back to a Firely POCO rebuild and serialization.
-            // A future native persistence-codec seam must carry the node through the two-argument constructor
-            // and consume it in IRawResourceFactory in the same change.
-            var resourceElement = new ResourceElement(element.ToTypedElement());
-            var resourceWrapper = _resourceFactory.Create(resourceElement, isDeleted, true, keepVersion);
+            // ImportInstant.Format matches Firely for root meta.lastUpdated. To avoid walking each JSON tree,
+            // we keep other instants verbatim from NDJSON. Firely's POCO round-trip changes Z to +00:00
+            // and trims trailing fractional zeros. Both forms represent the same FHIR instant.
+            string serializedJson = resource.SerializeToString();
+            var raw = new RawResource(serializedJson, FhirResourceFormat.Json, isMetaSet: true);
+
+            IReadOnlyCollection<SearchIndexEntry> searchIndices = _searchIndexer.Extract(element);
+            if (isDeleted)
+            {
+                searchIndices = ResourceWrapperFactory.FilterDeletedResourceSearchIndices(searchIndices);
+            }
+
+            string searchParamHash = _searchParameterDefinitionManager.GetSearchParameterHashForResourceType(resourceType);
+            ResourceWrapperFactory.ExtractMinAndMaxValues(searchIndices);
+
+            IFhirRequestContext fhirRequestContext = _fhirRequestContextAccessor.RequestContext;
+
+            var resourceWrapper = new ResourceWrapper(
+                resource.Id,
+                versionId,
+                resourceType,
+                raw,
+                new ResourceRequest(fhirRequestContext.Method, fhirRequestContext.Uri),
+                truncatedLastUpdated,
+                isDeleted,
+                searchIndices,
+                _compartmentIndexer.Extract(resourceType, searchIndices),
+                _claimsExtractor.Extract(),
+                searchParamHash);
 
             return new ImportResource(index, offset, length, !lastUpdatedIsNull, keepVersion, isDeleted, resourceWrapper);
         }
 
+        private static string GetResourceType(ResourceJsonNode resource)
+        {
+            try
+            {
+                return resource.ResourceType;
+            }
+            catch (InvalidOperationException exception)
+            {
+                throw new FormatException($"Invalid FHIR resourceType: {exception.Message}", exception);
+            }
+        }
+
+        private static string GetResourceId(ResourceJsonNode resource)
+        {
+            try
+            {
+                return resource.Id;
+            }
+            catch (InvalidOperationException exception)
+            {
+                throw new FormatException($"Invalid FHIR id: {exception.Message}", exception);
+            }
+        }
+
+        private void ValidateResource(IElement element, string resourceType)
+        {
+            ValidationSchema validationSchema = _schemaContext.GetValidationSchema(resourceType);
+            if (validationSchema is null)
+            {
+                return;
+            }
+
+            ValidationResult result = validationSchema.Validate(element, ImportValidationSettings);
+            if (result.IsValid)
+            {
+                return;
+            }
+
+            string rootIdPath = $"{resourceType}.id";
+            foreach (ValidationIssue issue in result.Issues)
+            {
+                if (issue.Severity is not (IssueSeverity.Error or IssueSeverity.Fatal))
+                {
+                    continue;
+                }
+
+                // Root resource id is already validated by ImportResourceIdValidator using ResourceIdPolicy (e.g. UseLongResourceIds).
+                if (string.Equals(issue.Path, rootIdPath, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                throw new FormatException($"FHIR resource validation failed for '{resourceType}': {issue.Path}: {issue.Message}");
+            }
+        }
+
         private static ResourceJsonNode ParseResourceJson(string rawResource)
         {
+            if (rawResource is null)
+            {
+                throw new FormatException("Failed to parse import resource JSON: input is null.");
+            }
+
             try
             {
                 return JsonSourceNodeFactory.Parse<ResourceJsonNode>(rawResource);
             }
-            catch (JsonException exception)
+            catch (Exception exception) when (exception is JsonException or InvalidOperationException)
             {
                 throw new FormatException($"Failed to parse import resource JSON: {exception.Message}", exception);
             }
         }
 
-        /// <summary>
-        /// Rejects conditional references (a "reference" value containing '?') found in the fields the
-        /// generated Ignixa schema declares as Reference-typed for this resource's own type.
-        /// </summary>
-        /// <remarks>
-        /// Scoped to the resource's direct, schema-declared reference fields only — matching
-        /// <see cref="Microsoft.Health.Fhir.Core.Features.Search.TypedElementSearchIndexer"/>, which likewise
-        /// never indexes into <c>contained</c> resources. Bundle entries are out of scope for $import: the
-        /// generated schema has no reference metadata for <c>Bundle</c> itself (each entry is a distinct,
-        /// independently-typed resource, not a Reference-typed field of Bundle), and import NDJSON is expected
-        /// to contain individual resources rather than transactional Bundles.
-        /// </remarks>
-        private void CheckConditionalReferenceInResource(ResourceJsonNode resource, ImportMode importMode)
+        private static void CheckConditionalReferenceInResource(IElement root, ImportMode importMode)
         {
-            if (importMode == ImportMode.IncrementalLoad || resource.ToSourceNavigator().Meta<JsonNode>() is not JsonObject root)
+            // Firely rejects conditional references only on InitialLoad, including those in Reference extensions.
+            if (importMode == ImportMode.IncrementalLoad)
             {
                 return;
             }
 
-            foreach (ReferenceFieldMetadata field in _schemaContext.Schema.ReferenceMetadataProvider.GetMetadata(resource.ResourceType))
+            CheckConditionalReferenceRecursive(root);
+        }
+
+        private static void CheckConditionalReferenceRecursive(IElement element)
+        {
+            if (string.Equals(element.InstanceType, "Reference", StringComparison.Ordinal))
             {
-                // Choice-type fields typed as Reference by the schema (e.g. Extension.value[x]) serialize with
-                // the concrete type name suffixed in JSON (valueReference), not the schema's "[x]" placeholder.
-                var propertyName = field.ElementPath.EndsWith("[x]", StringComparison.Ordinal)
-                    ? string.Concat(field.ElementPath.AsSpan(0, field.ElementPath.Length - 3), "Reference")
-                    : field.ElementPath;
-
-                if (!root.TryGetPropertyValue(propertyName, out var value) || value is null)
+                foreach (IElement child in element.Children("reference"))
                 {
-                    continue;
-                }
-
-                if (field.IsCollection && value is JsonArray array)
-                {
-                    foreach (var item in array)
+                    if (child.Value is string reference && !string.IsNullOrWhiteSpace(reference) && reference.Contains('?', StringComparison.Ordinal))
                     {
-                        ThrowIfConditionalReference(item);
+                        throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");
                     }
                 }
-                else
-                {
-                    // Firely's parser is configured with PermissiveParsing (FhirModule.cs) and tolerates a lone
-                    // object where a 0..* field expects an array, treating it as a single-element collection.
-                    // Match that leniency here (field.IsCollection but value isn't a JsonArray) instead of
-                    // rejecting it - ThrowIfConditionalReference still throws below if this value isn't even
-                    // a JSON object.
-                    ThrowIfConditionalReference(value);
-                }
+            }
+
+            foreach (IElement child in element.Children())
+            {
+                CheckConditionalReferenceRecursive(child);
             }
         }
 
-        /// <summary>
-        /// Reads the reference field from the raw JSON object. A missing "reference" property (e.g. an
-        /// identifier-only or display-only reference, both valid FHIR) is skipped, matching the Firely parser.
-        /// A non-string "reference" scalar (e.g. <c>"reference": 123</c>) deliberately throws.
-        /// A reference field that is present but isn't a JSON object at all (schema-invalid, e.g. a bare string
-        /// or number) also throws here rather than being silently skipped - confirmed empirically that
-        /// <c>resource.ToElement(schema)</c> does NOT reject this shape on its own, so this is the only place
-        /// that catches it. A null array item (e.g. <c>[null, {...}]</c>) is treated as absent, not malformed.
-        /// </summary>
-        private static void ThrowIfConditionalReference(JsonNode referenceNode)
-        {
-            if (referenceNode is null)
-            {
-                return;
-            }
-
-            JsonObject referenceObject = referenceNode as JsonObject
-                ?? throw new FormatException($"Expected a Reference object but found {referenceNode.GetValueKind()}.");
-
-            var reference = referenceObject["reference"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(reference) && reference.Contains('?', StringComparison.Ordinal))
-            {
-                throw new NotSupportedException($"Conditional reference is not supported for $import in {ImportMode.InitialLoad}.");
-            }
-        }
-
-        /// <summary>
-        /// Evaluates the same soft-delete predicate the Firely parser uses via <c>ResourceElement.IsSoftDeleted()</c>
-        /// (<see cref="KnownFhirPaths.IsSoftDeletedExtension"/>), but directly against the native Ignixa element
-        /// through Ignixa's own FHIRPath engine - no Firely adapter involved for this check.
-        /// </summary>
         private static bool IsSoftDeleted(IElement element)
         {
             var context = new EvaluationContext { Resource = element, RootResource = element };

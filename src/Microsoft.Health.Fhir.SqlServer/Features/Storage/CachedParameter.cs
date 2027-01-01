@@ -20,16 +20,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         private readonly ILogger<TLogger> _logger;
         private readonly string _parameterId;
         private readonly double _defaultValue;
+        private readonly bool _throwOnFirstReadFailure;
         private readonly object _databaseAccessLocker = new object();
         private double _cachedValue;
         private DateTime? _lastUpdated;
 
-        public CachedParameter(string parameterId, double defaultValue, ILogger<TLogger> logger)
+        public CachedParameter(string parameterId, double defaultValue, ILogger<TLogger> logger, bool throwOnFirstReadFailure = false)
         {
             _parameterId = parameterId;
             _defaultValue = defaultValue;
             _cachedValue = defaultValue;
             _logger = logger;
+            _throwOnFirstReadFailure = throwOnFirstReadFailure;
         }
 
         public string ParameterId => _parameterId;
@@ -53,11 +55,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                     return _cachedValue;
                 }
 
-                _cachedValue = ReadFromDatabase(sqlRetryService);
-                _lastUpdated = DateTime.UtcNow;
-            }
+                try
+                {
+                    _cachedValue = ReadFromDatabase(sqlRetryService);
+                    _lastUpdated = DateTime.UtcNow;
+                }
+                catch (Exception ex) when (_throwOnFirstReadFailure && _lastUpdated.HasValue)
+                {
+                    _logger.LogWarning(ex, "Failed to refresh parameter {ParameterId}; using the last successful value.", _parameterId);
+                }
 
-            return _cachedValue;
+                return _cachedValue;
+            }
         }
 
         /// <summary>
@@ -76,7 +85,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
                 using var cmd = new SqlCommand();
                 cmd.CommandText = "IF object_id('dbo.Parameters') IS NOT NULL SELECT Number FROM dbo.Parameters WHERE Id = @Id";
                 cmd.Parameters.AddWithValue("@Id", _parameterId);
-                var value = cmd.ExecuteScalarAsync(sqlRetryService, _logger, CancellationToken.None, disableRetries: true).Result;
+                var value = cmd.ExecuteScalarAsync(sqlRetryService, _logger, CancellationToken.None, disableRetries: true).GetAwaiter().GetResult();
                 if (value == null || Convert.IsDBNull(value))
                 {
                     return _defaultValue;
@@ -84,7 +93,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
 
                 return Convert.ToDouble(value);
             }
-            catch (Exception)
+            catch (Exception) when (!_throwOnFirstReadFailure)
             {
                 return _defaultValue;
             }

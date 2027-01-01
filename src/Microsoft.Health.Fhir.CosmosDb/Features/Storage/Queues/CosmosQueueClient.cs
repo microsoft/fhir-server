@@ -54,6 +54,18 @@ public class CosmosQueueClient : IQueueClient
         _retryPolicy = _retryExceptionPolicyFactory.BackgroundWorkerRetryPolicy;
     }
 
+    public byte NumberOfShards => 1;
+
+    public int ShardId => 0;
+
+    public bool IsShardedQueue(byte queueType) => false;
+
+    public IQueueClient ForShard(int shardId)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(shardId, 0);
+        return this;
+    }
+
     public bool IsInitialized() => true;
 
     /// <inheritdoc />

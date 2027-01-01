@@ -18,6 +18,10 @@ namespace Microsoft.Health.JobManagement.UnitTests
         private List<JobInfo> jobInfos = new List<JobInfo>();
         private long largestId = 0;
 
+        public byte NumberOfShards => 1;
+
+        public int ShardId => 0;
+
         public Action DequeueFaultAction { get; set; }
 
         public Action HeartbeatFaultAction { get; set; }
@@ -33,6 +37,18 @@ namespace Microsoft.Health.JobManagement.UnitTests
         public List<JobInfo> JobInfos
         {
             get { return jobInfos; }
+        }
+
+        public bool IsShardedQueue(byte queueType) => false;
+
+        public IQueueClient ForShard(int shardId)
+        {
+            if (shardId != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(shardId));
+            }
+
+            return this;
         }
 
         public Task CancelJobByGroupIdAsync(byte queueType, long groupId, CancellationToken cancellationToken)

@@ -59,7 +59,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             await channel.Writer.WriteAsync(new ImportResource(0, 0, resourceLength, true, false, false, wrapper));
             channel.Writer.Complete();
 
-            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
             // Assert - verify progress tracking business logic
             Assert.Equal(1, result.SucceededResources);
@@ -92,7 +92,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 await channel.Writer.WriteAsync(new ImportResource(0, 0, importedResource.RawResource.Data.Length, true, false, false, importedResource));
                 channel.Writer.Complete();
 
-                var result = await importer.Import(channel, CreateSuccessfulErrorStore(), importMode, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+                var result = await importer.Import(channel, CreateSuccessfulErrorStore(), importMode, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
                 Assert.Equal(1, result.SucceededResources);
                 Assert.Equal(0, result.FailedResources);
@@ -132,7 +132,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             await channel.Writer.WriteAsync(errorResource);
             channel.Writer.Complete();
 
-            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
             // Assert - verify error handling business logic
             Assert.Equal(0, result.SucceededResources);
@@ -152,7 +152,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
             // Act
             channel.Writer.Complete();
-            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
             // Assert - verify empty input edge case
             Assert.Equal(0, result.SucceededResources);
@@ -201,7 +201,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             channel.Writer.Complete();
 
             // Act
-            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None);
+            var result = await importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None);
 
             // Assert - verify partial success business logic
             Assert.Equal(3, result.SucceededResources);
@@ -224,7 +224,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
             // Act & Assert - verify cancellation is respected
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, cts.Token));
+                importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, cts.Token));
         }
 
         [Fact]
@@ -246,7 +246,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
             // Act & Assert - verify error store failures propagate
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, CancellationToken.None));
+                importer.Import(channel, importErrorStore, ImportMode.InitialLoad, allowNegativeVersions: false, eventualConsistency: false, shardId: 0, CancellationToken.None));
 
             Assert.Equal(expectedException.Message, exception.Message);
         }

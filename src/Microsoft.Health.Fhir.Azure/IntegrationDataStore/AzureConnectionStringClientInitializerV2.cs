@@ -44,7 +44,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         public Task<BlobClient> GetAuthorizedBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection)));
+            return Task.FromResult(new BlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri)
@@ -55,7 +55,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
         public Task<BlockBlobClient> GetAuthorizedBlockBlobClientAsync(Uri blobUri, IntegrationDataStoreConfiguration integrationDataStoreConfiguration)
         {
             EnsureArg.IsNotNull(blobUri, nameof(blobUri));
-            return Task.FromResult(new BlockBlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection)));
+            return Task.FromResult(new BlockBlobClient(blobUri, CreateSharedKeyCredential(integrationDataStoreConfiguration.StorageAccountConnection), IntegrationStoreBlobClientOptions.Create()));
         }
 
         public Task<BlobServiceClient> GetAuthorizedClientAsync()
@@ -73,7 +73,7 @@ namespace Microsoft.Health.Fhir.Azure.IntegrationDataStore
             BlobServiceClient blobClient = null;
             try
             {
-                blobClient = new BlobServiceClient(integrationDataStoreConfiguration.StorageAccountConnection);
+                blobClient = new BlobServiceClient(integrationDataStoreConfiguration.StorageAccountConnection, IntegrationStoreBlobClientOptions.Create());
             }
             catch (Exception ex)
             {

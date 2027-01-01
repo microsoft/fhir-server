@@ -4,8 +4,12 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Frozen;
+using System.Linq;
 using Ignixa.Abstractions;
 using Ignixa.Specification.Generated;
+using Ignixa.Validation.Abstractions;
+using Ignixa.Validation.Schema;
 using Microsoft.Health.Fhir.Core.Models;
 
 namespace Microsoft.Health.Fhir.Ignixa
@@ -16,6 +20,9 @@ namespace Microsoft.Health.Fhir.Ignixa
     /// </summary>
     public sealed class IgnixaSchemaContext
     {
+        private readonly FrozenSet<string> _concreteResourceTypes;
+        private readonly CachedValidationSchemaResolver _validationSchemaResolver;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="IgnixaSchemaContext"/> class.
         /// </summary>
@@ -25,12 +32,29 @@ namespace Microsoft.Health.Fhir.Ignixa
             ArgumentNullException.ThrowIfNull(modelInfoProvider);
 
             Schema = GetSchemaProvider(modelInfoProvider.Version);
+            _concreteResourceTypes = modelInfoProvider.GetResourceTypeNames()
+                .Where(name => Schema.GetTypeDefinition(name) is { Info.IsResource: true, Info.IsAbstract: false })
+                .ToFrozenSet(StringComparer.Ordinal);
+            _validationSchemaResolver = new CachedValidationSchemaResolver(
+                new StructureDefinitionSchemaResolver(Schema));
         }
 
         /// <summary>
         /// Gets the generated Ignixa schema for the current FHIR version, including reference metadata.
         /// </summary>
         public IFhirSchemaProvider Schema { get; }
+
+        /// <summary>
+        /// Gets the cached <see cref="ValidationSchema"/> for the specified FHIR resource type, or <c>null</c> if none exists.
+        /// </summary>
+        internal ValidationSchema GetValidationSchema(string resourceType)
+            => _validationSchemaResolver.GetSchema($"http://hl7.org/fhir/StructureDefinition/{resourceType}");
+
+        /// <summary>
+        /// Returns <c>true</c> when <paramref name="resourceType"/> is a supported concrete FHIR resource type in the active schema.
+        /// </summary>
+        internal bool IsConcreteResourceType(string resourceType)
+            => !string.IsNullOrEmpty(resourceType) && _concreteResourceTypes.Contains(resourceType);
 
         private static IFhirSchemaProvider GetSchemaProvider(FhirSpecification version)
         {

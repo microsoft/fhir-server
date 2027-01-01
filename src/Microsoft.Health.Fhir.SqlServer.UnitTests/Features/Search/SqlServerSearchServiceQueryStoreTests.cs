@@ -471,6 +471,77 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         }
 
         [Fact]
+        public void GivenTopologyReadFailure_WhenRetried_ThenMissingParameterReturnsDefaultAndIsCached()
+        {
+            var retryService = Substitute.For<ISqlRetryService>();
+            int attempts = 0;
+            retryService.ExecuteSql(
+                Arg.Any<Microsoft.Data.SqlClient.SqlCommand>(),
+                Arg.Any<Func<Microsoft.Data.SqlClient.SqlCommand, System.Threading.CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<System.Threading.CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(_ => ++attempts == 1 ? Task.FromException(new InvalidOperationException("database unavailable")) : Task.CompletedTask);
+            var parameter = new CachedParameter<SqlServerSearchService>("NumberOfShards", 1, NullLogger<SqlServerSearchService>.Instance, throwOnFirstReadFailure: true);
+
+            var error = Assert.Throws<InvalidOperationException>(() => parameter.GetValue(retryService));
+            Assert.Equal("database unavailable", error.Message);
+            Assert.Equal(1, parameter.GetValue(retryService));
+            Assert.Equal(1, parameter.GetValue(retryService));
+            Assert.Equal(2, attempts);
+        }
+
+        [Fact]
+        public void GivenSuccessfulTopologyRead_WhenRefreshFails_ThenLastValueIsUsedAndRefreshRetried()
+        {
+            var retryService = Substitute.For<ISqlRetryService>();
+            int attempts = 0;
+            retryService.ExecuteSql(
+                Arg.Any<Microsoft.Data.SqlClient.SqlCommand>(),
+                Arg.Any<Func<Microsoft.Data.SqlClient.SqlCommand, System.Threading.CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<System.Threading.CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(_ => ++attempts == 2 ? Task.FromException(new InvalidOperationException("database unavailable")) : Task.CompletedTask);
+            var parameter = new CachedParameter<SqlServerSearchService>("NumberOfShards", 32, NullLogger<SqlServerSearchService>.Instance, throwOnFirstReadFailure: true);
+
+            Assert.Equal(32, parameter.GetValue(retryService));
+            typeof(CachedParameter<SqlServerSearchService>).GetField("_lastUpdated", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(parameter, DateTime.UtcNow.AddMinutes(-11));
+            Assert.Equal(32, parameter.GetValue(retryService));
+            Assert.Equal(32, parameter.GetValue(retryService));
+            Assert.Equal(3, attempts);
+        }
+
+        [Fact]
+        public void GivenSuccessfulTopologyRead_WhenResetAndReadFails_ThenFailureIsThrown()
+        {
+            var retryService = Substitute.For<ISqlRetryService>();
+            int attempts = 0;
+            retryService.ExecuteSql(
+                Arg.Any<Microsoft.Data.SqlClient.SqlCommand>(),
+                Arg.Any<Func<Microsoft.Data.SqlClient.SqlCommand, System.Threading.CancellationToken, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<string>(),
+                Arg.Any<System.Threading.CancellationToken>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<string>())
+                .Returns(_ => ++attempts == 1 ? Task.CompletedTask : Task.FromException(new InvalidOperationException("database unavailable")));
+            var parameter = new CachedParameter<SqlServerSearchService>("NumberOfShards", 1, NullLogger<SqlServerSearchService>.Instance, throwOnFirstReadFailure: true);
+
+            Assert.Equal(1, parameter.GetValue(retryService));
+            parameter.Reset();
+            Assert.Throws<InvalidOperationException>(() => parameter.GetValue(retryService));
+        }
+
+        [Fact]
         public void CachedParameter_ReturnsDefaultValue_WhenDatabaseIsUnavailable()
         {
             // Arrange

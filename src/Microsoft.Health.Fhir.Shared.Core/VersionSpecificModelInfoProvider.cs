@@ -120,5 +120,36 @@ namespace Microsoft.Health.Fhir.Core
                 throw new ResourceNotValidException(new List<OperationOutcomeIssue>() { issue });
             }
         }
+
+        private static FrozenSet<string> CreateKnownResourceTypesIgnoreCase()
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var mapping in ModelInfo.ModelInspector.ClassMappings)
+            {
+                if (ModelInfo.IsKnownResource(mapping.Name))
+                {
+                    names.Add(mapping.Name);
+                }
+            }
+
+            foreach (string resource in ModelInfo.SupportedResources)
+            {
+                if (ModelInfo.IsKnownResource(resource))
+                {
+                    names.Add(resource);
+                }
+            }
+
+            foreach (string resource in Enum.GetNames<ResourceType>())
+            {
+                if (ModelInfo.IsKnownResource(resource))
+                {
+                    names.Add(resource);
+                }
+            }
+
+            return names.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        }
     }
 }

@@ -27,6 +27,11 @@ namespace Microsoft.Health.Fhir.Azure
 
             // A null response means the container already existed.
             Response<BlobContainerInfo> created = await container.CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+            return await CheckPublicAccessAsync(container, created, cancellationToken);
+        }
+
+        internal static async Task<bool> CheckPublicAccessAsync(BlobContainerClient container, Response<BlobContainerInfo> created, CancellationToken cancellationToken)
+        {
             if (created != null)
             {
                 return false;

@@ -36,6 +36,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
     [Trait(Traits.Category, Categories.Import)]
     public class ImportOrchestratorJobTests
     {
+        [Fact]
+        public void GivenNoShardQueue_WhenExecutingOrchestrator_ThenThrows()
+        {
+            var job = CreateOrchestratorJob(Substitute.For<IIntegrationDataStoreClient>(), Substitute.For<IQueueClient>());
+
+            var exception = Assert.Throws<InvalidOperationException>(() => { _ = job.ExecuteAsync(new JobInfo(), CancellationToken.None); });
+
+            Assert.Equal("Import orchestrator jobs must be executed with the shard-specific queue client.", exception.Message);
+        }
+
         [InlineData(ImportMode.InitialLoad)]
         [InlineData(ImportMode.IncrementalLoad)]
         [Theory]
@@ -78,7 +88,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 loggerFactory,
                 auditLogger);
 
-            JobExecutionException jobExecutionException = await Assert.ThrowsAsync<JobExecutionException>(async () => await orchestratorJob.ExecuteAsync(orchestratorJobInfo, CancellationToken.None));
+            JobExecutionException jobExecutionException = await Assert.ThrowsAsync<JobExecutionException>(async () => await orchestratorJob.ExecuteAsync(orchestratorJobInfo, testQueueClient, CancellationToken.None));
             ImportJobErrorResult resultDetails = (ImportJobErrorResult)jobExecutionException.Error;
 
             Assert.Equal(HttpStatusCode.BadRequest, resultDetails.HttpStatusCode);
@@ -135,6 +145,96 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
         }
 
         [Theory]
+        [InlineData(0, 1)]
+        [InlineData(0, 3)]
+        [InlineData(2, 3)]
+        public async Task GivenShardedImport_WhenOrchestratorExecutes_ThenEnqueuesLocalProcessingJobsAndShardZeroReplicates(int shardId, byte numberOfShards)
+        {
+            // Arrange
+            const long groupId = 42;
+            var definition = CreateInput();
+            definition.TypeId = (int)JobType.ImportOrchestrator;
+            definition.ProcessingUnitBytesToRead = 5;
+            var jobInfo = new JobInfo { Id = groupId, GroupId = groupId, QueueType = (byte)QueueType.Import, Definition = JsonConvert.SerializeObject(definition) };
+            var storage = Substitute.For<IIntegrationDataStoreClient>();
+            storage.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 13L });
+            var localQueue = Substitute.For<IQueueClient>();
+            localQueue.NumberOfShards.Returns(numberOfShards);
+            localQueue.ShardId.Returns(shardId);
+            string[] processingDefinitions = null;
+            localQueue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    processingDefinitions = call.ArgAt<string[]>(1);
+                    return Task.FromResult<IReadOnlyList<JobInfo>>(processingDefinitions.Select((_, index) => new JobInfo { Id = index + 1 }).ToList());
+                });
+            var remoteQueues = new List<IQueueClient>();
+            for (int i = 1; i < numberOfShards; i++)
+            {
+                var remote = Substitute.For<IQueueClient>();
+                localQueue.ForShard(i).Returns(remote);
+                remoteQueues.Add(remote);
+            }
+
+            var defaultQueue = Substitute.For<IQueueClient>();
+            var job = CreateOrchestratorJob(storage, defaultQueue);
+
+            // Act
+            var result = JsonConvert.DeserializeObject<ImportOrchestratorJobResult>(await job.ExecuteAsync(jobInfo, localQueue, CancellationToken.None));
+
+            // Assert
+            await localQueue.Received(1).EnqueueAsync((byte)QueueType.Import, Arg.Any<string[]>(), groupId, false, CancellationToken.None);
+            Assert.Equal(3, result.CreatedJobs);
+            var processingJobs = processingDefinitions.Select(JsonConvert.DeserializeObject<ImportProcessingJobDefinition>).OrderBy(x => x.Offset).ToList();
+            Assert.Equal(new long[] { 0, 5, 10 }, processingJobs.Select(x => x.Offset));
+            Assert.All(processingJobs, x =>
+            {
+                Assert.Equal((int)JobType.ImportProcessing, x.TypeId);
+                Assert.Equal(groupId, x.GroupId);
+                Assert.Equal(definition.Input[0].Url.ToString(), x.ResourceLocation);
+            });
+            foreach (var remote in remoteQueues)
+            {
+                if (shardId == 0)
+                {
+                    await remote.Received(1).EnqueueAsync((byte)QueueType.Import, Arg.Is<string[]>(x => x.Length == 1 && x[0] == jobInfo.Definition), groupId, false, CancellationToken.None);
+                }
+                else
+                {
+                    await remote.DidNotReceiveWithAnyArgs().EnqueueAsync(default, default, default, default, default);
+                }
+            }
+
+            await defaultQueue.DidNotReceiveWithAnyArgs().EnqueueAsync(default, default, default, default, default);
+        }
+
+        [Fact]
+        public async Task GivenReplicaEnqueueFailure_WhenOrchestratorExecutes_ThenFailureIsReportedBeforeLocalJobsAreEnqueued()
+        {
+            // Arrange
+            var storage = Substitute.For<IIntegrationDataStoreClient>();
+            storage.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
+                .Returns(new Dictionary<string, object> { [IntegrationDataStoreClientConstants.BlobPropertyLength] = 1L });
+            var localQueue = Substitute.For<IQueueClient>();
+            localQueue.NumberOfShards.Returns((byte)2);
+            localQueue.ShardId.Returns(0);
+            var remoteQueue = Substitute.For<IQueueClient>();
+            localQueue.ForShard(1).Returns(remoteQueue);
+            remoteQueue.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+                .Returns<Task<IReadOnlyList<JobInfo>>>(_ => throw new InvalidOperationException("replica enqueue failed"));
+            var job = CreateOrchestratorJob(storage, localQueue);
+            var jobInfo = new JobInfo { Id = 42, GroupId = 42, QueueType = (byte)QueueType.Import, Definition = JsonConvert.SerializeObject(CreateInput()) };
+
+            // Act
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, localQueue, CancellationToken.None));
+
+            // Assert
+            Assert.Contains("replica enqueue failed", Assert.IsType<ImportJobErrorResult>(exception.Error).ErrorMessage);
+            await localQueue.DidNotReceiveWithAnyArgs().EnqueueAsync(default, default, default, default, default);
+        }
+
+        [Theory]
         [InlineData(null)]
         [InlineData("relative-blob")]
         public async Task GivenMissingOrInvalidBlobUri_WhenOrchestratorExecutes_ThenFailureIsCustomerCaused(string blobUri)
@@ -142,11 +242,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             // Arrange
             var input = CreateInput();
             input.Input[0].Url = blobUri == null ? null : new Uri(blobUri, UriKind.Relative);
-            var job = CreateOrchestratorJob(Substitute.For<IIntegrationDataStoreClient>(), Substitute.For<IQueueClient>());
+            var queue = Substitute.For<IQueueClient>();
+            var job = CreateOrchestratorJob(Substitute.For<IIntegrationDataStoreClient>(), queue);
             var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(input) };
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
             // Assert
             Assert.True(exception.IsCustomerCaused);
@@ -190,7 +291,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             }
 
             // Act
-            var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => job.ExecuteAsync(jobInfo, cancellationSource.Token));
+            var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => job.ExecuteAsync(jobInfo, queue, cancellationSource.Token));
 
             // Assert
             Assert.Equal(cancellationSource.Token, exception.CancellationToken);
@@ -206,11 +307,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var error = new ImportJobErrorResult { ErrorMessage = "Input failure.", HttpStatusCode = HttpStatusCode.BadRequest };
             client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
                 .Returns<Task<Dictionary<string, object>>>(_ => throw new JobExecutionException(error.ErrorMessage, error, isCustomerCaused));
-            var job = CreateOrchestratorJob(client, Substitute.For<IQueueClient>());
+            var queue = Substitute.For<IQueueClient>();
+            var job = CreateOrchestratorJob(client, queue);
             var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
             // Assert
             Assert.Equal(isCustomerCaused, exception.IsCustomerCaused);
@@ -233,7 +335,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
             // Assert
             Assert.False(exception.IsCustomerCaused);
@@ -257,11 +359,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var client = Substitute.For<IIntegrationDataStoreClient>();
             client.GetPropertiesAsync(Arg.Any<Uri>(), Arg.Any<CancellationToken>())
                 .Returns<Task<Dictionary<string, object>>>(_ => throw failure);
-            var job = CreateOrchestratorJob(client, Substitute.For<IQueueClient>());
+            var queue = Substitute.For<IQueueClient>();
+            var job = CreateOrchestratorJob(client, queue);
             var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
             // Assert
             Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
@@ -306,7 +409,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
             var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
 
             // Act
-            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+            var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
             // Assert
             Assert.Equal(expectedCustomerCaused, exception.IsCustomerCaused);
@@ -333,7 +436,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 var jobInfo = new JobInfo { Definition = JsonConvert.SerializeObject(CreateInput()) };
 
                 // Act
-                var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, CancellationToken.None));
+                var exception = await Assert.ThrowsAsync<JobExecutionException>(() => job.ExecuteAsync(jobInfo, queue, CancellationToken.None));
 
                 // Assert
                 Assert.Equal(expectedStatus, Assert.IsType<ImportJobErrorResult>(exception.Error).HttpStatusCode);
@@ -401,7 +504,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Operations.Import
                 loggerFactory,
                 auditLogger);
 
-            JobExecutionException jobExecutionException = await Assert.ThrowsAsync<JobExecutionException>(async () => await orchestratorJob.ExecuteAsync(orchestratorJobInfo, CancellationToken.None));
+            JobExecutionException jobExecutionException = await Assert.ThrowsAsync<JobExecutionException>(async () => await orchestratorJob.ExecuteAsync(orchestratorJobInfo, testQueueClient, CancellationToken.None));
             ImportJobErrorResult resultDetails = (ImportJobErrorResult)jobExecutionException.Error;
 
             Assert.Equal(HttpStatusCode.Unauthorized, resultDetails.HttpStatusCode);
