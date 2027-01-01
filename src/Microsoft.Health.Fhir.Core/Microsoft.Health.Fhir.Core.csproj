@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <None Remove="Features\Security\roles.schema.json" />
   </ItemGroup>
@@ -75,6 +75,9 @@
     <PackageReference Include="System.Drawing.Common" />
     <!-- Transitive Dependency of Microsoft.IdentityModel.Tokens. Fixing version to mitigate CVE -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
+    <!-- GHSA-59j7-ghrg-fj52, pulled in transitively via Microsoft.Health.Fhir.Liquid.Converter -> Microsoft.Azure.ContainerRegistry (5.1.2).
+         Previously lifted by Microsoft.Data.SqlClient 7.x; SqlClient 8.x no longer depends on it. Fixing version to mitigate CVE -->
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Microsoft.Health.TaskManagement\Microsoft.Health.TaskManagement.csproj" />
