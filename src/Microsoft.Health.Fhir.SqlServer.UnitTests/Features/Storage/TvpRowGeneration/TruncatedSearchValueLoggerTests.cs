@@ -34,6 +34,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
 
         private static readonly SearchParameterInfo CodeValueQuantity = new SearchParameterInfo("code-value-quantity", "code-value-quantity", SearchParamType.Composite, new Uri("http://hl7.org/fhir/SearchParameter/Observation-code-value-quantity"));
 
+        private static readonly SearchParameterInfo Probability = new SearchParameterInfo("probability", "probability", SearchParamType.Number, new Uri("http://hl7.org/fhir/SearchParameter/RiskAssessment-probability"));
+
         private readonly CapturingLogger _logger = new CapturingLogger();
 
         public static TheoryData<string, int, bool> NonAsciiBaseUriSegments => new TheoryData<string, int, bool>
@@ -178,6 +180,27 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage.TvpRowGener
             // Assert
             string message = Assert.Single(_logger.Messages);
             Assert.Contains("Observation-code-value-quantity, ValueKind=System, Count=1, MaxLength=257", message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GivenNumberAndQuantityValues_WhenWritten_ThenOnlyValuesThatNeedMoreDecimalPlacesThanTheIndexAreLogged()
+        {
+            // Arrange: trailing zeros beyond 18 decimal places do not change the stored number, so they are not logged.
+            var resources = Wrap(
+                false,
+                new SearchIndexEntry(ValueQuantity, new QuantitySearchValue("http://unitsofmeasure.org", "mg", 1.0000000000000000003m)),
+                new SearchIndexEntry(ValueQuantity, new QuantitySearchValue("http://unitsofmeasure.org", "mg", 1.0000000000000000000m)),
+                new SearchIndexEntry(Probability, new NumberSearchValue(0.000000000000000000001m)),
+                new SearchIndexEntry(Probability, new NumberSearchValue(0.25m)));
+
+            // Act
+            TruncatedSearchValueLogger.Log(resources, _logger);
+
+            // Assert
+            Assert.Equal(2, _logger.Messages.Count);
+            Assert.Contains(_logger.Messages, m => m.Contains("Observation-value-quantity, ValueKind=DecimalPlaces, Count=1, MaxLength=19, IndexedLength=18", StringComparison.Ordinal));
+            Assert.Contains(_logger.Messages, m => m.Contains("RiskAssessment-probability, ValueKind=DecimalPlaces, Count=1, MaxLength=21, IndexedLength=18", StringComparison.Ordinal));
+            Assert.All(_logger.Messages, m => Assert.DoesNotContain("1.0000000000000000003", m, StringComparison.Ordinal));
         }
 
         [Fact]
