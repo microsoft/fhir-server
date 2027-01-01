@@ -375,6 +375,40 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Equal(sqlErrorCode, exception.Number);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GivenPrimaryReadSetting_WhenSearching_ThenSqlUsesTheRequestedConnection(bool usePrimary)
+        {
+            // Arrange
+            var sqlException = CreateSqlException(102, "stop after routing");
+            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            _sqlRetryService.ExecuteSql(
+                Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>())
+                .Returns(_ => throw sqlException);
+            var options = new SearchOptions
+            {
+                CountOnly = true,
+                MaxItemCount = 11,
+                Sort = Array.Empty<(SearchParameterInfo, Core.Features.Search.SortOrder)>(),
+                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
+                UsePrimary = usePrimary,
+            };
+
+            // Act
+            await Assert.ThrowsAsync<SqlException>(() => searchService.SearchAsync(options, CancellationToken.None));
+
+            // Assert
+            await _sqlRetryService.Received(1).ExecuteSql(
+                Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Any<CancellationToken>(),
+                !usePrimary);
+        }
+
         [Fact]
         public async Task GivenCountOnlyIncludesSearch_WhenOperationIsCanceled_ThenCancellationIsPreserved()
         {

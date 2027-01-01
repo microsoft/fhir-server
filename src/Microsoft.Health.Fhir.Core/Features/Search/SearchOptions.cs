@@ -60,6 +60,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             ContainsIterativeInclude = other.ContainsIterativeInclude;
             ScopeDataActions = other.ScopeDataActions;
             NormalizedQueryShape = other.NormalizedQueryShape;
+            UsePrimary = other.UsePrimary;
         }
 
         /// <summary>
@@ -173,6 +174,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// Flag for async operations.
         /// </summary>
         public bool IsAsyncOperation { get; internal set; }
+
+        /// <summary>
+        /// Gets a value indicating whether SQL searches must read from the primary.
+        /// </summary>
+        public bool UsePrimary { get; internal set; }
 
         /// <summary>
         /// Flag for $includes operation.

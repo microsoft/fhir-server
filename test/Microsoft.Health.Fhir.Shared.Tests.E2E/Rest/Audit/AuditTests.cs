@@ -472,7 +472,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Audit
             await ExecuteAndValidateBundle(
                 () => tempClient.PostBundleAsync(batch),
                 expectedList,
-                TestApplications.NativeClient.ClientId);
+                TestApplications.ReadOnlyUser.ClientId);
         }
 
         private async Task ExecuteAndValidateBundle<T>(Func<Task<FhirResponse<T>>> action, List<(string auditAction, string route, HttpStatusCode? statusCode, ResourceType? resourceType)> expectedList, string expectedAppId)
@@ -486,29 +486,43 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Audit
             string correlationId = response.Headers.GetValues(RequestIdHeaderName).FirstOrDefault();
             Assert.NotNull(correlationId);
 
-            var inspectors = new List<Action<AuditEntry>>();
+            var auditEntries = _auditLogger.GetAuditEntriesByCorrelationId(correlationId).ToList();
+            var remainingEntries = auditEntries.ToList();
 
-            int insertIndex = 0;
+            Assert.Equal(AuditAction.Executing, auditEntries[0].AuditAction);
+            Assert.Equal(expectedList[0].auditAction, auditEntries[0].Action);
+            Assert.Equal(AuditAction.Executed, auditEntries[^1].AuditAction);
+            Assert.Equal(expectedList[0].auditAction, auditEntries[^1].Action);
+
+            // Bundle entries can interleave; each operation must still be audited before and after execution.
             foreach ((string auditAction, string route, HttpStatusCode? statusCode, ResourceType? resourceType) in expectedList)
             {
-                if (insertIndex == 2 && inspectors.Count == 2)
-                {
-                    insertIndex--;
-                }
+                var expectedUri = new Uri($"http://localhost/{route}");
+                AuditEntry executingEntry = null;
 
                 if (statusCode != HttpStatusCode.Unauthorized)
                 {
-                    inspectors.Insert(insertIndex, ae => ValidateExecutingAuditEntry(ae, auditAction, resourceType, new Uri($"http://localhost/{route}"), correlationId, expectedAppId, ExpectedClaimKey));
-                    insertIndex++;
+                    executingEntry = remainingEntries.FirstOrDefault(entry =>
+                        entry.AuditAction == AuditAction.Executing && entry.Action == auditAction && entry.RequestUri == expectedUri);
+                    ValidateExecutingAuditEntry(executingEntry, auditAction, resourceType, expectedUri, correlationId, expectedAppId, ExpectedClaimKey);
+                    remainingEntries.Remove(executingEntry);
                 }
 
-                inspectors.Insert(insertIndex, ae => ValidateExecutedAuditEntry(ae, auditAction, resourceType, new Uri($"http://localhost/{route}"), statusCode, correlationId, expectedAppId, ExpectedClaimKey));
-                insertIndex++;
+                Assert.Contains(statusCode, remainingEntries
+                    .Where(entry => entry.AuditAction == AuditAction.Executed && entry.Action == auditAction && entry.RequestUri == expectedUri)
+                    .Select(entry => entry.StatusCode));
+                var executedEntry = Assert.Single(remainingEntries, entry =>
+                    entry.AuditAction == AuditAction.Executed && entry.Action == auditAction && entry.RequestUri == expectedUri && entry.StatusCode == statusCode);
+                ValidateExecutedAuditEntry(executedEntry, auditAction, resourceType, expectedUri, statusCode, correlationId, expectedAppId, ExpectedClaimKey);
+                if (executingEntry != null)
+                {
+                    Assert.True(auditEntries.IndexOf(executingEntry) < auditEntries.IndexOf(executedEntry));
+                }
+
+                remainingEntries.Remove(executedEntry);
             }
 
-            Assert.Collection(
-                _auditLogger.GetAuditEntriesByCorrelationId(correlationId),
-                inspectors.ToArray());
+            Assert.Empty(remainingEntries);
         }
 
         [Fact]

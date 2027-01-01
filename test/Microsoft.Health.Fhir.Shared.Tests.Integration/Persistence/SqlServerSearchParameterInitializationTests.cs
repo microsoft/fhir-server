@@ -44,31 +44,41 @@ public class SqlServerSearchParameterInitializationTests : IClassFixture<SqlServ
     {
         // Arrange
         var defaultSearchParameterStatuses = (await _fixture.SqlServerSearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None)).ToList();
-        List<ResourceSearchParameterStatus> updatedSearchparameterStatuses = [];
-
-        // Disable every 5th search parameter
-        for (int i = 0; i < defaultSearchParameterStatuses.Count; i++)
+        var originalStatuses = defaultSearchParameterStatuses.Where((_, index) => (index + 1) % 5 == 0).ToList();
+        var lastUpdated = defaultSearchParameterStatuses.Max(s => s.LastUpdated);
+        var updatedSearchparameterStatuses = originalStatuses.Select(s => new ResourceSearchParameterStatus
         {
-            if ((i + 1) % 5 == 0)
-            {
-                defaultSearchParameterStatuses[i].Status = SearchParameterStatus.Disabled;
-                updatedSearchparameterStatuses.Add(defaultSearchParameterStatuses[i]);
-            }
+            Uri = s.Uri,
+            Status = SearchParameterStatus.Disabled,
+            IsPartiallySupported = s.IsPartiallySupported,
+            LastUpdated = lastUpdated,
+        }).ToList();
+
+        try
+        {
+            // Disable every 5th search parameter.
+            await _fixture.SqlServerSearchParameterStatusDataStore.UpsertStatuses(updatedSearchparameterStatuses, CancellationToken.None);
+
+            // Act - exception will be thrown when getting status if any are null.
+            await _fixture.SqlServerFhirModel.Initialize(SchemaVersionConstants.Max, CancellationToken.None);
+            var reInitializedSearchParameterStatuses = (await _fixture.SqlServerSearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None)).ToList();
+
+            // Assert
+            updatedSearchparameterStatuses.ForEach(
+                updatedSearchParameterStatus =>
+                {
+                    var reInitializedSearchParameterStatus = reInitializedSearchParameterStatuses.Single(s => s.Uri == updatedSearchParameterStatus.Uri);
+                    Assert.Equal(updatedSearchParameterStatus.Status, reInitializedSearchParameterStatus.Status);
+                });
         }
-
-        await _fixture.SqlServerSearchParameterStatusDataStore.UpsertStatuses(updatedSearchparameterStatuses, CancellationToken.None);
-
-        // Act - exception will be thrown when getting status if any are null.
-        await _fixture.SqlServerFhirModel.Initialize(SchemaVersionConstants.Max, CancellationToken.None);
-        var reInitializedSearchParameterStatuses = (await _fixture.SqlServerSearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None)).ToList();
-
-        // Assert
-        updatedSearchparameterStatuses.ForEach(
-            updatedSearchParameterStatus =>
-            {
-                var reInitializedSearchParameterStatus = reInitializedSearchParameterStatuses.Single(s => s.Uri == updatedSearchParameterStatus.Uri);
-                Assert.Equal(updatedSearchParameterStatus.Status, reInitializedSearchParameterStatus.Status);
-            });
+        finally
+        {
+            // The class fixture is shared: restore Unsupported as well as Enabled/Supported states.
+            var currentStatuses = await _fixture.SqlServerSearchParameterStatusDataStore.GetSearchParameterStatuses(CancellationToken.None);
+            var currentLastUpdated = currentStatuses.Max(s => s.LastUpdated);
+            originalStatuses.ForEach(s => s.LastUpdated = currentLastUpdated);
+            await _fixture.SqlServerSearchParameterStatusDataStore.UpsertStatuses(originalStatuses, CancellationToken.None);
+        }
     }
 
     [Fact]

@@ -395,6 +395,25 @@ namespace Microsoft.Health.Fhir.Core.Features.FhirPackages
                 {
                     AddIssue(issues, candidate, OperationOutcomeConstants.IssueType.Conflict, failure.ErrorMessage);
                 }
+
+                if (failures.Count == 0)
+                {
+                    foreach (string resourceType in candidate.BaseTypes.SelectMany(GetEffectiveBaseTypes).Distinct(StringComparer.Ordinal))
+                    {
+                        if (_searchParameterDefinitionManager.TryGetSearchParameter(resourceType, candidate.SearchParameter.Code, true, out SearchParameterInfo binding) &&
+                            !string.Equals(binding.Url?.OriginalString, candidate.Url, StringComparison.Ordinal) &&
+                            !binding.IsBaseTypeSearchParameter() &&
+                            _searchParameterComparer.CompareExpression(candidate.SearchParameter.Expression, binding.Expression) == -1)
+                        {
+                            AddIssue(
+                                issues,
+                                candidate,
+                                OperationOutcomeConstants.IssueType.Conflict,
+                                string.Format(CultureInfo.InvariantCulture, Core.Resources.SearchParameterDefinitionConflictingCodeValue, candidate.SearchParameter.Code, resourceType));
+                            break;
+                        }
+                    }
+                }
             }
         }
 

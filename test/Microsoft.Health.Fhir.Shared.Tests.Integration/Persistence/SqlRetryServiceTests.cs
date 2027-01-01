@@ -127,9 +127,18 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             await sqlRetryService.ExecuteSql(
                 async (connection, cancellationToken, _) =>
                 {
-                    connectionMaxPoolSize = new SqlConnectionStringBuilder(connection.ConnectionString).MaxPoolSize;
-                    await using SqlCommand command = new SqlCommand("SELECT 1", connection);
-                    result = await command.ExecuteScalarAsync(cancellationToken);
+                    try
+                    {
+                        connectionMaxPoolSize = new SqlConnectionStringBuilder(connection.ConnectionString).MaxPoolSize;
+                        await using SqlCommand command = new SqlCommand("SELECT 1", connection);
+                        result = await command.ExecuteScalarAsync(cancellationToken);
+                    }
+                    finally
+                    {
+                        // MaxPoolSize is part of the pool key. Clear this test's extra pool while the
+                        // borrowed connection still has its pool identity; disposal then closes it.
+                        SqlConnection.ClearPool(connection);
+                    }
                 },
                 NullLogger.Instance,
                 CancellationToken.None);

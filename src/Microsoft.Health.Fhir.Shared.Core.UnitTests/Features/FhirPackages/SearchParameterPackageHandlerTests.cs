@@ -493,6 +493,38 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.FhirPackages
             Assert.Equal("Conflict", issue.Code);
         }
 
+        [Theory]
+        [InlineData(-1, true)]
+        [InlineData(0, false)]
+        [InlineData(1, false)]
+        public async Task GivenAnExistingCompatibleCode_WhenValidating_ThenAnExistingExpressionSupersetIsRejected(int comparison, bool conflict)
+        {
+            // Arrange
+            var existing = new SearchParameterInfo("existing", "a", SearchParamType.Token, new Uri(UrlB), expression: "Patient.identifier | Patient.gender");
+            _definitionManager.TryGetSearchParameter("Patient", "a", Arg.Any<bool>(), out Arg.Any<SearchParameterInfo>()).Returns(call =>
+            {
+                call[3] = existing;
+                return true;
+            });
+            _comparer.CompareExpression("Patient.identifier", existing.Expression, false).Returns(comparison);
+            var entries = new[] { Entry("package/SearchParameter-a.json", SearchParameterJson(UrlA, "a")) };
+
+            // Act and assert
+            if (conflict)
+            {
+                FhirPackageException exception = await Assert.ThrowsAsync<FhirPackageException>(
+                    () => CreateHandler().ValidateAsync(entries, _package, CancellationToken.None));
+                Assert.Equal("Conflict", Assert.Single(exception.Issues).Code);
+            }
+            else
+            {
+                IFhirPackageInstallPlan plan = await CreateHandler().ValidateAsync(entries, _package, CancellationToken.None);
+                Assert.Contains(UrlA, plan.CanonicalUrls);
+            }
+
+            await _writer.DidNotReceiveWithAnyArgs().WriteAsync(default, default, default, default);
+        }
+
         [Fact]
         public async Task GivenACompositeWhoseComponentsAreInTheSamePackage_WhenValidating_ThenComponentsAreResolvedBeforeTheSupportCheck()
         {

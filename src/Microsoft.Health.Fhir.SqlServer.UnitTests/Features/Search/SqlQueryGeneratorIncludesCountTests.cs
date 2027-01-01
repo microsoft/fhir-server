@@ -156,12 +156,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Matches(@"EXISTS \(SELECT \* FROM cte\d+ WHERE refSource\.ResourceTypeId = T1", sql);
         }
 
-        [Fact]
-        public void GivenIncludesCount_WhenSqlGenerated_ThenEveryIncludeCteExcludesMatchesAndMatchesAreNotCounted()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GivenIncludesOperation_WhenSqlGenerated_ThenEveryIncludeCteExcludesMatches(bool countOnly)
         {
             // Arrange
             var expression = CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false), CreateInclude("Patient", "Practitioner", reversed: true, iterate: false));
-            var options = CreateOptions(countOnly: true, PagedIncludesToken, 10, 11);
+            var options = CreateOptions(countOnly, PagedIncludesToken, 10, 11);
 
             // Act
             (string sql, _) = Generate(expression, options);
@@ -169,6 +171,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             // Assert
             Assert.Equal(2, Regex.Matches(sql, @"WHERE NOT EXISTS \(SELECT \* FROM cte\d+ WHERE cte\d+\.Sid1 = cte\d+\.Sid1 AND cte\d+\.T1 = cte\d+\.T1\)").Count);
             Assert.Single(Regex.Matches(sql, "UNION ALL"));
+            if (!countOnly)
+            {
+                Assert.Matches(@"NOT EXISTS \(SELECT \* FROM cte\d+ WHERE cte\d+\.T1 = refTarget\.ResourceTypeId AND cte\d+\.Sid1 = refTarget\.ResourceSurrogateId\)", sql);
+                Assert.Matches(@"NOT EXISTS \(SELECT \* FROM cte\d+ WHERE cte\d+\.T1 = refSource\.ResourceTypeId AND cte\d+\.Sid1 = refSource\.ResourceSurrogateId\)", sql);
+            }
         }
 
         [Fact]

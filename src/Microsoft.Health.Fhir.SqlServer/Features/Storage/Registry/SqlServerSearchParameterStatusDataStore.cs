@@ -67,6 +67,41 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
             await _sqlRetryService.TryLogEvent(process, status, text, startDate, cancellationToken);
         }
 
+        public async Task TryLogCacheUpdateProof(string process, string text, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await using var cmd = new SqlCommand { CommandType = CommandType.StoredProcedure, CommandText = "dbo.LogEvent" };
+                cmd.Parameters.AddWithValue("@Process", process);
+                cmd.Parameters.AddWithValue("@Status", "Warn");
+                cmd.Parameters.AddWithValue("@Text", text);
+                await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            }
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(ex, "Unable to write the SearchParameter cache update proof to the service-local event log.");
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogWarning(ex, "Unable to write the SearchParameter cache update proof to the service-local event log.");
+            }
+        }
+
+        public async Task InvalidateCacheUpdateProof(CancellationToken cancellationToken)
+        {
+            await using var cmd = new SqlCommand { CommandType = CommandType.StoredProcedure, CommandText = "dbo.LogEvent" };
+            cmd.Parameters.AddWithValue("@Process", SearchParameterCacheFingerprint.UpdateProcessName);
+            cmd.Parameters.AddWithValue("@Status", "Warn");
+            cmd.Parameters.AddWithValue("@Text", SearchParameterCacheFingerprint.InvalidFingerprint);
+            var eventId = cmd.Parameters.Add("@EventId", SqlDbType.BigInt);
+            eventId.Direction = ParameterDirection.Output;
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+            if (eventId.Value == null || eventId.Value == DBNull.Value)
+            {
+                throw new InvalidOperationException("Unable to persist the SearchParameter cache proof invalidation.");
+            }
+        }
+
         public async Task<IReadOnlyCollection<ResourceSearchParameterStatus>> GetSearchParameterStatuses(CancellationToken cancellationToken, DateTimeOffset? startLastUpdated = null)
         {
             using var cmd = new SqlCommand();
@@ -174,12 +209,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
             }
         }
 
-        public async Task<CacheConsistencyResult> CheckCacheConsistencyAsync(DateTime updateEventsSince, DateTime activeHostsSince, CancellationToken cancellationToken)
+        public async Task<CacheConsistencyResult> CheckCacheConsistencyAsync(DateTime updateEventsSince, DateTime activeHostsSince, CancellationToken cancellationToken, string updateProcess = null)
         {
             using var cmd = new SqlCommand();
             cmd.CommandType = CommandType.StoredProcedure;
             cmd.CommandText = "dbo.GetSearchParamCacheUpdateEvents";
-            cmd.Parameters.AddWithValue("@UpdateProcess", SearchParamCacheUpdateProcess);
+            cmd.Parameters.AddWithValue("@UpdateProcess", updateProcess ?? SearchParamCacheUpdateProcess);
             cmd.Parameters.AddWithValue("@UpdateEventsSince", updateEventsSince);
             cmd.Parameters.AddWithValue("@ActiveHostsSince", activeHostsSince);
 
@@ -198,10 +233,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
             var activeHosts = results.Select(r => r.hostName).ToHashSet();
 
             // Taking 2 latest events should guarantee that cache completed at least one full update cycle after updateEventsSince.
+            // EventDate has SQL datetime precision; an invalidation wins a timestamp tie to avoid accepting stale proofs.
             var eventsByHosts = results.Where(_ => !string.IsNullOrEmpty(_.lastUpdated))
-                                       .GroupBy(_ => _.hostName)
-                                       .Select(g => new { g.Key, Value = g.OrderByDescending(_ => _.eventDate).Take(2).ToList() })
-                                       .ToDictionary(_ => _.Key, _ => _.Value);
+                .GroupBy(_ => _.hostName)
+                .Select(g => new
+                {
+                    g.Key,
+                    Value = g.OrderByDescending(_ => _.eventDate)
+                        .ThenByDescending(_ => updateProcess == SearchParameterCacheFingerprint.UpdateProcessName && _.lastUpdated == SearchParameterCacheFingerprint.InvalidFingerprint)
+                        .Take(2).ToList(),
+                })
+                .ToDictionary(_ => _.Key, _ => _.Value);
             var updatedHosts = new Dictionary<string, string>();
             foreach (var hostName in activeHosts)
             {
@@ -214,11 +256,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry
                 }
             }
 
-            var maxLastUpdated = updatedHosts.Values.Max(_ => _);
+            var maxLastUpdated = updatedHosts.Values.OrderBy(value => value, StringComparer.Ordinal).LastOrDefault();
             var convergedHosts = updatedHosts.Where(_ => _.Value == maxLastUpdated).Select(_ => _.Key).ToList();
             var isConsistent = convergedHosts.Count > 0 && convergedHosts.Count == activeHosts.Count;
             await TryLogEvent("CheckCacheConsistency", "Warn", $"isConsistent={isConsistent} ActiveHosts={activeHosts.Count} ConvergedHosts={convergedHosts.Count}", null, cancellationToken);
-            return new CacheConsistencyResult { IsConsistent = isConsistent, ActiveHosts = activeHosts.Count, ConvergedHosts = convergedHosts.Count };
+            return new CacheConsistencyResult { IsConsistent = isConsistent, ActiveHosts = activeHosts.Count, ConvergedHosts = convergedHosts.Count, SearchParameterVersion = maxLastUpdated };
         }
     }
 }

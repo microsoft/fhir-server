@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -39,7 +38,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         private readonly IModelInfoProvider _modelInfoProvider;
         private readonly IFhirPathProvider _fhirPathProvider;
         private readonly ILogger<TypedElementSearchIndexer> _logger;
-        private readonly ConcurrentDictionary<string, List<string>> _targetTypesLookup = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TypedElementSearchIndexer"/> class.
@@ -304,11 +302,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             if (searchParameterType == SearchParamType.Reference &&
                 allowedReferenceResourceTypes?.Count > 0)
             {
-                List<string> targetResourceTypes = _targetTypesLookup.GetOrAdd(searchParameterDefinitionUrl, _ =>
-                {
-                    return allowedReferenceResourceTypes.Select(t => t.ToString()).ToList();
-                });
-
                 // TODO: The expression for reference search parameters in STU3 has issues.
                 // The reference search parameter could be pointing to an element that can be multiple types. For example,
                 // the Appointment.participant.actor can be type of Patient, Practitioner, Related Person, Location, and so on.
@@ -337,7 +330,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                                 ev,
                                 "reference",
                                 null).SingleOrDefault()?.Value is string rr &&
-                                targetResourceTypes.Any(trt => rr.Contains(trt, StringComparison.Ordinal));
+                                allowedReferenceResourceTypes.Any(trt => rr.Contains(trt, StringComparison.Ordinal));
                         }
 
                         return true;
@@ -369,6 +362,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
                 if (searchValues != null)
                 {
+                    if (searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count > 0)
+                    {
+                        // Typed elements can report Reference rather than ResourceReference, so check the parsed type too.
+                        searchValues.RemoveAll(value => value is ReferenceSearchValue reference &&
+                            !string.IsNullOrEmpty(reference.ResourceType) &&
+                            !allowedReferenceResourceTypes.Contains(reference.ResourceType, StringComparer.Ordinal));
+                    }
+
                     if (searchParameterType == SearchParamType.Reference && allowedReferenceResourceTypes?.Count == 1)
                     {
                         // For references, if the type is not specified in the reference string, we can set the type on the search value because

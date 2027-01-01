@@ -61,9 +61,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             ResourceVersionType resourceVersionTypes = ResourceVersionType.Latest,
             bool onlyIds = false,
             bool isIncludesOperation = false,
-            DataActions scopeDataActions = DataActions.Read | DataActions.Search)
+            DataActions scopeDataActions = DataActions.Read | DataActions.Search,
+            bool usePrimary = false)
         {
             SearchOptions searchOptions = _searchOptionsFactory.Create(resourceType, queryParameters, isAsyncOperation, resourceVersionTypes, onlyIds, isIncludesOperation, scopeDataActions);
+            searchOptions.UsePrimary = usePrimary;
 
             // Execute the actual search.
             return await SearchAsync(searchOptions, cancellationToken);

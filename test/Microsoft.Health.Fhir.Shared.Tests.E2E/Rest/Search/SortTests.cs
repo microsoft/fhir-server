@@ -1210,11 +1210,24 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
             var relatedLink = response.Resource.Link.FirstOrDefault(link => link.Relation.Equals("related", StringComparison.OrdinalIgnoreCase));
 
             var includedCount = 0;
+            var includedResourceIds = response.Resource.Entry
+                .Where(entry => entry.Search.Mode == Bundle.SearchEntryMode.Include)
+                .Select(entry => $"{entry.Resource.TypeName}/{entry.Resource.Id}")
+                .ToHashSet(StringComparer.Ordinal);
+            var initialIncludedCount = includedResourceIds.Count;
+            Assert.InRange(initialIncludedCount, 0, includesCount);
 
             while (relatedLink != null)
             {
                 var includedResults = await Client.SearchAsync(relatedLink.Url);
-                includedCount += includedResults.Resource.Entry.Count();
+                var includedEntries = includedResults.Resource.Entry
+                    .Where(entry => entry.Search.Mode == Bundle.SearchEntryMode.Include)
+                    .ToArray();
+                Assert.InRange(includedEntries.Length, 0, includesCount);
+                Assert.All(includedEntries, entry => Assert.True(
+                    includedResourceIds.Add($"{entry.Resource.TypeName}/{entry.Resource.Id}"),
+                    $"Duplicate included resource: {entry.Resource.TypeName}/{entry.Resource.Id}"));
+                includedCount += includedEntries.Length;
 
                 var nextLink = includedResults.Resource.Link.FirstOrDefault(link => link.Relation.Equals("next", StringComparison.OrdinalIgnoreCase));
                 if (nextLink == null)
@@ -1226,7 +1239,8 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Search
                 relatedLink = nextLink;
             }
 
-            Assert.Equal(24 - includesCount, includedCount);
+            Assert.Equal(24 - initialIncludedCount, includedCount);
+            Assert.Equal(24, includedResourceIds.Count);
         }
 
         private async Task<Patient[]> CreatePatients(string tag)

@@ -169,6 +169,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
                 searchParameterDataStoreValidator,
                 mockScopeProvider,
                 fhirDataStore.CreateMockScopeProvider(),
+                Options.Create(new OperationsConfiguration()),
                 NullLogger<SearchParameterOperations>.Instance);
         }
 
@@ -203,7 +204,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             }
             else
             {
-                _searchService.SearchAsync(KnownResourceTypes.SearchParameter, Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>())
+                _searchService.SearchAsync(KnownResourceTypes.SearchParameter, Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>(), usePrimary: true)
                     .Returns(result);
                 await _searchParameterOperations.GetAndApplySearchParameterUpdates(CancellationToken.None);
             }
@@ -523,6 +524,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
             _searchParameterSupportResolver
                 .IsSearchParameterSupported(Arg.Is<SearchParameterInfo>(p => p.Name == "test" && p.Component.All(c => c.ResolvedSearchParameter != null)))
                 .Returns((true, false));
+            _searchParameterStatusDataStore.GetSearchParameterStatuses(Arg.Any<CancellationToken>(), Arg.Any<DateTimeOffset?>())
+                .Returns(new[]
+                {
+                    new ResourceSearchParameterStatus
+                    {
+                        Uri = new Uri(ResourceId),
+                        Status = SearchParameterStatus.Enabled,
+                        LastUpdated = DateTimeOffset.UtcNow,
+                    },
+                });
 
             // ValidateSearchParameterAsync only validates; it no longer updates the definition manager cache.
             // Component resolution is verified implicitly: the support resolver mock above returns (true, false)
@@ -573,6 +584,280 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Search
 
             var patientParamsWithNew = _searchParameterDefinitionManager.GetSearchParameters("Patient");
             Assert.Equal(patientParamCount + 1, patientParamsWithNew.Count());
+        }
+
+        [Fact]
+        public void GivenAReferencedDefinitionIsReplaced_WhenAddingTheUpdatedParameter_ThenExistingCompositeSnapshotsAreNotMutated()
+        {
+            const string componentUrl = "http://test/SearchParameter/component";
+            const string compositeUrl = "http://test/SearchParameter/composite";
+
+#if Stu3
+            ResourceReference CreateDefinition(string url) => new ResourceReference(url);
+#else
+            string CreateDefinition(string url) => url;
+#endif
+
+            SearchParameter CreateComponent(Hl7.Fhir.Model.SearchParamType type, string expression) =>
+                new SearchParameter
+                {
+                    Url = componentUrl,
+                    Name = "component",
+                    Code = "component",
+                    Type = type,
+                    Expression = expression,
+#if Stu3 || R4 || R4B
+                    Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                    Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                };
+
+            // Arrange
+            SearchParameter originalComponent = CreateComponent(Hl7.Fhir.Model.SearchParamType.String, "Patient.name");
+            var composite = new SearchParameter
+            {
+                Url = compositeUrl,
+                Name = "composite",
+                Code = "composite",
+                Type = Hl7.Fhir.Model.SearchParamType.Composite,
+                Expression = "Patient",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Component = new List<SearchParameter.ComponentComponent>
+                {
+                    new SearchParameter.ComponentComponent
+                    {
+                        Definition = CreateDefinition(componentUrl),
+                        Expression = "name",
+                    },
+                },
+            };
+
+            _searchParameterDefinitionManager.AddNewSearchParameters(new[]
+            {
+                originalComponent.ToTypedElement(),
+                composite.ToTypedElement(),
+            });
+            SearchParameterInfo compositeInfo = _searchParameterDefinitionManager.GetSearchParameter(compositeUrl);
+            SearchParameterInfo originalBinding = compositeInfo.Component.Single().ResolvedSearchParameter;
+            Assert.Equal(SearchParamType.String, originalBinding.Type);
+
+            // Act
+            _searchParameterDefinitionManager.DeleteSearchParameter(componentUrl, calculateHash: false);
+            SearchParameter replacement = CreateComponent(Hl7.Fhir.Model.SearchParamType.Token, "Patient.identifier");
+            _searchParameterDefinitionManager.AddNewSearchParameters(new[] { replacement.ToTypedElement() });
+
+            // Assert
+            SearchParameterInfo currentComponent = _searchParameterDefinitionManager.GetSearchParameter(componentUrl);
+            Assert.NotSame(currentComponent, originalBinding);
+            Assert.Same(originalBinding, compositeInfo.Component.Single().ResolvedSearchParameter);
+            Assert.Null(SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager));
+        }
+
+        [Fact]
+        public void GivenLookupKeysDifferFromDefinitionCodes_WhenReadingBindings_ThenTheActualLookupKeysAreReturned()
+        {
+            // Arrange
+            var parameter = new SearchParameterInfo("current", "current", SearchParamType.Reference, new Uri("http://test/SearchParameter/current"));
+            _searchParameterDefinitionManager.UrlLookup = new ConcurrentDictionary<string, SearchParameterInfo>();
+            _searchParameterDefinitionManager.UrlLookup[parameter.Url.OriginalString] = parameter;
+            _searchParameterDefinitionManager.TypeLookup = new ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"] = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"]["previous"] = new ConcurrentQueue<string>(new[] { parameter.Url.OriginalString });
+
+            // Act
+            var binding = Assert.Single(_searchParameterDefinitionManager.GetSearchParameterLookupBindings());
+
+            // Assert
+            Assert.Equal("Patient", binding.ResourceType);
+            Assert.Equal("previous", binding.Code);
+            Assert.Same(parameter, binding.Parameter);
+            Assert.Same(parameter, _searchParameterDefinitionManager.GetSearchParameter("Patient", "previous"));
+        }
+
+        [Fact]
+        public async Task GivenConcurrentUrlRemoval_WhenEnumeratingSearchParameters_ThenEnumerationDoesNotThrow()
+        {
+            // Arrange
+            var parameter = new SearchParameterInfo("current", "current", SearchParamType.Reference, new Uri("http://test/SearchParameter/current"));
+            string url = parameter.Url.OriginalString;
+            _searchParameterDefinitionManager.UrlLookup = new ConcurrentDictionary<string, SearchParameterInfo>();
+            _searchParameterDefinitionManager.TypeLookup = new ConcurrentDictionary<string, ConcurrentDictionary<string, ConcurrentQueue<string>>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"] = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
+            _searchParameterDefinitionManager.TypeLookup["Patient"]["current"] = new ConcurrentQueue<string>(new[] { url });
+            using var started = new ManualResetEventSlim();
+            using var stop = new CancellationTokenSource();
+
+            // Act
+            Task update = Task.Run(() =>
+            {
+                started.Set();
+                while (!stop.IsCancellationRequested)
+                {
+                    _searchParameterDefinitionManager.UrlLookup[url] = parameter;
+                    _searchParameterDefinitionManager.UrlLookup.TryRemove(url, out _);
+                }
+            });
+
+            try
+            {
+                started.Wait();
+                for (int i = 0; i < 20000; i++)
+                {
+                    Assert.All(_searchParameterDefinitionManager.GetSearchParameters("Patient"), result => Assert.Same(parameter, result));
+                }
+            }
+            finally
+            {
+                stop.Cancel();
+                await update;
+            }
+
+            // Assert
+            Assert.Empty(_searchParameterDefinitionManager.GetSearchParameters("Patient"));
+            _searchParameterDefinitionManager.UrlLookup[url] = parameter;
+            Assert.Same(parameter, Assert.Single(_searchParameterDefinitionManager.GetSearchParameters("Patient")));
+        }
+
+#if R5
+        [Fact]
+        public void GivenExcludedR5BuiltInComposites_WhenCalculatingFingerprint_ThenTheirUnresolvedComponentsDoNotBlockProof()
+        {
+            // Arrange
+            var excluded = _searchParameterDefinitionManager.GetSearchParameter("http://hl7.org/fhir/SearchParameter/TestScript-scope-artifact-conformance");
+            Assert.True(excluded.IsSystemDefined);
+            Assert.Contains(excluded.Component, component => component.ResolvedSearchParameter == null);
+            Assert.DoesNotContain(_searchParameterDefinitionManager.GetSearchParameters("TestScript"), parameter => ReferenceEquals(parameter, excluded));
+
+            // Act
+            string fingerprint = SearchParameterCacheFingerprint.Calculate(_searchParameterDefinitionManager);
+
+            // Assert
+            Assert.NotNull(fingerprint);
+        }
+#endif
+
+        [Fact]
+        public async Task GivenACompositeBeforeItsComponentOnAnotherPage_WhenStarting_ThenBothAreRegistered()
+        {
+            // Arrange
+            const string componentUrl = "http://test/SearchParameter/component";
+            const string compositeUrl = "http://test/SearchParameter/composite";
+#if Stu3
+            ResourceReference CreateDefinition(string url) => new ResourceReference(url);
+#else
+            string CreateDefinition(string url) => url;
+#endif
+            var component = new SearchParameter
+            {
+                Id = "component",
+                Url = componentUrl,
+                Name = "component",
+                Code = "component",
+                Type = Hl7.Fhir.Model.SearchParamType.String,
+                Expression = "Patient.name",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+            };
+            var composite = new SearchParameter
+            {
+                Id = "composite",
+                Url = compositeUrl,
+                Name = "composite",
+                Code = "composite",
+                Type = Hl7.Fhir.Model.SearchParamType.Composite,
+                Expression = "Patient",
+#if Stu3 || R4 || R4B
+                Base = new List<ResourceType?> { ResourceType.Patient },
+#else
+                Base = new List<VersionIndependentResourceTypesAll?> { VersionIndependentResourceTypesAll.Patient },
+#endif
+                Component = new List<SearchParameter.ComponentComponent>
+                {
+                    new SearchParameter.ComponentComponent { Definition = CreateDefinition(componentUrl), Expression = "name" },
+                },
+            };
+            var search = Substitute.For<ISearchService>();
+            search.SearchAsync(Arg.Is<SearchOptions>(options => options.ContinuationToken == null), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(composite, "next"));
+            search.SearchAsync(Arg.Is<SearchOptions>(options => options.ContinuationToken == "next"), Arg.Any<CancellationToken>())
+                .Returns(GetSearchResultFromSearchParam(component, null));
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance,
+                _mediator,
+                search.CreateMockScopeProvider(),
+                _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(),
+                _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance,
+                Options.Create(new CoreFeatureConfiguration()));
+
+            // Act
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            // Assert
+            SearchParameterInfo componentInfo = manager.GetSearchParameter(componentUrl);
+            SearchParameterInfo compositeInfo = manager.GetSearchParameter(compositeUrl);
+            Assert.Same(componentInfo, Assert.Single(compositeInfo.Component).ResolvedSearchParameter);
+            Assert.Contains(manager.GetSearchParameters("Patient"), parameter => ReferenceEquals(parameter, compositeInfo));
+        }
+
+        [Fact]
+        public async Task GivenPackageProofsEnabled_WhenStarting_ThenPriorProofIsInvalidatedBeforeLoadingDefinitions()
+        {
+            // Arrange
+            bool invalidated = false;
+            _searchParameterStatusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _searchParameterStatusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>()).Returns(_ =>
+            {
+                invalidated = true;
+                return Task.CompletedTask;
+            });
+            _searchService.SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>()).Returns(call =>
+            {
+                Assert.True(invalidated);
+                Assert.True(call.ArgAt<SearchOptions>(0).UsePrimary);
+                return Task.FromResult<SearchResult>(null);
+            });
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance, _mediator, _searchService.CreateMockScopeProvider(), _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()),
+                Options.Create(new OperationsConfiguration { FhirPackageInstall = new FhirPackageInstallJobConfiguration { Enabled = true } }));
+
+            // Act
+            await manager.EnsureInitializedAsync(CancellationToken.None);
+
+            // Assert
+            await _searchParameterStatusDataStore.Received(1).InvalidateCacheUpdateProof(Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenProofInvalidationFails_WhenStarting_ThenDefinitionsAreNotLoaded()
+        {
+            // Arrange
+            _searchParameterStatusDataStore.SearchParamCacheUpdateProcessName.Returns("SearchParamCacheUpdate");
+            _searchParameterStatusDataStore.InvalidateCacheUpdateProof(Arg.Any<CancellationToken>())
+                .Returns(Task.FromException(new InvalidOperationException("Invalidation failed")));
+            var manager = new SearchParameterDefinitionManager(
+                ModelInfoProvider.Instance, _mediator, _searchService.CreateMockScopeProvider(), _searchParameterComparer,
+                _searchParameterStatusDataStore.CreateMockScopeProvider(), _fhirDataStore.CreateMockScopeProvider(),
+                NullLogger<SearchParameterDefinitionManager>.Instance, Options.Create(new CoreFeatureConfiguration()),
+                Options.Create(new OperationsConfiguration { FhirPackageInstall = new FhirPackageInstallJobConfiguration { Enabled = true } }));
+
+            // Act and assert
+            _searchService.ClearReceivedCalls();
+            _mediator.ClearReceivedCalls();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.EnsureInitializedAsync(CancellationToken.None));
+            await _searchService.DidNotReceive().SearchAsync(Arg.Any<SearchOptions>(), Arg.Any<CancellationToken>());
+            await _mediator.DidNotReceive().PublishAsync(Arg.Any<Messages.Search.SearchParameterDefinitionManagerInitialized>(), Arg.Any<CancellationToken>());
         }
 
         [Fact]

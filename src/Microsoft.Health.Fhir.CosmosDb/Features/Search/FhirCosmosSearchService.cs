@@ -228,14 +228,15 @@ namespace Microsoft.Health.Fhir.CosmosDb.Features.Search
             ResourceVersionType resourceVersionTypes = ResourceVersionType.Latest,
             bool onlyIds = false,
             bool isIncludesOperation = false,
-            DataActions scopeDataActions = DataActions.Read | DataActions.Search)
+            DataActions scopeDataActions = DataActions.Read | DataActions.Search,
+            bool usePrimary = false)
         {
             if (isIncludesOperation)
             {
                 throw new SearchOperationNotSupportedException(Fhir.Core.Resources.UnsupportedIncludesOperation);
             }
 
-            return base.SearchAsync(resourceType, queryParameters, cancellationToken, isAsyncOperation, resourceVersionTypes, onlyIds, isIncludesOperation, scopeDataActions);
+            return base.SearchAsync(resourceType, queryParameters, cancellationToken, isAsyncOperation, resourceVersionTypes, onlyIds, isIncludesOperation, scopeDataActions, usePrimary);
         }
 
         public override bool IsValidResourceType(string resourceType)

@@ -564,7 +564,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.Everything
 
             public Task TryLogEvent(string process, string status, string text, DateTime? startDate, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-            public Task<SearchResult> SearchAsync(string resourceType, IReadOnlyList<Tuple<string, string>> queryParameters, CancellationToken cancellationToken, bool isAsyncOperation = false, ResourceVersionType resourceVersionTypes = ResourceVersionType.Latest, bool onlyIds = false, bool isIncludesOperation = false, DataActions scopeDataActions = DataActions.Read | DataActions.Search) => throw new NotSupportedException();
+            public Task<SearchResult> SearchAsync(string resourceType, IReadOnlyList<Tuple<string, string>> queryParameters, CancellationToken cancellationToken, bool isAsyncOperation = false, ResourceVersionType resourceVersionTypes = ResourceVersionType.Latest, bool onlyIds = false, bool isIncludesOperation = false, DataActions scopeDataActions = DataActions.Read | DataActions.Search, bool usePrimary = false) => throw new NotSupportedException();
 
             public Task<SearchResult> SearchCompartmentAsync(string compartmentType, string compartmentId, string resourceType, IReadOnlyList<Tuple<string, string>> queryParameters, CancellationToken cancellationToken, bool isAsyncOperation = false, bool useSmartCompartmentDefinition = false) => throw new NotSupportedException();
 

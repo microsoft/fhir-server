@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
+using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
@@ -38,6 +39,24 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
         public void GivenAnUnSupportedType_WhenSearchParameterisValidated_ThenReturnFalse(SearchParameterInfo searchParameter)
         {
             Assert.False(_sqlServerSearchParameterValidator.ValidateSearchParameter(searchParameter, out var _));
+        }
+
+        [Fact]
+        public void GivenCompositesWithTheSameUrl_WhenComponentTypesChange_ThenTheCurrentTypesAreUsed()
+        {
+            var components = new List<SearchParameterComponentInfo>
+            {
+                new SearchParameterComponentInfo { ResolvedSearchParameter = new SearchParameterInfo("token", "token", ValueSets.SearchParamType.Token) },
+                new SearchParameterComponentInfo { ResolvedSearchParameter = new SearchParameterInfo("string", "string", ValueSets.SearchParamType.String) },
+            };
+            var first = new SearchParameterInfo("test", "test", ValueSets.SearchParamType.Composite, new System.Uri("http://test/composite"), components: components);
+            Assert.Equal(typeof(System.ValueTuple<TokenSearchValue, StringSearchValue>), _parameterToSearchValueTypeMap.GetSearchValueType(first));
+
+            components[1].ResolvedSearchParameter = new SearchParameterInfo("quantity", "quantity", ValueSets.SearchParamType.Quantity);
+            var second = new SearchParameterInfo("test", "test", ValueSets.SearchParamType.Composite, new System.Uri("http://test/composite"), components: components);
+
+            Assert.Equal(typeof(System.ValueTuple<TokenSearchValue, QuantitySearchValue>), _parameterToSearchValueTypeMap.GetSearchValueType(second));
+            Assert.Equal(typeof(System.ValueTuple<TokenSearchValue, QuantitySearchValue>), _parameterToSearchValueTypeMap.GetSearchValueType(first));
         }
 
         public static IEnumerable<object[]> GetValidSearchParameters()

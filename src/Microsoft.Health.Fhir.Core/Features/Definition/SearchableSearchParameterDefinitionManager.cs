@@ -52,6 +52,10 @@ namespace Microsoft.Health.Fhir.Core.Features.Definition
             }
         }
 
+        /// <inheritdoc />
+        public IEnumerable<(string ResourceType, string Code, SearchParameterInfo Parameter)> GetSearchParameterLookupBindings() =>
+            _inner.GetSearchParameterLookupBindings().Where(binding => binding.Parameter.IsSearchable || UsePartialSearchParams(binding.Parameter));
+
         public bool TryGetSearchParameter(string resourceType, string code, out SearchParameterInfo searchParameter)
         {
             searchParameter = null;

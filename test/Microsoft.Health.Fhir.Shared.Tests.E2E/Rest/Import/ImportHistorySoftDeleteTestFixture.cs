@@ -193,7 +193,7 @@ namespace Microsoft.Health.Fhir.Tests.E2E.Rest.Import
 
             if (lastUpdated is not null)
             {
-                rtn.Meta = new Meta { LastUpdated = lastUpdated.Value.DateTime.TruncateToMillisecond() };
+                rtn.Meta = new Meta { LastUpdated = lastUpdated.Value.UtcDateTime.TruncateToMillisecond() };
             }
 
             if (versionId is not null)
