@@ -166,6 +166,20 @@ namespace Microsoft.Health.Fhir.Core.Models
                 ? SearchParameterStatus.Unsupported
                 : storedStatus;
 
+        internal bool HasSameDefinitionAs(SearchParameterInfo other)
+        {
+            return Url == other.Url &&
+                string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+                string.Equals(Code, other.Code, StringComparison.Ordinal) &&
+                string.Equals(Expression, other.Expression, StringComparison.Ordinal) &&
+                string.Equals(Description, other.Description, StringComparison.Ordinal) &&
+                Type == other.Type &&
+                IsLegacyVectorParameter == other.IsLegacyVectorParameter &&
+                SequenceEqualsOrdinal(BaseResourceTypes, other.BaseResourceTypes) &&
+                SequenceEqualsOrdinal(TargetResourceTypes, other.TargetResourceTypes) &&
+                ComponentsEqual(Component, other.Component);
+        }
+
         public bool Equals([AllowNull] SearchParameterInfo other)
         {
             if (other == null)
@@ -209,6 +223,34 @@ namespace Microsoft.Health.Fhir.Core.Models
                 Code?.GetHashCode(StringComparison.OrdinalIgnoreCase),
                 Type.GetHashCode(),
                 Expression?.GetHashCode(StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool SequenceEqualsOrdinal(IReadOnlyList<string> left, IReadOnlyList<string> right)
+        {
+            left ??= Array.Empty<string>();
+            right ??= Array.Empty<string>();
+            return left.Count == right.Count && left.SequenceEqual(right, StringComparer.Ordinal);
+        }
+
+        private static bool ComponentsEqual(IReadOnlyList<SearchParameterComponentInfo> left, IReadOnlyList<SearchParameterComponentInfo> right)
+        {
+            left ??= Array.Empty<SearchParameterComponentInfo>();
+            right ??= Array.Empty<SearchParameterComponentInfo>();
+            if (left.Count != right.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (left[i].DefinitionUrl != right[i].DefinitionUrl ||
+                    !string.Equals(left[i].Expression, right[i].Expression, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }
