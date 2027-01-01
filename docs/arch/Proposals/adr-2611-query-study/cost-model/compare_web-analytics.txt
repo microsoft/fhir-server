@@ -1,0 +1,94 @@
+Mix (request share by bucket): PC 0.505, NEUTRAL 0.046, NPC 0.449
+Top categories: PC-SEARCH 0.345, NPC-SYNC 0.230, PC-EVERYTHING 0.115, NPC-ENTITY 0.057, NPC-COHORT 0.055, NPC-BULK 0.042, PC-WRITE-BUNDLE 0.042, NPC-IDENT 0.035
+
+Weighted multiples of the single-database baseline (lower is better)
+             N       strategy            p50            p99     p99_hedged        compute      hot_shard
+            10         PC-seq           1.72           1.73           1.31           4.24           1.03
+            10             PC           1.54           1.64           1.20           4.19           1.03
+            10         PC-opt           1.36           1.49           1.13           3.63           1.00
+            10              G           1.57           1.76           1.06           7.01           1.00
+            10             G+           1.69           1.67           1.25           5.40           1.00
+            50         PC-seq           3.03           2.51           1.86          15.88           1.05
+            50             PC           1.99           2.03           1.29          15.43           1.05
+            50         PC-opt           1.78           1.85           1.22          14.08           1.00
+            50              G           2.22           2.30           1.16          27.02           1.00
+            50             G+           2.25           2.14           1.37          19.48           1.00
+           200         PC-seq           6.73           4.07           3.59          44.53           1.07
+           200             PC           2.45           2.08           1.29          42.05           1.07
+           200         PC-opt           2.18           1.85           1.20          37.84           1.00
+           200              G           3.21           2.58           1.22          85.67           1.00
+           200             G+           2.74           2.19           1.36          47.53           1.00
+
+Break-even NPC share (neutral held at 0.05; within-bucket mix as given; request-weighted)
+  N=10   PC-seq  vs G   p50        : G better above NPC share 0.16 (= 0.17 of PC+NPC)
+  N=10   PC-seq  vs G   p99        : G better above NPC share 0.52 (= 0.55 of PC+NPC)
+  N=10   PC-seq  vs G   p99_hedged : G no worse at every NPC share
+  N=10   PC-seq  vs G   compute    : G better above NPC share 0.93 (= 0.98 of PC+NPC)
+  N=10   PC-seq  vs G+  p50        : G+ better above NPC share 0.41 (= 0.43 of PC+NPC)
+  N=10   PC-seq  vs G+  p99        : G+ better above NPC share 0.28 (= 0.29 of PC+NPC)
+  N=10   PC-seq  vs G+  p99_hedged : G+ better above NPC share 0.29 (= 0.30 of PC+NPC)
+  N=10   PC-seq  vs G+  compute    : G+ better above NPC share 0.86 (= 0.90 of PC+NPC)
+  N=10   PC      vs G   p50        : G better above NPC share 0.77 (= 0.81 of PC+NPC)
+  N=10   PC      vs G   p99        : G better above NPC share 0.91 (= 0.95 of PC+NPC)
+  N=10   PC      vs G   p99_hedged : G no worse at every NPC share
+  N=10   PC      vs G   compute    : G better above NPC share 0.95 (= 0.99 of PC+NPC)
+  N=10   PC      vs G+  p50        : G+ better above NPC share 0.92 (= 0.96 of PC+NPC)
+  N=10   PC      vs G+  p99        : G+ better above NPC share 0.66 (= 0.69 of PC+NPC)
+  N=10   PC      vs G+  p99_hedged : G+ better above NPC share 0.76 (= 0.80 of PC+NPC)
+  N=10   PC      vs G+  compute    : G+ better above NPC share 0.89 (= 0.94 of PC+NPC)
+  N=10   PC-opt  vs G   p50        : PC-opt better at every NPC share (gap +0.02..+0.37)
+  N=10   PC-opt  vs G   p99        : PC-opt better at every NPC share (gap +0.05..+0.47)
+  N=10   PC-opt  vs G   p99_hedged : G no worse at every NPC share
+  N=10   PC-opt  vs G   compute    : PC-opt better at every NPC share (gap +0.34..+5.38)
+  N=10   PC-opt  vs G+  p50        : PC-opt better at every NPC share (gap +0.03..+0.59)
+  N=10   PC-opt  vs G+  p99        : PC-opt better at every NPC share (gap +0.01..+0.34)
+  N=10   PC-opt  vs G+  p99_hedged : G+ better above NPC share 0.86 (= 0.91 of PC+NPC)
+  N=10   PC-opt  vs G+  compute    : PC-opt better at every NPC share (gap +0.17..+2.82)
+  N=50   PC-seq  vs G   p50        : G better above NPC share 0.16 (= 0.17 of PC+NPC)
+  N=50   PC-seq  vs G   p99        : G better above NPC share 0.32 (= 0.33 of PC+NPC)
+  N=50   PC-seq  vs G   p99_hedged : G no worse at every NPC share
+  N=50   PC-seq  vs G   compute    : G better above NPC share 0.92 (= 0.96 of PC+NPC)
+  N=50   PC-seq  vs G+  p50        : G+ better above NPC share 0.19 (= 0.19 of PC+NPC)
+  N=50   PC-seq  vs G+  p99        : G+ better above NPC share 0.19 (= 0.20 of PC+NPC)
+  N=50   PC-seq  vs G+  p99_hedged : G+ better above NPC share 0.12 (= 0.12 of PC+NPC)
+  N=50   PC-seq  vs G+  compute    : G+ better above NPC share 0.79 (= 0.83 of PC+NPC)
+  N=50   PC      vs G   p50        : G better above NPC share 0.89 (= 0.94 of PC+NPC)
+  N=50   PC      vs G   p99        : G better above NPC share 0.93 (= 0.98 of PC+NPC)
+  N=50   PC      vs G   p99_hedged : G no worse at every NPC share
+  N=50   PC      vs G   compute    : PC better at every NPC share (gap +0.03..+19.19)
+  N=50   PC      vs G+  p50        : G+ better above NPC share 0.85 (= 0.89 of PC+NPC)
+  N=50   PC      vs G+  p99        : G+ better above NPC share 0.71 (= 0.74 of PC+NPC)
+  N=50   PC      vs G+  p99_hedged : G+ better above NPC share 0.76 (= 0.79 of PC+NPC)
+  N=50   PC      vs G+  compute    : G+ better above NPC share 0.87 (= 0.91 of PC+NPC)
+  N=50   PC-opt  vs G   p50        : PC-opt better at every NPC share (gap +0.08..+0.76)
+  N=50   PC-opt  vs G   p99        : PC-opt better at every NPC share (gap +0.11..+0.76)
+  N=50   PC-opt  vs G   p99_hedged : G no worse at every NPC share
+  N=50   PC-opt  vs G   compute    : PC-opt better at every NPC share (gap +1.89..+20.21)
+  N=50   PC-opt  vs G+  p50        : PC-opt better at every NPC share (gap +0.04..+0.84)
+  N=50   PC-opt  vs G+  p99        : PC-opt better at every NPC share (gap +0.02..+0.53)
+  N=50   PC-opt  vs G+  p99_hedged : G+ better above NPC share 0.88 (= 0.92 of PC+NPC)
+  N=50   PC-opt  vs G+  compute    : PC-opt better at every NPC share (gap +0.92..+8.36)
+  N=200  PC-seq  vs G   p50        : G better above NPC share 0.13 (= 0.14 of PC+NPC)
+  N=200  PC-seq  vs G   p99        : G better above NPC share 0.17 (= 0.18 of PC+NPC)
+  N=200  PC-seq  vs G   p99_hedged : G no worse at every NPC share
+  N=200  PC-seq  vs G   compute    : G better above NPC share 0.91 (= 0.95 of PC+NPC)
+  N=200  PC-seq  vs G+  p50        : G+ better above NPC share 0.06 (= 0.07 of PC+NPC)
+  N=200  PC-seq  vs G+  p99        : G+ better above NPC share 0.07 (= 0.07 of PC+NPC)
+  N=200  PC-seq  vs G+  p99_hedged : G+ better above NPC share 0.03 (= 0.04 of PC+NPC)
+  N=200  PC-seq  vs G+  compute    : G+ better above NPC share 0.59 (= 0.62 of PC+NPC)
+  N=200  PC      vs G   p50        : PC better at every NPC share (gap +0.01..+1.43)
+  N=200  PC      vs G   p99        : G better above NPC share 0.95 (= 0.99 of PC+NPC)
+  N=200  PC      vs G   p99_hedged : G no worse at every NPC share
+  N=200  PC      vs G   compute    : PC better at every NPC share (gap +1.40..+71.39)
+  N=200  PC      vs G+  p50        : G+ better above NPC share 0.81 (= 0.84 of PC+NPC)
+  N=200  PC      vs G+  p99        : G+ better above NPC share 0.66 (= 0.70 of PC+NPC)
+  N=200  PC      vs G+  p99_hedged : G+ better above NPC share 0.70 (= 0.73 of PC+NPC)
+  N=200  PC      vs G+  compute    : G+ better above NPC share 0.81 (= 0.85 of PC+NPC)
+  N=200  PC-opt  vs G   p50        : PC-opt better at every NPC share (gap +0.23..+1.73)
+  N=200  PC-opt  vs G   p99        : PC-opt better at every NPC share (gap +0.19..+1.20)
+  N=200  PC-opt  vs G   p99_hedged : G better above NPC share 0.70 (= 0.74 of PC+NPC)
+  N=200  PC-opt  vs G   compute    : PC-opt better at every NPC share (gap +8.57..+73.65)
+  N=200  PC-opt  vs G+  p50        : PC-opt better at every NPC share (gap +0.10..+0.97)
+  N=200  PC-opt  vs G+  p99        : PC-opt better at every NPC share (gap +0.05..+0.59)
+  N=200  PC-opt  vs G+  p99_hedged : G+ better above NPC share 0.88 (= 0.92 of PC+NPC)
+  N=200  PC-opt  vs G+  compute    : PC-opt better at every NPC share (gap +4.57..+13.06)
