@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Microsoft.Health.Fhir.Core.Exceptions;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
@@ -34,7 +35,7 @@ internal sealed class MatchFilterLowering(
         {
             case NotExpression not:
                 return Lower(not.Expression, !negated, depth + 1);
-            case MultiaryExpression { MultiaryOperation: MultiaryOperator.And } group when !negated && group.Expressions.Any(x => x is IFieldExpression):
+            case MultiaryExpression { MultiaryOperation: MultiaryOperator.And } group when !negated && HasField(group):
                 return CompartmentReferences(group);
             case MultiaryExpression multi:
                 var operands = multi.Expressions.Select(x => Lower(x, negated, depth + 1));
@@ -45,8 +46,8 @@ internal sealed class MatchFilterLowering(
             case ChainedExpression chain when !negated:
                 var link = new ChainLink(
                     model.GetSearchParamId(chain.ReferenceSearchParameter.Url),
-                    [.. chain.ResourceTypes.Select(model.GetResourceTypeId)],
-                    [.. chain.TargetResourceTypes.Select(model.GetResourceTypeId)],
+                    TypeIds(chain.ResourceTypes),
+                    TypeIds(chain.TargetResourceTypes),
                     chain.Reversed,
                     TraversalAuth.Create(input.CompartmentResourceType, membership, All, ResourceTypeSet.All));
                 return Chain(link, Lower(chain.Expression, false, depth + 1));
@@ -63,6 +64,30 @@ internal sealed class MatchFilterLowering(
             default:
                 throw new NotSupportedException(expression.GetType().Name);
         }
+    }
+
+    private static bool HasField(MultiaryExpression group)
+    {
+        for (int i = 0; i < group.Expressions.Count; i++)
+        {
+            if (group.Expressions[i] is IFieldExpression)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private EquatableArray<short> TypeIds(string[] types)
+    {
+        var ids = new short[types.Length];
+        for (int i = 0; i < ids.Length; i++)
+        {
+            ids[i] = model.GetResourceTypeId(types[i]);
+        }
+
+        return new(ImmutableCollectionsMarshal.AsImmutableArray(ids));
     }
 
     private MatchFilter CompartmentReferences(MultiaryExpression group)
@@ -95,7 +120,7 @@ internal sealed class MatchFilterLowering(
         {
             if (parameter is SearchParameterExpression { Parameter.Code: SearchParameterNames.Id or SearchParameterNames.ResourceType } resource)
             {
-                parameter = new SearchParameterExpression(resource.Parameter, LeafNormalizer.ExpandIn(resource.Expression));
+                parameter = LeafNormalizer.ExpandIn(resource);
             }
 
             return Resource(parameter, negated);
@@ -107,8 +132,7 @@ internal sealed class MatchFilterLowering(
             return Probe(new(generators.GetGenerator(parameter.Parameter), id, []), missing.IsMissing != negated);
         }
 
-        var search = (SearchParameterExpression)parameter;
-        var expanded = new SearchParameterExpression(search.Parameter, LeafNormalizer.ExpandIn(search.Expression));
+        var expanded = LeafNormalizer.ExpandIn((SearchParameterExpression)parameter);
         var scalar = (SearchParameterExpression)expanded.AcceptVisitor(UntypedReferenceRewriter.Instance, null);
         var generator = generators.VisitSearchParameter(scalar, null);
         return Probe(new(generator, id, LeafNormalizer.Arms(scalar, input.EnableInstantDateTime)), negated);

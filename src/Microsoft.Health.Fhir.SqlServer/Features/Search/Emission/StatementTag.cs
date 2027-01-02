@@ -3,7 +3,7 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System.Text;
+using System;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.SqlServer;
 
@@ -14,21 +14,31 @@ internal static class StatementTag
     internal const string ParametersHashStart = "/* HASH ";
     internal const string ParametersHashEnd = " */";
 
-    internal static string Create(string hash, StatementId statement, HashingSqlQueryParameterManager parameters, bool reusePlans, string queryShape)
+    internal static void Append(IndentedStringBuilder sql, string hash, StatementId statement, HashingSqlQueryParameterManager parameters, bool reusePlans, string queryShape)
     {
-        var tag = new IndentedStringBuilder(new StringBuilder());
-
         // The FHIR query shape keeps its documented key. The plan hash is the one a custom query is named after.
-        var query = string.IsNullOrEmpty(queryShape) ? string.Empty : $"fhir={queryShape} ";
-        tag.Append($"/* {query}plan={hash} stmt={statement.ToString().ToLowerInvariant()} */");
-        if (!reusePlans && parameters.HasParametersToHash)
+        sql.Append("/* ");
+        if (!string.IsNullOrEmpty(queryShape))
         {
-            tag.Append(ParametersHashStart);
-            parameters.AppendHash(tag);
-            parameters.AppendHashedParameterNames(tag);
-            tag.Append(ParametersHashEnd);
+            sql.Append("fhir=").Append(queryShape).Append(' ');
         }
 
-        return tag.ToString();
+        sql.Append("plan=").Append(hash).Append(" stmt=").Append(Name(statement)).Append(" */");
+        if (!reusePlans && parameters.HasParametersToHash)
+        {
+            sql.Append(ParametersHashStart);
+            parameters.AppendHash(sql);
+            parameters.AppendHashedParameterNames(sql);
+            sql.Append(ParametersHashEnd);
+        }
     }
+
+    private static string Name(StatementId statement) => statement switch
+    {
+        StatementId.Match => "match",
+        StatementId.Page => "page",
+        StatementId.Includes => "includes",
+        StatementId.Count => "count",
+        _ => throw new ArgumentOutOfRangeException(nameof(statement)),
+    };
 }

@@ -48,6 +48,9 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
     private static string Text(TSqlFragment node) =>
         string.Concat(node.ScriptTokenStream.Skip(node.FirstTokenIndex).Take(node.LastTokenIndex - node.FirstTokenIndex + 1).Select(t => t.Text));
 
+    private static string OutputName(SelectElement field) =>
+        field is SelectScalarExpression { ColumnName: { } alias } ? alias.Value : Text(field);
+
     private static string[] Order(QueryExpression query) => query.OrderByClause.OrderByElements.Select(element =>
         Text(element.Expression) + (element.SortOrder == SortOrder.Descending ? " DESC" : " ASC")).ToArray();
 
@@ -115,7 +118,7 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
 
             if (select.UniqueRowFilter == UniqueRowFilter.Distinct)
             {
-                Assert.All(select.SelectElements, field => Assert.Contains(Text(field), new[] { "T1", "Sid1", "SortValue" }));
+                Assert.All(select.SelectElements, field => Assert.Contains(OutputName(field), new[] { "T1", "Sid1", "SortValue" }));
             }
 
             if (select.FromClause?.TableReferences is [QueryDerivedTable { Alias.Value: "repeated" }])
@@ -192,7 +195,7 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
             CheckTraversal(plan, matched, ctes, parameters);
             if (physical == PhysicalShape.KeyJoin)
             {
-                int extra = MatchFilterFactory.Conjuncts(plan.Filter).OfType<MatchFilter.TableExists>().Count() - 1;
+                int extra = MatchFilterFactory.Conjuncts(plan.Filter).ToArray().OfType<MatchFilter.TableExists>().Count() - 1;
                 Assert.True(Within<QueryDerivedTable>(matched).Count(t => t.Alias.Value.StartsWith("keys", StringComparison.Ordinal)) >= extra);
             }
         }

@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Linq;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
@@ -47,6 +46,19 @@ internal sealed record RowShape(
     StatementId StatementId,
     AuthDomain AuthDomain)
 {
-    internal bool IsUniqueOn(ColumnSet columns) =>
-        AvailableColumns.HasFlag(columns) && UniqueKeys.Any(k => k.Provenance == KeyProvenance.Index && columns.HasFlag(k.Columns));
+    internal bool IsUniqueOn(ColumnSet columns)
+    {
+        if (AvailableColumns.HasFlag(columns))
+        {
+            foreach (var key in UniqueKeys)
+            {
+                if (key.Provenance == KeyProvenance.Index && columns.HasFlag(key.Columns))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 }

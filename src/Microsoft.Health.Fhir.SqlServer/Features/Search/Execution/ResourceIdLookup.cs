@@ -30,7 +30,7 @@ internal sealed class ResourceIdLookup(IFhirDataStore store, ISqlServerFhirModel
             plan.Filter is not MatchFilter.ResourcePredicate { Predicate: { Negated: false, Expression: SearchParameterExpression scalar } } ||
             scalar.Parameter.Code != SearchParameterNames.Id ||
             !MatchFilterFactory.TryValues(scalar, out var ids) ||
-            ids.Count > plan.Page.PageSize)
+            ids.Length > plan.Page.PageSize)
         {
             return null;
         }

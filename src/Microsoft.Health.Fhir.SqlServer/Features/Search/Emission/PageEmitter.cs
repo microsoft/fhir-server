@@ -5,7 +5,7 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Text;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
@@ -14,14 +14,21 @@ using Microsoft.Health.Fhir.ValueSets;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
 
-internal sealed class PageEmitter(ISqlServerFhirModel model, HashingSqlQueryParameterManager parameters, bool hasMinMax)
+internal sealed class PageEmitter(StringBuilder sql, ISqlServerFhirModel model, HashingSqlQueryParameterManager parameters, bool hasMinMax)
 {
-    internal RowShape Emit(OrderAndPage page, List<string> relations)
+    private static readonly EquatableArray<UniqueKey> IndexKey = [new(ColumnSet.Key, KeyProvenance.Index)];
+    private static readonly EquatableArray<UniqueKey> WriterKey = [new(ColumnSet.Key, KeyProvenance.Writer)];
+
+    /// <summary>Writes the relations that order and cut the page.</summary>
+    /// <param name="page">The requested order and page.</param>
+    /// <param name="numbered">Whether later statements need the position of each row.</param>
+    /// <returns>The shape of the fetched rows.</returns>
+    internal RowShape Emit(OrderAndPage page, bool numbered)
     {
         var ordering = Ordering(page);
         bool valued = page.Phase == SortPhase.Valued;
         var columns = valued ? ColumnSet.Key | ColumnSet.SortValue : ColumnSet.Key;
-        var shape = new RowShape(columns, [new(ColumnSet.Key, KeyProvenance.Index)], ordering, StatementId.Page, AuthDomain.Matches);
+        var shape = new RowShape(columns, valued && hasMinMax ? WriterKey : IndexKey, ordering, StatementId.Page, AuthDomain.Matches);
         if (valued)
         {
             var sort = (OrderSpec.SearchValue)page.Order;
@@ -29,32 +36,44 @@ internal sealed class PageEmitter(ISqlServerFhirModel model, HashingSqlQueryPara
             bool ascending = sort.Direction == SortOrder.Ascending;
             var table = date ? VLatest.DateTimeSearchParam.TableName : VLatest.StringSearchParam.TableName;
             var column = date ? "s.StartDateTime" : "s.Text";
-            var id = model.GetSearchParamId(sort.Parameter.Url);
-            var source = $"FROM Matched m JOIN {table} s ON s.ResourceTypeId = m.T1 AND s.ResourceSurrogateId = m.Sid1 WHERE s.SearchParamId = {id}";
-            var sql = hasMinMax
-                ? $"SELECT m.T1, m.Sid1, {column} AS SortValue {source} AND s.{(ascending ? "IsMin" : "IsMax")} = 1"
-                : $"SELECT m.T1, m.Sid1, {(ascending ? "MIN" : "MAX")}({column}) AS SortValue {source} GROUP BY m.T1, m.Sid1";
-            if (hasMinMax)
-            {
-                shape = shape with { UniqueKeys = [new(ColumnSet.Key, KeyProvenance.Writer)] };
-            }
-
-            relations.Add($"Sorted AS ({KeySetEmitter.EnsureUnique(sql, shape)})");
+            var value = hasMinMax ? column : ascending ? $"MIN({column})" : $"MAX({column})";
+            sql.Append("Sorted AS (");
+            var close = KeySetEmitter.OpenUnique(sql, shape);
+            sql.Append($"SELECT m.T1, m.Sid1, {value} AS SortValue FROM Matched m JOIN {table} s ON s.ResourceTypeId = m.T1 AND s.ResourceSurrogateId = m.Sid1 WHERE s.SearchParamId = {model.GetSearchParamId(sort.Parameter.Url)}");
+            sql.Append(!hasMinMax ? " GROUP BY m.T1, m.Sid1" : ascending ? " AND s.IsMin = 1" : " AND s.IsMax = 1");
+            sql.Append(close).Append("),\n");
         }
 
-        var order = OrderBy(ordering);
-        var sortColumn = valued ? ", SortValue" : string.Empty;
-        var fetch = parameters.AddParameter(page.Fetch, false);
-        var seek = page.Cursor == null ? string.Empty : " WHERE " + Seek(page, ordering);
-        relations.Add($"""
-            Fetched AS (SELECT TOP ({fetch}) T1, Sid1{sortColumn}, ROW_NUMBER() OVER (ORDER BY {order}) AS [Row]
-            FROM {(valued ? "Sorted" : "Matched")}{seek} ORDER BY {order})
-            """);
-        return shape with { AvailableColumns = columns | ColumnSet.Row };
+        sql.Append($"Fetched AS (SELECT TOP ({parameters.AddParameter(page.Fetch, false)}) T1, Sid1");
+        sql.Append(valued ? ", SortValue" : string.Empty);
+        if (numbered)
+        {
+            sql.Append(", ROW_NUMBER() OVER (ORDER BY ");
+            OrderBy(sql, ordering);
+            sql.Append(") AS [Row]");
+        }
+
+        sql.Append(valued ? "\nFROM Sorted" : "\nFROM Matched");
+        if (page.Cursor != null)
+        {
+            sql.Append(" WHERE ");
+            Seek(page.Cursor, ordering);
+        }
+
+        sql.Append(" ORDER BY ");
+        OrderBy(sql, ordering);
+        sql.Append(')');
+        return numbered ? shape with { AvailableColumns = columns | ColumnSet.Row } : shape;
     }
 
-    internal static string OrderBy(EquatableArray<OrderColumn> order, string prefix = "") =>
-        string.Join(", ", order.Select(c => $"{prefix}{Name(c.Column)} {(c.Direction == SortOrder.Ascending ? "ASC" : "DESC")}"));
+    internal static void OrderBy(StringBuilder sql, EquatableArray<OrderColumn> order, string prefix = "")
+    {
+        for (int i = 0; i < order.Count; i++)
+        {
+            sql.Append(i == 0 ? string.Empty : ", ");
+            sql.Append(prefix).Append(Name(order[i].Column)).Append(order[i].Direction == SortOrder.Ascending ? " ASC" : " DESC");
+        }
+    }
 
     private static EquatableArray<OrderColumn> Ordering(OrderAndPage page)
     {
@@ -79,11 +98,10 @@ internal sealed class PageEmitter(ISqlServerFhirModel model, HashingSqlQueryPara
         _ => throw new ArgumentOutOfRangeException(nameof(column)),
     };
 
-    private string Seek(OrderAndPage page, EquatableArray<OrderColumn> ordering)
+    private void Seek(PageCursor cursor, EquatableArray<OrderColumn> ordering)
     {
-        var cursor = page.Cursor;
-        var equals = new List<string>();
-        var after = new List<string>();
+        List<(string Name, object Parameter)> equal = [];
+        sql.Append('(');
         foreach (var column in ordering)
         {
             if (column.Column == ColumnSet.Type && !cursor.ResourceTypeId.HasValue)
@@ -97,14 +115,19 @@ internal sealed class PageEmitter(ISqlServerFhirModel model, HashingSqlQueryPara
                 ColumnSet.Surrogate => parameters.AddParameter(cursor.SurrogateId, false),
                 ColumnSet.SortValue when cursor.TextValue != null => parameters.AddParameter(VLatest.StringSearchParam.Text, cursor.TextValue, false),
                 ColumnSet.SortValue => parameters.AddParameter(VLatest.DateTimeSearchParam.StartDateTime, cursor.SortValue.Value, false),
-                _ => throw new ArgumentOutOfRangeException(nameof(page)),
+                _ => throw new ArgumentOutOfRangeException(nameof(ordering)),
             };
             var name = Name(column.Column);
-            var comparison = column.Direction == SortOrder.Ascending ? ">" : "<";
-            after.Add("(" + string.Join(" AND ", equals.Append($"{name} {comparison} {parameter}")) + ")");
-            equals.Add($"{name} = {parameter}");
+            sql.Append(equal.Count == 0 ? "(" : " OR (");
+            foreach (var (prior, bound) in equal)
+            {
+                sql.Append($"{prior} = {bound} AND ");
+            }
+
+            sql.Append($"{name} {(column.Direction == SortOrder.Ascending ? ">" : "<")} {parameter})");
+            equal.Add((name, parameter));
         }
 
-        return "(" + string.Join(" OR ", after) + ")";
+        sql.Append(')');
     }
 }

@@ -90,9 +90,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions
 
             if (expression is IExpressionsContainer container)
             {
-                foreach (Expression child in container.Expressions)
+                for (int i = 0; i < container.Expressions.Count; i++)
                 {
-                    SmartCompartmentSearchExpression result = FindSmartCompartment(child);
+                    SmartCompartmentSearchExpression result = FindSmartCompartment(container.Expressions[i]);
                     if (result != null)
                     {
                         return result;

@@ -207,7 +207,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             var first = true;
             foreach (var param in _setToHash)
             {
-                stringBuilder.Append($"{(first ? " params=" : ",")}{param}");
+                stringBuilder.Append(first ? " params=" : ",").Append(param.ParameterName);
                 first = false;
             }
         }

@@ -22,6 +22,8 @@ internal readonly struct EquatableArray<T>(ImmutableArray<T> items) : IReadOnlyL
     /// <inheritdoc/>
     public T this[int index] => Items[index];
 
+    internal ReadOnlySpan<T> AsSpan() => items.AsSpan();
+
     /// <inheritdoc/>
     public bool Equals(EquatableArray<T> other) => Items.AsSpan().SequenceEqual(other.Items.AsSpan());
 
@@ -40,10 +42,13 @@ internal readonly struct EquatableArray<T>(ImmutableArray<T> items) : IReadOnlyL
         return hash.ToHashCode();
     }
 
-    /// <inheritdoc/>
-    public IEnumerator<T> GetEnumerator() => ((IEnumerable<T>)Items).GetEnumerator();
+    /// <summary>Enumerates without allocating, which <c>foreach</c> prefers over the interface.</summary>
+    /// <returns>A value-type enumerator.</returns>
+    public ImmutableArray<T>.Enumerator GetEnumerator() => Items.GetEnumerator();
 
-    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => ((IEnumerable<T>)Items).GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable)Items).GetEnumerator();
 }
 
 internal static class EquatableArray

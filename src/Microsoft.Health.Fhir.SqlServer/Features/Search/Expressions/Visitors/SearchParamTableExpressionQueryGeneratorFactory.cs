@@ -140,9 +140,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 
         private SearchParamTableExpressionQueryGenerator FirstGenerator(IExpressionsContainer expression, object context)
         {
-            foreach (var child in expression.Expressions)
+            for (int i = 0; i < expression.Expressions.Count; i++)
             {
-                if (child.AcceptVisitor(this, context) is { } generator)
+                if (expression.Expressions[i].AcceptVisitor(this, context) is { } generator)
                 {
                     return generator;
                 }

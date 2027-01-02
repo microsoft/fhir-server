@@ -223,10 +223,11 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         var sql = Compile(Chain(target), Default with { Page = page }).Text;
 
         Assert.Matches(@"NOT EXISTS \(SELECT 1 FROM dbo\.TokenSearchParam p WHERE p.ResourceTypeId = refTarget\d+\.ResourceTypeId", sql);
+        Assert.DoesNotContain("ROW_NUMBER", sql);
         Assert.Equal(valued, sql.Contains("k.SortValue", StringComparison.Ordinal));
         if (valued)
         {
-            Assert.Equal(2, Regex.Matches(sql, "ORDER BY SortValue DESC, Sid1 ASC, T1 ASC").Count);
+            Assert.Single(Regex.Matches(sql, "ORDER BY SortValue DESC, Sid1 ASC, T1 ASC"));
             Assert.Contains("ORDER BY k.SortValue DESC, k.Sid1 ASC, k.T1 ASC", sql);
             Assert.Contains("s.IsMax = 1", sql);
         }
@@ -241,7 +242,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         var retry = Parse(_emitter.Emit(plan, PhysicalShape.KeyJoin));
 
         Assert.Contains("EXISTS (SELECT 1 FROM dbo.TokenSearchParam", first.Text);
-        Assert.Contains("JOIN (SELECT DISTINCT T1, Sid1", retry.Text);
+        Assert.Contains("JOIN (SELECT DISTINCT p.ResourceTypeId AS T1, p.ResourceSurrogateId AS Sid1", retry.Text);
         Assert.DoesNotContain("EXISTS", retry.Text);
         Assert.NotEqual(first.ShapeHash, retry.ShapeHash);
         Assert.Equal(first.Parameters.Select(p => p.Value), retry.Parameters.Select(p => p.Value));
@@ -284,6 +285,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Contains("INSERT INTO @FilteredData", sql);
         Assert.Contains("stmt=match", sql);
         Assert.Contains("stmt=includes", sql);
+        Assert.Contains("ROW_NUMBER() OVER (ORDER BY T1 ASC, Sid1 ASC) AS [Row]", sql);
         Assert.Contains("FROM Fetched WHERE [Row] <=", sql);
         Assert.Contains("SELECT T1, Sid1 FROM PageMatches) AS seed", sql);
         Assert.Contains("SELECT T1, Sid1 FROM edge0) AS seed", sql);

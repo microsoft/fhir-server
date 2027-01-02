@@ -109,6 +109,7 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
     [InlineData("sql.fetch-raw", @"CAST\(NULL AS varbinary\(max\)\) AS RawResource", "r.RawResource")]
     [InlineData("sql.repeat-cursor", "Sid1 > ", "Sid1 >= ")]
     [InlineData("sql.duplicate-union", "SELECT DISTINCT T1, Sid1 FROM", "SELECT T1, Sid1 FROM")]
+    [InlineData("sql.duplicate-probe", @"SELECT DISTINCT p\.ResourceTypeId", "SELECT p.ResourceTypeId")]
     [InlineData("sql.drop-compartment", @"EXISTS \(SELECT 1 FROM dbo\.CompartmentAssignment ca .*?\)\)", "1 = 1")]
     [InlineData("sql.not-in", @"r\.ResourceTypeId = 2", "r.ResourceTypeId NOT IN (1, 3, 4)")]
     [InlineData("sql.tautology", @"r\.ResourceTypeId = 2", "1 = 1 AND 1 = 1 AND r.ResourceTypeId = 2")]
@@ -255,6 +256,9 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
                 break;
             case "sql.duplicate-union":
                 all.Expression = Expression.Or(Token(Code, "red"), Expression.MissingSearchParameter(Date, false));
+                break;
+            case "sql.duplicate-probe":
+                all.Expression = Expression.And(all.Expression, Expression.MissingSearchParameter(Date, false));
                 break;
             case "sql.drop-compartment":
                 var filter = new MatchFilter.Compartment(Expression.CompartmentSearch("Patient", "p1", "Observation"));

@@ -51,7 +51,11 @@ internal static class MatchFilterFactory
                 case MatchFilter.Empty:
                     break;
                 case MatchFilter.Or group:
-                    terms.AddRange(group.Operands);
+                    foreach (var nested in group.Operands)
+                    {
+                        terms.Add(nested);
+                    }
+
                     break;
                 default:
                     terms.Add(operand);
@@ -71,70 +75,76 @@ internal static class MatchFilterFactory
     {
         List<MatchFilter> terms = [];
         var range = new ScalarInterval<long>(null, null);
-        Dictionary<string, (SearchParameterExpression Source, HashSet<string> Values)> sets = [];
-        foreach (var operand in operands.SelectMany(Conjuncts))
+
+        // Only _id and _type hold value sets, so a conjunction keeps at most one of each, in the order met.
+        ValueSet ids = default;
+        ValueSet types = default;
+        bool idsFirst = false;
+        foreach (var operand in operands)
         {
-            if (operand is MatchFilter.Empty)
+            foreach (var term in Conjuncts(in operand))
             {
-                return Empty;
-            }
-
-            if (operand is MatchFilter.All)
-            {
-                continue;
-            }
-
-            if (operand is MatchFilter.ResourcePredicate { Predicate: { Negated: false, Expression: SearchParameterExpression scalar } })
-            {
-                if (TryInterval(scalar, out var interval))
+                if (term is MatchFilter.Empty)
                 {
-                    range = range.Intersect(interval);
-                    if (range.IsEmpty)
-                    {
-                        return Empty;
-                    }
+                    return Empty;
+                }
 
+                if (term is MatchFilter.All)
+                {
                     continue;
                 }
 
-                if (TryValues(scalar, out var values))
+                if (term is MatchFilter.ResourcePredicate { Predicate: { Negated: false, Expression: SearchParameterExpression scalar } })
                 {
-                    if (sets.TryGetValue(scalar.Parameter.Code, out var existing))
+                    if (TryInterval(scalar, out var interval))
                     {
-                        values.IntersectWith(existing.Values);
+                        range = range.Intersect(interval);
+                        if (range.IsEmpty)
+                        {
+                            return Empty;
+                        }
+
+                        continue;
                     }
 
-                    if (values.Count == 0)
+                    if (TryValues(scalar, out var values))
                     {
-                        return Empty;
-                    }
+                        bool isId = scalar.Parameter.Code == SearchParameterNames.Id;
+                        ref var set = ref isId ? ref ids : ref types;
+                        if (set.Values == null)
+                        {
+                            idsFirst |= isId && types.Values == null;
+                            set = new(IsCanonical(scalar, values) ? term : null, scalar, values);
+                        }
+                        else
+                        {
+                            var known = set.Values;
+                            set = new(null, scalar, Array.FindAll(values, value => Array.BinarySearch(known, value, StringComparer.Ordinal) >= 0));
+                        }
 
-                    sets[scalar.Parameter.Code] = (scalar, values);
-                    continue;
+                        if (set.Values.Length == 0)
+                        {
+                            return Empty;
+                        }
+
+                        continue;
+                    }
                 }
-            }
 
-            terms.Add(operand);
+                terms.Add(term);
+            }
         }
 
-        foreach (var missing in terms.OfType<MatchFilter.TableNotExists>().Where(x => x.Probe.Arms.Count == 0))
+        foreach (var term in terms)
         {
-            if (terms.OfType<MatchFilter.TableExists>().Any(x =>
-                x.Probe.SearchParamId == missing.Probe.SearchParamId && x.Probe.Generator.Table == missing.Probe.Generator.Table))
+            if (term is MatchFilter.TableNotExists { Probe.Arms.Count: 0 } missing && IsProbed(terms, missing.Probe))
             {
                 return Empty;
             }
         }
 
-        foreach (var (source, values) in sets.Values)
-        {
-            var comparisons = values.Order(StringComparer.Ordinal).Select(value => Expression.StringEquals(FieldName.TokenCode, null, value, false)).ToArray();
-            Expression expression = comparisons.Length == 1 ? comparisons[0] :
-                source.Parameter.Code == SearchParameterNames.ResourceType
-                    ? Expression.In(FieldName.TokenCode, null, values.Order(StringComparer.Ordinal))
-                    : Expression.Or(comparisons);
-            terms.Add(new MatchFilter.ResourcePredicate(new(new SearchParameterExpression(source.Parameter, expression))));
-        }
+        AddValues(idsFirst ? ids : types);
+        AddValues(idsFirst ? types : ids);
 
         if (range.Lower == range.Upper)
         {
@@ -160,6 +170,24 @@ internal static class MatchFilterFactory
             _ => new MatchFilter.And([.. terms]),
         };
 
+        static Expression Equal(string value) => Expression.StringEquals(FieldName.TokenCode, null, value, false);
+
+        void AddValues(ValueSet set)
+        {
+            if (set.Filter != null)
+            {
+                terms.Add(set.Filter);
+            }
+            else if (set.Values is { } values)
+            {
+                Expression expression = values.Length == 1 ? Equal(values[0]) :
+                    set.Source.Parameter.Code == SearchParameterNames.ResourceType
+                        ? Expression.In<string>(FieldName.TokenCode, null, values)
+                        : Expression.Or(Array.ConvertAll(values, Equal));
+                terms.Add(new MatchFilter.ResourcePredicate(new(new SearchParameterExpression(set.Source.Parameter, expression))));
+            }
+        }
+
         void AddBound(BinaryOperator op, long value)
         {
             var bound = new BinaryExpression(op, SqlFieldName.ResourceSurrogateId, null, value);
@@ -167,8 +195,11 @@ internal static class MatchFilterFactory
         }
     }
 
-    internal static IEnumerable<MatchFilter> Conjuncts(MatchFilter filter) =>
-        filter is MatchFilter.And andFilter ? andFilter.Operands : [filter];
+    /// <summary>Gets the operands of a conjunction. Any other filter is its own single conjunct, read from the caller's variable.</summary>
+    /// <param name="filter">The filter to split.</param>
+    /// <returns>The conjuncts, without copying them.</returns>
+    internal static ReadOnlySpan<MatchFilter> Conjuncts(in MatchFilter filter) =>
+        filter is MatchFilter.And conjunction ? conjunction.Operands.AsSpan() : new ReadOnlySpan<MatchFilter>(in filter);
 
     internal static bool TryInterval(SearchParameterExpression expression, out ScalarInterval<long> range)
     {
@@ -191,33 +222,106 @@ internal static class MatchFilterFactory
         return true;
     }
 
-    internal static bool TryValues(SearchParameterExpression expression, out HashSet<string> values)
+    /// <summary>Reads the ids or types a predicate allows.</summary>
+    /// <param name="expression">A predicate on a resource column.</param>
+    /// <param name="values">The allowed values in ordinal order, without duplicates.</param>
+    /// <returns>Whether the predicate is a set of valid FHIR ids on <c>_id</c> or <c>_type</c>.</returns>
+    internal static bool TryValues(SearchParameterExpression expression, out string[] values)
     {
-        values = new(StringComparer.Ordinal);
+        values = [];
         if (expression.Parameter.Code is not (SearchParameterNames.Id or SearchParameterNames.ResourceType))
         {
             return false;
         }
 
-        IEnumerable<Expression> items = expression.Expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.Or } group
-            ? group.Expressions
-            : [expression.Expression];
-        foreach (var item in items)
+        if (expression.Expression is StringExpression { StringOperator: StringOperator.Equals, IgnoreCase: false, RequiresBinaryMatch: false } single)
         {
-            switch (item)
+            values = [single.Value];
+        }
+        else
+        {
+            List<string> alternatives = [];
+            if (expression.Expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.Or } group)
             {
-                case StringExpression { StringOperator: StringOperator.Equals, IgnoreCase: false, RequiresBinaryMatch: false } text:
-                    values.Add(text.Value);
-                    break;
-                case InExpression<string> list:
-                    values.UnionWith(list.Values);
-                    break;
-                default:
-                    return false;
+                for (int i = 0; i < group.Expressions.Count; i++)
+                {
+                    if (!TryAdd(group.Expressions[i], alternatives))
+                    {
+                        return false;
+                    }
+                }
             }
+            else if (!TryAdd(expression.Expression, alternatives))
+            {
+                return false;
+            }
+
+            alternatives.Sort(StringComparer.Ordinal);
+            values = [.. alternatives.Distinct()];
         }
 
         // SQL pads operands for equality. Ordinal intersection is sound only for valid FHIR ids.
-        return values.All(v => v is { Length: >= 1 and <= 64 } && v.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.'));
+        foreach (var value in values)
+        {
+            if (!IsId(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
+
+    private static bool IsCanonical(SearchParameterExpression scalar, string[] values) =>
+        values.Length == 1 && scalar.Expression is StringExpression { FieldName: FieldName.TokenCode, ComponentIndex: null };
+
+    private static bool IsId(string value)
+    {
+        if (value is not { Length: >= 1 and <= 64 })
+        {
+            return false;
+        }
+
+        foreach (char c in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '.'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryAdd(Expression item, List<string> values)
+    {
+        switch (item)
+        {
+            case StringExpression { StringOperator: StringOperator.Equals, IgnoreCase: false, RequiresBinaryMatch: false } text:
+                values.Add(text.Value);
+                return true;
+            case InExpression<string> list:
+                values.AddRange(list.Values);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsProbed(List<MatchFilter> terms, TableProbe missing)
+    {
+        foreach (var term in terms)
+        {
+            if (term is MatchFilter.TableExists exists &&
+                exists.Probe.SearchParamId == missing.SearchParamId && exists.Probe.Generator.Table == missing.Generator.Table)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The values one parameter allows. <paramref name="Filter"/> is the predicate they came from while it is still their canonical form.</summary>
+    private readonly record struct ValueSet(MatchFilter Filter, SearchParameterExpression Source, string[] Values);
 }

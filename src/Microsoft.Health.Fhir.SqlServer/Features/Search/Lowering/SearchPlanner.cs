@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Generic;
-using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
@@ -30,12 +29,20 @@ internal sealed class SearchPlanner(
             .AcceptVisitor(smartCompartments, null);
         normalized = ApplyDateEqualitySemantics(normalized, input.EnableFhirDateContainment, input.EnableScalarTemporalEquality)
             ?.AcceptVisitor(FlatteningRewriter.Instance, null);
-        var terms = TopLevel(normalized).ToList();
+        List<Expression> terms = [];
+        AddTopLevel(normalized, terms);
         SameRowDateCombiner.Combine(terms);
         List<MatchFilter> filters = [];
         List<MatchFilter> grants = [];
-        foreach (var term in terms.Where(x => x is not IncludeExpression))
+        List<IncludeExpression> included = null;
+        foreach (var term in terms)
         {
+            if (term is IncludeExpression include)
+            {
+                (included ??= []).Add(include);
+                continue;
+            }
+
             var filter = lowering.Lower(term);
             filters.Add(filter);
             if (term.IsSmartV2UnionExpressionForScopesSearchParameters)
@@ -51,7 +58,7 @@ internal sealed class SearchPlanner(
         }
 
         var (scope, match) = ExtractScope(input, And(filters));
-        var includes = new IncludeLowering(model).Lower(input, terms.OfType<IncludeExpression>(), membership, And(grants));
+        var includes = included == null ? IncludePlan.None : new IncludeLowering(model).Lower(input, included, membership, And(grants));
         return new(scope, match, input.Page, includes, input.Projection);
     }
 
@@ -73,13 +80,20 @@ internal sealed class SearchPlanner(
         return enableFhirDateContainment ? expression : expression?.AcceptVisitor(DateTimeEqualityRewriter.Instance, null);
     }
 
-    private static IEnumerable<Expression> TopLevel(Expression expression) => expression switch
+    private static void AddTopLevel(Expression expression, List<Expression> terms)
     {
-        null => [],
-        MultiaryExpression { MultiaryOperation: MultiaryOperator.And, IsSmartV2UnionExpressionForScopesSearchParameters: false } group =>
-            group.Expressions.SelectMany(TopLevel),
-        _ => [expression],
-    };
+        if (expression is MultiaryExpression { MultiaryOperation: MultiaryOperator.And, IsSmartV2UnionExpressionForScopesSearchParameters: false } group)
+        {
+            for (int i = 0; i < group.Expressions.Count; i++)
+            {
+                AddTopLevel(group.Expressions[i], terms);
+            }
+        }
+        else if (expression != null)
+        {
+            terms.Add(expression);
+        }
+    }
 
     private (SearchScope Scope, MatchFilter Match) ExtractScope(SearchCompilationInput input, MatchFilter filter)
     {
@@ -89,7 +103,7 @@ internal sealed class SearchPlanner(
             replay.Min is long min ? new(min, true) : null,
             replay.Max is long max ? new(max, true) : null);
         List<MatchFilter> remainder = [];
-        foreach (var term in Conjuncts(filter))
+        foreach (var term in Conjuncts(in filter))
         {
             if (term is MatchFilter.ResourcePredicate { Predicate: { Negated: false, Expression: SearchParameterExpression scalar } })
             {
@@ -102,7 +116,16 @@ internal sealed class SearchPlanner(
                 if (scalar.Parameter.Name == SearchParameterNames.ResourceType && TryValues(scalar, out _))
                 {
                     var (_, permitted) = TypeConstraintVisitor.Instance.Visit(scalar, model);
-                    types = new ResourceTypeSet(permitted == null ? [] : Enumerable.Range(0, permitted.Count).Where(i => permitted[i]).Select(i => (short)i));
+                    List<short> allowed = [];
+                    for (int i = 0; i < permitted?.Count; i++)
+                    {
+                        if (permitted[i])
+                        {
+                            allowed.Add((short)i);
+                        }
+                    }
+
+                    types = new ResourceTypeSet(allowed);
                     continue;
                 }
             }

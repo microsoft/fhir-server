@@ -14,6 +14,17 @@ internal static class SameRowDateCombiner
 {
     internal static void Combine(List<Expression> terms)
     {
+        int count = 0;
+        foreach (var term in terms)
+        {
+            count += term is SearchParameterExpression { Parameter.Type: SearchParamType.Date } ? 1 : 0;
+        }
+
+        if (count < 2)
+        {
+            return;
+        }
+
         // A period can span both bounds even when its end lower bound exceeds its start upper bound.
         var dates = terms.OfType<SearchParameterExpression>().Where(x => x.Parameter.Type == SearchParamType.Date);
         foreach (var group in dates.GroupBy(x => x.Parameter))

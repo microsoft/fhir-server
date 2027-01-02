@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
@@ -28,14 +27,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         /// </summary>
         /// <param name="predicate">The search parameter predicate.</param>
         /// <returns>The alternatives that together match the predicate.</returns>
-        internal IEnumerable<SearchParameterExpression> ExpandArms(SearchParameterExpression predicate)
-        {
-            yield return predicate;
-            if (predicate.AcceptVisitor(ComparesNumbers, null))
-            {
-                yield return (SearchParameterExpression)predicate.AcceptVisitor(this, null);
-            }
-        }
+        internal SearchParameterExpression[] ExpandArms(SearchParameterExpression predicate) =>
+            predicate.AcceptVisitor(ComparesNumbers, null)
+                ? [predicate, (SearchParameterExpression)predicate.AcceptVisitor(this, null)]
+                : [predicate];
 
         public override Expression VisitBinary(BinaryExpression expression, object context)
         {

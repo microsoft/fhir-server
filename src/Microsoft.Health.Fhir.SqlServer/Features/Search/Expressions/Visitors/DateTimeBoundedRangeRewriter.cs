@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.ValueSets;
@@ -37,14 +36,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         /// </summary>
         /// <param name="predicate">The search parameter predicate.</param>
         /// <returns>The alternatives that together match the predicate.</returns>
-        internal IEnumerable<SearchParameterExpression> ExpandArms(SearchParameterExpression predicate)
+        internal SearchParameterExpression[] ExpandArms(SearchParameterExpression predicate)
         {
             var longRanges = (SearchParameterExpression)predicate.AcceptVisitor(LongRanges, null);
-            yield return longRanges;
-            if (!ReferenceEquals(longRanges, predicate))
-            {
-                yield return (SearchParameterExpression)longRanges.AcceptVisitor(this, null);
-            }
+            return ReferenceEquals(longRanges, predicate)
+                ? [predicate]
+                : [longRanges, (SearchParameterExpression)longRanges.AcceptVisitor(this, null)];
         }
 
         public override Expression VisitMultiary(MultiaryExpression expression, object context)

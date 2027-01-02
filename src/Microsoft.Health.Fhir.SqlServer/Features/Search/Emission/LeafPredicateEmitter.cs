@@ -4,57 +4,54 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Linq;
 using System.Text;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
-using Microsoft.Health.Fhir.SqlServer.Features.Storage;
-using Microsoft.Health.SqlServer;
-using Microsoft.Health.SqlServer.Features.Schema;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
 
-internal sealed class LeafPredicateEmitter(
-    ISqlServerFhirModel model,
-    SchemaInformation schema,
-    HashingSqlQueryParameterManager parameters,
-    bool isAsyncOperation)
+/// <summary>Writes leaf predicates through the shared query generators, which append to the statement in <paramref name="context"/>.</summary>
+internal sealed class LeafPredicateEmitter(StringBuilder sql, SearchParameterQueryGeneratorContext context)
 {
-    internal string Probe(TableProbe probe)
+    internal void Probe(TableProbe probe, ReadOnlySpan<ScalarPredicate> arms)
     {
-        var id = parameters.AddParameter(VLatest.SearchParam.SearchParamId, probe.SearchParamId, true);
-        if (probe.Arms.Count == 0)
+        sql.Append($"SearchParamId = {context.Parameters.AddParameter(VLatest.SearchParam.SearchParamId, probe.SearchParamId, true)}");
+        if (arms.IsEmpty)
         {
-            return $"SearchParamId = {id}";
+            return;
         }
 
-        var arms = probe.Arms.Select(arm =>
+        sql.Append(" AND (");
+        for (int i = 0; i < arms.Length; i++)
         {
-            var expression = (SearchParameterExpression)arm.Expression;
-            var predicate = Emit(expression.Expression, probe.Generator);
-            return arm.Negated ? $"NOT {predicate}" : predicate;
-        });
-        return $"SearchParamId = {id} AND ({string.Join(" OR ", arms)})";
+            sql.Append(i == 0 ? string.Empty : " OR ");
+            Scalar(arms[i].Negated, ((SearchParameterExpression)arms[i].Expression).Expression, probe.Generator);
+        }
+
+        sql.Append(')');
     }
 
-    internal string Scalar(ScalarPredicate predicate, SearchParameterQueryGenerator generator)
-    {
-        var sql = Emit(predicate.Expression, generator);
-        return predicate.Negated ? $"NOT {sql}" : sql;
-    }
+    internal void Scalar(ScalarPredicate predicate, SearchParameterQueryGenerator generator) =>
+        Scalar(predicate.Negated, predicate.Expression, generator);
 
-    internal string Emit(Expression expression, SearchParameterQueryGenerator generator)
+    internal void Emit(Expression expression, SearchParameterQueryGenerator generator)
     {
-        var builder = new IndentedStringBuilder(new StringBuilder());
-        var context = new SearchParameterQueryGeneratorContext(builder, parameters, model, schema, isAsyncOperation, tableAlias: null);
+        sql.Append('(');
+        int start = sql.Length;
         expression.AcceptVisitor(generator, context);
-        if (builder.Length == 0)
+        if (sql.Length == start)
         {
             throw new NotSupportedException(expression.GetType().Name);
         }
 
-        return $"({builder})";
+        sql.Append(')');
+    }
+
+    private void Scalar(bool negated, Expression expression, SearchParameterQueryGenerator generator)
+    {
+        sql.Append(negated ? "NOT " : string.Empty);
+        Emit(expression, generator);
     }
 }

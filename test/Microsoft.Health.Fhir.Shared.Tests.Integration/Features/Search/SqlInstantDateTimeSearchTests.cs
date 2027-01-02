@@ -186,7 +186,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
             {
                 Assert.DoesNotContain("UNION ALL", sql);
                 Assert.Single(
-                    MatchFilterFactory.Conjuncts(_fixture.Plan(url, true, containment, scalar).Filter).OfType<MatchFilter.TableExists>(),
+                    MatchFilterFactory.Conjuncts(_fixture.Plan(url, true, containment, scalar).Filter).ToArray().OfType<MatchFilter.TableExists>(),
                     probe => probe.Probe.Generator.Table == SqlServer.Features.Schema.Model.VLatest.DateTimeSearchParam);
             }
         }

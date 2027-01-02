@@ -84,6 +84,22 @@ internal sealed class IncludeLowering(ISqlServerFhirModel model)
 
     private static bool IsWildcard(string type) => type is null or "*" or KnownResourceTypes.All or KnownResourceTypes.Resource or KnownResourceTypes.DomainResource;
 
-    private EquatableArray<short> TypeIds(IEnumerable<string> types) =>
-        types.Any(IsWildcard) ? [] : [.. types.Select(model.GetResourceTypeId).Distinct().Order()];
+    private EquatableArray<short> TypeIds(IReadOnlyCollection<string> types)
+    {
+        foreach (var type in types)
+        {
+            if (IsWildcard(type))
+            {
+                return [];
+            }
+        }
+
+        var ids = new List<short>(types.Count);
+        foreach (var type in types)
+        {
+            ids.Add(model.GetResourceTypeId(type));
+        }
+
+        return new ResourceTypeSet(ids).Ids;
+    }
 }

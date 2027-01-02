@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
 using static Microsoft.Health.Fhir.SqlServer.Features.Search.Planning.MatchFilterFactory;
+using SqlParameter = Microsoft.Data.SqlClient.SqlParameter;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Planning;
 
@@ -181,18 +182,39 @@ public class SearchPlanTests
             new OrderAndPage(new OrderSpec.Surrogate(SortOrder.Ascending), SortPhase.None, null, 20, true),
             IncludePlan.None,
             Projection.KeysOnly);
-        ParameterSignature[] signature = [new("@p0", SqlDbType.VarChar, 64), new("@p1", SqlDbType.Int, 4)];
+        SqlParameter[] signature = [new("@p0", SqlDbType.VarChar, 64), new("@p1", SqlDbType.Int, 4)];
         var hash = PlanShapeWriter.Fingerprint(plan, "v1", signature);
 
         Assert.Equal(64, hash.Length);
         Assert.Equal(hash, PlanShapeWriter.Fingerprint(plan with { Filter = Values("_id", "bar") }, "v1", signature));
         Assert.NotEqual(hash, PlanShapeWriter.Fingerprint(plan with { Filter = Empty }, "v1", signature));
         Assert.NotEqual(hash, PlanShapeWriter.Fingerprint(plan, "v2", signature));
-        Assert.NotEqual(hash, PlanShapeWriter.Fingerprint(plan, "v1", signature.Reverse()));
+        Assert.NotEqual(hash, PlanShapeWriter.Fingerprint(plan, "v1", [signature[1], signature[0]]));
+    }
+
+    /// <summary>Consecutive texts hash with their lengths, so moving a character across their boundary changes the fingerprint.</summary>
+    [Fact]
+    public void GivenAdjacentTexts_WhenFingerprinting_ThenTheirBoundaryMatters()
+    {
+        var plan = new SqlSearchPlan(
+            new SearchScope(ResourceTypeSet.All, default, VersionFilter.From(ResourceVersionType.Latest)),
+            All,
+            new OrderAndPage(new OrderSpec.Surrogate(SortOrder.Ascending), SortPhase.None, null, 20, true),
+            IncludePlan.None,
+            Projection.KeysOnly);
+
+        Assert.NotEqual(
+            PlanShapeWriter.Fingerprint(plan with { Filter = Parameter("http://example.org/c", "ab") }, "v1", []),
+            PlanShapeWriter.Fingerprint(plan with { Filter = Parameter("http://example.org/ca", "b") }, "v1", []));
     }
 
     private static MatchFilter Sid(BinaryOperator op, long value) =>
         Resource(new SearchParameterExpression(SqlSearchParameters.ResourceSurrogateIdParameter, new BinaryExpression(op, SqlFieldName.ResourceSurrogateId, null, value)));
+
+    private static MatchFilter Parameter(string url, string code) =>
+        Resource(new SearchParameterExpression(
+            new SearchParameterInfo(code, code, SearchParamType.Token, new Uri(url)),
+            Expression.StringEquals(FieldName.TokenCode, null, "value", false)));
 
     private static MatchFilter Values(string code, params string[] values) =>
         Resource(new SearchParameterExpression(new SearchParameterInfo(code, code), Expression.In(FieldName.TokenCode, null, values)));
