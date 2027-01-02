@@ -30,6 +30,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             _rewritingScout = scout;
         }
 
+        internal IEnumerable<SearchParameterExpression> ExpandArms(SearchParameterExpression predicate)
+        {
+            var primary = (SearchParameterExpression)(_rewritingScout == null ? predicate : predicate.AcceptVisitor(_rewritingScout, null));
+            yield return primary;
+            if (!ReferenceEquals(primary, predicate) || _booleanScout?.VisitSearchParameter(predicate, null) == true)
+            {
+                yield return (SearchParameterExpression)primary.AcceptVisitor(this, null);
+            }
+        }
+
         public override Expression VisitSqlRoot(SqlRootExpression expression, object context)
         {
             if (expression.SearchParamTableExpressions.Count == 0)

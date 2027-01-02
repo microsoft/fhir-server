@@ -39,6 +39,8 @@ internal sealed record TraversalAuth
         }
 
         ArgumentNullException.ThrowIfNull(granularScope);
-        return new(membership, granularScope, allowedTypes);
+        return membership == null && granularScope is MatchFilter.All && !allowedTypes.IsRestricted
+            ? Unrestricted
+            : new(membership, granularScope, allowedTypes);
     }
 }

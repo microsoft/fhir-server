@@ -8,12 +8,17 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
 internal sealed class PlanShapeWriter : IMatchFilterVisitor<object>
 {
+    private static readonly JsonSerializerOptions SerializerOptions = new() { MaxDepth = 512 };
+
     internal static string Fingerprint(SqlSearchPlan plan, string emitterVersion, IEnumerable<ParameterSignature> parameters)
     {
         var writer = new PlanShapeWriter();
@@ -32,7 +37,7 @@ internal sealed class PlanShapeWriter : IMatchFilterVisitor<object>
             Parameter = (page.Order as OrderSpec.SearchValue)?.Parameter.Url,
             page.Phase,
             page.Lookahead,
-            Cursor = page.Cursor == null ? null : new { Type = page.Cursor.ResourceTypeId.HasValue, Value = page.Cursor.SortValue.HasValue },
+            Cursor = page.Cursor == null ? null : new { Type = page.Cursor.ResourceTypeId.HasValue, Value = page.Cursor.SortValue.HasValue, Text = page.Cursor.TextValue != null },
             includes.Mode,
             IncludeCursor = includes.Cursor != null,
             Edges = includes.Edges.Select(edge => new
@@ -49,7 +54,7 @@ internal sealed class PlanShapeWriter : IMatchFilterVisitor<object>
             parameters,
         };
 
-        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(shape)));
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(shape, SerializerOptions)));
     }
 
     object IMatchFilterVisitor<object>.Visit(MatchFilter.All filter) => "all";
@@ -97,12 +102,30 @@ internal sealed class PlanShapeWriter : IMatchFilterVisitor<object>
 
     private static object Leaf(Expression expression) => expression switch
     {
+        SearchParameterExpression { Parameter.Code: SearchParameterNames.ResourceType } type when MatchFilterFactory.TryValues(type, out var types) =>
+            new { ResourceTypes = types.Order(StringComparer.Ordinal) },
         SearchParameterExpression parameter => new { parameter.Parameter.Url, parameter.Parameter.Code, Value = Leaf(parameter.Expression) },
         MissingSearchParameterExpression missing => new { missing.Parameter.Url, missing.IsMissing },
         MultiaryExpression group => new { group.MultiaryOperation, Children = group.Expressions.Select(Leaf) },
         NotExpression not => new { Not = Leaf(not.Expression) },
+        BinaryExpression { Value: PrimaryKeyRange range } primary => new
+        {
+            primary.BinaryOperator,
+            range.CurrentValue.ResourceTypeId,
+            Next = Enumerable.Range(0, range.NextResourceTypeIds.Length).Where(i => range.NextResourceTypeIds[i]),
+        },
+        BinaryExpression { FieldName: SqlFieldName.DateTimeIsLongerThanADay } length => new { length.FieldName, length.ComponentIndex, length.Value },
         BinaryExpression binary => new { binary.FieldName, binary.ComponentIndex, binary.BinaryOperator, Type = binary.Value.GetType().Name },
-        StringExpression text => new { text.FieldName, text.ComponentIndex, text.StringOperator, text.IgnoreCase, text.RequiresBinaryMatch },
+        StringExpression text => new
+        {
+            text.FieldName,
+            text.ComponentIndex,
+            text.StringOperator,
+            text.IgnoreCase,
+            text.RequiresBinaryMatch,
+            ReferenceType = text.FieldName == FieldName.ReferenceResourceType ? text.Value : null,
+            AtOverflowBoundary = text.FieldName == FieldName.TokenCode && text.Value.Length == VLatest.TokenSearchParam.Code.Metadata.MaxLength,
+        },
         MissingFieldExpression missing => new { Missing = missing.FieldName, missing.ComponentIndex },
         InExpression<string> list => new { In = list.FieldName, list.ComponentIndex, list.Values.Count },
         InExpression<short> ids => new { In = ids.FieldName, ids.ComponentIndex, ids.Values.Count },

@@ -7,4 +7,4 @@ using System;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
-internal sealed record PageCursor(long SurrogateId, short? ResourceTypeId, DateTime? SortValue);
+internal sealed record PageCursor(long SurrogateId, short? ResourceTypeId, DateTime? SortValue, string TextValue = null);
