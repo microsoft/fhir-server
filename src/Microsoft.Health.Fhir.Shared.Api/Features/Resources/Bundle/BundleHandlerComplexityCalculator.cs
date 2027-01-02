@@ -84,7 +84,10 @@ namespace Microsoft.Health.Fhir.Api.Features.Resources.Bundle
                     requiresProfileValidation = true;
                 }
 
-                long resourceSizeBytes = operation.Context?.HttpContext?.Request?.Body?.Length ?? 0;
+                long requestBodyBytes = operation.Context?.HttpContext?.Request?.Body?.Length ?? 0;
+
+                // Entries passed to the sub-request without a body carry their measured size instead.
+                long resourceSizeBytes = requestBodyBytes > 0 ? requestBodyBytes : operation.ResourceSizeInBytes;
 
                 totalResourceSizeBytes += resourceSizeBytes;
 
