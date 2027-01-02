@@ -26,8 +26,7 @@ internal sealed class KeySetEmitter(
     CompartmentAuthEmitter compartments,
     PhysicalShape physicalShape)
 {
-    private static readonly RowShape ResourceKeys = new(ColumnSet.Key, [new(ColumnSet.Key, KeyProvenance.Index)], [], StatementId.Match, AuthDomain.Matches);
-    private static readonly RowShape RepeatedKeys = ResourceKeys with { UniqueKeys = [] };
+    private static readonly RowShape RepeatedKeys = new(ColumnSet.Key, [], []);
     private int _alias;
 
     /// <summary>Starts deduplicating the rows written next, unless their shape is already unique.</summary>
@@ -96,7 +95,6 @@ internal sealed class KeySetEmitter(
             }
         }
 
-        var close = OpenUnique(sql, ResourceKeys);
         sql.Append("SELECT r.ResourceTypeId AS T1, r.ResourceSurrogateId AS Sid1 FROM ");
         if (driver < 0)
         {
@@ -142,18 +140,8 @@ internal sealed class KeySetEmitter(
             }
 
             Where(ref filtered);
-            if (terms[i] is MatchFilter.ResourcePredicate resource)
-            {
-                // A derived probe exposes only T1 and Sid1, so unqualified resource columns remain unambiguous.
-                leaves.Scalar(resource.Predicate, ResourceTableSearchParameterQueryGenerator.Instance);
-            }
-            else
-            {
-                EmitPredicate(terms[i], new("r"));
-            }
+            EmitPredicate(terms[i], new("r"));
         }
-
-        sql.Append(close);
     }
 
     internal void Authorize(TraversalAuth auth, string candidate)
@@ -200,11 +188,7 @@ internal sealed class KeySetEmitter(
                 TablePredicate(missing.Probe, key);
                 break;
             case MatchFilter.ResourcePredicate resource:
-                sql.Append("EXISTS (SELECT 1 FROM dbo.Resource scalarRow WHERE ");
-                key.Correlate(sql, "scalarRow");
-                sql.Append(" AND ");
-                leaves.Scalar(resource.Predicate, ResourceTableSearchParameterQueryGenerator.Instance);
-                sql.Append(')');
+                leaves.Scalar(resource.Predicate, ResourceTableSearchParameterQueryGenerator.Instance, key.Name);
                 break;
             case MatchFilter.Compartment compartment:
                 sql.Append("EXISTS (SELECT 1 FROM dbo.CompartmentAssignment ca WHERE ");
@@ -224,7 +208,7 @@ internal sealed class KeySetEmitter(
 
                 if (absent.Expression.ReferenceSearchParameter != null)
                 {
-                    sql.Append($" AND a.SearchParamId = {model.GetSearchParamId(absent.Expression.ReferenceSearchParameter.Url)}");
+                    sql.Append($" AND a.SearchParamId = {parameters.AddParameter(VLatest.SearchParam.SearchParamId, model.GetSearchParamId(absent.Expression.ReferenceSearchParameter.Url), true)}");
                 }
 
                 sql.Append("))");
@@ -234,7 +218,7 @@ internal sealed class KeySetEmitter(
                 key.Current(sql);
                 sql.Append($" AND {key.Name}.ResourceTypeId = {model.GetResourceTypeId(unassigned.Expression.SourceResourceType)} AND NOT EXISTS (SELECT 1 FROM dbo.ReferenceSearchParam a WHERE ");
                 key.Correlate(sql, "a");
-                sql.Append($" AND a.SearchParamId = {model.GetSearchParamId(unassigned.Expression.ReferenceSearchParameter.Url)}))");
+                sql.Append($" AND a.SearchParamId = {parameters.AddParameter(VLatest.SearchParam.SearchParamId, model.GetSearchParamId(unassigned.Expression.ReferenceSearchParameter.Url), true)}))");
                 break;
             case MatchFilter.Chain chain:
                 Chain(chain, key);
@@ -368,7 +352,7 @@ internal sealed class KeySetEmitter(
             key.Correlate(sql, reference);
         }
 
-        sql.Append($"\nAND {reference}.BaseUri IS NULL AND {reference}.SearchParamId = {link.ReferenceSearchParamId}\nAND ");
+        sql.Append($"\nAND {reference}.BaseUri IS NULL AND {reference}.SearchParamId = {parameters.AddParameter(VLatest.SearchParam.SearchParamId, link.ReferenceSearchParamId, true)}\nAND ");
         Types(sql, reference, "ResourceTypeId", link.SourceTypes);
         sql.Append("\nAND ");
         Types(sql, reference, "ReferenceResourceTypeId", link.TargetTypes);

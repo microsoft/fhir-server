@@ -22,6 +22,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
         /// <summary>Gets the most recent statement the search compiled. Stored procedure calls are not recorded.</summary>
         internal SearchStatement MostRecentStatement { get; private set; }
 
+        internal PhysicalShape? ForcedShape { get; set; }
+
         /// <summary>Gets the hash in the name of the custom query procedure that replaces the most recent statement.</summary>
         internal string MostRecentSqlHash => CustomQueries.HashVersion + MostRecentStatement.ShapeHash;
 
@@ -36,7 +38,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             return inner.ExecuteAsync(
                 shape =>
                 {
-                    SearchStatement statement = compile(shape);
+                    SearchStatement statement = compile(ForcedShape ?? shape);
                     if (statement.ShapeHash != null)
                     {
                         MostRecentStatement = statement;

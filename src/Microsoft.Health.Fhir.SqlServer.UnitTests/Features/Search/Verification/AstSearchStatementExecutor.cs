@@ -16,7 +16,6 @@ using Microsoft.Data.SqlClient.Server;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using Row = System.Collections.Generic.Dictionary<string, object>;
 
@@ -51,8 +50,6 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
 
     internal List<SearchStatement> Statements { get; } = [];
 
-    internal Action<SearchStatement, List<Row>> ChangeRows { get; set; }
-
     public async Task<T> ExecuteAsync<T>(
         Func<PhysicalShape, SearchStatement> compile,
         Func<DbDataReader, ResultShape, CancellationToken, Task<T>> read,
@@ -63,7 +60,6 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
         var statement = compile(Shape);
         Statements.Add(statement);
         var rows = Evaluate(statement);
-        ChangeRows?.Invoke(statement, rows);
         using var table = new DataTable { Locale = CultureInfo.InvariantCulture };
         if (rows.Count != 0)
         {
@@ -82,7 +78,7 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
         return await read(reader, statement.Result, cancellationToken);
     }
 
-    internal List<Row> Evaluate(SearchStatement statement, SqlSearchPlan plan = null)
+    internal List<Row> Evaluate(SearchStatement statement)
     {
         var values = statement.Parameters.ToDictionary(p => p.ParameterName, p => p.Value);
         if (statement.CommandType == CommandType.Text)
@@ -93,7 +89,7 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
                 _parsed.Add(statement.Text, script);
             }
 
-            SqlContractVerifier.Verify(statement, plan, Shape, script);
+            SqlContractVerifier.Verify(statement, statement.Plan ?? throw new InvalidOperationException("SQL statement has no plan."), Shape, script);
             return new ScriptDomSqlEvaluator(_tables, values).Run(script);
         }
 
@@ -115,6 +111,9 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
             return result;
         }).ToList();
     }
+
+    internal List<Row> EvaluateMutant(SearchStatement statement, TSqlScript script) =>
+        new ScriptDomSqlEvaluator(_tables, statement.Parameters.ToDictionary(p => p.ParameterName, p => p.Value)).Run(script);
 
     private IEnumerable<Row> Tokens(IEnumerable<Row> resources, Dictionary<string, object> parameters)
     {
@@ -177,6 +176,8 @@ internal sealed class AstSearchStatementExecutor : ISearchStatementExecutor
         Token(SearchFields.Gender, item.Gender);
         Reference(SearchFields.Subject, item.Subject, FhirFixture.Patient);
         Reference(SearchFields.Encounter, item.Encounter, FhirFixture.EncounterType);
+        Reference(SearchFields.Performer, item.Performer, FhirFixture.Patient);
+        Reference(SearchFields.DerivedFrom, item.DerivedFrom, FhirFixture.Observation);
         if (item.Subject != null && item.ExternalBase == null)
         {
             Add("CompartmentAssignment", null, ("ReferenceResourceId", item.Subject), ("CompartmentTypeId", (byte)1), ("IsHistory", false));

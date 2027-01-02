@@ -48,20 +48,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return expression.Expression.AcceptVisitor(this, context);
         }
 
-        public override SearchParameterQueryGeneratorContext VisitSortParameter(SortExpression expression, SearchParameterQueryGeneratorContext context)
-        {
-            short searchParamId = context.Model.GetSearchParamId(expression.Parameter.Url);
-            var searchParamIdColumn = VLatest.SearchParam.SearchParamId;
-
-            context.StringBuilder
-                .Append(searchParamIdColumn, context.TableAlias)
-                .Append(" = ")
-                .Append(context.Parameters.AddParameter(searchParamIdColumn, searchParamId, true))
-                .Append(" ");
-
-            return context;
-        }
-
         public override SearchParameterQueryGeneratorContext VisitMissingSearchParameter(MissingSearchParameterExpression expression, SearchParameterQueryGeneratorContext context)
         {
             SearchParameterQueryGenerator delegatedGenerator = GetSearchParameterQueryGeneratorIfResourceColumnSearchParameter(expression);
@@ -139,8 +125,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     return ResourceTypeIdParameterQueryGenerator.Instance;
                 case SqlSearchParameters.ResourceSurrogateIdParameterName:
                     return ResourceSurrogateIdParameterQueryGenerator.Instance;
-                case SqlSearchParameters.PrimaryKeyParameterName:
-                    return PrimaryKeyRangeParameterQueryGenerator.Instance;
 #if DEBUG
                 case SearchParameterNames.LastUpdated:
                     throw new InvalidOperationException($"Expression with {SearchParameterNames.LastUpdated} parameter should have been rewritten to use {SqlSearchParameters.ResourceSurrogateIdParameterName}.");
@@ -150,17 +134,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private static bool TryEscapeValueForLike(ref string value)
-        {
-            var escapedValue = LikeEscapingRegex.Replace(value, "!$0");
-            if (escapedValue != value)
-            {
-                value = escapedValue;
-                return true;
-            }
-
-            return false;
-        }
+        internal static bool RequiresEscape(StringExpression expression) =>
+            expression.StringOperator != StringOperator.Equals && LikeEscapingRegex.IsMatch(expression.Value);
 
         protected static SearchParameterQueryGeneratorContext VisitSimpleBinary(BinaryOperator binaryOperator, SearchParameterQueryGeneratorContext context, Column column, int? componentIndex, object value, bool includeInParameterHash = true)
         {
@@ -202,16 +177,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 AppendColumnName(context, column, expression);
             }
 
-            bool needsEscaping = false;
+            bool needsEscaping = RequiresEscape(expression);
+            if (needsEscaping)
+            {
+                value = LikeEscapingRegex.Replace(value, "!$0");
+            }
+
             object equalsParameter = null;
             switch (expression.StringOperator)
             {
                 case StringOperator.Contains:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"%{value}%", true));
                     break;
                 case StringOperator.EndsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"%{value}", true));
                     break;
                 case StringOperator.Equals:
@@ -228,11 +206,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     context.StringBuilder.Append(" NOT ");
                     goto case StringOperator.StartsWith;
                 case StringOperator.StartsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"{value}%", true));
                     break;
                 case StringOperator.LeftSideStartsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(context.Parameters.AddParameter(column, $"{value}", true)).Append(" LIKE ");
                     AppendColumnName(context, column, expression);
                     context.StringBuilder.Append("+'%'");

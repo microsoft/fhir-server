@@ -12,17 +12,13 @@ namespace Microsoft.Health.Internal.Fhir.IncludePerf.Benchmark
     /// </para>
     /// <list type="bullet">
     /// <item><description>
-    /// <b>admin-*</b> cases run without SMART scopes. PR 5683 leaves this SQL untouched
-    /// (no compartment membership applies), so any movement here is environmental noise
-    /// or an unintended regression in ordinary _include/_revinclude traffic.
+    /// <b>admin-*</b> cases measure ordinary include traffic without SMART scopes.
     /// </description></item>
     /// <item><description>
-    /// <b>smart-*</b> cases run under a SMART v1 patient scope. These emit the new per-candidate
-    /// authorization predicate and are the primary subject of the comparison.
+    /// <b>smart-*</b> cases check each include candidate against a SMART v1 patient scope.
     /// </description></item>
     /// <item><description>
-    /// <b>smartv2-*</b> cases use granular scopes with search parameters, which take the second
-    /// (more expensive) code path where the scope-restricted set is regenerated in a new WITH clause.
+    /// <b>smartv2-*</b> cases apply granular scope predicates to each include candidate.
     /// </description></item>
     /// </list>
     /// <para>
@@ -146,10 +142,7 @@ namespace Microsoft.Health.Internal.Fhir.IncludePerf.Benchmark
             },
 
             // ── Fully-qualified wildcards (*:*) ──────────────────────────────────────────────────
-            // ExpressionParser.ParseInclude treats "*" and "*:*" differently: on a forward include "*"
-            // leaves SourceResourceType null whereas "*:*" sets it to "*". That value feeds
-            // TryGetIncludeCtes on the iterate path, so these are genuinely distinct query shapes rather
-            // than duplicates of the "*" cases above. "*:*" is also the form IncludesOperationTests uses.
+            // The parser distinguishes "*" from "*:*", even when both lower to the same seed types.
             new BenchmarkCase
             {
                 Name = "admin-fwd-wildcard-qualified",
@@ -290,7 +283,7 @@ namespace Microsoft.Health.Internal.Fhir.IncludePerf.Benchmark
                 PathAndQuery = "Patient?_revinclude=Observation:subject&_revinclude:iterate=DiagnosticReport:result&_count=10",
                 Auth = AuthMode.SmartPatientV2,
                 Scope = SmartV2Scope,
-                Notes = "Reverse iterate on the SMART v2 granular-scope path, where include CTEs are regenerated in a second WITH clause.",
+                Notes = "Reverse iterate applies SMART v2 granular scope predicates at each hop.",
             },
             new BenchmarkCase
             {

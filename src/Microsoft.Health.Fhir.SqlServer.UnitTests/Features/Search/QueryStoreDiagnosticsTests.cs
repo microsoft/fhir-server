@@ -287,7 +287,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Fact]
         public void EndToEnd_FullIncludeQuery_NormalizesAndSplitsCorrectly()
         {
-            // Arrange: a search with includes as the emitter writes it and a debug build logs it.
+            // A shortened include batch retains both statement tags and the debug log preamble.
             string input = @"
                 SET STATISTICS IO ON;
                 SET STATISTICS TIME ON;
@@ -883,13 +883,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Fact]
         public void StripAllWhitespace_MatchesRealWorldDatabaseStorageFormat()
         {
-            // Arrange - simulates the actual query text a SQL Server database stores,
-            // where ↵ (LF, CHAR 10) separates logical lines as seen in database tooling.
-            // The database may add extras the C# query does not have:
-            //   - a parameter declaration preamble e.g. "(@p0 int)"
-            //   - index hints e.g. WITH (INDEX(...))
-            // So we assert on two fragments that are guaranteed to appear verbatim in the
-            // database text regardless of those additions.
+            // A captured query may contain a parameter preamble and explicit index hints.
             string databaseFormat = "(@p0 int)SELECT TOP (@p0) * FROM (SELECT r.ResourceTypeId, r.ResourceId\nFROM dbo.Resource r WITH (INDEX(IX_Resource_ResourceTypeId_ResourceSurrgateId))\nWHERE ResourceTypeId = 128\n    AND IsHistory = 0 \n    AND IsDeleted = 0 \n) AS t ORDER BY t.ResourceTypeId DESC, t.ResourceSurrogateId DESC";
 
             // Fragment before the index hint — present in both C# query and database text
@@ -1009,7 +1003,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         // Hash comment without params= suffix -> returns the hash
         [InlineData("SELECT 1 /* HASH abc123def456= */", "abc123def456=")]
 
-        // Realistic multi-CTE chained search query -> returns the embedded hash
+        // Query Store can retain chained searches from the previous generator.
         [InlineData(
             @"
                 SET STATISTICS IO ON;

@@ -30,8 +30,7 @@ both images can run against the same database. That is strictly better for A/B f
 - identical data, statistics, index fragmentation and page layout — the usual sources of false deltas
   between two separately-imported databases disappear
 - the dataset is imported once instead of twice
-- non-SMART queries generate byte-identical SQL on both sides, so they share a cached plan, which is
-  exactly what a control should do
+- queries with identical SQL and parameter signatures can share a cached plan
 
 The trade-off is a shared buffer pool, handled by alternating rounds (see below).
 
@@ -97,11 +96,9 @@ tests:
 
 Three families, so the report can separate signal from noise:
 
-- **`admin-*`** — no SMART scopes. PR #5683 leaves this SQL untouched
-  (no compartment membership applies), so these calibrate environmental noise.
-- **`smart-*`** — SMART v1 patient scope. The primary subject of the comparison.
-- **`smartv2-*`** — granular scopes with search parameters, taking the second, more expensive code path
-  where the scope-restricted set is regenerated in a new `WITH` clause.
+- **`admin-*`** measures ordinary include traffic without SMART scopes.
+- **`smart-*`** checks each include candidate against a SMART v1 patient scope.
+- **`smartv2-*`** applies granular scope predicates to each include candidate.
 
 Each family includes a `-control-noinclude` case so the include CTE cost can be separated from the base
 compartment query cost. Coverage spans forward includes, reverse includes, wildcards,

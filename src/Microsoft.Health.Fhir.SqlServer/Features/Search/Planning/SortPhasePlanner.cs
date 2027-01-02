@@ -16,6 +16,9 @@ internal enum SortPhase
 
 internal static class SortPhasePlanner
 {
+    internal static bool IsSentinel(ContinuationToken token) =>
+        token is { SortValue: SqlSearchConstants.SortSentinelValueForCt, ResourceSurrogateId: 0 };
+
     internal static EquatableArray<SortPhase> Remaining(OrderSpec order, ContinuationToken token)
     {
         if (order is not OrderSpec.SearchValue)
@@ -29,7 +32,7 @@ internal static class SortPhasePlanner
         return token switch
         {
             null => [first, second],
-            { SortValue: SqlSearchConstants.SortSentinelValueForCt } => [second],
+            _ when IsSentinel(token) => [second],
             { SortValue: null } when second == SortPhase.Missing => [second],
             { SortValue: not null } when second == SortPhase.Valued => [second],
             _ => [first, second],

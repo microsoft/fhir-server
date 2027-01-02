@@ -4,14 +4,13 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
-using Microsoft.Health.Fhir.Core.Models;
+using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
@@ -22,6 +21,7 @@ using Microsoft.Health.Test.Utilities;
 using Xunit;
 using Xunit.Sdk;
 using static Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Verification.SearchFields;
+using Row = System.Collections.Generic.Dictionary<string, object>;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Verification;
 
@@ -58,7 +58,7 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
         foreach (var shape in Enum.GetValues<PhysicalShape>())
         {
             test.Executor.Shape = shape;
-            var rows = test.Executor.Evaluate(test.Emitter.Emit(plan, shape), plan);
+            var rows = test.Executor.Evaluate(test.Emitter.Emit(plan, shape));
             Assert.Equal(expected, rows.Select(r => (long)r["ResourceSurrogateId"]));
         }
     }
@@ -111,8 +111,11 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
     [InlineData("sql.duplicate-union", "SELECT DISTINCT T1, Sid1 FROM", "SELECT T1, Sid1 FROM")]
     [InlineData("sql.duplicate-probe", @"SELECT DISTINCT p\.ResourceTypeId", "SELECT p.ResourceTypeId")]
     [InlineData("sql.drop-compartment", @"EXISTS \(SELECT 1 FROM dbo\.CompartmentAssignment ca .*?\)\)", "1 = 1")]
-    [InlineData("sql.not-in", @"r\.ResourceTypeId = 2", "r.ResourceTypeId NOT IN (1, 3, 4)")]
-    [InlineData("sql.tautology", @"r\.ResourceTypeId = 2", "1 = 1 AND 1 = 1 AND r.ResourceTypeId = 2")]
+    [InlineData("sql.ignore-include-target-type", @"refTarget\.ResourceTypeId = link\.ReferenceResourceTypeId AND ", "")]
+    [InlineData("sql.ignore-chain-target-type", @"link1\.ReferenceResourceTypeId = refTarget1\.ResourceTypeId AND ", "")]
+    [InlineData("sql.ignore-include-parameter", @" AND link\.SearchParamId = \d+", "")]
+    [InlineData("sql.ignore-chain-parameter", @" AND link1\.SearchParamId = \d+", "")]
+    [InlineData("sql.drop-statement-tag", @"/\* plan=[0-9A-F]+ stmt=page \*/", "")]
     public void SqlMutantIsKilled(string id, string pattern, string replacement)
     {
         var test = new SearchVerification();
@@ -122,93 +125,65 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
         CheckMutation(test, id, plan, statement with { Text = sql });
     }
 
-    /// <summary>Changes to row delivery, projection, truncation and the no-command path are visible at the service boundary.</summary>
+    /// <summary>Mutate the serialized service boundary, then replay the issued tokens against the original resource graph.</summary>
     [Theory]
-    [InlineData("service.force-empty-sql")]
-    [InlineData("service.skip-missing")]
-    [InlineData("service.drop-partial")]
-    [InlineData("service.only-ids-raw")]
+    [InlineData("service.drop-second-phase-token")]
+    [InlineData("service.ignore-second-phase-token")]
+    [InlineData("service.lose-match-cursor")]
     public async Task ServiceMutantIsKilled(string id)
     {
         var test = new SearchVerification();
-        var request = Request(OfType("Patient"), 10);
-        switch (id)
-        {
-            case "service.force-empty-sql":
-                request.Expression = Expression.And(OfType("Patient"), OfType("Observation"));
-                break;
-            case "service.skip-missing":
-                request.Sort = [(Name, SortOrder.Descending)];
-                break;
-            case "service.drop-partial":
-                request.Expression = Expression.And(OfType("Patient"), Include(true));
-                request.IncludeCount = 1;
-                request.IncludesOperationSupported = true;
-                break;
-            case "service.only-ids-raw":
-                request.OnlyIds = true;
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(id));
-        }
-
-        bool partial = false;
-        test.Executor.ChangeRows = (_, rows) => partial |= rows.Any(row => row.GetValueOrDefault("IsPartial") is true);
+        var request = SortedReplay(SortOrder.Ascending);
         await test.VerifyAsync(request, PhysicalShape.SemiJoin);
-        if (id == "service.drop-partial")
+        bool applied = false;
+        async Task<SearchResult> Search(SearchOptions options)
         {
-            Assert.True(partial);
+            if (options.IsIncludesOperation && !options.CountOnly)
+            {
+                var token = IncludesContinuationToken.FromString(options.IncludesContinuationToken);
+                bool loseCursor = id == "service.lose-match-cursor" && token.MatchContinuationToken != null;
+                if (loseCursor || (id == "service.ignore-second-phase-token" && token.SecondPhaseContinuationToken != null))
+                {
+                    applied = true;
+                    options = options.Clone();
+                    options.IncludesContinuationToken = loseCursor
+                        ? WithoutMatchCursor(token).ToJson()
+                        : token.WithSecondPhase(null).ToJson();
+                }
+            }
+
+            var result = await test.Service.SearchAsync(options, CancellationToken.None);
+            if (id == "service.drop-second-phase-token" && !options.IsIncludesOperation &&
+                IncludesContinuationToken.FromString(result.IncludesContinuationToken) is { SecondPhaseContinuationToken: not null } issued)
+            {
+                applied = true;
+                return new SearchResult(result.Results, result.ContinuationToken, result.SortOrder, result.UnsupportedSearchParameters, result.SearchIssues, issued.WithSecondPhase(null).ToJson())
+                {
+                    TotalCount = result.TotalCount,
+                };
+            }
+
+            return result;
         }
 
-        partial = false;
-        bool applied = false;
-        test.Executor.ChangeRows = (statement, rows) =>
-        {
-            if (id == "service.skip-missing" && !statement.Result.HasSortValue && statement.Result.Projection != Projection.Count)
-            {
-                applied = rows.Count != 0;
-                rows.Clear();
-            }
-
-            if (id == "service.drop-partial")
-            {
-                foreach (var row in rows.Where(r => r.GetValueOrDefault("IsPartial") is true))
-                {
-                    applied = true;
-                    row["IsPartial"] = false;
-                }
-
-                partial |= rows.Any(row => row.GetValueOrDefault("IsPartial") is true);
-            }
-        };
-        test.Issues.Clear();
-        var failure = await Record.ExceptionAsync(async () =>
-        {
-            await test.VerifyAsync(request, PhysicalShape.SemiJoin, async result =>
-            {
-                if (id == "service.only-ids-raw")
-                {
-                    applied = true;
-                    result.Results.First().Resource.RawResource = new("{}", FhirResourceFormat.Json, false);
-                }
-
-                if (id == "service.force-empty-sql")
-                {
-                    applied = true;
-                    var plan = test.Plan(request);
-                    await test.Executor.ExecuteAsync(shape => test.Emitter.Emit(plan, shape), (reader, _, ct) => reader.ReadAsync(ct), TimeSpan.FromSeconds(1), CancellationToken.None);
-                }
-
-                if (id == "service.drop-partial")
-                {
-                    Assert.True(partial, "Truncated edge rows must carry IsPartial even when replay also detects overflow.");
-                }
-            });
-        });
+        var failure = await Record.ExceptionAsync(() => test.VerifyAsync(request, PhysicalShape.SemiJoin, Search));
         Assert.True(applied, id);
-        Assert.IsAssignableFrom<XunitException>(failure);
-        output.WriteLine($"{id} killed");
+        Assert.IsType<SearchVerification.IncludeMismatchException>(failure);
+        output.WriteLine($"{id} ContractKilled=False ResultKilled=True");
     }
+
+    private static IncludesContinuationToken WithoutMatchCursor(IncludesContinuationToken token) =>
+        new([
+            token.MatchResourceTypeId,
+            token.MatchResourceSurrogateIdMin,
+            token.MatchResourceSurrogateIdMax,
+            token.IncludeResourceTypeId,
+            token.IncludeResourceSurrogateId,
+            token.SortQuerySecondPhase,
+            token.SecondPhaseContinuationToken,
+            null,
+            token.MatchPageSize,
+        ]);
 
     private static SqlSearchPlan Input(SearchVerification test, string id)
     {
@@ -245,9 +220,21 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
             case "sql.repeat-cursor":
                 return test.Plan(all, cursor: new PageCursor(test.Records.Single(r => r.Id == "o2").Sid, 2, null));
             case "sql.unordered-includes":
-            case "sql.external-reference":
-            case "sql.include-lookahead":
+            case "sql.ignore-include-parameter":
                 return test.Plan(include);
+            case "sql.ignore-include-target-type":
+                var wildcard = new IncludeExpression(["Observation"], null, "Observation", null, ["Patient", "Observation", "Encounter"], true, false, false);
+                var shared = Expression.SearchParameter(Subject, Expression.StringEquals(FieldName.ReferenceResourceId, null, "shared-1", false));
+                return test.Plan(Request(Expression.And(OfType("Observation"), shared, wildcard)));
+            case "sql.ignore-chain-target-type":
+                return test.Plan(Request(Expression.And(OfType("Observation"), Chain(Expression.MissingSearchParameter(Gender, true))), 40));
+            case "sql.ignore-chain-parameter":
+                return test.Plan(Request(Expression.And(OfType("Observation"), Chain(Token(Gender, "female"))), 40));
+            case "sql.include-lookahead":
+                include.MaxItemCount = 2;
+                return test.Plan(include);
+            case "sql.external-reference":
+                return test.Plan(Request(Expression.And(include.Expression, Updated(BinaryOperator.GreaterThan, 13), Updated(BinaryOperator.LessThan, 15)), 40));
             case "sql.invert-anti-join":
                 all.Expression = Expression.Not(Token(Code, "red"));
                 break;
@@ -287,15 +274,25 @@ public class SearchCompilerMutationTests(ITestOutputHelper output) : IClassFixtu
     {
         var baseline = test.Emitter.Emit(original);
         Assert.True(baseline.Text != mutant.Text || !baseline.Parameters.Select(p => p.Value).SequenceEqual(mutant.Parameters.Select(p => p.Value)), id);
-        SqlContractVerifier.Parse(mutant.Text);
-        var expected = test.Executor.Evaluate(baseline, original);
+        var script = SqlContractVerifier.Parse(mutant.Text);
+        var expected = test.Executor.Evaluate(baseline);
         Assert.NotEmpty(expected);
-        var failure = Record.Exception(() =>
+        bool contractKilled = false;
+        try
         {
-            var actual = test.Executor.Evaluate(mutant, original);
-            Assert.Equal(expected.Select(r => (r["ResourceSurrogateId"], r["IsMatch"], r["IsPartial"])), actual.Select(r => (r["ResourceSurrogateId"], r["IsMatch"], r["IsPartial"])));
-        });
-        Assert.IsAssignableFrom<XunitException>(failure);
-        output.WriteLine($"{id} killed");
+            SqlContractVerifier.Verify(mutant, original, test.Executor.Shape, script);
+        }
+        catch (XunitException)
+        {
+            contractKilled = true;
+        }
+
+        var actual = test.Executor.EvaluateMutant(mutant, script);
+        bool resultKilled = !expected.Select(Key).SequenceEqual(actual.Select(Key));
+        output.WriteLine($"{id} ContractKilled={contractKilled} ResultKilled={resultKilled}");
+        Assert.True(id is "sql.fetch-raw" or "sql.drop-statement-tag" ? contractKilled : resultKilled, id);
+
+        static (object Sid, object Match, object Partial) Key(Row row) =>
+            (row["ResourceSurrogateId"], row["IsMatch"], row["IsPartial"]);
     }
 }

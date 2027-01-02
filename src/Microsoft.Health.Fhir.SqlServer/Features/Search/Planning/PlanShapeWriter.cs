@@ -13,6 +13,7 @@ using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
@@ -40,7 +41,6 @@ internal static class PlanShapeWriter
         MissingParameter,
         Multiary,
         Not,
-        PrimaryKeyRange,
         LongerThanADay,
         Binary,
         String,
@@ -132,8 +132,8 @@ internal static class PlanShapeWriter
             shape.Number(edge.Id);
             shape.Flag(edge.Reversed);
             shape.Number(edge.ReferenceSearchParamId);
-            Ids(ref shape, edge.SeedTypes);
-            Ids(ref shape, edge.ProducedTypes);
+            Types(ref shape, edge.SeedTypes);
+            Types(ref shape, edge.ProducedTypes);
             shape.Number(edge.Producers.Count);
             foreach (var producer in edge.Producers)
             {
@@ -268,20 +268,6 @@ internal static class PlanShapeWriter
                 shape.Tag(Node.Not);
                 Leaf(ref shape, not.Expression);
                 break;
-            case BinaryExpression { Value: PrimaryKeyRange range } primary:
-                shape.Tag(Node.PrimaryKeyRange);
-                shape.Number((int)primary.BinaryOperator);
-                shape.Number(range.CurrentValue.ResourceTypeId);
-                for (int i = 0; i < range.NextResourceTypeIds.Length; i++)
-                {
-                    if (range.NextResourceTypeIds[i])
-                    {
-                        shape.Number(i);
-                    }
-                }
-
-                shape.Number(-1);
-                break;
             case BinaryExpression { FieldName: SqlFieldName.DateTimeIsLongerThanADay } length:
                 shape.Tag(Node.LongerThanADay);
                 shape.Number(length.ComponentIndex);
@@ -301,6 +287,7 @@ internal static class PlanShapeWriter
                 shape.Number((int)text.StringOperator);
                 shape.Flag(text.IgnoreCase);
                 shape.Flag(text.RequiresBinaryMatch);
+                shape.Flag(SearchParameterQueryGenerator.RequiresEscape(text));
                 shape.Text(text.FieldName == FieldName.ReferenceResourceType ? text.Value : null);
                 shape.Flag(text.FieldName == FieldName.TokenCode && text.Value.Length == VLatest.TokenSearchParam.Code.Metadata.MaxLength);
                 break;

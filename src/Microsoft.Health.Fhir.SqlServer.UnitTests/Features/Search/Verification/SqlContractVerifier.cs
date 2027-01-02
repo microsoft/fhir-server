@@ -145,10 +145,7 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
             Assert.Equal("[Row]", Text(bound.FirstExpression));
             Assert.Equal(BooleanComparisonType.LessThanOrEqualTo, bound.ComparisonType);
             var pageSize = parameters[Assert.IsType<VariableReference>(bound.SecondExpression).Name];
-            if (plan != null)
-            {
-                Assert.Equal(plan.Page.PageSize, pageSize);
-            }
+            Assert.Equal(plan.Page.PageSize, pageSize);
         }
 
         if (!count && statement.Result.Projection == Projection.KeysOnly)
@@ -159,70 +156,58 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
         }
 
         var matched = Assert.Single(ctes["Matched"]);
-        if (plan != null)
-        {
-            Assert.Equal(plan.Projection, statement.Result.Projection);
-            Assert.Equal(plan.Includes.Mode != IncludeMode.None, includes);
-        }
+        Assert.Equal(plan.Projection, statement.Result.Projection);
+        Assert.Equal(plan.Includes.Mode != IncludeMode.None, includes);
 
         foreach (var root in Within<NamedTableReference>(matched).Where(t => t.Alias?.Value == "r"))
         {
             var select = Within<QuerySpecification>(matched).Where(s => s.FirstTokenIndex <= root.FirstTokenIndex && s.LastTokenIndex >= root.LastTokenIndex)
                 .MinBy(s => s.FragmentLength);
             var where = select.WhereClause == null ? string.Empty : Text(select.WhereClause);
-            if (plan != null)
+            Assert.Equal(plan.Scope.Versions.ExcludeInvisible, where.Contains("r.RawResource <> 0xF", StringComparison.Ordinal));
+            if (plan.Scope.Versions.IsHistory is bool history)
             {
-                Assert.Equal(plan.Scope.Versions.ExcludeInvisible, where.Contains("r.RawResource <> 0xF", StringComparison.Ordinal));
-                if (plan.Scope.Versions.IsHistory is bool history)
-                {
-                    Assert.Contains($"r.IsHistory = {(history ? 1 : 0)}", where);
-                }
+                Assert.Contains($"r.IsHistory = {(history ? 1 : 0)}", where);
+            }
 
-                if (plan.Scope.Versions.IsDeleted is bool deleted)
-                {
-                    Assert.Contains($"r.IsDeleted = {(deleted ? 1 : 0)}", where);
-                }
+            if (plan.Scope.Versions.IsDeleted is bool deleted)
+            {
+                Assert.Contains($"r.IsDeleted = {(deleted ? 1 : 0)}", where);
+            }
 
-                if (!plan.Scope.Versions.ExcludeInvisible)
-                {
-                    Assert.DoesNotContain("RawResource", where);
-                }
+            if (!plan.Scope.Versions.ExcludeInvisible)
+            {
+                Assert.DoesNotContain("RawResource", where);
             }
         }
 
-        if (plan != null)
+        CheckTraversal(plan, matched, ctes, parameters);
+        if (physical == PhysicalShape.KeyJoin)
         {
-            CheckTraversal(plan, matched, ctes, parameters);
-            if (physical == PhysicalShape.KeyJoin)
-            {
-                int extra = MatchFilterFactory.Conjuncts(plan.Filter).ToArray().OfType<MatchFilter.TableExists>().Count() - 1;
-                Assert.True(Within<QueryDerivedTable>(matched).Count(t => t.Alias.Value.StartsWith("keys", StringComparison.Ordinal)) >= extra);
-            }
+            int extra = MatchFilterFactory.Conjuncts(plan.Filter).ToArray().OfType<MatchFilter.TableExists>().Count() - 1;
+            Assert.True(Within<QueryDerivedTable>(matched).Count(t => t.Alias.Value.StartsWith("keys", StringComparison.Ordinal)) >= extra);
         }
 
         if (!count)
         {
             var fetched = Assert.IsType<QuerySpecification>(ctes["Fetched"].First());
             var order = Order(fetched);
-            if (plan != null)
+            Assert.Equal(ExpectedOrder(plan.Page), order);
+            Assert.Equal(plan.Includes.Mode == IncludeMode.Inline, ctes["ResultKeys"].Single() is BinaryQueryExpression);
+            Assert.Equal(plan.Page.Fetch, parameters[Assert.Single(Within<VariableReference>(fetched.TopRowFilter)).Name]);
+            if (plan.Page.Cursor is { } cursor)
             {
-                Assert.Equal(ExpectedOrder(plan.Page), order);
-                Assert.Equal(plan.Includes.Mode == IncludeMode.Inline, ctes["ResultKeys"].Single() is BinaryQueryExpression);
-                Assert.Equal(plan.Page.Fetch, parameters[Assert.Single(Within<VariableReference>(fetched.TopRowFilter)).Name]);
-                if (plan.Page.Cursor is { } cursor)
+                Assert.NotNull(fetched.WhereClause);
+                var values = Within<VariableReference>(fetched.WhereClause).Select(p => parameters[p.Name]).ToList();
+                Assert.Contains(cursor.SurrogateId, values);
+                if (cursor.ResourceTypeId is short type)
                 {
-                    Assert.NotNull(fetched.WhereClause);
-                    var values = Within<VariableReference>(fetched.WhereClause).Select(p => parameters[p.Name]).ToList();
-                    Assert.Contains(cursor.SurrogateId, values);
-                    if (cursor.ResourceTypeId is short type)
-                    {
-                        Assert.Contains(type, values);
-                    }
+                    Assert.Contains(type, values);
+                }
 
-                    if (cursor.TextValue != null || cursor.SortValue.HasValue)
-                    {
-                        Assert.Contains((object)cursor.TextValue ?? cursor.SortValue, values);
-                    }
+                if (cursor.TextValue != null || cursor.SortValue.HasValue)
+                {
+                    Assert.Contains((object)cursor.TextValue ?? cursor.SortValue, values);
                 }
             }
 
@@ -252,7 +237,7 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
             CheckAuth(chain.Link.Auth, target.Alias.Value, query.WhereClause, parameters);
         }
 
-        foreach (var edge in plan.Includes.Edges.Where(e => e.Producers.Count > 0))
+        foreach (var edge in plan.Includes.Edges)
         {
             var query = Assert.IsType<QuerySpecification>(Assert.Single(ctes[$"candidate{edge.Id}"]));
             CheckAuth(edge.Auth, edge.Reversed ? "refSource" : "refTarget", query.WhereClause, parameters);
@@ -296,7 +281,8 @@ internal sealed class SqlContractVerifier : TSqlFragmentVisitor
                     Assert.Contains($"SearchParamId = {negative.Probe.SearchParamId}", sql);
                     break;
                 case MatchFilter.ResourcePredicate:
-                    Assert.Contains($"scalarRow.ResourceTypeId = {alias}.ResourceTypeId", sql);
+                    Assert.DoesNotContain("scalarRow", sql);
+                    Assert.Matches($@"\b{alias}\.(ResourceTypeId|ResourceId|ResourceSurrogateId)\s*(=|IN|<|>)", sql);
                     break;
                 case MatchFilter.Compartment:
                     Assert.Contains("CompartmentAssignment", sql);

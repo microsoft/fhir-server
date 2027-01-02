@@ -16,7 +16,6 @@ internal enum ColumnSet
     Key = Type | Surrogate,
     SortValue = 4,
     Row = 8,
-    RawResource = 16,
 }
 
 internal enum KeyProvenance
@@ -33,18 +32,10 @@ internal enum StatementId
     Count,
 }
 
-internal enum AuthDomain
-{
-    Matches,
-    Traversal,
-}
-
 internal sealed record RowShape(
     ColumnSet AvailableColumns,
     EquatableArray<UniqueKey> UniqueKeys,
-    EquatableArray<OrderColumn> Ordering,
-    StatementId StatementId,
-    AuthDomain AuthDomain)
+    EquatableArray<OrderColumn> Ordering)
 {
     internal bool IsUniqueOn(ColumnSet columns)
     {

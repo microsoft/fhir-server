@@ -33,14 +33,16 @@ internal sealed class LeafPredicateEmitter(StringBuilder sql, SearchParameterQue
         sql.Append(')');
     }
 
-    internal void Scalar(ScalarPredicate predicate, SearchParameterQueryGenerator generator) =>
-        Scalar(predicate.Negated, predicate.Expression, generator);
+    internal void Scalar(ScalarPredicate predicate, SearchParameterQueryGenerator generator, string tableAlias = null) =>
+        Scalar(predicate.Negated, predicate.Expression, generator, tableAlias);
 
-    internal void Emit(Expression expression, SearchParameterQueryGenerator generator)
+    internal void Emit(Expression expression, SearchParameterQueryGenerator generator, string tableAlias = null)
     {
         sql.Append('(');
         int start = sql.Length;
-        expression.AcceptVisitor(generator, context);
+        var target = tableAlias == null ? context :
+            new SearchParameterQueryGeneratorContext(context.StringBuilder, context.Parameters, context.Model, context.SchemaInformation, context.IsAsyncOperation, tableAlias);
+        expression.AcceptVisitor(generator, target);
         if (sql.Length == start)
         {
             throw new NotSupportedException(expression.GetType().Name);
@@ -49,9 +51,9 @@ internal sealed class LeafPredicateEmitter(StringBuilder sql, SearchParameterQue
         sql.Append(')');
     }
 
-    private void Scalar(bool negated, Expression expression, SearchParameterQueryGenerator generator)
+    private void Scalar(bool negated, Expression expression, SearchParameterQueryGenerator generator, string tableAlias = null)
     {
         sql.Append(negated ? "NOT " : string.Empty);
-        Emit(expression, generator);
+        Emit(expression, generator, tableAlias);
     }
 }

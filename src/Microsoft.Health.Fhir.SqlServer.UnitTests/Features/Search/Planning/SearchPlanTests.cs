@@ -162,12 +162,12 @@ public class SearchPlanTests
     [Fact]
     public void GivenCandidateKeys_WhenCheckingUniqueness_ThenOnlyIndexGuaranteesCount()
     {
-        var shape = new RowShape(ColumnSet.Key | ColumnSet.SortValue, [new(ColumnSet.Key, KeyProvenance.Index)], [], StatementId.Page, AuthDomain.Matches);
+        var shape = new RowShape(ColumnSet.Key | ColumnSet.SortValue, [new(ColumnSet.Key, KeyProvenance.Index)], []);
         var writer = shape with { UniqueKeys = [new(ColumnSet.Key, KeyProvenance.Writer)] };
 
         Assert.True(shape.IsUniqueOn(ColumnSet.Key | ColumnSet.SortValue));
         Assert.False(shape.IsUniqueOn(ColumnSet.Surrogate));
-        Assert.False(shape.IsUniqueOn(ColumnSet.RawResource | ColumnSet.Key));
+        Assert.False(shape.IsUniqueOn(ColumnSet.Row | ColumnSet.Key));
         Assert.False(writer.IsUniqueOn(ColumnSet.Key));
         Assert.Equal(new ResourceTypeSet([2, 1]), new ResourceTypeSet([1, 2, 2]));
     }

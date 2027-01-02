@@ -11,8 +11,8 @@ internal sealed record IncludeEdge(
     int Id,
     bool Reversed,
     short? ReferenceSearchParamId,
-    EquatableArray<short> SeedTypes,
-    EquatableArray<short> ProducedTypes,
+    ResourceTypeSet SeedTypes,
+    ResourceTypeSet ProducedTypes,
     EquatableArray<ProducerRef> Producers,
     TraversalAuth Auth)
 {

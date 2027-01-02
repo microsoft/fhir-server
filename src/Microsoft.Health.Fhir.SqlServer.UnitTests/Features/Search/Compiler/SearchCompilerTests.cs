@@ -4,7 +4,6 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -148,20 +147,6 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Contains("r.IsDeleted = 0", sql);
     }
 
-    /// <summary>The current type resumes after the saved key while later types start at their first key.</summary>
-    [Fact]
-    public void GivenPrimaryKeyRange_WhenLowered_ThenBothCurrentAndLaterTypesAreKept()
-    {
-        var next = new BitArray(4) { [2] = true, [3] = true };
-        var range = new PrimaryKeyRange(new(1, 9876543210L), next);
-        var expression = Expression.SearchParameter(SqlSearchParameters.PrimaryKeyParameter, Expression.GreaterThan(SqlFieldName.PrimaryKey, null, range));
-        var statement = Compile(expression);
-
-        Assert.Matches(@"ResourceTypeId\s*=\s*1 AND ResourceSurrogateId\s*>\s*@", statement.Text);
-        Assert.Matches(@"OR ResourceTypeId IN \(2, 3\)", statement.Text);
-        Assert.Contains(statement.Parameters, p => Equals(9876543210L, p.Value));
-    }
-
     /// <summary>Both bounds survive simplification, even with a redundant third one.</summary>
     [Theory]
     [InlineData(false)]
@@ -288,7 +273,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Contains("ROW_NUMBER() OVER (ORDER BY T1 ASC, Sid1 ASC) AS [Row]", sql);
         Assert.Contains("FROM Fetched WHERE [Row] <=", sql);
         Assert.Contains("SELECT T1, Sid1 FROM PageMatches) AS seed", sql);
-        Assert.Contains("SELECT T1, Sid1 FROM edge0) AS seed", sql);
+        Assert.Contains("SELECT T1, Sid1 FROM edge0\nUNION ALL\nSELECT T1, Sid1 FROM PageMatches) AS seed", sql);
         Assert.DoesNotContain("FROM edge1) AS seed", sql);
         Assert.Equal(2, Regex.Matches(sql, @"NOT EXISTS \(SELECT 1 FROM PageMatches").Count);
         Assert.Contains("edge0 AS (SELECT T1, Sid1", sql);
@@ -340,15 +325,16 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
             "Patient",
             "root-id",
             ["Organization"],
-            [new("Observation", [Subject.Url])],
+            [new("Observation", [Other.Url])],
             [
-                new("Device", Subject.Url.AbsoluteUri, SmartCompartmentConditionalVisibility.HasNoReference),
-                new("Device", Subject.Url.AbsoluteUri, SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot),
+                new("Device", Organization.Url.AbsoluteUri, SmartCompartmentConditionalVisibility.HasNoReference),
+                new("Device", Organization.Url.AbsoluteUri, SmartCompartmentConditionalVisibility.ReferencesCompartmentRoot),
             ]);
         var includes = new IncludeLowering(_model).Lower(input, [edge], membership, MatchFilterFactory.All);
         var plan = _planner.Plan(Default, null) with { Includes = includes };
-        var sql = Parse(_emitter.Emit(plan)).Text;
-
+        var statement = Parse(_emitter.Emit(plan));
+        var sql = statement.Text;
+        Assert.Equal([12, 13, 15], statement.SearchParamIds);
         Assert.Contains($"m.ResourceTypeId = {candidate}.ResourceTypeId", sql);
         Assert.Contains($"m.ResourceSurrogateId = {candidate}.ResourceSurrogateId", sql);
         Assert.Contains($"{candidate}.ResourceTypeId IN (1, 2)", sql);
@@ -492,7 +478,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         var plan = _planner.Plan(Default with { IncludeMode = IncludeMode.Inline }, Expression.And(Forward(), second, self));
         var sql = Parse(_emitter.Emit(plan)).Text;
 
-        Assert.Equal(2, plan.Includes.Edges[2].Producers.Count);
+        Assert.Equal(2, plan.Includes.Edges[2].Producers.OfType<ProducerRef.Edge>().Count());
         Assert.Contains("SELECT T1, Sid1 FROM edge0\nUNION ALL\nSELECT T1, Sid1 FROM edge1", sql);
         Assert.DoesNotContain("FROM edge2) AS seed", sql);
     }
@@ -549,7 +535,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
 
             Assert.Equal(2, edges.Count);
             Assert.Equal([new ProducerRef.Matches()], edges[0].Producers);
-            Assert.Equal([3], edges[1].ProducedTypes);
+            Assert.Equal([3], edges[1].ProducedTypes.Ids);
             Assert.Contains(new ProducerRef.Edge(edges[0].Id), edges[1].Producers);
             Assert.All(edges, edge => Assert.All(edge.Producers.OfType<ProducerRef.Edge>(), producer => Assert.True(producer.Id < edge.Id)));
         }
@@ -611,7 +597,8 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         var sql = Compile(Expression.And(EqualsValue(Type, "Observation"), EqualsValue(Other, "final"), Chain(target))).Text;
 
         Assert.Contains("p.ResourceTypeId = 2 AND", sql);
-        Assert.Matches(@"scalarRow\.ResourceTypeId = refTarget\d+\.ResourceTypeId AND scalarRow\.ResourceSurrogateId = refTarget\d+\.ResourceSurrogateId", sql);
+        Assert.DoesNotContain("scalarRow", sql);
+        Assert.Matches(@"refTarget\d+\.ResourceTypeId = 1", sql);
         Assert.Matches(@"p\.ResourceTypeId = refTarget\d+\.ResourceTypeId AND p\.ResourceSurrogateId = refTarget\d+\.ResourceSurrogateId", sql);
     }
 
@@ -689,6 +676,64 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Contains("p.ResourceSurrogateId = refTarget.ResourceSurrogateId", sql);
         Assert.Contains("/* HASH ", sql);
         Assert.DoesNotContain("'a'", sql);
+    }
+
+    /// <summary>Excluded targets disappear without turning an empty target set into an unrestricted traversal.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GivenUnsupportedImplicitTargets_WhenIncluding_ThenOnlyResolvedTypesCanMatch(bool supported)
+    {
+        string[] targets = supported ? ["Citation", "Patient"] : ["Citation"];
+        var subject = Parameter("subject", SearchParamType.Reference, targets);
+        var edge = new IncludeExpression(["Observation"], subject, "Observation", null, targets, false, false, false);
+        var plan = _planner.Plan(Default with { IncludeMode = IncludeMode.Inline }, edge);
+        var resolved = Assert.Single(plan.Includes.Edges).ProducedTypes;
+        Assert.True(resolved.IsRestricted);
+        Assert.Equal(supported ? new short[] { 1 } : [], resolved.Ids);
+        Assert.Contains(supported ? "refTarget.ResourceTypeId = 1" : "AND 1 = 0", Parse(_emitter.Emit(plan)).Text);
+    }
+
+    /// <summary>Equal fingerprints imply the same SQL, including LIKE escape clauses but excluding the value hash.</summary>
+    [Fact]
+    public void GivenEscapedLikeValues_WhenHashing_ThenOnlyIdenticalSqlSharesAShape()
+    {
+        var name = Parameter("name", SearchParamType.String);
+        SearchStatement StartsWith(string value) => Compile(Expression.SearchParameter(name, Expression.StartsWith(FieldName.String, null, value, true)));
+        Assert.NotEqual(StartsWith("al").ShapeHash, StartsWith("a_l").ShapeHash);
+        string[] values = ["al", "bo", "a_l", "b%o", "a!l", "[al", "al]", "!", "[]", "%_"];
+        var corpus = values.SelectMany(value => new[]
+        {
+            StartsWith(value),
+            Compile(Expression.SearchParameter(name, Expression.StringEquals(FieldName.String, null, value, true))),
+        });
+        foreach (var group in corpus.GroupBy(s => s.ShapeHash))
+        {
+            Assert.Single(group.Select(s => Regex.Replace(s.Text, @"/\* HASH .*?\*/", string.Empty)).Distinct());
+        }
+    }
+
+    /// <summary>The sort join enforces existence once without dropping statistics or contradictory missing checks.</summary>
+    [Fact]
+    public void GivenValuedSort_WhenCompiled_ThenOnlySortedReadsTheSortTable()
+    {
+        var page = new OrderAndPage(new OrderSpec.SearchValue(Date, SortOrder.Descending), SortPhase.Valued, null, 5, true);
+        var input = Default with { Page = page };
+        var plan = _planner.Plan(input, EqualsValue(Type, "Observation"));
+        var statement = Parse(_emitter.Emit(plan));
+        Assert.Single(Regex.Matches(statement.Text, "dbo.DateTimeSearchParam"));
+        Assert.Equal([14], statement.SearchParamIds);
+        Assert.Contains(new SearchStatisticKey("dbo.DateTimeSearchParam", "StartDateTime", 2, 14, null), new SearchStatisticsCollector(_model).Collect(plan));
+        Assert.IsType<MatchFilter.Empty>(_planner.Plan(input, Expression.MissingSearchParameter(Date, true)).Filter);
+    }
+
+    /// <summary>Every reference operator contributes its parameter to Query.SearchParamIds.</summary>
+    [Fact]
+    public void GivenReferencePredicates_WhenEmitted_ThenTelemetryIncludesBothDirections()
+    {
+        Assert.Equal([11, 13], Compile(Chain(EqualsValue(Code, "a"))).SearchParamIds);
+        Assert.Equal([13], Compile(new NotReferencedExpression(Subject, "Observation", false)).SearchParamIds);
+        Assert.Equal([13], Compile(Expression.NotReferencing("Device", Subject)).SearchParamIds);
     }
 
     /// <summary>Statistics preserve reference target ids and bounded missing probes.</summary>

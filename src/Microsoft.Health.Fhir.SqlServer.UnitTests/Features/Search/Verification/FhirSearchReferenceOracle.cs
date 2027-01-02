@@ -15,6 +15,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Verification
 /// Bounded executable verification against in-memory FHIR R4 semantics. The input is the original Core
 /// request and the resource graph, without SQL, index rows or continuations. Database behavior, exact
 /// collations and query-plan selection require live SQL Server integration tests.
+/// A pair of start and end bounds must match one period. This intentionally mirrors FHIR Server's
+/// existing SQL convention for same-row date combining, not a general FHIR conjunction rule.
 /// </summary>
 internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> records)
 {
@@ -22,10 +24,7 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
     {
         var versions = options.ResourceVersionTypes;
         var terms = Terms(options.Expression).ToArray();
-        var resources = records.Where(r => !r.Invisible &&
-            (r.History ? versions.HasFlag(ResourceVersionType.History) : versions.HasFlag(ResourceVersionType.Latest) || versions.HasFlag(ResourceVersionType.SoftDeleted)) &&
-            (r.Deleted ? versions.HasFlag(ResourceVersionType.SoftDeleted) : versions.HasFlag(ResourceVersionType.Latest) || versions.HasFlag(ResourceVersionType.History)) &&
-            MatchesAll(r, terms));
+        var resources = records.Where(r => !r.Invisible && Selected(r, versions) && MatchesAll(r, terms));
         var (field, direction) = options.Sort.FirstOrDefault();
         bool descending = direction == SortOrder.Descending;
         return field?.Code switch
@@ -42,13 +41,42 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
         };
     }
 
-    internal FhirFixture[] Includes(SearchOptions options, IReadOnlyList<FhirFixture> page)
+    private static bool Selected(FhirFixture r, ResourceVersionType versions) => versions switch
+    {
+        ResourceVersionType.Latest => !r.History && !r.Deleted,
+        ResourceVersionType.History => r.History,
+        ResourceVersionType.SoftDeleted => r.Deleted,
+        ResourceVersionType.Latest | ResourceVersionType.History => !r.Deleted,
+        ResourceVersionType.Latest | ResourceVersionType.SoftDeleted => !r.History,
+        ResourceVersionType.History | ResourceVersionType.SoftDeleted => r.History && r.Deleted,
+        ResourceVersionType.Latest | ResourceVersionType.History | ResourceVersionType.SoftDeleted => true,
+        _ => throw new ArgumentOutOfRangeException(nameof(versions)),
+    };
+
+    internal IEnumerable<FhirFixture> PageIncludes(SearchOptions options, FhirFixture[] page)
+    {
+        var field = options.Sort.FirstOrDefault().searchParameterInfo?.Code;
+        int remaining = options.IncludeCount;
+        foreach (var phase in page.GroupBy(r => field is "name" or "date" && Read(r, field) == null))
+        {
+            var included = Includes(options, phase.ToArray(), remaining);
+            remaining = Math.Max(0, remaining - included.Length);
+            foreach (var resource in included)
+            {
+                yield return resource;
+            }
+        }
+    }
+
+    internal FhirFixture[] Includes(SearchOptions options, IReadOnlyList<FhirFixture> page, int? inlineLimit = null)
     {
         var terms = Terms(options.Expression).ToArray();
         var included = new HashSet<FhirFixture>();
+        var visible = new HashSet<FhirFixture>();
         foreach (var edge in terms.OfType<IncludeExpression>().OrderBy(i => i.Iterate))
         {
             var seeds = edge.Iterate ? page.Concat(included).ToArray() : page;
+            var targets = new List<FhirFixture>();
             foreach (var candidate in records.Where(Current).Except(page))
             {
                 if (edge.AllowedResourceTypesByScope != null && !edge.AllowedResourceTypesByScope.Contains(candidate.Type))
@@ -66,12 +94,18 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
                 });
                 if (matches && terms.Where(t => t is CompartmentSearchExpression || t.IsSmartV2UnionExpressionForScopesSearchParameters).All(t => Evaluate(candidate, t)))
                 {
-                    included.Add(candidate);
+                    targets.Add(candidate);
                 }
             }
+
+            included.UnionWith(targets);
+            visible.UnionWith(inlineLimit is int limit && options.ContainsIterativeInclude ? Ordered(targets).Take(limit + 1) : targets);
         }
 
-        return included.OrderBy(r => FhirFixture.TypeId(r.Type)).ThenBy(r => r.Sid).ToArray();
+        return Ordered(visible).Take(options.IncludesOperationSupported ? int.MaxValue : inlineLimit ?? int.MaxValue).ToArray();
+
+        static IEnumerable<FhirFixture> Ordered(IEnumerable<FhirFixture> resources) =>
+            resources.OrderBy(r => FhirFixture.TypeId(r.Type)).ThenBy(r => r.Sid);
     }
 
     private static IEnumerable<Expression> Terms(Expression expression) => expression switch
@@ -86,6 +120,8 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
 
     private static bool References(FhirFixture source, FhirFixture target, string field) =>
         source.ExternalBase == null && ((field is null or "subject" && target.Type == "Patient" && source.Subject == target.Id) ||
+            (field is null or "performer" && target.Type == "Patient" && source.Performer == target.Id) ||
+            (field is null or "derived-from" && target.Type == "Observation" && source.DerivedFrom == target.Id) ||
             (field is null or "encounter" && target.Type == "Encounter" && source.Encounter == target.Id));
 
     private bool MatchesAll(FhirFixture resource, Expression[] terms)
@@ -100,20 +136,22 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
             }
         }
 
-        return terms.All(term => Evaluate(resource, term));
+        var compartment = terms.OfType<CompartmentSearchExpression>().SingleOrDefault();
+        return terms.All(term => Evaluate(resource, term, compartment));
     }
 
-    private bool Evaluate(FhirFixture r, Expression term) => term switch
+    private bool Evaluate(FhirFixture r, Expression term, CompartmentSearchExpression scope = null) => term switch
     {
         IncludeExpression => true,
         CompartmentSearchExpression compartment => r.Type == compartment.CompartmentType ? r.Id == compartment.CompartmentId :
             r.ExternalBase == null && r.Subject == compartment.CompartmentId,
-        UnionExpression union => union.Expressions.Any(x => Evaluate(r, x)),
-        MultiaryExpression { MultiaryOperation: MultiaryOperator.And } group => group.Expressions.All(x => Evaluate(r, x)),
-        MultiaryExpression group => group.Expressions.Any(x => Evaluate(r, x)),
-        NotExpression not => !Evaluate(r, not.Expression),
+        UnionExpression union => union.Expressions.Any(x => Evaluate(r, x, scope)),
+        MultiaryExpression { MultiaryOperation: MultiaryOperator.And } group => group.Expressions.All(x => Evaluate(r, x, scope)),
+        MultiaryExpression group => group.Expressions.Any(x => Evaluate(r, x, scope)),
+        NotExpression not => !Evaluate(r, not.Expression, scope),
         ChainedExpression chain => records.Where(Current).Any(other =>
-            Linked(chain, chain.Reversed ? other : r, chain.Reversed ? r : other) && Evaluate(other, chain.Expression)),
+            Linked(chain, chain.Reversed ? other : r, chain.Reversed ? r : other) &&
+            (scope == null || Evaluate(other, scope)) && Evaluate(other, chain.Expression, scope)),
         MissingSearchParameterExpression missing => (Read(r, missing.Parameter.Code) == null) == missing.IsMissing,
         SearchParameterExpression { Expression: NotExpression not } parameter => !AnyValue(r, parameter.Parameter.Code, not.Expression),
         SearchParameterExpression parameter => AnyValue(r, parameter.Parameter.Code, parameter.Expression),
@@ -132,6 +170,8 @@ internal sealed class FhirSearchReferenceOracle(IReadOnlyList<FhirFixture> recor
         "gender" => r.Gender,
         "date" => r.Dates.Length == 0 ? null : r.Dates,
         "subject" => r.Subject,
+        "performer" => r.Performer,
+        "derived-from" => r.DerivedFrom,
         "encounter" => r.Encounter,
         "url" => r.Uri,
         "value-number" => r.Number,

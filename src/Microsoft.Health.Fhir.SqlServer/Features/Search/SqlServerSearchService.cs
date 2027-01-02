@@ -394,7 +394,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             for (int i = 0; i < phases.Count; i++)
             {
                 // The request's token belongs to its first phase. A later phase starts from its first row.
-                var phase = await SearchPhaseAsync(options, order, phases[i], token, i > 0, pageSize, includeLimit, reusePlans, cancellationToken);
+                var phase = await SearchPhaseAsync(options, order, phases[i], i == 0 ? token : null, i > 0, pageSize, includeLimit, reusePlans, cancellationToken);
                 if (phase == null)
                 {
                     continue;
@@ -416,7 +416,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                     // The page is full. The sentinel makes the next request start the following phase, so nothing is read and dropped here.
                     if (i + 1 < phases.Count && await AnyMatchAsync(options, order, phases[i + 1], reusePlans, cancellationToken))
                     {
-                        continuation = new ContinuationToken([SqlSearchConstants.SortSentinelValueForCt, 0]).ToJson();
+                        continuation = new ContinuationToken([SqlSearchConstants.SortSentinelValueForCt, 0L]).ToJson();
                     }
 
                     break;
@@ -485,7 +485,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             var includes = rows.Includes.ConvertAll(row => ToEntry(row, SearchEntryMode.Include, options.OnlyIds));
             bool partial = rows.IsPartial;
             bool canReplayIncludes = options.IncludesOperationSupported && !options.ContainsIterativeInclude;
-            if (!canReplayIncludes && includes.Count > includeLimit)
+            if (!options.IncludesOperationSupported && includes.Count > includeLimit)
             {
                 includes.RemoveRange(includeLimit, includes.Count - includeLimit);
                 partial = true;
@@ -861,7 +861,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private IncludesContinuationToken ParseIncludesContinuationToken(SearchOptions options)
         {
             var token = IncludesContinuationToken.FromString(options.IncludesContinuationToken);
-            if (token == null || (!options.IsAsyncOperation && token.MatchPageSize > _coreFeatureConfiguration.MaxItemCountPerSearch))
+            var second = token?.SecondPhaseContinuationToken;
+            int limit = _coreFeatureConfiguration.MaxItemCountPerSearch;
+            if (token == null || second?.SecondPhaseContinuationToken != null || token.MatchPageSize > limit || second?.MatchPageSize > limit)
             {
                 _logger.LogWarning("Bad Request (InvalidIncludesContinuationToken)");
                 throw new BadRequestException(Resources.InvalidIncludesContinuationToken);

@@ -6,6 +6,7 @@
 using System.Collections.Generic;
 using System.Text;
 using Microsoft.Data.SqlClient;
+using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
@@ -93,12 +94,6 @@ internal sealed class IncludeEmitter(StringBuilder sql, KeySetEmitter keys, Hash
 
     private void Candidates(IncludeEdge edge)
     {
-        if (edge.Producers.Count == 0)
-        {
-            sql.Append("SELECT T1, Sid1 FROM PageMatches WHERE 1 = 0");
-            return;
-        }
-
         var candidate = edge.Reversed ? "refSource" : "refTarget";
         sql.Append($"SELECT {candidate}.ResourceTypeId AS T1, {candidate}.ResourceSurrogateId AS Sid1\nFROM (");
         for (int i = 0; i < edge.Producers.Count; i++)
@@ -125,19 +120,19 @@ internal sealed class IncludeEmitter(StringBuilder sql, KeySetEmitter keys, Hash
         sql.Append($"WHERE link.BaseUri IS NULL AND {candidate}.IsHistory = 0 AND {candidate}.IsDeleted = 0");
         if (edge.ReferenceSearchParamId is short parameter)
         {
-            sql.Append($" AND link.SearchParamId = {parameter}");
+            sql.Append($" AND link.SearchParamId = {parameters.AddParameter(VLatest.SearchParam.SearchParamId, parameter, true)}");
         }
 
-        if (edge.SeedTypes.Count != 0)
+        if (edge.SeedTypes.IsRestricted)
         {
             sql.Append(" AND ");
-            KeySetEmitter.Types(sql, "seed", "T1", edge.SeedTypes);
+            KeySetEmitter.Types(sql, "seed", "T1", edge.SeedTypes.Ids);
         }
 
-        if (edge.ProducedTypes.Count != 0)
+        if (edge.ProducedTypes.IsRestricted)
         {
             sql.Append(" AND ");
-            KeySetEmitter.Types(sql, candidate, "ResourceTypeId", edge.ProducedTypes);
+            KeySetEmitter.Types(sql, candidate, "ResourceTypeId", edge.ProducedTypes.Ids);
         }
 
         keys.Authorize(edge.Auth, candidate);

@@ -143,26 +143,18 @@ internal sealed class SearchVerification
         return Planner.Plan(new(options.ResourceVersionTypes, page, projection, mode, options.IncludeCount, Access.CompartmentResourceType), options.Expression);
     }
 
-    internal async Task<long[]> VerifyAsync(SearchOptions request, PhysicalShape shape, Func<SearchResult, Task> changeResult = null)
+    internal async Task<long[]> VerifyAsync(SearchOptions request, PhysicalShape shape, Func<SearchOptions, Task<SearchResult>> search = null)
     {
+        search ??= options => Service.SearchAsync(options, CancellationToken.None);
         var options = request.Clone();
         Executor.Shape = shape;
         var matches = Oracle.Matches(options);
         var ids = new List<long>();
         var plan = Plan(options);
-        if (plan.Filter is not MatchFilter.Empty)
-        {
-            SqlContractVerifier.Verify(Emitter.Emit(plan, shape, queryShape: options.NormalizedQueryShape), plan, shape);
-        }
-
         int start = Executor.Statements.Count;
         do
         {
-            var result = await Service.SearchAsync(options, CancellationToken.None);
-            if (changeResult != null)
-            {
-                await changeResult(result);
-            }
+            var result = await search(options);
 
             var page = matches.Skip(ids.Count).Take(options.MaxItemCount).ToArray();
             var actual = result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Match).ToArray();
@@ -177,7 +169,7 @@ internal sealed class SearchVerification
             ids.AddRange(actual.Select(e => e.Resource.ResourceSurrogateId));
             Assert.Equal(ids.Count < matches.Length, result.ContinuationToken != null);
             Assert.True(actual.Length > 0 || result.ContinuationToken == null);
-            await CheckIncludesAsync(options, page, result);
+            await CheckIncludesAsync(options, page, result, search);
             options.ContinuationToken = result.ContinuationToken;
         }
         while (options.ContinuationToken != null);
@@ -185,7 +177,7 @@ internal sealed class SearchVerification
         Assert.Distinct(ids);
         Assert.Equal(matches.Select(r => r.Sid), ids);
         options.CountOnly = true;
-        var count = await Service.SearchAsync(options, CancellationToken.None);
+        var count = await search(options);
         Assert.Equal(matches.Length, count.TotalCount);
         if (plan.Filter is MatchFilter.Empty && plan.Page.Phase == SortPhase.None)
         {
@@ -195,24 +187,28 @@ internal sealed class SearchVerification
         return ids.ToArray();
     }
 
-    private async Task CheckIncludesAsync(SearchOptions options, FhirFixture[] page, SearchResult result)
+    private async Task CheckIncludesAsync(SearchOptions options, FhirFixture[] page, SearchResult result, Func<SearchOptions, Task<SearchResult>> search)
     {
-        var expected = Oracle.Includes(options, page).Select(r => r.Sid).ToArray();
+        var expected = Oracle.PageIncludes(options, page).Select(r => r.Sid).ToArray();
         var included = result.Results.Where(e => e.SearchEntryMode == SearchEntryMode.Include).Select(e => e.Resource.ResourceSurrogateId).ToList();
-        Assert.True(included.Count <= options.IncludeCount);
+        if (!options.ContainsIterativeInclude || !options.IncludesOperationSupported)
+        {
+            Assert.True(included.Count <= options.IncludeCount);
+        }
+
         var replay = options.Clone();
         replay.IncludesContinuationToken = result.IncludesContinuationToken;
         if (replay.IsIncludesOperation)
         {
             replay.CountOnly = true;
-            var count = await Service.SearchAsync(replay, CancellationToken.None);
+            var count = await search(replay);
             Assert.Equal(Oracle.Includes(options, Oracle.Matches(options)).Length, count.TotalCount);
             replay.CountOnly = false;
         }
 
         while (replay.IsIncludesOperation)
         {
-            var next = await Service.SearchAsync(replay, CancellationToken.None);
+            var next = await search(replay);
             Assert.InRange(next.Results.Count(), 1, options.IncludeCount);
             Assert.All(next.Results, entry => Assert.Equal(SearchEntryMode.Include, entry.SearchEntryMode));
             included.AddRange(next.Results.Select(e => e.Resource.ResourceSurrogateId));
@@ -220,6 +216,12 @@ internal sealed class SearchVerification
             replay.IncludesContinuationToken = next.IncludesContinuationToken;
         }
 
-        Assert.Equal(expected, included);
+        if (!expected.SequenceEqual(included))
+        {
+            throw new IncludeMismatchException(expected, included);
+        }
     }
+
+    internal sealed class IncludeMismatchException(IEnumerable<long> expected, IEnumerable<long> actual)
+        : Xunit.Sdk.XunitException($"Expected includes [{string.Join(", ", expected)}], got [{string.Join(", ", actual)}].");
 }

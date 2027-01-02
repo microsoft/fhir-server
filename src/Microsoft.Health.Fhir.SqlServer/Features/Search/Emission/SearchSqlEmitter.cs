@@ -125,7 +125,7 @@ internal sealed class SearchSqlEmitter(ISqlServerFhirModel model, SchemaInformat
             _retained = sql.Clear();
         }
 
-        return new(batch, ImmutableCollectionsMarshal.AsImmutableArray(bound), hash, result, SearchParamIds: Sorted(parameters.SearchParamIds));
+        return new(batch, ImmutableCollectionsMarshal.AsImmutableArray(bound), hash, result, SearchParamIds: Sorted(parameters.SearchParamIds), Plan: plan);
     }
 
     /// <summary>Reads the text with everything from <paramref name="tail"/> moved to <paramref name="position"/>.</summary>

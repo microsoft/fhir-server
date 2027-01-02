@@ -30,7 +30,7 @@ internal sealed class CompartmentAuthEmitter(ISqlServerFhirModel model, HashingS
         if (!membership.MembershipRules.IsDefaultOrEmpty)
         {
             var rules = membership.MembershipRules.Where(rule => !rule.SearchParameterUrls.IsDefaultOrEmpty)
-                .Select(rule => $"(m.ResourceTypeId = {model.GetResourceTypeId(rule.ResourceType)} AND m.SearchParamId IN ({string.Join(", ", rule.SearchParameterUrls.Select(model.GetSearchParamId))}))")
+                .Select(rule => $"(m.ResourceTypeId = {model.GetResourceTypeId(rule.ResourceType)} AND m.SearchParamId IN ({string.Join(", ", rule.SearchParameterUrls.Select(SearchParamId))}))")
                 .ToArray();
             if (rules.Length != 0)
             {
@@ -47,7 +47,7 @@ internal sealed class CompartmentAuthEmitter(ISqlServerFhirModel model, HashingS
                     continue;
                 }
 
-                var id = model.GetSearchParamId(new Uri(rule.ReferenceSearchParameterUrl));
+                var id = SearchParamId(new Uri(rule.ReferenceSearchParameterUrl));
                 var probe = $"{reference} AND m.SearchParamId = {id}";
                 var condition = rule.Visibility == SmartCompartmentConditionalVisibility.HasNoReference
                     ? $"NOT EXISTS ({probe})"
@@ -58,4 +58,7 @@ internal sealed class CompartmentAuthEmitter(ISqlServerFhirModel model, HashingS
 
         return "(" + string.Join(" OR ", alternatives) + ")";
     }
+
+    private object SearchParamId(Uri url) =>
+        parameters.AddParameter(VLatest.SearchParam.SearchParamId, model.GetSearchParamId(url), true);
 }

@@ -8,8 +8,10 @@ using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
+using Microsoft.Health.Fhir.ValueSets;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 
@@ -19,6 +21,13 @@ internal sealed class SearchStatisticsCollector(ISqlServerFhirModel model)
     {
         var result = new HashSet<SearchStatisticKey>();
         Visit(plan.Filter, plan.Scope.Types.Ids, plan.Scope.SurrogateIds != default, result);
+        if (plan.Page is { Phase: SortPhase.Valued, Order: OrderSpec.SearchValue sort } && plan.Projection != Projection.Count)
+        {
+            SearchParamTableExpressionQueryGenerator generator = sort.Parameter.Type == SearchParamType.Date
+                ? DateTimeQueryGenerator.Instance : StringQueryGenerator.Instance;
+            AddProbe(new(generator, model.GetSearchParamId(sort.Parameter.Url), []), plan.Scope.Types.Ids, false, result);
+        }
+
         return result;
     }
 

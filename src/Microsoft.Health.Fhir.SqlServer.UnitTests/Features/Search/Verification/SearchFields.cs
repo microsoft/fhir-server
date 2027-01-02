@@ -25,7 +25,9 @@ internal static class SearchFields
     internal static readonly SearchParameterInfo Number = Field("value-number", SearchParamType.Number);
     internal static readonly SearchParameterInfo Quantity = Field("value-quantity", SearchParamType.Quantity);
     internal static readonly SearchParameterInfo UriField = Field("url", SearchParamType.Uri);
-    private static readonly SearchParameterInfo[] Fields = [Code, Gender, Name, Date, Subject, Encounter, Number, Quantity, UriField, ResourceType, LastUpdated];
+    internal static readonly SearchParameterInfo Performer = Field("performer", SearchParamType.Reference, FhirFixture.Patient);
+    internal static readonly SearchParameterInfo DerivedFrom = Field("derived-from", SearchParamType.Reference, FhirFixture.Observation);
+    private static readonly SearchParameterInfo[] Fields = [Code, Gender, Name, Date, Subject, Encounter, Number, Quantity, UriField, ResourceType, LastUpdated, Performer, DerivedFrom];
 
     internal static short Id(Uri uri) => checked((short)(10 + Array.IndexOf(Fields, Fields.Single(p => p.Url == uri))));
 
@@ -42,6 +44,15 @@ internal static class SearchFields
 
     internal static ChainedExpression Chain(Expression target, bool reversed = false) =>
         new(["Observation"], Subject, ["Patient"], reversed, target);
+
+    internal static SearchOptions SortedReplay(SortOrder direction)
+    {
+        var options = Request(Expression.And(OfType("Patient"), Include(true)), 2);
+        options.Sort = [(Name, direction)];
+        options.IncludeCount = 1;
+        options.IncludesOperationSupported = true;
+        return options;
+    }
 
     internal static SearchOptions Request(Expression expression, int size = 3) => new()
     {

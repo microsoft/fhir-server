@@ -28,7 +28,7 @@ internal sealed record SearchCompilationInput(
     internal static OrderAndPage CreatePage(OrderSpec order, ContinuationToken token, SortPhase phase, int pageSize, bool lookahead)
     {
         PageCursor cursor = null;
-        if (token != null && token.SortValue != SqlSearchConstants.SortSentinelValueForCt && phase == SortPhasePlanner.Remaining(order, token)[0])
+        if (token != null && !SortPhasePlanner.IsSentinel(token) && phase == SortPhasePlanner.Remaining(order, token)[0])
         {
             cursor = new(token.ResourceSurrogateId, token.ResourceTypeId, null);
             if (phase == SortPhase.Valued && order is OrderSpec.SearchValue sort)

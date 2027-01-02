@@ -52,9 +52,9 @@ internal sealed class SearchPlanner(
         }
 
         if (input.Projection != Projection.Count && input.IncludeMode != IncludeMode.OperationCount &&
-            input.Page.Order is OrderSpec.SearchValue sort && input.Page.Phase != SortPhase.None)
+            input.Page is { Order: OrderSpec.SearchValue sort, Phase: SortPhase.Missing })
         {
-            filters.Add(lowering.Lower(new MissingSearchParameterExpression(sort.Parameter, input.Page.Phase == SortPhase.Missing)));
+            filters.Add(lowering.Lower(new MissingSearchParameterExpression(sort.Parameter, true)));
         }
 
         var (scope, match) = ExtractScope(input, And(filters));
@@ -105,6 +105,16 @@ internal sealed class SearchPlanner(
         List<MatchFilter> remainder = [];
         foreach (var term in Conjuncts(in filter))
         {
+            // The Sorted join supplies the existence test. A conflicting :missing rules out the phase.
+            if (term is MatchFilter.TableNotExists { Probe.Arms.Count: 0 } absent &&
+                input.Page is { Order: OrderSpec.SearchValue sort, Phase: SortPhase.Valued } &&
+                input.Projection != Projection.Count && input.IncludeMode != IncludeMode.OperationCount &&
+                absent.Probe.SearchParamId == model.GetSearchParamId(sort.Parameter.Url))
+            {
+                remainder.Add(Empty);
+                continue;
+            }
+
             if (term is MatchFilter.ResourcePredicate { Predicate: { Negated: false, Expression: SearchParameterExpression scalar } })
             {
                 if (TryInterval(scalar, out var interval))

@@ -6,6 +6,7 @@
 using System.Collections.Immutable;
 using System.Data;
 using Microsoft.Data.SqlClient;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 
@@ -16,4 +17,5 @@ internal sealed record SearchStatement(
     string ShapeHash,
     ResultShape Result,
     CommandType CommandType = CommandType.Text,
-    ImmutableArray<short> SearchParamIds = default);
+    ImmutableArray<short> SearchParamIds = default,
+    SqlSearchPlan Plan = null);

@@ -28,7 +28,7 @@ internal sealed class PageEmitter(StringBuilder sql, ISqlServerFhirModel model, 
         var ordering = Ordering(page);
         bool valued = page.Phase == SortPhase.Valued;
         var columns = valued ? ColumnSet.Key | ColumnSet.SortValue : ColumnSet.Key;
-        var shape = new RowShape(columns, valued && hasMinMax ? WriterKey : IndexKey, ordering, StatementId.Page, AuthDomain.Matches);
+        var shape = new RowShape(columns, valued && hasMinMax ? WriterKey : IndexKey, ordering);
         if (valued)
         {
             var sort = (OrderSpec.SearchValue)page.Order;
@@ -39,7 +39,8 @@ internal sealed class PageEmitter(StringBuilder sql, ISqlServerFhirModel model, 
             var value = hasMinMax ? column : ascending ? $"MIN({column})" : $"MAX({column})";
             sql.Append("Sorted AS (");
             var close = KeySetEmitter.OpenUnique(sql, shape);
-            sql.Append($"SELECT m.T1, m.Sid1, {value} AS SortValue FROM Matched m JOIN {table} s ON s.ResourceTypeId = m.T1 AND s.ResourceSurrogateId = m.Sid1 WHERE s.SearchParamId = {model.GetSearchParamId(sort.Parameter.Url)}");
+            var id = parameters.AddParameter(VLatest.SearchParam.SearchParamId, model.GetSearchParamId(sort.Parameter.Url), true);
+            sql.Append($"SELECT m.T1, m.Sid1, {value} AS SortValue FROM Matched m JOIN {table} s ON s.ResourceTypeId = m.T1 AND s.ResourceSurrogateId = m.Sid1 WHERE s.SearchParamId = {id}");
             sql.Append(!hasMinMax ? " GROUP BY m.T1, m.Sid1" : ascending ? " AND s.IsMin = 1" : " AND s.IsMax = 1");
             sql.Append(close).Append("),\n");
         }

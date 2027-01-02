@@ -266,13 +266,7 @@ public class SmartCompartmentMembershipContextFactoryTests : IClassFixture<Model
     [Fact]
     public void GivenTheDeviceRestrictionCannotBeEnforced_WhenMembershipCreated_ThenDeviceAuthorizesNothing()
     {
-        // Fail-closed canary for the SQL include/revinclude path. When Device.patient is unavailable the
-        // "unassigned device" leg cannot be trusted, so GetConditionalCompartmentRules emits a Never rule.
-        // Never must be dropped from ConditionalRules (SqlQueryGenerator would otherwise treat any
-        // non-HasNoReference visibility as EXISTS and authorize every Device with a patient index row)
-        // while still being counted when subtracting conditionally visible types from the shared types.
-        // Dropping the rule outright instead would put Device back in SharedResourceTypes — universally
-        // visible, the opposite of fail closed.
+        // A Never rule excludes Device from shared types even though it grants no conditional access.
         SqlCompartmentSearchRewriter compartmentRewriter = CreateCompartmentRewriter(
             "DiagnosticReport",
             ["subject"],

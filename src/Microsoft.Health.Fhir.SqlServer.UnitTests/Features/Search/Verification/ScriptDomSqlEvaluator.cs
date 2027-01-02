@@ -71,6 +71,11 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
 
     private List<Row> Query(QueryExpression query, Binding outer)
     {
+        if (query.OffsetClause != null)
+        {
+            throw Unsupported(query.OffsetClause);
+        }
+
         if (query is BinaryQueryExpression { BinaryQueryExpressionType: BinaryQueryExpressionType.Union, All: true } union)
         {
             var left = Query(union.FirstQueryExpression, outer);
@@ -87,6 +92,11 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
         if (query is not QuerySpecification select)
         {
             throw Unsupported(query);
+        }
+
+        if (select.HavingClause != null)
+        {
+            throw Unsupported(select.HavingClause);
         }
 
         var input = Source(select.FromClause.TableReferences.Single(), outer)
@@ -193,7 +203,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
             QueryDerivedTable derived => (derived.Alias.Value, Query(derived.QueryExpression, outer)),
             _ => throw Unsupported(source),
         };
-        return rows.Select(row => new Binding(alias, row, outer));
+        return rows.Select(row => new Binding(alias, row, outer, outer));
     }
 
     private object Value(ScalarExpression expression, Binding row) => expression switch
@@ -213,7 +223,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
         FunctionCall { FunctionName.Value: "ROW_NUMBER" } => row.Ordinal,
         FunctionCall { FunctionName.Value: "LEN" } len => ((string)Value(len.Parameters.Single(), row))?.TrimEnd(' ').Length,
         BinaryExpression { BinaryExpressionType: BinaryExpressionType.Add } add =>
-            Value(add.FirstExpression, row) is string a && Value(add.SecondExpression, row) is string b ? a + b : null,
+            Value(add.FirstExpression, row) is string a && Value(add.SecondExpression, row) is string b ? a + b : throw Unsupported(add),
         FunctionCall { FunctionName.Value: "COUNT_BIG", OverClause: not null } => (long)row.Count,
         FunctionCall { FunctionName.Value: "MAX" or "MIN" } aggregate => Aggregate(aggregate, row),
         SearchedCaseExpression cases => Value(cases.WhenClauses.FirstOrDefault(c => Test(c.WhenExpression, row) == true)?.ThenExpression ?? cases.ElseExpression, row),
@@ -236,7 +246,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
         BooleanIsNullExpression check => (Value(check.Expression, row) == null) != check.IsNot,
         ExistsPredicate exists => Query(exists.Subquery.QueryExpression, row).Count != 0,
         BooleanComparisonExpression comparison => ComparePredicate(comparison, row),
-        InPredicate list => In(list, row),
+        InPredicate { Subquery: null } list => In(list, row),
         LikePredicate like => Like(like, row),
         _ => throw Unsupported(predicate),
     };
@@ -282,7 +292,8 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
         bool? found = false;
         foreach (var value in list.Values.Select(v => Value(v, row)))
         {
-            found |= item == null || value == null ? (bool?)null : Compare(item, value) == 0;
+            found |= item == null || value == null ? (bool?)null :
+                item is string text && CaseSensitive(list.Expression) ? text == (string)value : Compare(item, value) == 0;
         }
 
         return list.NotDefined ? !found : found;
@@ -303,6 +314,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
             {
                 '%' => ".*",
                 '_' => ".",
+                '[' => throw Unsupported(like),
                 _ => Regex.Escape(pattern[i].ToString()),
             });
         }
@@ -319,7 +331,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
     private static bool CaseSensitive(ScalarExpression expression) =>
         (expression as PrimaryExpression)?.Collation?.Value.Contains("_CS_", StringComparison.Ordinal) == true ||
         (expression as PrimaryExpression)?.Collation?.Value.Contains("_BIN", StringComparison.Ordinal) == true ||
-        (expression is ColumnReferenceExpression column && Name(column) is "Code" or "ResourceId" or "ReferenceResourceId" or "Uri");
+        (expression is ColumnReferenceExpression column && Name(column) is "Code" or "CodeOverflow" or "Code1" or "Code2" or "ResourceId" or "ReferenceResourceId" or "Uri");
 
     private static int Compare(object left, object right) => (left, right) switch
     {
@@ -334,7 +346,7 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
         _ => Convert.ToDecimal(left, CultureInfo.InvariantCulture).CompareTo(Convert.ToDecimal(right, CultureInfo.InvariantCulture)),
     };
 
-    private sealed record Binding(string Alias, Row Fields, Binding Parent)
+    private sealed record Binding(string Alias, Row Fields, Binding Parent, Binding Outer)
     {
         internal long Ordinal { get; set; }
 
@@ -354,6 +366,17 @@ internal sealed class ScriptDomSqlEvaluator(IReadOnlyDictionary<string, List<Row
 
                 if (scope.Fields.TryGetValue(Name(column), out var value))
                 {
+                    if (parts.Count == 1)
+                    {
+                        for (var other = scope.Parent; !ReferenceEquals(other, scope.Outer); other = other.Parent)
+                        {
+                            if (other.Fields.ContainsKey(Name(column)))
+                            {
+                                throw new NotSupportedException($"Ambiguous column {Name(column)}.");
+                            }
+                        }
+                    }
+
                     return value;
                 }
             }

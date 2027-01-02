@@ -19,6 +19,7 @@ using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
 using Microsoft.Health.Test.Utilities;
@@ -63,9 +64,12 @@ public class SqlSearchDifferentialOracleTests : IClassFixture<SqlSearchDifferent
     }
 
     /// <summary>Exercises the production parser, index writer, SQL engine, continuation tokens and scope expansion.</summary>
-    [Fact]
-    public async Task GivenIndexedGraph_WhenSearching_ThenEveryPageMatchesTheReferencePredicates()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenIndexedGraph_WhenSearching_ThenEveryPageMatchesTheReferencePredicates(bool keyJoin)
     {
+        ForceShape(keyJoin);
         string prefix = Guid.NewGuid().ToString("N");
         Patient[] patients =
         [
@@ -101,6 +105,7 @@ public class SqlSearchDifferentialOracleTests : IClassFixture<SqlSearchDifferent
         await CheckAsync(patients, p => p.Gender != AdministrativeGender.Male, [Tuple.Create("gender:not", "male")]);
         await CheckAsync(patients, p => !p.Gender.HasValue, [Tuple.Create("gender:missing", "true")]);
         await CheckAsync(observations, o => Subject(o).Gender == AdministrativeGender.Female, [Tuple.Create("subject:Patient.gender", "female")]);
+        await CheckAsync(observations, o => IsRed(o) && o.Status == ObservationStatus.Final, [Tuple.Create("code", "urn:differential|red"), Tuple.Create("status", "final")]);
         await CheckAsync(observations, o => Subject(o).Gender != AdministrativeGender.Male, [Tuple.Create("subject:Patient.gender:not", "male")]);
         await CheckAsync(patients, p => observations.Any(o => Subject(o) == p && IsRed(o)), [Tuple.Create("_has:Observation:subject:code", "red")]);
         await CheckAsync(patients.OrderByDescending(p => p.BirthDate, StringComparer.Ordinal).ToArray(), _ => true, [Tuple.Create("_sort", "-birthdate")]);
@@ -135,9 +140,12 @@ public class SqlSearchDifferentialOracleTests : IClassFixture<SqlSearchDifferent
     }
 
     /// <summary>The marker occupies a physical row but never a page slot, even for an IDs-only history query.</summary>
-    [Fact]
-    public async Task GivenHardDeleteMarker_WhenPagingVersions_ThenOnlyVisibleVersionsAreCounted()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenHardDeleteMarker_WhenPagingVersions_ThenOnlyVisibleVersionsAreCounted(bool keyJoin)
     {
+        ForceShape(keyJoin);
         string prefix = Guid.NewGuid().ToString("N");
         var erased = new Observation { Id = prefix + "gone", Status = ObservationStatus.Final, Code = new CodeableConcept("urn:differential", "erased") };
         var kept = new Observation { Id = prefix + "kept", Status = ObservationStatus.Final, Code = new CodeableConcept("urn:differential", "kept") };
@@ -171,6 +179,9 @@ public class SqlSearchDifferentialOracleTests : IClassFixture<SqlSearchDifferent
         Assert.True(tombstone.IsDeleted);
         Assert.Null(last.ContinuationToken);
     }
+
+    private void ForceShape(bool keyJoin) =>
+        ((SqlServerFhirStorageTestsFixture)_fixture.Service).SearchStatementExecutor.ForcedShape = keyJoin ? PhysicalShape.KeyJoin : PhysicalShape.SemiJoin;
 
     private static Tuple<string, string> Ids(IEnumerable<Resource> resources) => Tuple.Create("_id", string.Join(",", resources.Select(r => r.Id)));
 
