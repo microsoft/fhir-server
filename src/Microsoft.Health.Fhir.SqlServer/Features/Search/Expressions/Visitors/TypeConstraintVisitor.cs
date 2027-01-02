@@ -14,9 +14,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
     /// Looks for _type parameters (single values, OR-ed values, or IN lists) to determine the set of ResourceTypeIds allowed in an expression.
-    /// Assumes that <see cref="ResourceColumnPredicatePushdownRewriter"/> has not run yet on the expression.
     /// </summary>
-    internal class TypeConstraintVisitor : DefaultSqlExpressionVisitor<(BitArray allowedTypes, ISqlServerFhirModel model), short?>
+    internal class TypeConstraintVisitor : DefaultExpressionVisitor<(BitArray allowedTypes, ISqlServerFhirModel model), short?>
     {
         private const short NoTypes = -1;
 
@@ -49,14 +48,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             }
 
             return null;
-        }
-
-        public override short? VisitSqlRoot(SqlRootExpression expression, (BitArray allowedTypes, ISqlServerFhirModel model) context)
-        {
-            EnsureArg.IsNotNull(context.allowedTypes, nameof(context.allowedTypes));
-            EnsureArg.IsNotNull(context.model, nameof(context.model));
-
-            return HandleAndedExpressions(expression.ResourceTableExpressions, context);
         }
 
         public override short? VisitMultiary(MultiaryExpression expression, (BitArray allowedTypes, ISqlServerFhirModel model) context)
@@ -100,13 +91,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             if (context.allowedTypes == null)
             {
                 // Nested within an OR, a child can only report a single type.
-                return expression.Values.Count == 1 ? context.model.GetResourceTypeId(expression.Values[0].ToString()) : null;
+                if (expression.Values.Count != 1)
+                {
+                    return null;
+                }
+
+                return context.model.TryGetResourceTypeId(expression.Values[0].ToString(), out short singleTypeId) ? singleTypeId : NoTypes;
             }
 
             var inArray = new BitArray(context.model.ResourceTypeIdRange.highestId + 1, false);
             foreach (T value in expression.Values)
             {
-                inArray[context.model.GetResourceTypeId(value.ToString())] = true;
+                if (context.model.TryGetResourceTypeId(value.ToString(), out short resourceTypeId))
+                {
+                    inArray[resourceTypeId] = true;
+                }
             }
 
             return IntersectAllowedTypes(context.allowedTypes, inArray);
@@ -149,7 +148,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         {
             EnsureArg.IsNotNull(context.model, nameof(context.model));
 
-            short resourceTypeId = context.model.GetResourceTypeId(expression.Value);
+            if (!context.model.TryGetResourceTypeId(expression.Value, out short resourceTypeId))
+            {
+                context.allowedTypes?.SetAll(false);
+                return NoTypes;
+            }
 
             if (context.allowedTypes != null)
             {

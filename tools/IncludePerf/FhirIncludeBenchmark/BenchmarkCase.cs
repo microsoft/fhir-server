@@ -26,8 +26,8 @@ namespace Microsoft.Health.Internal.Fhir.IncludePerf.Benchmark
 
         /// <summary>
         /// A SMART v2 granular-scope token (for example <c>patient/Observation.rs?category=vital-signs</c>).
-        /// Granular scopes trigger the second, more expensive query shape in SqlQueryGenerator where the
-        /// scope-restricted set is regenerated inside a new WITH clause for the include CTEs.
+        /// Granular scopes trigger the more expensive query shape, where every included resource is checked
+        /// against the scope grants as well as the compartment.
         /// </summary>
         SmartPatientV2,
     }

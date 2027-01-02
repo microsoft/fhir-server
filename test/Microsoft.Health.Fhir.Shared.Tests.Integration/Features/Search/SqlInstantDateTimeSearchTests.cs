@@ -34,18 +34,19 @@ using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
-using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Fhir.Tests.Integration.Features.Search;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
 using Microsoft.Health.SqlServer;
 using Microsoft.Health.SqlServer.Configs;
-using Microsoft.Health.SqlServer.Features.Schema;
 using Microsoft.Health.SqlServer.Features.Storage;
 using Microsoft.Health.Test.Utilities;
 using NSubstitute;
@@ -185,8 +186,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
             {
                 Assert.DoesNotContain("UNION ALL", sql);
                 Assert.Single(
-                    _fixture.Rewrite(url, true, containment, scalar).SearchParamTableExpressions,
-                    t => t.QueryGenerator?.Table == SqlServer.Features.Schema.Model.VLatest.DateTimeSearchParam);
+                    MatchFilterFactory.Conjuncts(_fixture.Plan(url, true, containment, scalar).Filter).ToArray().OfType<MatchFilter.TableExists>(),
+                    probe => probe.Probe.Generator.Table == SqlServer.Features.Schema.Model.VLatest.DateTimeSearchParam);
             }
         }
 
@@ -220,11 +221,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
 
             Assert.Contains("StartDateTime", rewritten.CommandText);
             Assert.DoesNotContain("EndDateTime", rewritten.CommandText);
-            Assert.Equal(
-                original.Parameters.Cast<SqlParameter>().Select(p => p.Value).OrderBy(v => v.ToString()),
-                rewritten.Parameters.Cast<SqlParameter>().Select(p => p.Value).OrderBy(v => v.ToString()));
 
-            Expression expected = SqlServerSearchService.ApplyDateEqualitySemantics(_fixture.Parse(url), containment, scalar);
+            // A period can be bounded by its start, which adds a derived value. An instant has no period to bound.
+            Assert.Subset(
+                original.Parameters.Cast<SqlParameter>().Select(p => p.Value).ToHashSet(),
+                rewritten.Parameters.Cast<SqlParameter>().Select(p => p.Value).ToHashSet());
+
+            Expression expected = SearchPlanner.ApplyDateEqualitySemantics(_fixture.Parse(url), containment, scalar);
             Assert.Equal(
                 DateComparisons(expected).OrderBy(pair => pair.Operator).ThenBy(pair => pair.Value),
                 Regex.Matches(rewritten.CommandText, @"\bStartDateTime\s*(>=|<=|<>|=|>|<)\s*(@\w+)")
@@ -295,7 +298,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
             using var clock = Mock.Property(() => ClockResolver.TimeProvider, new FakeTimeProvider(InstantSearchFixture.FrozenNow));
             foreach (bool containment in new[] { false, true })
             {
-                Expression original = SqlServerSearchService.ApplyDateEqualitySemantics(
+                Expression original = SearchPlanner.ApplyDateEqualitySemantics(
                     _fixture.Parse($"Slot?start={prefix}2026-10-01"), containment, false);
                 Expression rewritten = original.AcceptVisitor(new InstantDateTimeRewriter());
                 string[] expected = expectedIds.Split(',').Order().ToArray();
@@ -352,7 +355,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     StartDateTime datetime2(7), EndDateTime datetime2(7), IsLongerThanADay bit, IsMin bit, IsMax bit);
                 CREATE TABLE #ReferenceSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
-                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), IsHistory bit);
+                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), BaseUri varchar(128) NULL);
                 """;
             await seed.ExecuteNonQueryAsync();
             long sid = 100;
@@ -380,11 +383,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     VALUES (@scheduleType, 900, 'schedule', 0, 0), (@scheduleType, 901, 'other-schedule', 0, 0);
                 INSERT INTO #ReferenceSearchParam
-                    SELECT @slotType, ResourceSurrogateId, @scheduleParam, @scheduleType, 'schedule', 0
+                    SELECT @slotType, ResourceSurrogateId, @scheduleParam, @scheduleType, 'schedule', NULL
                     FROM #Resource WHERE ResourceTypeId = @slotType;
                 INSERT INTO #ReferenceSearchParam
-                    VALUES (@scheduleType, 900, @actorParam, @locationType, 'example', 0),
-                           (@scheduleType, 901, @actorParam, @locationType, 'different', 0);
+                    VALUES (@scheduleType, 900, @actorParam, @locationType, 'example', NULL),
+                           (@scheduleType, 901, @actorParam, @locationType, 'different', NULL);
                 """;
             references.Parameters.AddWithValue("@slotType", _fixture.Model.GetResourceTypeId("Slot"));
             references.Parameters.AddWithValue("@scheduleType", _fixture.Model.GetResourceTypeId("Schedule"));
@@ -483,8 +486,6 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
             };
 
             private readonly ExpressionParser _parser;
-            private readonly SearchParamTableExpressionQueryGeneratorFactory _factory = new(new SearchParameterToSearchValueTypeMap());
-            private readonly SchemaInformation _schema = new(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max };
             private readonly bool _classificationEnabled;
 
             public InstantSearchFixture()
@@ -547,6 +548,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     });
                 }
 
+                Model.ResourceTypeIdRange.Returns(((short)1, (short)(typeId - 1)));
                 short parameterId = 1;
                 foreach (SearchParameterInfo parameter in Definitions.AllSearchParameters)
                 {
@@ -566,74 +568,37 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                 return Expression.And(query.SelectMany(pair => pair.Value.Select(value => _parser.Parse(resourceTypes, pair.Key, value))).ToArray());
             }
 
-            internal SqlRootExpression Rewrite(string url, bool instant, bool containment = false, bool scalar = false)
+            internal SqlSearchPlan Plan(string url, bool instant, bool containment = false, bool scalar = false)
             {
                 string[] resources = GetResourceTypes(url);
                 Expression expression = Expression.And(
                     Parse(url),
                     _parser.Parse(resources, "_type", string.Join(',', resources)));
-                var configuration = new FhirSqlServerConfiguration
-                {
-                    EnableInstantDateTimeRewriter = instant,
-                    EnableFhirDateContainment = containment,
-                    EnableScalarTemporalEqualityRewriter = scalar,
-                };
-                var compartment = new SqlCompartmentSearchRewriter(
-                    new Lazy<ICompartmentDefinitionManager>(() => Substitute.For<ICompartmentDefinitionManager>()),
-                    new Lazy<ISearchParameterDefinitionManager>(() => Definitions));
-                var service = new SqlServerSearchService(
-                    Substitute.For<ISearchOptionsFactory>(),
-                    Substitute.For<IFhirDataStore>(),
-                    Model,
-                    new SqlRootExpressionRewriter(_factory),
-                    new InstantDateTimeRewriter(),
-                    new ChainFlatteningRewriter(_factory),
-                    new SortRewriter(_factory),
-                    new PartitionEliminationRewriter(Model, _schema, () => Definitions),
-                    compartment,
-                    new SmartCompartmentSearchRewriter(compartment, new Lazy<ISearchParameterDefinitionManager>(() => Definitions), Options.Create(new CoreFeatureConfiguration())),
-                    _factory,
-                    Substitute.For<ISqlRetryService>(),
-                    Options.Create(new SqlServerDataStoreConfiguration()),
-                    configuration,
-                    _schema,
-                    new FhirRequestContextAccessor(),
-                    Substitute.For<ICompressedRawResourceConverter>(),
-                    Substitute.For<ISqlQueryHashCalculator>(),
-                    Substitute.For<IQueryPlanReuseChecker>(),
-                    Options.Create(new CoreFeatureConfiguration { EnableSearchParameterTemporalClassification = _classificationEnabled }),
-                    NullLogger<SqlServerSearchService>.Instance);
-                var method = typeof(SqlServerSearchService).GetMethod("CreateDefaultSearchExpression", BindingFlags.Instance | BindingFlags.NonPublic);
-                return (SqlRootExpression)method.Invoke(service, new object[] { expression, new SqlSearchOptions(CreateOptions()) });
+                var input = new SearchCompilationInput(
+                    ResourceVersionType.Latest,
+                    new OrderAndPage(new OrderSpec.Surrogate(Core.Features.Search.SortOrder.Ascending), SortPhase.None, null, 100, true),
+                    Projection.KeysAndResource,
+                    IncludeMode.None,
+                    0,
+                    null,
+                    EnableFhirDateContainment: containment,
+                    EnableScalarTemporalEquality: scalar,
+                    EnableInstantDateTime: instant);
+                return SqlSearchCompiler.CreatePlanner(Model, Definitions).Plan(input, expression);
             }
 
+            // The statement tag names the plan shape, which the tests compare through the SQL itself.
             internal SqlCommand Generate(string url, bool instant, bool containment = false, bool scalar = false)
             {
-                SqlRootExpression expression = Rewrite(url, instant, containment, scalar);
-                var command = new SqlCommand();
-                var builder = new IndentedStringBuilder(new StringBuilder());
-                var generator = new SqlQueryGenerator(
-                    builder,
-                    new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters)),
-                    Model,
-                    _schema,
-                    _factory,
-                    false,
-                    false);
-                generator.VisitSqlRoot(expression, CreateOptions());
-                SqlCommandSimplifier.RemoveRedundantParameters(builder, command.Parameters, NullLogger.Instance);
-                command.CommandText = builder.ToString();
+                SearchStatement statement = SqlSearchCompiler.Emit(Model, Plan(url, instant, containment, scalar));
+                var command = new SqlCommand(Regex.Replace(statement.Text, @"/\* plan=[0-9A-F]{64} stmt=\w+ \*/ ?", string.Empty));
+                foreach (SqlParameter parameter in statement.Parameters)
+                {
+                    command.Parameters.Add(((ICloneable)parameter).Clone());
+                }
+
                 return command;
             }
-
-            private static SearchOptions CreateOptions() => new()
-            {
-                Sort = new[] { (new SearchParameterInfo("_lastUpdated", "_lastUpdated"), Core.Features.Search.SortOrder.Ascending) },
-                SearchParameters = Array.Empty<SearchParameterInfo>(),
-                UnsupportedSearchParams = Array.Empty<Tuple<string, string>>(),
-                MaxItemCount = 100,
-                ResourceVersionTypes = ResourceVersionType.Latest,
-            };
 
             private static string[] GetResourceTypes(string url)
             {

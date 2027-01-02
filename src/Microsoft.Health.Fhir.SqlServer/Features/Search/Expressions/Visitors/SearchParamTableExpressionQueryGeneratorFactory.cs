@@ -16,9 +16,9 @@ using Microsoft.Health.Fhir.ValueSets;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
-    /// Returns the <see cref="SearchParamTableExpressionQueryGenerator"/> for an expression.
+    /// Selects the index table for a normalized search parameter. Token fields can use different tables.
     /// </summary>
-    internal class SearchParamTableExpressionQueryGeneratorFactory : IExpressionVisitorWithInitialContext<object, SearchParamTableExpressionQueryGenerator>
+    internal sealed class SearchParamTableExpressionQueryGeneratorFactory : DefaultExpressionVisitor<object, SearchParamTableExpressionQueryGenerator>
     {
         private readonly SearchParameterToSearchValueTypeMap _searchParameterToSearchValueTypeMap;
         private readonly ConcurrentDictionary<Uri, SearchParamTableExpressionQueryGenerator> _cache = new ConcurrentDictionary<Uri, SearchParamTableExpressionQueryGenerator>();
@@ -27,18 +27,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         {
             EnsureArg.IsNotNull(searchParameterToSearchValueTypeMap, nameof(searchParameterToSearchValueTypeMap));
             _searchParameterToSearchValueTypeMap = searchParameterToSearchValueTypeMap;
-        }
-
-        public object InitialContext => null;
-
-        public SearchParamTableExpressionQueryGenerator VisitSearchParameter(SearchParameterExpression expression, object context)
-        {
-            return VisitSearchParameterExpressionBase(expression.Parameter, expression.Expression, context);
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitMissingSearchParameter(MissingSearchParameterExpression expression, object context)
-        {
-            return VisitSearchParameterExpressionBase(expression.Parameter, null, context);
         }
 
         public SearchParamTableExpressionQueryGenerator GetGenerator(SearchParameterInfo param)
@@ -98,20 +86,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             }
         }
 
-        private SearchParamTableExpressionQueryGenerator VisitSearchParameterExpressionBase(SearchParameterInfo searchParameterInfo, Expression childExpression, object context)
+        public override SearchParamTableExpressionQueryGenerator VisitSearchParameter(SearchParameterExpression expression, object context)
         {
+            var searchParameterInfo = expression.Parameter;
             if (searchParameterInfo.ColumnLocation().HasFlag(SearchParameterColumnLocation.ResourceTable))
             {
                 return null;
             }
 
-            if (childExpression != null)
+            if (searchParameterInfo.Type == SearchParamType.Token)
             {
-                if (searchParameterInfo.Type == SearchParamType.Token)
-                {
-                    // could be Token or TokenText
-                    return childExpression.AcceptVisitor(this, context);
-                }
+                return expression.Expression.AcceptVisitor(this, context);
             }
 
             if (!_cache.TryGetValue(searchParameterInfo.Url, out var generator))
@@ -123,22 +108,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return generator;
         }
 
-        public SearchParamTableExpressionQueryGenerator GetSearchParamTableExpressionQueryGenerator(SearchParameterInfo searchParameterInfo)
-        {
-            return VisitSearchParameterExpressionBase(searchParameterInfo, null, null);
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitBinary(BinaryExpression expression, object context)
+        public override SearchParamTableExpressionQueryGenerator VisitBinary(BinaryExpression expression, object context)
         {
             throw new InvalidOperationException("Not expecting a BinaryExpression under a Token search param.");
         }
 
-        public SearchParamTableExpressionQueryGenerator VisitChained(ChainedExpression expression, object context)
-        {
-            return ChainLinkQueryGenerator.Instance;
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitMissingField(MissingFieldExpression expression, object context)
+        public override SearchParamTableExpressionQueryGenerator VisitMissingField(MissingFieldExpression expression, object context)
         {
             return expression.FieldName switch
             {
@@ -147,22 +122,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             };
         }
 
-        public SearchParamTableExpressionQueryGenerator VisitNotExpression(NotExpression expression, object context)
-        {
-            return expression.Expression.AcceptVisitor(this, context);
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitMultiary(MultiaryExpression expression, object context)
-        {
-            return VisitExpressionsContainer(expression, context);
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitUnion(UnionExpression expression, object context)
-        {
-            return VisitExpressionsContainer(expression, context) ?? NotReferencedQueryGenerator.Instance;
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitString(StringExpression expression, object context)
+        public override SearchParamTableExpressionQueryGenerator VisitString(StringExpression expression, object context)
         {
             if (expression.FieldName == FieldName.TokenText)
             {
@@ -172,51 +132,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return TokenQueryGenerator.Instance;
         }
 
-        public SearchParamTableExpressionQueryGenerator VisitCompartment(CompartmentSearchExpression expression, object context)
-        {
-            return CompartmentQueryGenerator.Instance;
-        }
+        public override SearchParamTableExpressionQueryGenerator VisitMultiary(MultiaryExpression expression, object context) =>
+            FirstGenerator(expression, context);
 
-        public SearchParamTableExpressionQueryGenerator VisitSmartCompartment(SmartCompartmentSearchExpression expression, object context)
-        {
-            return CompartmentQueryGenerator.Instance;
-        }
+        public override SearchParamTableExpressionQueryGenerator VisitUnion(UnionExpression expression, object context) =>
+            FirstGenerator(expression, context);
 
-        public SearchParamTableExpressionQueryGenerator VisitInclude(IncludeExpression expression, object context)
+        private SearchParamTableExpressionQueryGenerator FirstGenerator(IExpressionsContainer expression, object context)
         {
-            return IncludeQueryGenerator.Instance;
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitSortParameter(SortExpression expression, object context)
-        {
-            return GetSearchParamTableExpressionQueryGenerator(expression.Parameter);
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitIn<T>(InExpression<T> expression, object context)
-        {
-            return InQueryGenerator.Instance;
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitNotReferenced(NotReferencedExpression expression, object context)
-        {
-            return NotReferencedQueryGenerator.Instance;
-        }
-
-        public SearchParamTableExpressionQueryGenerator VisitNotReferencing(NotReferencingExpression expression, object context)
-        {
-            // NotReferencedQueryGenerator's Table is dbo.Resource, which is what we want:
-            // the union CTE selects from Resource and filters with a NOT EXISTS anti-join.
-            return NotReferencedQueryGenerator.Instance;
-        }
-
-        private SearchParamTableExpressionQueryGenerator VisitExpressionsContainer(IExpressionsContainer expression, object context)
-        {
-            foreach (var childExpression in expression.Expressions)
+            for (int i = 0; i < expression.Expressions.Count; i++)
             {
-                var handler = childExpression.AcceptVisitor(this, context);
-                if (handler != null)
+                if (expression.Expressions[i].AcceptVisitor(this, context) is { } generator)
                 {
-                    return handler;
+                    return generator;
                 }
             }
 

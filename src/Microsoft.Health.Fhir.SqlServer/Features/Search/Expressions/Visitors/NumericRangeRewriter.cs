@@ -10,17 +10,27 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
     /// Rewrites expressions over Quantity and Number values to take ranges into account.
-    /// They will combine the results of the original expression with the results of the
-    /// expressions over the low and high fields where the entry is not a single value.
+    /// A comparison matches the single-value column or, for entries stored as a range, the low and high columns.
     /// </summary>
-    internal class NumericRangeRewriter : ConcatenationRewriter
+    internal class NumericRangeRewriter : ExpressionRewriterWithInitialContext<object>
     {
         internal static readonly NumericRangeRewriter Instance = new NumericRangeRewriter();
 
+        private static readonly Scout ComparesNumbers = new Scout();
+
         private NumericRangeRewriter()
-            : base(new Scout())
         {
         }
+
+        /// <summary>
+        /// Returns the predicate over the single-value column, followed by the predicate over the range columns when the predicate compares numbers.
+        /// </summary>
+        /// <param name="predicate">The search parameter predicate.</param>
+        /// <returns>The alternatives that together match the predicate.</returns>
+        internal SearchParameterExpression[] ExpandArms(SearchParameterExpression predicate) =>
+            predicate.AcceptVisitor(ComparesNumbers, null)
+                ? [predicate, (SearchParameterExpression)predicate.AcceptVisitor(this, null)]
+                : [predicate];
 
         public override Expression VisitBinary(BinaryExpression expression, object context)
         {
@@ -57,7 +67,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             }
         }
 
-        private class Scout : DefaultSqlExpressionVisitor<object, bool>
+        private class Scout : DefaultExpressionVisitor<object, bool>
         {
             internal Scout()
                 : base((accumulated, current) => accumulated || current)

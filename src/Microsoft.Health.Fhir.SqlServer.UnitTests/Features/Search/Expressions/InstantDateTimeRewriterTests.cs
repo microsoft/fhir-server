@@ -142,46 +142,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             Assert.Same(missing, result.Expressions[2]);
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void GivenChainTable_WhenRewritten_ThenAllTableAndChainMetadataIsPreserved(bool reversed)
-        {
-            var slot = Expression.SearchParameter(Parameter(), EndPredicate());
-            var schedule = Expression.SearchParameter(ScheduleDateParameter(), EndPredicate());
-            var reference = new SearchParameterInfo(
-                "schedule",
-                "schedule",
-                SearchParamType.Reference,
-                new Uri("http://hl7.org/fhir/SearchParameter/Slot-schedule"),
-                expression: "Slot.schedule");
-            var source = reversed ? schedule : slot;
-            var target = reversed ? slot : schedule;
-            var chain = new SqlChainLinkExpression(
-                new[] { "Slot" },
-                reference,
-                new[] { "Schedule" },
-                reversed,
-                source,
-                target);
-            var generator = target.AcceptVisitor(new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap()));
-            var table = new SearchParamTableExpression(generator, chain, SearchParamTableExpressionKind.Chain, 7);
-
-            var result = Assert.IsType<SearchParamTableExpression>(table.AcceptVisitor(_rewriter));
-
-            Assert.Same(generator, result.QueryGenerator);
-            Assert.Equal(table.Kind, result.Kind);
-            Assert.Equal(7, result.ChainLevel);
-            var resultChain = Assert.IsType<SqlChainLinkExpression>(result.Predicate);
-            Assert.Same(chain.ResourceTypes, resultChain.ResourceTypes);
-            Assert.Same(chain.TargetResourceTypes, resultChain.TargetResourceTypes);
-            Assert.Same(reference, resultChain.ReferenceSearchParameter);
-            Assert.Equal(reversed, resultChain.Reversed);
-            Assert.Same(schedule, reversed ? resultChain.ExpressionOnSource : resultChain.ExpressionOnTarget);
-            var slotPredicate = Assert.IsType<SearchParameterExpression>(reversed ? resultChain.ExpressionOnTarget : resultChain.ExpressionOnSource);
-            Assert.Equal(FieldName.DateTimeStart, Assert.IsType<BinaryExpression>(slotPredicate.Expression).FieldName);
-        }
-
         [Fact]
         public void GivenUnionBranches_WhenRewritten_ThenEachParameterNeedsItsOwnProof()
         {

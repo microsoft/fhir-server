@@ -39,8 +39,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search.Expressions
                 return expression;
             }
 
-            /*SortRewriter will return null expression if it finds _sort param same as one of filter params.
-             But in case of chained names we do need to keep it.*/
+            // Removing a predicate must not drop the chain that establishes the reference.
             if (visitedExpression == null)
             {
                 return new ChainedExpression(resourceTypes: expression.ResourceTypes, referenceSearchParameter: expression.ReferenceSearchParameter, targetResourceTypes: expression.TargetResourceTypes, reversed: expression.Reversed, expression: expression);

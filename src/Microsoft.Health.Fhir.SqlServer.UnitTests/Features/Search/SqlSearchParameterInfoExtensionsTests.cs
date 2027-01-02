@@ -26,7 +26,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [InlineData(SearchParameterNames.LastUpdated)]
         [InlineData(SqlSearchParameters.ResourceSurrogateIdParameterName)]
         [InlineData(SearchParameterNames.ResourceType)]
-        [InlineData(SqlSearchParameters.PrimaryKeyParameterName)]
         public void GivenSpecialParameter_WhenColumnLocation_ThenReturnsBothResourceAndSearchParamTable(string paramCode)
         {
             // Arrange

@@ -15,7 +15,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
     /// <summary>
     /// Turns predicates over _lastUpdated to be over ResourceSurrogateId
     /// </summary>
-    internal class LastUpdatedToResourceSurrogateIdRewriter : SqlExpressionRewriterWithInitialContext<object>
+    internal class LastUpdatedToResourceSurrogateIdRewriter : ExpressionRewriterWithInitialContext<object>
     {
         internal static readonly LastUpdatedToResourceSurrogateIdRewriter Instance = new LastUpdatedToResourceSurrogateIdRewriter();
 

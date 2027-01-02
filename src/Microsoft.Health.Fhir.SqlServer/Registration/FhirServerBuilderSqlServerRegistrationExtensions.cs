@@ -32,8 +32,10 @@ using Microsoft.Health.Fhir.SqlServer.Features.Operations;
 using Microsoft.Health.Fhir.SqlServer.Features.Operations.Import;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry;
 using Microsoft.Health.Fhir.SqlServer.Features.Watchdogs;
@@ -121,10 +123,6 @@ namespace Microsoft.Extensions.DependencyInjection
                 .AsSelf()
                 .AsImplementedInterfaces();
 
-            services.Add<SqlQueryHashCalculator>()
-                .Singleton()
-                .AsImplementedInterfaces();
-
             services.Add<SqlServerSearchService>()
                 .Scoped()
                 .AsSelf()
@@ -136,24 +134,25 @@ namespace Microsoft.Extensions.DependencyInjection
                 .Singleton()
                 .AsSelf();
 
-            services.Add<SqlRootExpressionRewriter>()
+            services.Add<SearchPlanner>()
                 .Singleton()
                 .AsSelf();
 
-            services.Add<InstantDateTimeRewriter>()
+            services.Add<SearchSqlEmitter>()
                 .Singleton()
                 .AsSelf();
 
-            services.Add<ChainFlatteningRewriter>()
+            services.Add<SqlSearchStatementExecutor>()
+                .Singleton()
+                .AsSelf()
+                .AsService<ISearchStatementExecutor>();
+
+            services.Add<SearchStatisticsCollector>()
                 .Singleton()
                 .AsSelf();
 
-            services.Add<SortRewriter>()
-                .Singleton()
-                .AsSelf();
-
-            services.Add<PartitionEliminationRewriter>()
-                .Singleton()
+            services.Add<ResourceIdLookup>()
+                .Scoped()
                 .AsSelf();
 
             services.Add<SqlServerSortingValidator>()

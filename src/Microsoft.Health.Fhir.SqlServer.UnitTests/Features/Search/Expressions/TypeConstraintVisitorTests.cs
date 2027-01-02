@@ -51,14 +51,18 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
             { And(SearchParameter(TypeParameter, Token(nameof(Patient))), SearchParameter(TypeParameter, Or(Token(nameof(Patient)), Token(nameof(Encounter))))), new[] { Patient } },
             { And(SearchParameter(TypeParameter, Token(nameof(Patient))), SearchParameter(TypeParameter, Or(Token(nameof(Device)), Token(nameof(Encounter))))), null },
             { And(SearchParameter(TypeParameter, Or(Token(nameof(Patient)), Token(nameof(Encounter)))), SearchParameter(TypeParameter, Token(nameof(Patient)))), new[] { Patient } },
-            { new SqlRootExpression(Array.Empty<SearchParamTableExpression>(), new[] { SearchParameter(TypeParameter, Token(nameof(Patient))) }), new[] { Patient } },
-            { new SqlRootExpression(Array.Empty<SearchParamTableExpression>(), new[] { SearchParameter(TypeParameter, Or(Token(nameof(Patient)), Token(nameof(Encounter)))) }), new[] { Patient, Encounter } },
             { SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { nameof(Patient), nameof(Encounter) })), new[] { Patient, Encounter } },
             { SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { ScopeResourceType.Observation, ScopeResourceType.Patient })), new[] { Observation, Patient } },
             { SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { nameof(Patient) })), new[] { Patient } },
             { And(SearchParameter(TypeParameter, Token(nameof(Patient))), SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { nameof(Patient), nameof(Encounter) }))), new[] { Patient } },
             { And(SearchParameter(TypeParameter, Token(nameof(Patient))), SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { nameof(Device), nameof(Encounter) }))), null },
-            { new SqlRootExpression(Array.Empty<SearchParamTableExpression>(), new[] { SearchParameter(IdParameter, Token("foo")), SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { ScopeResourceType.Observation, ScopeResourceType.Patient })) }), new[] { Observation, Patient } },
+            { And(SearchParameter(IdParameter, Token("foo")), SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { ScopeResourceType.Observation, ScopeResourceType.Patient }))), new[] { Observation, Patient } },
+            { SearchParameter(TypeParameter, Token("UnknownType")), null },
+            { SearchParameter(TypeParameter, Or(Token("UnknownType1"), Token("UnknownType2"))), null },
+            { SearchParameter(TypeParameter, Or(Token(nameof(Patient)), Token("UnknownType"))), new[] { Patient } },
+            { And(SearchParameter(TypeParameter, Token(nameof(Patient))), SearchParameter(TypeParameter, Token("UnknownType"))), null },
+            { SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { "UnknownType" })), null },
+            { SearchParameter(TypeParameter, In(FieldName.TokenCode, null, new[] { nameof(Patient), "UnknownType" })), new[] { Patient } },
         };
 
         // Mirrors SMART clinical scope type restrictions, which are built as an IN list of resource type enum values.
@@ -110,7 +114,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
 
             foreach (FieldInfo fieldInfo in typeof(TypeConstraintVisitorTests).GetFields(BindingFlags.NonPublic | BindingFlags.Static).Where(fi => fi.IsLiteral && !fi.IsInitOnly))
             {
-                sqlServerFhirModel.GetResourceTypeId(fieldInfo.Name).Returns((short)fieldInfo.GetValue(null));
+                short id = (short)fieldInfo.GetValue(null);
+                sqlServerFhirModel.GetResourceTypeId(fieldInfo.Name).Returns(id);
+                sqlServerFhirModel.TryGetResourceTypeId(fieldInfo.Name, out Arg.Any<short>()).Returns(call =>
+                {
+                    call[1] = id;
+                    return true;
+                });
             }
 
             return sqlServerFhirModel;

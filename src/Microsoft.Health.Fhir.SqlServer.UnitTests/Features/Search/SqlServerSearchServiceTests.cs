@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -18,6 +19,7 @@ using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -32,9 +34,12 @@ using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Storage;
@@ -66,7 +71,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         private readonly SchemaInformation _schemaInformation;
         private readonly ICompressedRawResourceConverter _compressedRawResourceConverter;
         private readonly RequestContextAccessor<IFhirRequestContext> _requestContextAccessor;
-        private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
         private readonly SqlServerSearchService _searchService;
         private readonly CoreFeatureConfiguration _coreFeatureConfiguration = new CoreFeatureConfiguration();
@@ -80,55 +84,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             _sqlRetryService = Substitute.For<ISqlRetryService>();
             _compressedRawResourceConverter = Substitute.For<ICompressedRawResourceConverter>();
             _requestContextAccessor = Substitute.For<RequestContextAccessor<IFhirRequestContext>>();
-            _queryHashCalculator = Substitute.For<ISqlQueryHashCalculator>();
             _queryPlanReuseChecker = Substitute.For<IQueryPlanReuseChecker>();
-
-            var config = new SqlServerDataStoreConfiguration
-            {
-                CommandTimeout = TimeSpan.FromSeconds(30),
-            };
-
-            var fhirConfig = new FhirSqlServerConfiguration();
 
             _schemaInformation = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
 
-            // Create concrete instances of rewriters with required dependencies
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
-            var sortRewriter = new SortRewriter(_queryGeneratorFactory);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(_model, _schemaInformation, () => Substitute.For<ISearchParameterDefinitionManager>());
-            var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-            var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-            var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
-                new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-            var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(
-                compartmentSearchRewriter,
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-                Options.Create(new CoreFeatureConfiguration()));
-
-            _searchService = new SqlServerSearchService(
-                _searchOptionsFactory,
-                _fhirDataStore,
-                _model,
-                sqlRootExpressionRewriter,
-                new InstantDateTimeRewriter(),
-                chainFlatteningRewriter,
-                sortRewriter,
-                partitionEliminationRewriter,
-                compartmentSearchRewriter,
-                smartCompartmentSearchRewriter,
-                _queryGeneratorFactory,
-                _sqlRetryService,
-                Options.Create(config),
-                fhirConfig,
-                _schemaInformation,
-                _requestContextAccessor,
-                _compressedRawResourceConverter,
-                _queryHashCalculator,
-                _queryPlanReuseChecker,
-                Options.Create(_coreFeatureConfiguration),
-                NullLogger<SqlServerSearchService>.Instance);
+            _searchService = CreateSearchService(_model);
         }
 
         [Theory]
@@ -233,7 +193,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // Arrange
             var sqlException = CreateSqlException(sqlErrorCode, "terminal include count failure");
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             _sqlRetryService.ExecuteSql(
                 Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
                 Arg.Any<ILogger>(),
@@ -283,7 +243,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // Arrange
             var sqlException = CreateSqlException(sqlErrorCode, "unrelated include count failure");
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             _sqlRetryService.ExecuteSql(
                 Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
                 Arg.Any<ILogger>(),
@@ -306,8 +266,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     Arg.Any<ILogger>(),
                     Arg.Any<CancellationToken>(),
                     Arg.Any<bool>(),
-                    Arg.Is<Func<SqlException, bool>>(shouldNotRetry =>
-                        shouldNotRetry != null && !shouldNotRetry(sqlException)));
+                    Arg.Is<Func<SqlException, bool>>(shouldNotRetry => shouldNotRetry == null || !shouldNotRetry(sqlException)));
         }
 
         [Theory]
@@ -317,7 +276,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // Arrange
             var sqlException = CreateSqlException(sqlErrorCode, "non-count include failure");
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             _sqlRetryService.ExecuteSql(
                 Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
                 Arg.Any<ILogger>(),
@@ -340,8 +299,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                     Arg.Any<ILogger>(),
                     Arg.Any<CancellationToken>(),
                     Arg.Any<bool>(),
-                    Arg.Is<Func<SqlException, bool>>(shouldNotRetry =>
-                        shouldNotRetry != null && !shouldNotRetry(sqlException)));
+                    Arg.Is<Func<SqlException, bool>>(shouldNotRetry => shouldNotRetry == null || !shouldNotRetry(sqlException)));
         }
 
         [Theory]
@@ -351,7 +309,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // Arrange
             var sqlException = CreateSqlException(sqlErrorCode, "regular count failure");
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             _sqlRetryService.ExecuteSql(
                 Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
                 Arg.Any<ILogger>(),
@@ -380,7 +338,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // Arrange
             using var cts = new CancellationTokenSource();
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             var operationCanceledException = new OperationCanceledException(cts.Token);
             _sqlRetryService.ExecuteSql(
                 Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
@@ -400,6 +358,31 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             Assert.Equal(cts.Token, exception.CancellationToken);
         }
 
+        [Fact]
+        public async Task GivenQueryCacheSettingBoth_WhenSearched_ThenSearchRunsOnceAndIsNotCanceledByTheService()
+        {
+            var fhirRequestContext = Substitute.For<IFhirRequestContext>();
+            fhirRequestContext.Properties.Returns(new Dictionary<string, object> { [KnownQueryParameterNames.QueryCaching] = QueryCacheSetting.Both });
+            _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
+
+            var searchTokens = new ConcurrentQueue<CancellationToken>();
+            _sqlRetryService.ExecuteSql(
+                Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Do<CancellationToken>(searchTokens.Enqueue),
+                Arg.Any<bool>(),
+                Arg.Any<Func<SqlException, bool>>())
+                .Returns(Task.CompletedTask);
+
+            var searchService = CreateSearchService(CreateModel());
+            var options = CreateIncludesCountOptions(CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false)));
+
+            await searchService.SearchAsync(options, CancellationToken.None);
+
+            CancellationToken searchToken = Assert.Single(searchTokens);
+            Assert.False(searchToken.IsCancellationRequested);
+        }
+
         // The guard must fail closed only when a compartment-bound caller reaches other resources (include or chain)
         // without a compartment authorization context; plain searches and non-compartment callers must proceed.
         [Theory]
@@ -415,13 +398,13 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             fhirRequestContext.AccessControlContext.Returns(new AccessControlContext { CompartmentResourceType = compartmentResourceType });
             _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
 
-            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var searchService = CreateSearchService(CreateModel());
             var options = CreateIncludesCountOptions(CreateGuardTestExpression(shape));
 
             if (shouldThrow)
             {
                 // Act
-                await Assert.ThrowsAsync<InvalidOperationException>(() => searchService.SearchAsync(options, CancellationToken.None));
+                await Assert.ThrowsAsync<UnauthorizedFhirActionException>(() => searchService.SearchAsync(options, CancellationToken.None));
 
                 // Assert
                 await _sqlRetryService.DidNotReceiveWithAnyArgs().ExecuteSql(
@@ -437,65 +420,32 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 Exception exception = await Record.ExceptionAsync(() => searchService.SearchAsync(options, CancellationToken.None));
 
                 // Assert
-                Assert.IsNotType<InvalidOperationException>(exception);
+                Assert.IsNotType<UnauthorizedFhirActionException>(exception);
             }
         }
 
-        private static SqlServerFhirModel CreateConcreteModel(ISqlRetryService sqlRetryService)
+        private static ISqlServerFhirModel CreateModel()
         {
-            var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max)
+            var types = new Dictionary<string, short>(StringComparer.Ordinal) { ["Patient"] = 1, ["Observation"] = 2 };
+            var model = Substitute.For<ISqlServerFhirModel>();
+            model.ResourceTypeIdRange.Returns(((short)1, (short)2));
+            model.GetResourceTypeId(Arg.Any<string>()).Returns(call => types[call.Arg<string>()]);
+            model.TryGetResourceTypeId(Arg.Any<string>(), out Arg.Any<short>()).Returns(call =>
             {
-                Current = SchemaVersionConstants.Max,
-            };
-
-            var model = new SqlServerFhirModel(
-                schemaInfo,
-                Substitute.For<ISearchParameterDefinitionManager>(),
-                () => Substitute.For<FilebasedSearchParameterStatusDataStore>(Substitute.For<ISearchParameterDefinitionManager>(), Substitute.For<IModelInfoProvider>()),
-                Options.Create(new SecurityConfiguration()),
-                Substitute.For<IScopeProvider<SqlConnectionWrapperFactory>>(),
-                Substitute.For<IMediator>(),
-                sqlRetryService,
-                ResourceIdPolicy.Standard,
-                NullLogger<SqlServerFhirModel>.Instance);
-
-            typeof(SqlServerFhirModel)
-                .GetField("_resourceTypeToId", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.SetValue(model, new Dictionary<string, short>(StringComparer.Ordinal)
-                {
-                    ["Patient"] = 1,
-                    ["Observation"] = 2,
-                });
-
-            typeof(SqlServerFhirModel)
-                .GetField("_resourceTypeIdToTypeName", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.SetValue(model, new Dictionary<short, string>
-                {
-                    [1] = "Patient",
-                    [2] = "Observation",
-                });
-
-            typeof(SqlServerFhirModel)
-                .GetField("_highestInitializedVersion", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.SetValue(model, schemaInfo.Current);
-
-            typeof(SqlServerFhirModel)
-                .GetField("_resourceTypeIdRange", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.SetValue(model, ((short)1, (short)2));
-
+                bool found = types.TryGetValue((string)call[0], out short id);
+                call[1] = id;
+                return found;
+            });
+            model.GetSearchParamId(Arg.Any<Uri>()).Returns((short)10);
             return model;
         }
 
-        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model)
+        private SqlServerSearchService CreateSearchService(ISqlServerFhirModel model, ISearchStatementExecutor executor = null)
         {
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(_queryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(_queryGeneratorFactory);
-            var sortRewriter = new SortRewriter(_queryGeneratorFactory);
             var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
             var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
             searchParameterDefinitionManager.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType)
                 .Returns(SearchParameterInfo.ResourceTypeSearchParameter);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, _schemaInformation, () => searchParameterDefinitionManager);
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
                 new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
                 new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
@@ -508,21 +458,16 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
                 _searchOptionsFactory,
                 _fhirDataStore,
                 model,
-                sqlRootExpressionRewriter,
-                new InstantDateTimeRewriter(),
-                chainFlatteningRewriter,
-                sortRewriter,
-                partitionEliminationRewriter,
-                compartmentSearchRewriter,
-                smartCompartmentSearchRewriter,
-                _queryGeneratorFactory,
+                new SearchPlanner(model, _queryGeneratorFactory, compartmentSearchRewriter, smartCompartmentSearchRewriter),
+                new SearchSqlEmitter(model, _schemaInformation),
+                executor ?? new SqlSearchStatementExecutor(_sqlRetryService, NullLogger<SqlSearchStatementExecutor>.Instance),
+                new ResourceIdLookup(_fhirDataStore, model),
+                new SearchStatisticsCollector(model),
                 _sqlRetryService,
                 Options.Create(new SqlServerDataStoreConfiguration { CommandTimeout = TimeSpan.FromSeconds(30) }),
                 new FhirSqlServerConfiguration(),
-                _schemaInformation,
                 _requestContextAccessor,
                 _compressedRawResourceConverter,
-                _queryHashCalculator,
                 _queryPlanReuseChecker,
                 Options.Create(_coreFeatureConfiguration),
                 NullLogger<SqlServerSearchService>.Instance);
@@ -551,7 +496,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 
         /// <summary>
         /// Builds the search expression in the same shape the search layer hands to the SQL data store: a
-        /// Core <see cref="Expression"/>. SqlServerSearchService owns the translation into a SqlRootExpression,
+        /// Core <see cref="Expression"/>. SqlServerSearchService owns the translation into a search plan,
         /// so the test must not pre-translate it.
         /// </summary>
         private static Expression CreateIncludesExpression(params IncludeExpression[] includes)
@@ -595,159 +540,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         private static SqlException CreateSqlException(int number, string message)
         {
             return SqlExceptionFactory.GetSqlException(number, message);
-        }
-
-        [Fact]
-        public void Constructor_WithNullSearchOptionsFactory_ThrowsArgumentNullException()
-        {
-            // Arrange
-            var queryGeneratorFactory = new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap());
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(queryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(queryGeneratorFactory);
-            var sortRewriter = new SortRewriter(queryGeneratorFactory);
-            var model = Substitute.For<ISqlServerFhirModel>();
-            var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
-            var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-            var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-            var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
-                new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-            var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(
-                compartmentSearchRewriter,
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-                Options.Create(new CoreFeatureConfiguration()));
-
-            // Act & Assert
-            var ex = Assert.Throws<ArgumentNullException>(() =>
-            {
-                _ = new SqlServerSearchService(
-                    null,
-                    _fhirDataStore,
-                    model,
-                    sqlRootExpressionRewriter,
-                    new InstantDateTimeRewriter(),
-                    chainFlatteningRewriter,
-                    sortRewriter,
-                    partitionEliminationRewriter,
-                    compartmentSearchRewriter,
-                    smartCompartmentSearchRewriter,
-                    queryGeneratorFactory,
-                    _sqlRetryService,
-                    Options.Create(new SqlServerDataStoreConfiguration()),
-                    new FhirSqlServerConfiguration(),
-                    schemaInfo,
-                    _requestContextAccessor,
-                    _compressedRawResourceConverter,
-                    _queryHashCalculator,
-                    _queryPlanReuseChecker,
-                    Options.Create(new CoreFeatureConfiguration()),
-                    NullLogger<SqlServerSearchService>.Instance);
-            });
-
-            Assert.NotNull(ex);
-        }
-
-        [Fact]
-        public void Constructor_WithNullSqlRetryService_ThrowsArgumentNullException()
-        {
-            // Arrange
-            var queryGeneratorFactory = new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap());
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(queryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(queryGeneratorFactory);
-            var sortRewriter = new SortRewriter(queryGeneratorFactory);
-            var model = Substitute.For<ISqlServerFhirModel>();
-            var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
-            var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-            var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-            var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
-                new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-            var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(
-                compartmentSearchRewriter,
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-                Options.Create(new CoreFeatureConfiguration()));
-
-            // Act & Assert
-            var ex = Assert.Throws<ArgumentNullException>(() =>
-            {
-                _ = new SqlServerSearchService(
-                    _searchOptionsFactory,
-                    _fhirDataStore,
-                    model,
-                    sqlRootExpressionRewriter,
-                    new InstantDateTimeRewriter(),
-                    chainFlatteningRewriter,
-                    sortRewriter,
-                    partitionEliminationRewriter,
-                    compartmentSearchRewriter,
-                    smartCompartmentSearchRewriter,
-                    queryGeneratorFactory,
-                    null,
-                    Options.Create(new SqlServerDataStoreConfiguration()),
-                    new FhirSqlServerConfiguration(),
-                    schemaInfo,
-                    _requestContextAccessor,
-                    _compressedRawResourceConverter,
-                    _queryHashCalculator,
-                    _queryPlanReuseChecker,
-                    Options.Create(new CoreFeatureConfiguration()),
-                    NullLogger<SqlServerSearchService>.Instance);
-            });
-
-            Assert.NotNull(ex);
-        }
-
-        [Fact]
-        public void Constructor_WithNullSchemaInformation_ThrowsArgumentNullException()
-        {
-            // Arrange
-            var queryGeneratorFactory = new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap());
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(queryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(queryGeneratorFactory);
-            var sortRewriter = new SortRewriter(queryGeneratorFactory);
-            var model = Substitute.For<ISqlServerFhirModel>();
-            var schemaInfo = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(model, schemaInfo, () => Substitute.For<ISearchParameterDefinitionManager>());
-            var compartmentDefinitionManager = Substitute.For<ICompartmentDefinitionManager>();
-            var searchParameterDefinitionManager = Substitute.For<ISearchParameterDefinitionManager>();
-            var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(
-                new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager),
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager));
-            var smartCompartmentSearchRewriter = new SmartCompartmentSearchRewriter(
-                compartmentSearchRewriter,
-                new Lazy<ISearchParameterDefinitionManager>(() => searchParameterDefinitionManager),
-                Options.Create(new CoreFeatureConfiguration()));
-
-            // Act & Assert
-            var ex = Assert.Throws<ArgumentNullException>(() =>
-            {
-                _ = new SqlServerSearchService(
-                    _searchOptionsFactory,
-                    _fhirDataStore,
-                    model,
-                    sqlRootExpressionRewriter,
-                    new InstantDateTimeRewriter(),
-                    chainFlatteningRewriter,
-                    sortRewriter,
-                    partitionEliminationRewriter,
-                    compartmentSearchRewriter,
-                    smartCompartmentSearchRewriter,
-                    queryGeneratorFactory,
-                    _sqlRetryService,
-                    Options.Create(new SqlServerDataStoreConfiguration()),
-                    new FhirSqlServerConfiguration(),
-                    null,
-                    _requestContextAccessor,
-                    _compressedRawResourceConverter,
-                    _queryHashCalculator,
-                    _queryPlanReuseChecker,
-                    Options.Create(new CoreFeatureConfiguration()),
-                    NullLogger<SqlServerSearchService>.Instance);
-            });
-
-            Assert.NotNull(ex);
         }
 
         [Fact]
@@ -841,114 +633,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         }
 
         [Fact]
-        public void CollectNotExistsLeaves_WithResourceSurrogateId_DetectsSurrogateIdAndMissingParam()
-        {
-            // Arrange: NotExists predicate with MissingSearchParameterExpression + ResourceSurrogateId constraint
-            var genderParam = new SearchParameterInfo("gender", "gender");
-            var missingExpr = Expression.MissingSearchParameter(genderParam, false);
-            var surrogateIdExpr = Expression.SearchParameter(
-                SqlSearchParameters.ResourceSurrogateIdParameter,
-                Expression.GreaterThanOrEqual(SqlFieldName.ResourceSurrogateId, null, 100L));
-
-            var predicate = Expression.And(missingExpr, surrogateIdExpr);
-
-            var missingParams = new List<MissingSearchParameterExpression>();
-            var resourceTypeIds = new HashSet<short>();
-            bool foundSurrogateId = false;
-
-            // Act
-            SqlServerSearchService.ResourceSearchParamStats.CollectNotExistsLeaves(
-                predicate, missingParams, resourceTypeIds, null, ref foundSurrogateId);
-
-            // Assert
-            Assert.Single(missingParams);
-            Assert.Equal("gender", missingParams[0].Parameter.Name);
-            Assert.True(foundSurrogateId, "Should detect ResourceSurrogateId constraint");
-        }
-
-        [Fact]
-        public void CollectNotExistsLeaves_WithoutResourceSurrogateId_DoesNotSetSurrogateIdFlag()
-        {
-            // Arrange: NotExists predicate with only MissingSearchParameterExpression
-            var genderParam = new SearchParameterInfo("gender", "gender");
-            var missingExpr = Expression.MissingSearchParameter(genderParam, false);
-
-            var missingParams = new List<MissingSearchParameterExpression>();
-            var resourceTypeIds = new HashSet<short>();
-            bool foundSurrogateId = false;
-
-            // Act
-            SqlServerSearchService.ResourceSearchParamStats.CollectNotExistsLeaves(
-                missingExpr, missingParams, resourceTypeIds, null, ref foundSurrogateId);
-
-            // Assert
-            Assert.Single(missingParams);
-            Assert.Equal("gender", missingParams[0].Parameter.Name);
-            Assert.False(foundSurrogateId, "Should not detect ResourceSurrogateId when absent");
-        }
-
-        [Fact]
-        public void CollectNotExistsLeaves_AmbiguousSameTablePredicates_CollectsMultipleMissingParams()
-        {
-            // Arrange: Two MissingSearchParameterExpression nodes in the same predicate (ambiguous)
-            var genderParam = new SearchParameterInfo("gender", "gender");
-            var codeParam = new SearchParameterInfo("code", "code");
-            var missing1 = Expression.MissingSearchParameter(genderParam, false);
-            var missing2 = Expression.MissingSearchParameter(codeParam, false);
-
-            var predicate = Expression.And(missing1, missing2);
-
-            var missingParams = new List<MissingSearchParameterExpression>();
-            var resourceTypeIds = new HashSet<short>();
-            bool foundSurrogateId = false;
-
-            // Act
-            SqlServerSearchService.ResourceSearchParamStats.CollectNotExistsLeaves(
-                predicate, missingParams, resourceTypeIds, null, ref foundSurrogateId);
-
-            // Assert: Two missing params collected — ProcessNotExistsForStats would skip this (ambiguous)
-            Assert.Equal(2, missingParams.Count);
-            Assert.False(foundSurrogateId);
-        }
-
-        [Fact]
-        public void CollectNotExistsLeaves_MixedPredicates_CollectsAllLeafTypes()
-        {
-            // Arrange: MissingSearchParameterExpression + unrelated param + ResourceSurrogateId
-            var genderParam = new SearchParameterInfo("gender", "gender");
-            var missingExpr = Expression.MissingSearchParameter(genderParam, false);
-
-            var otherParam = new SearchParameterInfo("active", "active");
-            var otherExpr = Expression.SearchParameter(
-                otherParam,
-                Expression.StringEquals(FieldName.TokenCode, null, "true", false));
-
-            var surrogateIdExpr = Expression.SearchParameter(
-                SqlSearchParameters.ResourceSurrogateIdParameter,
-                Expression.GreaterThanOrEqual(SqlFieldName.ResourceSurrogateId, null, 100L));
-
-            var predicate = Expression.And(missingExpr, otherExpr, surrogateIdExpr);
-
-            var missingParams = new List<MissingSearchParameterExpression>();
-            var resourceTypeIds = new HashSet<short>();
-            bool foundSurrogateId = false;
-
-            // Act
-            SqlServerSearchService.ResourceSearchParamStats.CollectNotExistsLeaves(
-                predicate, missingParams, resourceTypeIds, null, ref foundSurrogateId);
-
-            // Assert
-            Assert.Single(missingParams);
-            Assert.Equal("gender", missingParams[0].Parameter.Name);
-            Assert.True(foundSurrogateId);
-        }
-
-        [Fact]
         public void ApplyDateEqualitySemantics_WhenContainmentEnabledAndScalarOff_PassesExpressionThroughUnchanged()
         {
             SearchParameterExpression containment = BuildExactDayCalendarDateEquality();
 
-            Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(containment, enableFhirDateContainment: true, enableScalarTemporalRewriter: false);
+            Expression result = SearchPlanner.ApplyDateEqualitySemantics(containment, enableFhirDateContainment: true, enableScalarTemporalRewriter: false);
 
             // Behavior unique to this combination: no rewriter runs, so Core's containment range reaches SQL
             // by reference. The no-overlap / no-union semantics are already covered by the flag matrix below.
@@ -960,7 +649,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             // The null guard short-circuits before either flag is read, so one combination proves the contract
             // the caller relies on: a filterless search passes its null expression straight through.
-            Assert.Null(SqlServerSearchService.ApplyDateEqualitySemantics(null, enableFhirDateContainment: true, enableScalarTemporalRewriter: true));
+            Assert.Null(SearchPlanner.ApplyDateEqualitySemantics(null, enableFhirDateContainment: true, enableScalarTemporalRewriter: true));
         }
 
         [Theory]
@@ -976,7 +665,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         {
             SearchParameterExpression query = BuildExactDayCalendarDateEquality();
 
-            Expression result = SqlServerSearchService.ApplyDateEqualitySemantics(
+            Expression result = SearchPlanner.ApplyDateEqualitySemantics(
                 query, enableFhirDateContainment, enableScalarTemporalRewriter);
 
             bool hasScalarDayPredicate = ContainsPredicate(

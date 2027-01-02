@@ -10,7 +10,7 @@ using Microsoft.Health.Fhir.ValueSets;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
-    internal sealed class InstantDateTimeRewriter : SqlExpressionRewriterWithInitialContext<object>
+    internal sealed class InstantDateTimeRewriter : ExpressionRewriterWithInitialContext<object>
     {
         public override Expression VisitSearchParameter(SearchParameterExpression expression, object context)
         {
@@ -25,14 +25,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 : new SearchParameterExpression(expression.Parameter, predicate);
         }
 
-        public override Expression VisitTable(SearchParamTableExpression expression, object context)
-        {
-            Expression predicate = expression.Predicate?.AcceptVisitor(this, context);
-            return ReferenceEquals(predicate, expression.Predicate)
-                ? expression
-                : new SearchParamTableExpression(expression.QueryGenerator, predicate, expression.Kind, expression.ChainLevel);
-        }
-
         private static bool IsInstant(SearchParameterInfo parameter)
         {
             // Custom definitions can leave old index rows and stale definition caches on other instances.
@@ -43,7 +35,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 !parameter.Expression.Contains('|', StringComparison.Ordinal);
         }
 
-        private sealed class EndFieldRewriter : SqlExpressionRewriterWithInitialContext<object>
+        private sealed class EndFieldRewriter : ExpressionRewriterWithInitialContext<object>
         {
             public static readonly EndFieldRewriter Instance = new EndFieldRewriter();
 
@@ -55,10 +47,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             public override Expression VisitSearchParameter(SearchParameterExpression expression, object context) => expression;
 
             public override Expression VisitChained(ChainedExpression expression, object context) => expression;
-
-            public override Expression VisitSqlChainLink(SqlChainLinkExpression expression, object context) => expression;
-
-            public override Expression VisitTable(SearchParamTableExpression expression, object context) => expression;
         }
     }
 }

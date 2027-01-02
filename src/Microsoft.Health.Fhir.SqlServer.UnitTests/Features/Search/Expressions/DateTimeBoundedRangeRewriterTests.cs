@@ -4,423 +4,118 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
 using Xunit;
 
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions
 {
-    /// <summary>
-    /// Unit tests for DateTimeBoundedRangeRewriter.
-    /// Tests the rewriter's optimization of datetime range queries by adding a bounded range check
-    /// for dates shorter than one day to improve query performance.
-    /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
     public class DateTimeBoundedRangeRewriterTests
     {
         private static readonly DateTimeOffset BaseDate = new DateTimeOffset(2024, 1, 15, 12, 0, 0, TimeSpan.Zero);
+        private static readonly SearchParameterInfo Date = new("date", "date", SearchParamType.Date, new Uri("http://hl7.org/fhir/SearchParameter/clinical-date"));
+        private static readonly SearchParameterInfo Code = new("code", "code", SearchParamType.Token, new Uri("http://hl7.org/fhir/SearchParameter/clinical-code"));
 
-        [Fact]
-        public void GivenDateTimeBoundedRange_WhenRewritten_ThenCreatesShortRangeOptimization()
+        [Theory]
+        [InlineData(BinaryOperator.GreaterThanOrEqual, BinaryOperator.LessThan)]
+        [InlineData(BinaryOperator.GreaterThan, BinaryOperator.LessThanOrEqual)]
+        [InlineData(BinaryOperator.GreaterThanOrEqual, BinaryOperator.LessThanOrEqual)]
+        [InlineData(BinaryOperator.GreaterThan, BinaryOperator.LessThan)]
+        public void GivenBoundedRange_WhenExpanded_ThenLongRangesAndBoundedShortRangesAreSeparateArms(BinaryOperator lower, BinaryOperator upper)
         {
-            // Arrange - Pattern: (DateTimeEnd >= X) AND (DateTimeStart < Y)
-            var greaterThanExpr = Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
+            var end = new BinaryExpression(lower, FieldName.DateTimeEnd, null, BaseDate);
+            var start = new BinaryExpression(upper, FieldName.DateTimeStart, null, BaseDate.AddHours(6));
 
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
+            var arms = Expand(Date, Expression.And(end, start));
 
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+            Assert.Equal(2, arms.Length);
+            AssertComparison(arms[0].Expressions[0], SqlFieldName.DateTimeIsLongerThanADay, BinaryOperator.Equal, true);
+            AssertComparison(arms[0].Expressions[1], FieldName.DateTimeEnd, lower, BaseDate);
+            AssertComparison(arms[0].Expressions[2], FieldName.DateTimeStart, upper, BaseDate.AddHours(6));
+            Assert.Equal(3, arms[0].Expressions.Count);
 
-            // Assert - Should create two table expressions: original + optimization for short ranges
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-
-            // Original expression
-            Assert.Equal(SearchParamTableExpressionKind.Normal, result.SearchParamTableExpressions[0].Kind);
-
-            // Optimized concatenation for short ranges
-            var concatenation = result.SearchParamTableExpressions[1];
-            Assert.Equal(SearchParamTableExpressionKind.Concatenation, concatenation.Kind);
-
-            var concatenationAnd = Assert.IsType<MultiaryExpression>(concatenation.Predicate);
-            Assert.Equal(MultiaryOperator.And, concatenationAnd.MultiaryOperation);
-            Assert.Equal(4, concatenationAnd.Expressions.Count);
-
-            // First: DateTimeIsLongerThanADay = false
-            var isNotLongExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[0]);
-            Assert.Equal(SqlFieldName.DateTimeIsLongerThanADay, isNotLongExpr.FieldName);
-            Assert.Equal(BinaryOperator.Equal, isNotLongExpr.BinaryOperator);
-            Assert.Equal(false, isNotLongExpr.Value);
-
-            // Second: DateTimeEnd >= X
-            var endExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[1]);
-            Assert.Equal(FieldName.DateTimeEnd, endExpr.FieldName);
-
-            // Third: DateTimeStart >= (X - 1 day)
-            var startBoundedExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[2]);
-            Assert.Equal(FieldName.DateTimeStart, startBoundedExpr.FieldName);
-            Assert.Equal(BinaryOperator.GreaterThanOrEqual, startBoundedExpr.BinaryOperator);
-            Assert.Equal(BaseDate.AddTicks(-TimeSpan.TicksPerDay), startBoundedExpr.Value);
-
-            // Fourth: DateTimeStart < Y
-            var startExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[3]);
-            Assert.Equal(FieldName.DateTimeStart, startExpr.FieldName);
+            // A range shorter than a day cannot start more than a day before it ends.
+            AssertComparison(arms[1].Expressions[0], SqlFieldName.DateTimeIsLongerThanADay, BinaryOperator.Equal, false);
+            AssertComparison(arms[1].Expressions[1], FieldName.DateTimeEnd, lower, BaseDate);
+            AssertComparison(arms[1].Expressions[2], FieldName.DateTimeStart, lower, BaseDate.AddTicks(-TimeSpan.TicksPerDay));
+            AssertComparison(arms[1].Expressions[3], FieldName.DateTimeStart, upper, BaseDate.AddHours(6));
+            Assert.Equal(4, arms[1].Expressions.Count);
         }
 
         [Fact]
-        public void GivenStrictGreaterThanMinimumDate_WhenRewritten_ThenShortRangeBoundIncludesMinimumDate()
+        public void GivenStrictGreaterThanMinimumDate_WhenExpanded_ThenShortRangeBoundIncludesMinimumDate()
         {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, DateTimeOffset.MinValue);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, DateTimeOffset.MinValue.AddHours(12));
-            var sqlRoot = CreateSqlRootWithExpression(Expression.And(greaterThanExpr, lessThanExpr));
+            var end = Expression.GreaterThan(FieldName.DateTimeEnd, null, DateTimeOffset.MinValue);
+            var start = Expression.LessThan(FieldName.DateTimeStart, null, DateTimeOffset.MinValue.AddHours(12));
 
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+            var arms = Expand(Date, Expression.And(end, start));
 
-            // Assert
-            var concatenationAnd = Assert.IsType<MultiaryExpression>(result.SearchParamTableExpressions[1].Predicate);
-            var startBoundedExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[2]);
-            Assert.Equal(BinaryOperator.GreaterThanOrEqual, startBoundedExpr.BinaryOperator);
-            Assert.Equal(DateTimeOffset.MinValue, startBoundedExpr.Value);
+            AssertComparison(arms[1].Expressions[2], FieldName.DateTimeStart, BinaryOperator.GreaterThanOrEqual, DateTimeOffset.MinValue);
         }
 
         [Fact]
-        public void GivenLongDateRange_WhenRewritten_ThenCreatesLongRangeExpression()
+        public void GivenBoundsInReverseOrder_WhenExpanded_ThenBothArmsAreReturned()
         {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThanOrEqual(FieldName.DateTimeStart, null, BaseDate.AddDays(2));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
+            var start = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
+            var end = Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate);
 
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
+            var arms = Expand(Date, Expression.And(start, end));
 
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-
-            // Original expression remains
-            Assert.Equal(SearchParamTableExpressionKind.Normal, result.SearchParamTableExpressions[0].Kind);
-
-            // Concatenation for long ranges - The Scout creates And with 3 expressions (DateTimeIsLongerThanADay=true + 2 original)
-            // But then VisitMultiary detects this pattern and transforms it to And with 4 expressions (DateTimeIsLongerThanADay=false + optimization)
-            var concatenation = result.SearchParamTableExpressions[1];
-            Assert.Equal(SearchParamTableExpressionKind.Concatenation, concatenation.Kind);
-
-            var concatenationAnd = Assert.IsType<MultiaryExpression>(concatenation.Predicate);
-            Assert.Equal(4, concatenationAnd.Expressions.Count); // Changed from 3 to 4
-
-            // Should have DateTimeIsLongerThanADay = false (not true - gets flipped by VisitMultiary)
-            var isLongExpr = Assert.IsType<BinaryExpression>(concatenationAnd.Expressions[0]);
-            Assert.Equal(SqlFieldName.DateTimeIsLongerThanADay, isLongExpr.FieldName);
-            Assert.Equal(false, isLongExpr.Value); // Changed from true to false
+            Assert.Equal(2, arms.Length);
+            AssertComparison(arms[1].Expressions[1], FieldName.DateTimeEnd, BinaryOperator.GreaterThanOrEqual, BaseDate);
         }
 
         [Fact]
-        public void GivenNonDateTimeExpression_WhenRewritten_ThenNoRewriteOccurs()
+        public void GivenComponentIndex_WhenExpanded_ThenComponentIndexIsPreserved()
         {
-            // Arrange - Number expression should not be rewritten
-            var expression = Expression.GreaterThan(FieldName.Number, null, 10);
-            var sqlRoot = CreateSqlRootWithExpression(expression);
+            var end = Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, 1, BaseDate);
+            var start = Expression.LessThan(FieldName.DateTimeStart, 1, BaseDate.AddHours(6));
 
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
+            var arms = Expand(Date, Expression.And(end, start));
 
-            // Assert - Should return unchanged
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
+            Assert.All(arms.SelectMany(arm => arm.Expressions).Cast<BinaryExpression>(), comparison => Assert.Equal(1, comparison.ComponentIndex));
         }
 
         [Fact]
-        public void GivenSingleDateTimeExpression_WhenRewritten_ThenNoRewriteOccurs()
+        public void GivenPredicateWithoutTheBoundedRangePattern_WhenExpanded_ThenItIsTheOnlyArm()
         {
-            // Arrange - Single expression (not And) should not be rewritten
-            var expression = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var sqlRoot = CreateSqlRootWithExpression(expression);
+            var end = Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate);
+            var start = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
+            SearchParameterExpression[] unchanged =
+            [
+                Expression.SearchParameter(Code, Expression.And(end, start)),
+                Expression.SearchParameter(Date, end),
+                Expression.SearchParameter(Date, Expression.Or(end, start)),
+                Expression.SearchParameter(Date, Expression.And(Expression.GreaterThanOrEqual(FieldName.DateTimeStart, null, BaseDate), Expression.LessThan(FieldName.DateTimeEnd, null, BaseDate.AddHours(6)))),
+                Expression.SearchParameter(Date, Expression.And(Expression.LessThan(FieldName.DateTimeEnd, null, BaseDate), Expression.GreaterThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6)))),
+                Expression.SearchParameter(Date, Expression.And(end, start, Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddDays(1)))),
+            ];
 
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
-        }
-
-        [Fact]
-        public void GivenOrExpression_WhenRewritten_ThenNoRewriteOccurs()
-        {
-            // Arrange - Or instead of And
-            var expr1 = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var expr2 = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var orExpression = Expression.Or(expr1, expr2);
-
-            var sqlRoot = CreateSqlRootWithExpression(orExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-        }
-
-        [Fact]
-        public void GivenWrongFieldNames_WhenRewritten_ThenNoRewriteOccurs()
-        {
-            // Arrange - Both fields must be DateTimeEnd and DateTimeStart
-            var expr1 = Expression.GreaterThan(FieldName.DateTimeStart, null, BaseDate);
-            var expr2 = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(expr1, expr2);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-        }
-
-        [Fact]
-        public void GivenWrongOperators_WhenRewritten_ThenNoRewriteOccurs()
-        {
-            // Arrange - First must be >= or >, second must be < or <=
-            var expr1 = Expression.LessThan(FieldName.DateTimeEnd, null, BaseDate);
-            var expr2 = Expression.GreaterThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(expr1, expr2);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-        }
-
-        [Fact]
-        public void GivenComponentIndex_WhenRewritten_ThenComponentIndexPreserved()
-        {
-            // Arrange
-            var componentIndex = 1;
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, componentIndex, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, componentIndex, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-
-            var concatenationAnd = Assert.IsType<MultiaryExpression>(result.SearchParamTableExpressions[1].Predicate);
-
-            // Verify all expressions have the same component index using Select
-            var componentIndices = concatenationAnd.Expressions
-                .Select(expr => Assert.IsType<BinaryExpression>(expr))
-                .Select(binaryExpr => binaryExpr.ComponentIndex)
-                .ToList();
-
-            Assert.All(componentIndices, idx => Assert.Equal(componentIndex, idx));
-        }
-
-        [Fact]
-        public void GivenThreeExpressions_WhenRewritten_ThenNoRewriteOccurs()
-        {
-            // Arrange - And with 3 expressions (pattern expects exactly 2)
-            var expr1 = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var expr2 = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var expr3 = Expression.Equals(FieldName.TokenCode, null, "test");
-            var andExpression = Expression.And(expr1, expr2, expr3);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-        }
-
-        [Fact]
-        public void GivenExpressionsInReverseOrder_WhenRewritten_ThenRewriterHandlesReordering()
-        {
-            // Arrange - LessThan before GreaterThan (should still match after reordering)
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var andExpression = Expression.And(lessThanExpr, greaterThanExpr);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert - Should still be rewritten (rewriter sorts by operator)
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-            Assert.Equal(SearchParamTableExpressionKind.Concatenation, result.SearchParamTableExpressions[1].Kind);
-        }
-
-        [Fact]
-        public void GivenEmptySqlRoot_WhenRewritten_ThenReturnsUnchanged()
-        {
-            // Arrange
-            var sqlRoot = new SqlRootExpression(
-                new List<SearchParamTableExpression>(),
-                new List<SearchParameterExpressionBase>());
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-        }
-
-        [Fact]
-        public void GivenChainExpression_WhenRewritten_ThenSkipsChainExpressions()
-        {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
-
-            var tableExpressions = new System.Collections.Generic.List<SearchParamTableExpression>
+            foreach (var predicate in unchanged)
             {
-                new SearchParamTableExpression(null, andExpression, SearchParamTableExpressionKind.Chain),
-            };
-
-            var sqlRoot = new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert - Chain expressions should be skipped
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
+                Assert.Same(predicate, Assert.Single(DateTimeBoundedRangeRewriter.Instance.ExpandArms(predicate)));
+            }
         }
 
-        [Fact]
-        public void GivenIncludeExpression_WhenRewritten_ThenSkipsIncludeExpressions()
+        private static MultiaryExpression[] Expand(SearchParameterInfo parameter, Expression predicate) =>
+            DateTimeBoundedRangeRewriter.Instance.ExpandArms(Expression.SearchParameter(parameter, predicate))
+                .Select(arm => Assert.IsType<MultiaryExpression>(arm.Expression))
+                .ToArray();
+
+        private static void AssertComparison(Expression expression, FieldName field, BinaryOperator comparison, object value)
         {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
-
-            var tableExpressions = new System.Collections.Generic.List<SearchParamTableExpression>
-            {
-                new SearchParamTableExpression(null, andExpression, SearchParamTableExpressionKind.Include),
-            };
-
-            var sqlRoot = new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
-        }
-
-        [Fact]
-        public void GivenSortExpression_WhenRewritten_ThenSkipsSortExpressions()
-        {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
-
-            var tableExpressions = new System.Collections.Generic.List<SearchParamTableExpression>
-            {
-                new SearchParamTableExpression(null, andExpression, SearchParamTableExpressionKind.Sort),
-            };
-
-            var sqlRoot = new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
-        }
-
-        [Fact]
-        public void GivenAllExpression_WhenRewritten_ThenSkipsAllExpressions()
-        {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanExpr);
-
-            var tableExpressions = new System.Collections.Generic.List<SearchParamTableExpression>
-            {
-                new SearchParamTableExpression(null, andExpression, SearchParamTableExpressionKind.All),
-            };
-
-            var sqlRoot = new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Same(sqlRoot, result);
-            Assert.Single(result.SearchParamTableExpressions);
-        }
-
-        [Fact]
-        public void GivenGreaterThanWithLessThanOrEqual_WhenRewritten_ThenCreatesOptimization()
-        {
-            // Arrange
-            var greaterThanExpr = Expression.GreaterThan(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanOrEqualExpr = Expression.LessThanOrEqual(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanExpr, lessThanOrEqualExpr);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert - Should create optimization
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-            Assert.Equal(SearchParamTableExpressionKind.Concatenation, result.SearchParamTableExpressions[1].Kind);
-        }
-
-        [Fact]
-        public void GivenGreaterThanOrEqualWithLessThan_WhenRewritten_ThenCreatesOptimization()
-        {
-            // Arrange
-            var greaterThanOrEqualExpr = Expression.GreaterThanOrEqual(FieldName.DateTimeEnd, null, BaseDate);
-            var lessThanExpr = Expression.LessThan(FieldName.DateTimeStart, null, BaseDate.AddHours(6));
-            var andExpression = Expression.And(greaterThanOrEqualExpr, lessThanExpr);
-
-            var sqlRoot = CreateSqlRootWithExpression(andExpression);
-
-            // Act
-            var result = (SqlRootExpression)sqlRoot.AcceptVisitor(DateTimeBoundedRangeRewriter.Instance, null);
-
-            // Assert
-            Assert.Equal(2, result.SearchParamTableExpressions.Count);
-            Assert.Equal(SearchParamTableExpressionKind.Concatenation, result.SearchParamTableExpressions[1].Kind);
-        }
-
-        private static SqlRootExpression CreateSqlRootWithExpression(Expression expression)
-        {
-            var tableExpressions = new System.Collections.Generic.List<SearchParamTableExpression>
-            {
-                new SearchParamTableExpression(null, expression, SearchParamTableExpressionKind.Normal),
-            };
-
-            return new SqlRootExpression(tableExpressions, new System.Collections.Generic.List<SearchParameterExpressionBase>());
+            var binary = Assert.IsType<BinaryExpression>(expression);
+            Assert.Equal(field, binary.FieldName);
+            Assert.Equal(comparison, binary.BinaryOperator);
+            Assert.Equal(value, binary.Value);
         }
     }
 }

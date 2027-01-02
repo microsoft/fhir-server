@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -19,7 +20,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Messages.Search;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Watchdogs;
 using Microsoft.Health.Fhir.SqlServer.Registration;
@@ -28,6 +28,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 {
     internal class QueryPlanReuseChecker : BackgroundService, IQueryPlanReuseChecker, INotificationHandler<SearchParametersInitializedNotification>
     {
+        // SQL Server accepts at most 2,100 parameters per command.
+        private const int SearchParamLookupBatchSize = 1000;
+
         private readonly Regex _skewedParameterRegex = new Regex(@"^ST_.*_WHERE_ResourceTypeId_(\d*)_SearchParamId_(\d*)$");
         private double _refreshPeriod = 3600;
         private double _skewThreshold = 30;
@@ -98,7 +101,15 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
                 _logger.LogInformation("Starting QueryPlanReuseChecker refresh timer.");
 
-                await RefreshCache(stoppingToken);
+                try
+                {
+                    await RefreshCache(stoppingToken);
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning(ex, "QueryPlanReuseChecker initial refresh failed. It will be retried after the refresh period.");
+                }
+
                 await _timer.ExecuteAsync("QueryPlanReuseChecker.RefreshCache", _refreshPeriod, RefreshCache, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -113,6 +124,42 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             {
                 _logger.LogError(ex, "QueryPlanReuseChecker refresh loop failed.");
             }
+        }
+
+        internal static (string SearchParamId, string Uri) ReadSearchParamUri(IDataRecord record)
+        {
+            return (record.GetInt16(0).ToString(CultureInfo.InvariantCulture), record.GetString(1));
+        }
+
+        private static short[] ParseSearchParamIds(IReadOnlyList<(string ResourceTypeId, string SearchParamId)> skewedStatistics)
+        {
+            var searchParamIds = new HashSet<short>();
+            foreach ((string resourceTypeId, string searchParamId) in skewedStatistics ?? [])
+            {
+                if (!string.IsNullOrEmpty(resourceTypeId) && short.TryParse(searchParamId, NumberStyles.None, CultureInfo.InvariantCulture, out short id))
+                {
+                    searchParamIds.Add(id);
+                }
+            }
+
+            return searchParamIds.ToArray();
+        }
+
+        private static SqlCommand CreateSearchParamLookupCommand(short[] searchParamIds)
+        {
+            var cmd = new SqlCommand { CommandType = CommandType.Text };
+            var parameterNames = new string[searchParamIds.Length];
+            for (int i = 0; i < searchParamIds.Length; i++)
+            {
+                parameterNames[i] = $"@p{i}";
+                cmd.Parameters.Add(new SqlParameter(parameterNames[i], SqlDbType.SmallInt) { Value = searchParamIds[i] });
+            }
+
+#pragma warning disable CA2100 // Review SQL queries for security vulnerabilities. The command text holds only generated parameter names.
+            cmd.CommandText = $"SELECT SearchParamId, Uri FROM SearchParam WHERE SearchParamId IN ({string.Join(", ", parameterNames)})";
+#pragma warning restore CA2100 // Review SQL queries for security vulnerabilities
+
+            return cmd;
         }
 
         private async Task RefreshCache(CancellationToken cancellationToken)
@@ -162,7 +209,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 _logger,
                 cancellationToken);
 
-            if (results == null || !results.Any(r => !string.IsNullOrEmpty(r.ResourceTypeId) && !string.IsNullOrEmpty(r.SearchParamId)))
+            short[] searchParamIds = ParseSearchParamIds(results);
+            if (searchParamIds.Length == 0)
             {
                 _logger.LogInformation("No skewed search parameters found. Query plan reuse will not be affected.");
                 _skewedParameters = new HashSet<string>();
@@ -170,24 +218,16 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 return;
             }
 
-            var searchParamIds = results.Where(r => !string.IsNullOrEmpty(r.ResourceTypeId) && !string.IsNullOrEmpty(r.SearchParamId)).Select(r => r.SearchParamId).Distinct().Aggregate((a, b) => a + "," + b);
-
-            using var cmd2 = new SqlCommand();
-            cmd2.CommandType = CommandType.Text;
-#pragma warning disable CA2100 // Review SQL queries for security vulnerabilities. The searchParamIds are coming from the database and will be integers.
-            cmd2.CommandText = $"SELECT SearchParamId, Uri FROM SearchParam WHERE SearchParamId IN ({searchParamIds})";
-#pragma warning restore CA2100 // Review SQL queries for security vulnerabilities
-
-            var searchParamUrls = await cmd2.ExecuteReaderAsync<(string SearchParamId, string Uri)>(
-                _sqlRetryService,
-                (reader) =>
-                {
-                    var searchParamId = reader.GetString(0);
-                    var uri = reader.GetString(1);
-                    return (searchParamId, uri);
-                },
-                _logger,
-                cancellationToken);
+            var searchParamUrls = new List<(string SearchParamId, string Uri)>();
+            foreach (short[] batch in searchParamIds.Chunk(SearchParamLookupBatchSize))
+            {
+                using SqlCommand cmd2 = CreateSearchParamLookupCommand(batch);
+                searchParamUrls.AddRange(await cmd2.ExecuteReaderAsync<(string SearchParamId, string Uri)>(
+                    _sqlRetryService,
+                    ReadSearchParamUri,
+                    _logger,
+                    cancellationToken));
+            }
 
             var skewedParamsByUri = results.Where(r => !string.IsNullOrEmpty(r.ResourceTypeId) && !string.IsNullOrEmpty(r.SearchParamId)).Select(r =>
             {

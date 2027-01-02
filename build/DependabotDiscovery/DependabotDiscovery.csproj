@@ -49,6 +49,7 @@
     <PackageReference Include="Azure.Monitor.OpenTelemetry.AspNetCore" />
     <PackageReference Include="Azure.ResourceManager.CosmosDB" />
     <PackageReference Include="Azure.Storage.Blobs" />
+    <PackageReference Include="CsCheck" />
     <PackageReference Include="DotNet.ReproducibleBuilds" />
     <PackageReference Include="Ensure.That" />
     <PackageReference Include="FluentValidation" />
@@ -130,6 +131,7 @@
     <PackageReference Include="Microsoft.SourceLink.GitHub" />
     <PackageReference Include="Microsoft.SqlServer.DACFx" />
     <PackageReference Include="Microsoft.SqlServer.SqlManagementObjects" />
+    <PackageReference Include="Microsoft.SqlServer.TransactSql.ScriptDom" />
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
     <PackageReference Include="Microsoft.Testing.Extensions.AzureDevOpsReport" />
     <PackageReference Include="Microsoft.Testing.Extensions.Retry" />

@@ -56,7 +56,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             IncludesContinuationToken = other.IncludesContinuationToken;
             IncludesOperationSupported = other.IncludesOperationSupported;
             IsAsyncOperation = other.IsAsyncOperation;
-            SkipAppendIntersectionWithPredecessor = other.SkipAppendIntersectionWithPredecessor;
             ContainsIterativeInclude = other.ContainsIterativeInclude;
             ScopeDataActions = other.ScopeDataActions;
             NormalizedQueryShape = other.NormalizedQueryShape;
@@ -119,7 +118,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             get => _includeCount;
             internal set
             {
-                if (value <= 0 && !IncludeContinuationTokenSearch)
+                if (value <= 0)
                 {
                     throw new InvalidOperationException(Core.Resources.InvalidSearchCountSpecified);
                 }
@@ -127,11 +126,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                 _includeCount = value;
             }
         }
-
-        /// <summary>
-        /// Indicates if the search is being performed just to retrieve the continuation token for includes.
-        /// </summary>
-        public bool IncludeContinuationTokenSearch { get; set; } = false;
 
         /// <summary>
         /// Which version types (latest, soft-deleted, history) to include in search.
@@ -188,12 +182,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
         /// Gets the value indicating whether or not $includes operation is supported.
         /// </summary>
         public bool IncludesOperationSupported { get; internal set; }
-
-        /// <summary>
-        /// Gets the value indicating whether or not to force Intersection With Predecessor clause in Table.Kind = normal
-        /// Specifically used for smart request with ANDed query parameters multiary operation inside the union of all allowed scopes
-        /// </summary>
-        public bool SkipAppendIntersectionWithPredecessor { get; set; }
 
         /// <summary>
         /// Gets or sets a value indicating whether the search contains iterative includes.

@@ -12,21 +12,36 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
     /// Looks for the pattern (And (FieldGreaterThan DateTimeEnd X) (FieldLessThan DateTimeStart Y))
-    /// This is produced when the search expression ?date=gtX&amp;date=ltY after the <see cref="TableExpressionCombiner"/>
-    /// visitor has run. The problem with this expression is that it can be very expensive because of the unbound ranges
+    /// This is produced for the search expression ?date=gtX&amp;date=ltY once both bounds are bound to the same row.
+    /// The problem with this expression is that it can be very expensive because of the unbound ranges
     /// that have no relation to one another. One way we can optimize this is to notice that the vast majority of datetime ranges in
     /// the database will be less than a day. This means that for most of the data, we can apply a fixed range on DateTimeStart, knowing
     /// that it will greater than (X - 1 day) in addition to always being less than Y. We can create a filtered nonclustered
     /// index where the range is greater than one day. Over this index, we'll do the original query, but it will be on a much smaller
     /// set of row.
     /// </summary>
-    internal class DateTimeBoundedRangeRewriter : ConcatenationRewriter
+    internal class DateTimeBoundedRangeRewriter : ExpressionRewriterWithInitialContext<object>
     {
         internal static readonly DateTimeBoundedRangeRewriter Instance = new DateTimeBoundedRangeRewriter();
 
-        public DateTimeBoundedRangeRewriter()
-            : base(new Scout())
+        private static readonly Scout LongRanges = new Scout();
+
+        private DateTimeBoundedRangeRewriter()
         {
+        }
+
+        /// <summary>
+        /// Returns the predicate restricted to ranges longer than a day, followed by the bounded predicate for shorter ranges.
+        /// A predicate without the pattern is returned unchanged.
+        /// </summary>
+        /// <param name="predicate">The search parameter predicate.</param>
+        /// <returns>The alternatives that together match the predicate.</returns>
+        internal SearchParameterExpression[] ExpandArms(SearchParameterExpression predicate)
+        {
+            var longRanges = (SearchParameterExpression)predicate.AcceptVisitor(LongRanges, null);
+            return ReferenceEquals(longRanges, predicate)
+                ? [predicate]
+                : [longRanges, (SearchParameterExpression)longRanges.AcceptVisitor(this, null)];
         }
 
         public override Expression VisitMultiary(MultiaryExpression expression, object context)
@@ -55,7 +70,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             return expression;
         }
 
-        private class Scout : SqlExpressionRewriterWithInitialContext<object>
+        private class Scout : ExpressionRewriterWithInitialContext<object>
         {
             public override Expression VisitSearchParameter(SearchParameterExpression expression, object context)
             {

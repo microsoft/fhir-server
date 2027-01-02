@@ -8,27 +8,17 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Hl7.Fhir.FhirPath;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Rest;
-using Hl7.Fhir.Serialization;
-using Hl7.FhirPath;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
-using Microsoft.Health.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Context;
-using Microsoft.Health.Fhir.Core.Features.Definition;
-using Microsoft.Health.Fhir.Core.Features.FhirPath;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
-using Microsoft.Health.Fhir.Core.Features.Search.Converters;
-using Microsoft.Health.Fhir.Core.Features.Search.SearchValues;
 using Microsoft.Health.Fhir.Core.Features.Security;
-using Microsoft.Health.Fhir.Core.Features.Validation.FhirPrimitiveTypes;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Registration;
@@ -36,7 +26,6 @@ using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
 using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.Test.Utilities;
-using NSubstitute;
 using Xunit;
 using Task = System.Threading.Tasks.Task;
 
@@ -57,11 +46,6 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
         private readonly bool _originalContainmentSetting;
         private readonly IFhirRequestContext _originalRequestContext;
         private ResourceWrapperFactory _wrapperFactory;
-
-        static SqlCalendarDateStorageTests()
-        {
-            FhirPathCompiler.DefaultSymbolTable.AddFhirExtensions();
-        }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="SqlCalendarDateStorageTests"/> class.
@@ -88,32 +72,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
         {
             Assert.Equal(TemporalType.Date, _fixture.SearchParameterDefinitionManager.GetSearchParameter("Patient", "birthdate").TemporalType);
             Assert.Equal(TemporalType.Date, _fixture.SearchParameterDefinitionManager.GetSearchParameter("ClaimResponse", "payment-date").TemporalType);
-            var parser = new ReferenceSearchValueParser(_fixture.FhirRequestContextAccessor, new FhirServerInstanceConfiguration(), ResourceIdPolicy.Standard);
-            var codeSystemResolver = new CodeSystemResolver(ModelInfoProvider.Instance);
-            await codeSystemResolver.StartAsync(CancellationToken.None);
-            var converters = typeof(ITypedElementToSearchValueConverter).Assembly.GetTypes()
-                .Where(type => typeof(ITypedElementToSearchValueConverter).IsAssignableFrom(type) && !type.IsAbstract && !type.IsInterface
-                    && type != typeof(FhirTypedElementToSearchValueConverterManager.ExtensionConverter))
-                .Select(type => (ITypedElementToSearchValueConverter)Mock.TypeWithArguments(type, parser, codeSystemResolver));
-            var indexer = new TypedElementSearchIndexer(
-                _fixture.SupportedSearchParameterDefinitionManager,
-                new FhirTypedElementToSearchValueConverterManager(converters),
-                new LightweightReferenceToElementResolver(parser, ModelInfoProvider.Instance),
-                ModelInfoProvider.Instance,
-                new FirelyFhirPathProvider(),
-                NullLogger<TypedElementSearchIndexer>.Instance);
-            var compartments = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
-            await compartments.StartAsync(CancellationToken.None);
-            var claims = Substitute.For<IClaimsExtractor>();
-            claims.Extract().Returns(Array.Empty<KeyValuePair<string, string>>());
-            _wrapperFactory = new ResourceWrapperFactory(
-                new RawResourceFactory(new FhirJsonSerializer()),
-                _fixture.FhirRequestContextAccessor,
-                indexer,
-                claims,
-                new CompartmentIndexer(compartments),
-                _fixture.SearchParameterDefinitionManager,
-                _fixture.Deserializer);
+            _wrapperFactory = await SqlSearchIndexing.CreateAsync(_fixture);
         }
 
         /// <inheritdoc />

@@ -37,7 +37,10 @@ using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Emission;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage.Registry;
 using Microsoft.Health.Fhir.SqlServer.Registration;
@@ -138,7 +141,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
         internal SchemaInformation SchemaInformation { get; private set; }
 
-        internal ISqlQueryHashCalculator SqlQueryHashCalculator { get; private set; }
+        internal RecordingSearchStatementExecutor SearchStatementExecutor { get; private set; }
 
         internal static string GetDatabaseName(string test = null)
         {
@@ -290,10 +293,6 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 NullLogger<SearchOptionsFactory>.Instance);
 
             var searchParamTableExpressionQueryGeneratorFactory = new SearchParamTableExpressionQueryGeneratorFactory(searchParameterToSearchValueTypeMap);
-            var sqlRootExpressionRewriter = new SqlRootExpressionRewriter(searchParamTableExpressionQueryGeneratorFactory);
-            var chainFlatteningRewriter = new ChainFlatteningRewriter(searchParamTableExpressionQueryGeneratorFactory);
-            var sortRewriter = new SortRewriter(searchParamTableExpressionQueryGeneratorFactory);
-            var partitionEliminationRewriter = new PartitionEliminationRewriter(sqlServerFhirModel, SchemaInformation, () => searchableSearchParameterDefinitionManager);
             var compartmentDefinitionManager = new CompartmentDefinitionManager(ModelInfoProvider.Instance);
             compartmentDefinitionManager.StartAsync(CancellationToken.None).Wait();
             var compartmentSearchRewriter = new SqlCompartmentSearchRewriter(new Lazy<ICompartmentDefinitionManager>(() => compartmentDefinitionManager), new Lazy<ISearchParameterDefinitionManager>(() => _searchParameterDefinitionManager));
@@ -302,27 +301,22 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
             _fhirSqlConfiguration = new FhirSqlServerConfiguration();
             var queryPlanReuseChecker = new QueryPlanReuseChecker(SqlRetryService, _fhirSqlConfiguration, NullLogger<QueryPlanReuseChecker>.Instance);
 
-            SqlQueryHashCalculator = new TestSqlHashCalculator();
+            SearchStatementExecutor = new RecordingSearchStatementExecutor(new SqlSearchStatementExecutor(SqlRetryService, NullLogger<SqlSearchStatementExecutor>.Instance));
 
             _searchService = new SqlServerSearchService(
                 searchOptionsFactory,
                 _fhirDataStore,
                 sqlServerFhirModel,
-                sqlRootExpressionRewriter,
-                new InstantDateTimeRewriter(),
-                chainFlatteningRewriter,
-                sortRewriter,
-                partitionEliminationRewriter,
-                compartmentSearchRewriter,
-                smartCompartmentSearchRewriter,
-                searchParamTableExpressionQueryGeneratorFactory,
+                new SearchPlanner(sqlServerFhirModel, searchParamTableExpressionQueryGeneratorFactory, compartmentSearchRewriter, smartCompartmentSearchRewriter),
+                new SearchSqlEmitter(sqlServerFhirModel, SchemaInformation),
+                SearchStatementExecutor,
+                new ResourceIdLookup(_fhirDataStore, sqlServerFhirModel),
+                new SearchStatisticsCollector(sqlServerFhirModel),
                 SqlRetryService,
                 SqlServerDataStoreConfiguration,
                 _fhirSqlConfiguration,
-                SchemaInformation,
                 _fhirRequestContextAccessor,
                 new CompressedRawResourceConverter(),
-                SqlQueryHashCalculator,
                 queryPlanReuseChecker,
                 _options,
                 NullLogger<SqlServerSearchService>.Instance);
@@ -437,9 +431,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
                 return _testQueueClient;
             }
 
-            if (serviceType == typeof(TestSqlHashCalculator))
+            if (serviceType == typeof(RecordingSearchStatementExecutor))
             {
-                return SqlQueryHashCalculator as TestSqlHashCalculator;
+                return SearchStatementExecutor;
             }
 
             if (serviceType == typeof(FhirSqlServerConfiguration))

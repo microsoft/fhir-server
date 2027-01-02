@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -19,6 +20,7 @@ using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Registration;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Common.FixtureParameters;
@@ -255,12 +257,12 @@ END CATCH
             // Query before adding an sproc to the database
             await _fixture.SearchService.SearchAsync(KnownResourceTypes.Patient, query, CancellationToken.None);
             Assert.Empty(CustomQueries.QueryStore);
-            var hash = _fixture.SqlQueryHashCalculator.MostRecentSqlHash;
+            var hash = _fixture.SearchStatementExecutor.MostRecentSqlHash;
             var spName = "CustomQuery_" + hash;
 
             // add the sproc
             _output.WriteLine("Adding new sproc to database.");
-            AddSproc(spName);
+            AddSproc(spName, _fixture.SearchStatementExecutor.MostRecentStatement);
 
             // assert an sproc was not used
             Assert.False(await CheckIfSprocUsed(spName));
@@ -277,7 +279,7 @@ END CATCH
                 }
             }
 
-            Assert.Equal(hash, _fixture.SqlQueryHashCalculator.MostRecentSqlHash);
+            Assert.Equal(hash, _fixture.SearchStatementExecutor.MostRecentSqlHash);
             Assert.Single(CustomQueries.QueryStore);
 
             // Check if stored procedure was used
@@ -286,7 +288,7 @@ END CATCH
             // change values and check that query hash did not change
             query = [Tuple.Create("birthdate", "gt1800-01-01"), Tuple.Create("birthdate", "lt2000-01-01"), Tuple.Create("address-city", "City2"), Tuple.Create("address-state", "State2")];
             await _fixture.SearchService.SearchAsync(KnownResourceTypes.Patient, query, CancellationToken.None);
-            Assert.Equal(hash, _fixture.SqlQueryHashCalculator.MostRecentSqlHash);
+            Assert.Equal(hash, _fixture.SearchStatementExecutor.MostRecentSqlHash);
 
             // restore state before this test
             CustomQueries.WaitTime = 60;
@@ -316,21 +318,31 @@ SELECT count(*)
             return cnt > 0;
         }
 
-        private void AddSproc(string spName)
+        // The procedure takes the parameters of the statement it replaces, because the search passes them unchanged.
+        private void AddSproc(string spName, SearchStatement statement)
         {
+            string parameters = string.Join("\n  ,", statement.Parameters.Select(Declare));
             _fixture.SqlHelper.ExecuteSqlCmd(@$"
 CREATE OR ALTER PROCEDURE dbo.[{spName}]
-   @p0 nvarchar(256)
-  ,@p1 nvarchar(256)
-  ,@p2 datetime2
-  ,@p3 datetime2
-  ,@p4 int
+   {parameters}
 AS
 set nocount on
 SELECT DISTINCT r.ResourceTypeId, r.ResourceId, r.Version, r.IsDeleted, r.ResourceSurrogateId, r.RequestMethod, CAST(1 AS bit) AS IsMatch, CAST(0 AS bit) AS IsPartial, r.IsRawResourceMetaSet, r.SearchParamHash, r.RawResource
   FROM dbo.Resource r
   WHERE 1 = 2
             ").Wait();
+        }
+
+        private static string Declare(SqlParameter parameter)
+        {
+            string type = parameter.SqlDbType.ToString().ToLowerInvariant();
+            string suffix = parameter.SqlDbType switch
+            {
+                SqlDbType.NVarChar or SqlDbType.VarChar or SqlDbType.NChar or SqlDbType.Char or SqlDbType.VarBinary => parameter.Size <= 0 ? "(max)" : $"({parameter.Size})",
+                SqlDbType.Decimal => $"({parameter.Precision},{parameter.Scale})",
+                _ => string.Empty,
+            };
+            return $"{parameter.ParameterName} {type}{suffix}";
         }
 
         private Patient CreateTestPatient(string id = null, Identifier identifier = null)

@@ -48,20 +48,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return expression.Expression.AcceptVisitor(this, context);
         }
 
-        public override SearchParameterQueryGeneratorContext VisitSortParameter(SortExpression expression, SearchParameterQueryGeneratorContext context)
-        {
-            short searchParamId = context.Model.GetSearchParamId(expression.Parameter.Url);
-            var searchParamIdColumn = VLatest.SearchParam.SearchParamId;
-
-            context.StringBuilder
-                .Append(searchParamIdColumn, context.TableAlias)
-                .Append(" = ")
-                .Append(context.Parameters.AddParameter(searchParamIdColumn, searchParamId, true))
-                .Append(" ");
-
-            return context;
-        }
-
         public override SearchParameterQueryGeneratorContext VisitMissingSearchParameter(MissingSearchParameterExpression expression, SearchParameterQueryGeneratorContext context)
         {
             SearchParameterQueryGenerator delegatedGenerator = GetSearchParameterQueryGeneratorIfResourceColumnSearchParameter(expression);
@@ -129,82 +115,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             return context;
         }
 
-        public override SearchParameterQueryGeneratorContext VisitNotReferenced(NotReferencedExpression expression, SearchParameterQueryGeneratorContext context)
-        {
-            context.StringBuilder.AppendLine($"{VLatest.Resource.IsHistory} = 0");
-            context.StringBuilder.AppendLine($"AND {VLatest.Resource.IsDeleted} = 0");
-            context.StringBuilder.AppendLine("AND NOT EXISTS ").AppendLine("(");
-            using (context.StringBuilder.Indent())
-            {
-                context.StringBuilder.AppendLine($"SELECT *");
-                context.StringBuilder.Append($"FROM (SELECT SourceResourceTypeId = {VLatest.ReferenceSearchParam.ResourceTypeId}, {VLatest.ReferenceSearchParam.SearchParamId}, {VLatest.ReferenceSearchParam.ReferenceResourceId}, {VLatest.ReferenceSearchParam.ReferenceResourceTypeId} FROM ").Append(VLatest.ReferenceSearchParam).AppendLine(") R");
-
-                using (var nestedDelimited = context.StringBuilder.BeginDelimitedWhereClause())
-                {
-                    nestedDelimited.BeginDelimitedElement();
-                    context.StringBuilder.Append($"{VLatest.ReferenceSearchParam.ReferenceResourceId} = {VLatest.Resource.ResourceId}");
-
-                    nestedDelimited.BeginDelimitedElement();
-                    context.StringBuilder.Append($"{VLatest.ReferenceSearchParam.ReferenceResourceTypeId} = {VLatest.Resource.ResourceTypeId}");
-
-                    if (expression.SourceResourceType != null)
-                    {
-                        var resourceTypeId = context.Model.GetResourceTypeId(expression.SourceResourceType);
-
-                        nestedDelimited.BeginDelimitedElement();
-                        context.StringBuilder.Append($"SourceResourceTypeId = {resourceTypeId}");
-
-                        if (expression.ReferenceSearchParameter != null)
-                        {
-                            var searchParamId = context.Model.GetSearchParamId(expression.ReferenceSearchParameter.Url);
-
-                            nestedDelimited.BeginDelimitedElement();
-                            context.StringBuilder.Append($"{VLatest.ReferenceSearchParam.SearchParamId} = {searchParamId}");
-                        }
-                    }
-                }
-            }
-
-            context.StringBuilder.AppendLine(")");
-
-            return base.VisitNotReferenced(expression, context);
-        }
-
-        public override SearchParameterQueryGeneratorContext VisitNotReferencing(NotReferencingExpression expression, SearchParameterQueryGeneratorContext context)
-        {
-            short sourceResourceTypeId = context.Model.GetResourceTypeId(expression.SourceResourceType);
-            short referenceSearchParamId = context.Model.GetSearchParamId(expression.ReferenceSearchParameter.Url);
-
-            context.StringBuilder.AppendLine($"{VLatest.Resource.ResourceTypeId} = {sourceResourceTypeId}");
-
-            // Reference index rows are removed when a version becomes history or is deleted, so absence of a
-            // reference only proves "unassigned" for the current, non-deleted version.
-            context.StringBuilder.AppendLine($"AND {VLatest.Resource.IsHistory} = 0");
-            context.StringBuilder.AppendLine($"AND {VLatest.Resource.IsDeleted} = 0");
-            context.StringBuilder.AppendLine("AND NOT EXISTS ").AppendLine("(");
-            using (context.StringBuilder.Indent())
-            {
-                context.StringBuilder.AppendLine("SELECT *");
-                context.StringBuilder.Append($"FROM (SELECT RefResourceTypeId = {VLatest.ReferenceSearchParam.ResourceTypeId}, RefResourceSurrogateId = {VLatest.ReferenceSearchParam.ResourceSurrogateId}, {VLatest.ReferenceSearchParam.SearchParamId} FROM ").Append(VLatest.ReferenceSearchParam).AppendLine(") R");
-
-                using (var nestedDelimited = context.StringBuilder.BeginDelimitedWhereClause())
-                {
-                    nestedDelimited.BeginDelimitedElement();
-                    context.StringBuilder.Append($"RefResourceTypeId = {VLatest.Resource.ResourceTypeId}");
-
-                    nestedDelimited.BeginDelimitedElement();
-                    context.StringBuilder.Append($"RefResourceSurrogateId = {VLatest.Resource.ResourceSurrogateId}");
-
-                    nestedDelimited.BeginDelimitedElement();
-                    context.StringBuilder.Append($"{VLatest.ReferenceSearchParam.SearchParamId} = {referenceSearchParamId}");
-                }
-            }
-
-            context.StringBuilder.AppendLine(")");
-
-            return context;
-        }
-
         protected static SearchParameterQueryGenerator GetSearchParameterQueryGeneratorIfResourceColumnSearchParameter(SearchParameterExpressionBase searchParameter)
         {
             switch (searchParameter.Parameter.Code)
@@ -215,8 +125,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     return ResourceTypeIdParameterQueryGenerator.Instance;
                 case SqlSearchParameters.ResourceSurrogateIdParameterName:
                     return ResourceSurrogateIdParameterQueryGenerator.Instance;
-                case SqlSearchParameters.PrimaryKeyParameterName:
-                    return PrimaryKeyRangeParameterQueryGenerator.Instance;
 #if DEBUG
                 case SearchParameterNames.LastUpdated:
                     throw new InvalidOperationException($"Expression with {SearchParameterNames.LastUpdated} parameter should have been rewritten to use {SqlSearchParameters.ResourceSurrogateIdParameterName}.");
@@ -226,17 +134,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
             }
         }
 
-        private static bool TryEscapeValueForLike(ref string value)
-        {
-            var escapedValue = LikeEscapingRegex.Replace(value, "!$0");
-            if (escapedValue != value)
-            {
-                value = escapedValue;
-                return true;
-            }
-
-            return false;
-        }
+        internal static bool RequiresEscape(StringExpression expression) =>
+            expression.StringOperator != StringOperator.Equals && LikeEscapingRegex.IsMatch(expression.Value);
 
         protected static SearchParameterQueryGeneratorContext VisitSimpleBinary(BinaryOperator binaryOperator, SearchParameterQueryGeneratorContext context, Column column, int? componentIndex, object value, bool includeInParameterHash = true)
         {
@@ -278,16 +177,19 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                 AppendColumnName(context, column, expression);
             }
 
-            bool needsEscaping = false;
+            bool needsEscaping = RequiresEscape(expression);
+            if (needsEscaping)
+            {
+                value = LikeEscapingRegex.Replace(value, "!$0");
+            }
+
             object equalsParameter = null;
             switch (expression.StringOperator)
             {
                 case StringOperator.Contains:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"%{value}%", true));
                     break;
                 case StringOperator.EndsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"%{value}", true));
                     break;
                 case StringOperator.Equals:
@@ -304,11 +206,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
                     context.StringBuilder.Append(" NOT ");
                     goto case StringOperator.StartsWith;
                 case StringOperator.StartsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(" LIKE ").Append(context.Parameters.AddParameter(column, $"{value}%", true));
                     break;
                 case StringOperator.LeftSideStartsWith:
-                    needsEscaping = TryEscapeValueForLike(ref value);
                     context.StringBuilder.Append(context.Parameters.AddParameter(column, $"{value}", true)).Append(" LIKE ");
                     AppendColumnName(context, column, expression);
                     context.StringBuilder.Append("+'%'");

@@ -10,6 +10,8 @@ using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Health.Fhir.Core.Features.Definition;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Models;
@@ -17,9 +19,11 @@ using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
-using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
+using Microsoft.Health.Fhir.Tests.Integration.Features.Search;
 using Microsoft.Health.Fhir.Tests.Integration.Persistence;
 using Microsoft.Health.Fhir.ValueSets;
 using Microsoft.Health.SqlServer;
@@ -87,49 +91,15 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
 
             // Act
             var improvedIds = await ReadIdsAsync(command);
-            using var legacyCommand = CreateSearchCommand(connection, bindTarget: scenario.StartsWith("bound-", StringComparison.Ordinal), enableChainSourceDeduplication: false);
-            var originalIds = await ReadIdsAsync(legacyCommand);
 
             // Assert
             Assert.Equal(expectedCount, improvedIds.Count);
-            Assert.Equal(originalIds, improvedIds);
             Assert.Equal(improvedIds.Count, improvedIds.Distinct().Count());
             Assert.All(improvedIds, id => Assert.Equal("source", id));
         }
 
         [Fact]
-        public async Task GivenManyMatchingReferences_WhenChainsRestart_ThenIntermediateRowsDoNotMultiply()
-        {
-            // Arrange
-            using var connection = new SqlConnection(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString));
-            await connection.OpenAsync();
-            await SeedAsync(connection, "same", "Patient", false, false);
-            using var command = CreateSearchCommand(connection);
-            string sql = command.CommandText;
-            int finalSelect = sql.IndexOf(SqlQueryGenerator.ParametersHashStart, StringComparison.Ordinal);
-            Assert.True(finalSelect > 0);
-            string countsSql = sql[..finalSelect] + "SELECT (SELECT count_big(*) FROM cte3), (SELECT count_big(*) FROM cte5), (SELECT count_big(*) FROM cte7)";
-
-            // Act
-            command.CommandText = countsSql;
-            var improved = await ReadCountsAsync(command);
-            using var legacyCommand = CreateSearchCommand(connection, enableChainSourceDeduplication: false);
-            string legacySql = legacyCommand.CommandText;
-            legacyCommand.CommandText = legacySql[..legacySql.IndexOf(SqlQueryGenerator.ParametersHashStart, StringComparison.Ordinal)]
-                + "SELECT (SELECT count_big(*) FROM cte3), (SELECT count_big(*) FROM cte5), (SELECT count_big(*) FROM cte7)";
-            var original = await ReadCountsAsync(legacyCommand);
-
-            // Assert
-            Assert.All(improved, rows => Assert.Equal(130L, rows));
-            Assert.True(original[2] > 2_000_000, $"Expected the original traversal product, got {original[2]} rows.");
-            _output.WriteLine($"Traversal rows before: {string.Join(", ", original)}; after: {string.Join(", ", improved)}");
-            _output.WriteLine(sql);
-        }
-
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task GivenIndependentReverseNestedChains_WhenExecuted_ThenSourceAndIntermediateBindingsArePreserved(bool enableChainSourceDeduplication)
+        public async Task GivenIndependentReverseNestedChains_WhenExecuted_ThenSourceAndIntermediateBindingsArePreserved()
         {
             // Arrange
             using var connection = new SqlConnection(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString));
@@ -144,10 +114,10 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     (1, 500, 'visit-report', 0, 0), (1, 501, 'final-report', 0, 0),
                     (1, 502, 'split-report', 0, 0), (1, 503, 'other-report', 0, 0);
                 INSERT INTO #ReferenceSearchParam VALUES
-                    (2, 400, 15, 3, 'matching', 0), (2, 401, 15, 3, 'matching', 0),
-                    (2, 402, 15, 3, 'split', 0), (2, 403, 15, 3, 'other', 0),
-                    (1, 500, 13, 2, 'visit-observation', 0), (1, 501, 13, 2, 'final-observation', 0),
-                    (1, 502, 13, 2, 'split-observation', 0), (1, 503, 13, 2, 'other-observation', 0);
+                    (2, 400, 15, 3, 'matching', NULL), (2, 401, 15, 3, 'matching', NULL),
+                    (2, 402, 15, 3, 'split', NULL), (2, 403, 15, 3, 'other', NULL),
+                    (1, 500, 13, 2, 'visit-observation', NULL), (1, 501, 13, 2, 'final-observation', NULL),
+                    (1, 502, 13, 2, 'split-observation', NULL), (1, 503, 13, 2, 'other-observation', NULL);
                 INSERT INTO #TokenSearchParam VALUES
                     (1, 500, 12, 'visit', 0, NULL), (1, 501, 11, 'final', 0, NULL),
                     (1, 502, 12, 'visit', 0, NULL), (1, 503, 11, 'final', 0, NULL);
@@ -179,7 +149,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                         ["Observation"],
                         true,
                         Expression.SearchParameter(parameter, Expression.StringEquals(FieldName.TokenCode, null, value, false))));
-            using var command = CreateSearchCommand(connection, Expression.And(Chain(code, "visit"), Chain(status, "final")), model, enableChainSourceDeduplication);
+            using var command = CreateSearchCommand(connection, Expression.And(Chain(code, "visit"), Chain(status, "final")), model);
             _output.WriteLine(command.CommandText);
 
             // Act
@@ -190,10 +160,8 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             Assert.Equal(new[] { "matching" }, ids);
         }
 
-        [Theory]
-        [InlineData(true, 1L)]
-        [InlineData(false, 128L)]
-        public async Task GivenReverseChainFollowedByRootFilters_WhenJoined_ThenSourceRowsDoNotFanOut(bool enableChainSourceDeduplication, long expectedRootFilterRows)
+        [Fact]
+        public async Task GivenReverseChainFollowedByRootFilters_WhenExecuted_ThenTheSourceIsReturnedOnce()
         {
             // Arrange
             using var connection = new SqlConnection(EnvironmentVariables.GetEnvironmentVariable(KnownEnvironmentVariableNames.SqlServerConnectionString));
@@ -205,7 +173,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 WITH numbers AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM numbers WHERE n < 128)
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     SELECT 2, 400 + n, CONCAT('observation', n), 0, 0 FROM numbers OPTION (MAXRECURSION 128);
-                INSERT INTO #ReferenceSearchParam SELECT 2, ResourceSurrogateId, 15, 3, 'patient', 0 FROM #Resource WHERE ResourceTypeId = 2;
+                INSERT INTO #ReferenceSearchParam SELECT 2, ResourceSurrogateId, 15, 3, 'patient', NULL FROM #Resource WHERE ResourceTypeId = 2;
                 INSERT INTO #TokenSearchParam SELECT 2, ResourceSurrogateId, 12, 'visit', 0, NULL FROM #Resource WHERE ResourceTypeId = 2;
                 INSERT INTO #TokenSearchParam VALUES (3, 300, 20, 'tag0', 0, NULL), (3, 300, 21, 'tag1', 0, NULL), (3, 300, 22, 'tag2', 0, NULL), (3, 300, 23, 'tag3', 0, NULL);
                 """;
@@ -229,26 +197,14 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 predicates.Add(Expression.SearchParameter(tag, Expression.StringEquals(FieldName.TokenCode, null, $"tag{i}", false)));
             }
 
-            using var command = CreateSearchCommand(connection, Expression.And(predicates.ToArray()), model, enableChainSourceDeduplication);
-            string sql = command.CommandText;
-            _output.WriteLine(sql);
-            using var countCommand = connection.CreateCommand();
-            countCommand.CommandText = sql[..sql.IndexOf(SqlQueryGenerator.ParametersHashStart, StringComparison.Ordinal)]
-                + "SELECT (SELECT count_big(*) FROM cte1), (SELECT count_big(*) FROM cte2), (SELECT count_big(*) FROM cte5)";
-            foreach (SqlParameter parameter in command.Parameters)
-            {
-                countCommand.Parameters.Add(((ICloneable)parameter).Clone());
-            }
+            using var command = CreateSearchCommand(connection, Expression.And(predicates.ToArray()), model);
+            _output.WriteLine(command.CommandText);
 
             // Act
             var ids = await ReadIdsAsync(command);
-            var counts = await ReadCountsAsync(countCommand);
 
             // Assert
             Assert.Equal(new[] { "patient" }, ids);
-            Assert.Equal(128L, counts[0]);
-            Assert.Equal(expectedRootFilterRows, counts[1]);
-            Assert.Equal(expectedRootFilterRows, counts[2]);
         }
 
         // Executes the search and preserves returned IDs, including duplicates, for result assertions.
@@ -264,16 +220,8 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             return ids;
         }
 
-        // Reads the row counts of three intermediate CTEs selected by the command.
-        private static async Task<long[]> ReadCountsAsync(SqlCommand command)
-        {
-            using var reader = await command.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            return [reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)];
-        }
-
-        // Generates SQL against the temp tables, with independent or bound target predicates and optional legacy joins.
-        private static SqlCommand CreateSearchCommand(SqlConnection connection, bool bindTarget = false, bool enableChainSourceDeduplication = true)
+        // Generates SQL against the temp tables, with independent or bound target predicates.
+        private static SqlCommand CreateSearchCommand(SqlConnection connection, bool bindTarget = false)
         {
             var model = Substitute.For<ISqlServerFhirModel>();
             model.TryGetSystemId("urn:visit", out Arg.Any<int>()).Returns(call =>
@@ -329,48 +277,23 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 predicates.AddRange(targetPredicates.Select(Chain));
             }
 
-            return CreateSearchCommand(connection, Expression.And(predicates.ToArray()), model, enableChainSourceDeduplication);
+            return CreateSearchCommand(connection, Expression.And(predicates.ToArray()), model);
         }
 
-        // Runs the production rewriters and generator for an expression, redirecting table names to the local fixture.
-        private static SqlCommand CreateSearchCommand(SqlConnection connection, Expression expression, ISqlServerFhirModel model, bool enableChainSourceDeduplication)
+        // Compiles the expression with the production planner and emitter, redirecting table names to the local fixture.
+        private static SqlCommand CreateSearchCommand(SqlConnection connection, Expression expression, ISqlServerFhirModel model)
         {
-            var factory = new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap());
-            var root = (SqlRootExpression)expression
-                .AcceptVisitor(UntypedReferenceRewriter.Instance)
-                .AcceptVisitor(new SqlRootExpressionRewriter(factory))
-                .AcceptVisitor(new ChainFlatteningRewriter(factory));
-            var tables = root.SearchParamTableExpressions.ToList();
-            tables.Add(new SearchParamTableExpression(null, null, SearchParamTableExpressionKind.Top));
-            root = new SqlRootExpression(tables, []);
-            var command = connection.CreateCommand();
-            var builder = new IndentedStringBuilder(new StringBuilder());
-            var schema = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max };
-            var generator = new SqlQueryGenerator(
-                builder,
-                new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters)),
-                model,
-                schema,
-                factory,
-                false,
-                false,
-                enableChainSourceDeduplication: enableChainSourceDeduplication);
-            generator.VisitSqlRoot(root, new SearchOptions
-            {
-                Sort = [(new SearchParameterInfo("_lastUpdated", "_lastUpdated"), SortOrder.Ascending)],
-                MaxItemCount = 10,
-                ResourceVersionTypes = ResourceVersionType.Latest,
-            });
-            SqlCommandSimplifier.RemoveRedundantParameters(builder, command.Parameters, NullLogger.Instance);
-            command.CommandText = builder.ToString()
-                .Replace("dbo.ReferenceSearchParam", "#ReferenceSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.DateTimeSearchParam", "#DateTimeSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.TokenSearchParam", "#TokenSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.Resource", "#Resource", StringComparison.Ordinal);
-            return command;
+            var input = new SearchCompilationInput(
+                ResourceVersionType.Latest,
+                new OrderAndPage(new OrderSpec.Surrogate(SortOrder.Ascending), SortPhase.None, null, 10, true),
+                Projection.KeysAndResource,
+                IncludeMode.None,
+                0,
+                null);
+            SqlSearchPlan plan = SqlSearchCompiler.CreatePlanner(model, Substitute.For<ISearchParameterDefinitionManager>()).Plan(input, expression);
+            return SqlSearchCompiler.CreateCommand(connection, SqlSearchCompiler.Emit(model, plan));
         }
 
-        // Creates a test search parameter with a stable URL and optional reference target types.
         private static SearchParameterInfo Parameter(string name, SearchParamType type, string[] targets = null) =>
             new(name, name, type, new Uri($"http://example.org/SearchParameter/{name}"), null, name, targets);
 
@@ -385,7 +308,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     IsRawResourceMetaSet bit, SearchParamHash varchar(64), RawResource varbinary(max));
                 CREATE TABLE #ReferenceSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
-                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), IsHistory bit);
+                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), BaseUri varchar(128) NULL);
                 CREATE TABLE #TokenSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
                     Code varchar(256), IsHistory bit, SystemId int);
@@ -405,15 +328,15 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     VALUES (1, 100, 'source', 0, 0), (2, 200, 'target-a', @history, @deleted),
                            (2, 201, 'target-b', @history, @deleted), (2, 202, 'unqualified', @history, @deleted);
-                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 10, 3, 'start', 0);
+                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 10, 3, 'start', NULL);
                 INSERT INTO #TokenSearchParam VALUES (1, 100, 11, 'final', 0, NULL), (1, 100, 12, 'visit', 0, 21);
                 WITH numbers AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM numbers WHERE n < 128)
-                INSERT INTO #ReferenceSearchParam SELECT 1, 100, 13, 2, 'target-a', 0 FROM numbers OPTION (MAXRECURSION 128);
-                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 13, 2, 'target-b', 0), (1, 100, 13, 2, 'unqualified', 0);
+                INSERT INTO #ReferenceSearchParam SELECT 1, 100, 13, 2, 'target-a', NULL FROM numbers OPTION (MAXRECURSION 128);
+                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 13, 2, 'target-b', NULL), (1, 100, 13, 2, 'unqualified', NULL);
                 INSERT INTO #DateTimeSearchParam VALUES
                     (2, 200, 14, @start, '2026-01-04', @history),
                     (2, 201, 14, '2026-01-01', '2026-01-01', @history);
-                INSERT INTO #ReferenceSearchParam VALUES (2, @terminalSid, 15, @terminalType, 'goal', @history);
+                INSERT INTO #ReferenceSearchParam VALUES (2, @terminalSid, 15, @terminalType, 'goal', NULL);
                 IF @scenario = 'no-date' DELETE FROM #DateTimeSearchParam;
                 IF @scenario = 'no-terminal' DELETE FROM #ReferenceSearchParam WHERE SearchParamId = 15;
                 IF @scenario = 'no-target' DELETE FROM #Resource WHERE ResourceTypeId = 2;
@@ -425,7 +348,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     DELETE FROM #ReferenceSearchParam WHERE ResourceTypeId = 1 AND ReferenceResourceId = 'target-b';
                     INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                         VALUES (1, 101, 'other-source', 0, 0);
-                    INSERT INTO #ReferenceSearchParam VALUES (1, 101, 10, 3, 'start', 0), (1, 101, 13, 2, 'target-b', 0);
+                    INSERT INTO #ReferenceSearchParam VALUES (1, 101, 10, 3, 'start', NULL), (1, 101, 13, 2, 'target-b', NULL);
                     INSERT INTO #TokenSearchParam VALUES (1, 101, 11, 'final', 0, NULL), (1, 101, 12, 'visit', 0, 21);
                 END
                 """;
