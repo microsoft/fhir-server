@@ -1,16 +1,22 @@
 ```mermaid
 sequenceDiagram
     SearchService->>SqlServerSearchService: SearchOptions
-    SqlServerSearchService->>SearchPlanner: Expression
-    SearchPlanner->>SqlServerSearchService: SqlSearchPlan
-    SqlServerSearchService->>ISearchStatementExecutor: compile and read callbacks
-    ISearchStatementExecutor->>SearchSqlEmitter: SqlSearchPlan
-    SearchSqlEmitter->>ISearchStatementExecutor: SearchStatement
-    ISearchStatementExecutor->>SqlCommand: ExecuteReader
-    SqlCommand->>ISearchStatementExecutor: DbDataReader
-    ISearchStatementExecutor->>SearchRowReader: DbDataReader
-    SearchRowReader->>SqlServerSearchService: SearchRow
-    SqlServerSearchService->>SearchService: SearchResult
+    SqlServerSearchService->>SearchPlanner: SearchCompilationInput and Expression
+    SearchPlanner-->>SqlServerSearchService: SqlSearchPlan
+    alt MatchFilter.Empty
+        SqlServerSearchService-->>SearchService: Empty result without SQL
+    else Compiled search
+        SqlServerSearchService->>ISearchStatementExecutor: ExecuteAsync(compile, read)
+        loop SemiJoin first, KeyJoin on retry after error 8623
+            ISearchStatementExecutor->>SearchSqlEmitter: Compile callback with plan and physical strategy
+            SearchSqlEmitter-->>ISearchStatementExecutor: SearchStatement
+            ISearchStatementExecutor->>SqlCommand: ExecuteReaderAsync
+            SqlCommand-->>ISearchStatementExecutor: DbDataReader
+        end
+        ISearchStatementExecutor->>SearchRowReader: Read callback with reader and ResultShape
+        SearchRowReader-->>SqlServerSearchService: SearchRow
+        SqlServerSearchService-->>SearchService: SearchResult
+    end
 ```
 
 ## SQL generation

@@ -613,6 +613,17 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Matches(@"p\.ResourceTypeId = refTarget\d+\.ResourceTypeId AND p\.ResourceSurrogateId = refTarget\d+\.ResourceSurrogateId", sql);
     }
 
+    /// <summary>Only current, non-deleted resources can be unassigned, because historical versions have no reference index rows.</summary>
+    [Fact]
+    public void GivenNotReferencingExpression_WhenCompiled_ThenOnlyCurrentResourcesWithoutTheReferenceMatch()
+    {
+        var sql = Compile(Expression.NotReferencing("Device", Subject)).Text;
+
+        Assert.Contains("r.IsHistory = 0 AND r.IsDeleted = 0 AND r.ResourceTypeId = 4", sql);
+        Assert.Contains("NOT EXISTS (SELECT 1 FROM dbo.ReferenceSearchParam a", sql);
+        Assert.Contains("a.ResourceTypeId = r.ResourceTypeId AND a.ResourceSurrogateId = r.ResourceSurrogateId AND a.SearchParamId = 13", sql);
+    }
+
     /// <summary>Both anti-reference directions and plain counts stay key-only.</summary>
     [Fact]
     public void GivenAntiReferences_WhenCounting_ThenNoResourceBodyIsProjected()

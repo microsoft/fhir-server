@@ -8,20 +8,22 @@ The [SQL Server search flow](flow%20diagrams/search-sql-server.md) shows query e
 
 `SqlServerSearchService` compiles each search in phases:
 
-1. `SearchPlanner` lowers the search expression to a `SqlSearchPlan`. The plan holds the scope (resource types,
-   versions, and surrogate id range), a `MatchFilter`, the order and page, and the includes.
-2. `SearchSqlEmitter` emits one batch for the plan.
-3. `ISearchStatementExecutor` runs the batch, and `SearchRowReader` reads its rows.
+1. `SearchPlanner` turns a Core expression and `SearchCompilationInput` into a `SqlSearchPlan`.
+   The plan specifies the resource types, versions, surrogate ID range, filter, order, page, includes, and projection.
+2. `ISearchStatementExecutor` chooses a physical strategy for each attempt. The service calls `SearchSqlEmitter`
+   with that strategy and the plan to produce a `SearchStatement`.
+3. `SqlSearchStatementExecutor` runs the batch. `SearchRowReader` reads each row in projection order.
 
-The emitter selects the keys of the matching resources first. A predicate on a search parameter table is an
-`EXISTS` check on the resource key, so a resource that matches through several index rows is selected once.
-A chained parameter is a nested `EXISTS` through `dbo.ReferenceSearchParam`. Independent chained parameters can
-match different referenced resources. If SQL Server cannot produce a query plan (error 8623), the executor
-compiles the statement again with key joins.
+`Matched` selects resource keys. The first positive index predicate can supply those keys.
+`SemiJoin` checks additional index predicates with `EXISTS`. If SQL Server cannot produce a query plan
+(error 8623), `KeyJoin` joins those indexes on distinct keys instead. A negative predicate uses `NOT EXISTS`,
+so a resource with no row for that parameter can still match. A chain checks each target through
+`dbo.ReferenceSearchParam` and applies the target's access restrictions there.
 
-The statement applies the resource-version and deletion filters before it limits the page. It fetches one row
-more than the page to detect a next page, then joins the page keys to `dbo.Resource`. A search with includes
-stores the page of matches in a table variable, and a second statement reads the included resources.
+`Matched` filters versions and excludes hard-delete markers before `Fetched` limits the page.
+`Fetched` requests one extra key to detect a next page. For includes, the first statement stores these keys
+in `@FilteredData`. The second reads `PageMatches`, which excludes the extra key before it follows references.
+`KeysOnly` returns `NULL` in the resource body column.
 
 A plan whose filter cannot match, such as a search for two different resource types at once, returns an empty
 result without a statement.
@@ -128,7 +130,7 @@ grammar expands in the future, SQL eligibility must be reviewed separately rathe
 
 `InstantDateTimeRewriter` runs after the bounds of one parameter are combined and before bounded-range expansion.
 For example, `Slot?start=ge2026-10-01&start=lt2026-10-02&schedule.actor=Location/example` keeps its combined date range but uses `StartDateTime` for both bounds.
-That range no longer needs the date-bounded-range union. The actor chain and its joins do not change.
+That range no longer needs separate predicates for short and long periods. The actor chain does not change.
 
 This optimization changes SQL predicates only. Both stored columns and all existing indexes remain.
 It requires no schema migration or reindexing and does not change Cosmos DB queries.
