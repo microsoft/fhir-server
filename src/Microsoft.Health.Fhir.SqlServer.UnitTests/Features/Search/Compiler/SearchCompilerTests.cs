@@ -694,6 +694,25 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Contains(supported ? "refTarget.ResourceTypeId = 1" : "AND 1 = 0", Parse(_emitter.Emit(plan)).Text);
     }
 
+    /// <summary>Unknown or mutually exclusive _type constraints lower to an empty match rather than throwing.</summary>
+    [Fact]
+    public void GivenUnknownOrConflictingTypes_WhenPlanned_ThenScopeIsEmptyWithoutThrowing()
+    {
+        var unknown = _planner.Plan(Default, EqualsValue(Type, "Patient1"));
+        Assert.True(unknown.Scope.Types.IsRestricted);
+        Assert.Empty(unknown.Scope.Types.Ids);
+        Assert.IsType<MatchFilter.Empty>(unknown.Filter);
+
+        var mixed = _planner.Plan(Default, Expression.SearchParameter(Type, Expression.Or(
+            Expression.StringEquals(FieldName.TokenCode, null, "Patient", false),
+            Expression.StringEquals(FieldName.TokenCode, null, "Patient1", false))));
+        Assert.Equal([1], mixed.Scope.Types.Ids);
+        Assert.IsNotType<MatchFilter.Empty>(mixed.Filter);
+
+        var conflicting = _planner.Plan(Default, Expression.And(EqualsValue(Type, "Patient"), EqualsValue(Type, "Observation")));
+        Assert.IsType<MatchFilter.Empty>(conflicting.Filter);
+    }
+
     /// <summary>Equal fingerprints imply the same SQL, including LIKE escape clauses but excluding the value hash.</summary>
     [Fact]
     public void GivenEscapedLikeValues_WhenHashing_ThenOnlyIdenticalSqlSharesAShape()

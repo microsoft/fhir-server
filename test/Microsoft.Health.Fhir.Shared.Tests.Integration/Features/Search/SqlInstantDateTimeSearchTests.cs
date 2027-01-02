@@ -355,7 +355,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                     StartDateTime datetime2(7), EndDateTime datetime2(7), IsLongerThanADay bit, IsMin bit, IsMax bit);
                 CREATE TABLE #ReferenceSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
-                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), IsHistory bit);
+                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), BaseUri varchar(128) NULL);
                 """;
             await seed.ExecuteNonQueryAsync();
             long sid = 100;
@@ -383,11 +383,11 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Search
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     VALUES (@scheduleType, 900, 'schedule', 0, 0), (@scheduleType, 901, 'other-schedule', 0, 0);
                 INSERT INTO #ReferenceSearchParam
-                    SELECT @slotType, ResourceSurrogateId, @scheduleParam, @scheduleType, 'schedule', 0
+                    SELECT @slotType, ResourceSurrogateId, @scheduleParam, @scheduleType, 'schedule', NULL
                     FROM #Resource WHERE ResourceTypeId = @slotType;
                 INSERT INTO #ReferenceSearchParam
-                    VALUES (@scheduleType, 900, @actorParam, @locationType, 'example', 0),
-                           (@scheduleType, 901, @actorParam, @locationType, 'different', 0);
+                    VALUES (@scheduleType, 900, @actorParam, @locationType, 'example', NULL),
+                           (@scheduleType, 901, @actorParam, @locationType, 'different', NULL);
                 """;
             references.Parameters.AddWithValue("@slotType", _fixture.Model.GetResourceTypeId("Slot"));
             references.Parameters.AddWithValue("@scheduleType", _fixture.Model.GetResourceTypeId("Schedule"));

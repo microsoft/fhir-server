@@ -91,13 +91,21 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             if (context.allowedTypes == null)
             {
                 // Nested within an OR, a child can only report a single type.
-                return expression.Values.Count == 1 ? context.model.GetResourceTypeId(expression.Values[0].ToString()) : null;
+                if (expression.Values.Count != 1)
+                {
+                    return null;
+                }
+
+                return context.model.TryGetResourceTypeId(expression.Values[0].ToString(), out short singleTypeId) ? singleTypeId : NoTypes;
             }
 
             var inArray = new BitArray(context.model.ResourceTypeIdRange.highestId + 1, false);
             foreach (T value in expression.Values)
             {
-                inArray[context.model.GetResourceTypeId(value.ToString())] = true;
+                if (context.model.TryGetResourceTypeId(value.ToString(), out short resourceTypeId))
+                {
+                    inArray[resourceTypeId] = true;
+                }
             }
 
             return IntersectAllowedTypes(context.allowedTypes, inArray);
@@ -140,7 +148,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
         {
             EnsureArg.IsNotNull(context.model, nameof(context.model));
 
-            short resourceTypeId = context.model.GetResourceTypeId(expression.Value);
+            if (!context.model.TryGetResourceTypeId(expression.Value, out short resourceTypeId))
+            {
+                context.allowedTypes?.SetAll(false);
+                return NoTypes;
+            }
 
             if (context.allowedTypes != null)
             {

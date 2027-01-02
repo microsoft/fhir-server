@@ -114,10 +114,10 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     (1, 500, 'visit-report', 0, 0), (1, 501, 'final-report', 0, 0),
                     (1, 502, 'split-report', 0, 0), (1, 503, 'other-report', 0, 0);
                 INSERT INTO #ReferenceSearchParam VALUES
-                    (2, 400, 15, 3, 'matching', 0), (2, 401, 15, 3, 'matching', 0),
-                    (2, 402, 15, 3, 'split', 0), (2, 403, 15, 3, 'other', 0),
-                    (1, 500, 13, 2, 'visit-observation', 0), (1, 501, 13, 2, 'final-observation', 0),
-                    (1, 502, 13, 2, 'split-observation', 0), (1, 503, 13, 2, 'other-observation', 0);
+                    (2, 400, 15, 3, 'matching', NULL), (2, 401, 15, 3, 'matching', NULL),
+                    (2, 402, 15, 3, 'split', NULL), (2, 403, 15, 3, 'other', NULL),
+                    (1, 500, 13, 2, 'visit-observation', NULL), (1, 501, 13, 2, 'final-observation', NULL),
+                    (1, 502, 13, 2, 'split-observation', NULL), (1, 503, 13, 2, 'other-observation', NULL);
                 INSERT INTO #TokenSearchParam VALUES
                     (1, 500, 12, 'visit', 0, NULL), (1, 501, 11, 'final', 0, NULL),
                     (1, 502, 12, 'visit', 0, NULL), (1, 503, 11, 'final', 0, NULL);
@@ -173,7 +173,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 WITH numbers AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM numbers WHERE n < 128)
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     SELECT 2, 400 + n, CONCAT('observation', n), 0, 0 FROM numbers OPTION (MAXRECURSION 128);
-                INSERT INTO #ReferenceSearchParam SELECT 2, ResourceSurrogateId, 15, 3, 'patient', 0 FROM #Resource WHERE ResourceTypeId = 2;
+                INSERT INTO #ReferenceSearchParam SELECT 2, ResourceSurrogateId, 15, 3, 'patient', NULL FROM #Resource WHERE ResourceTypeId = 2;
                 INSERT INTO #TokenSearchParam SELECT 2, ResourceSurrogateId, 12, 'visit', 0, NULL FROM #Resource WHERE ResourceTypeId = 2;
                 INSERT INTO #TokenSearchParam VALUES (3, 300, 20, 'tag0', 0, NULL), (3, 300, 21, 'tag1', 0, NULL), (3, 300, 22, 'tag2', 0, NULL), (3, 300, 23, 'tag3', 0, NULL);
                 """;
@@ -308,7 +308,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     IsRawResourceMetaSet bit, SearchParamHash varchar(64), RawResource varbinary(max));
                 CREATE TABLE #ReferenceSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
-                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), IsHistory bit);
+                    ReferenceResourceTypeId smallint NULL, ReferenceResourceId varchar(64), BaseUri varchar(128) NULL);
                 CREATE TABLE #TokenSearchParam (
                     ResourceTypeId smallint, ResourceSurrogateId bigint, SearchParamId smallint,
                     Code varchar(256), IsHistory bit, SystemId int);
@@ -328,15 +328,15 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                 INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                     VALUES (1, 100, 'source', 0, 0), (2, 200, 'target-a', @history, @deleted),
                            (2, 201, 'target-b', @history, @deleted), (2, 202, 'unqualified', @history, @deleted);
-                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 10, 3, 'start', 0);
+                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 10, 3, 'start', NULL);
                 INSERT INTO #TokenSearchParam VALUES (1, 100, 11, 'final', 0, NULL), (1, 100, 12, 'visit', 0, 21);
                 WITH numbers AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM numbers WHERE n < 128)
-                INSERT INTO #ReferenceSearchParam SELECT 1, 100, 13, 2, 'target-a', 0 FROM numbers OPTION (MAXRECURSION 128);
-                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 13, 2, 'target-b', 0), (1, 100, 13, 2, 'unqualified', 0);
+                INSERT INTO #ReferenceSearchParam SELECT 1, 100, 13, 2, 'target-a', NULL FROM numbers OPTION (MAXRECURSION 128);
+                INSERT INTO #ReferenceSearchParam VALUES (1, 100, 13, 2, 'target-b', NULL), (1, 100, 13, 2, 'unqualified', NULL);
                 INSERT INTO #DateTimeSearchParam VALUES
                     (2, 200, 14, @start, '2026-01-04', @history),
                     (2, 201, 14, '2026-01-01', '2026-01-01', @history);
-                INSERT INTO #ReferenceSearchParam VALUES (2, @terminalSid, 15, @terminalType, 'goal', @history);
+                INSERT INTO #ReferenceSearchParam VALUES (2, @terminalSid, 15, @terminalType, 'goal', NULL);
                 IF @scenario = 'no-date' DELETE FROM #DateTimeSearchParam;
                 IF @scenario = 'no-terminal' DELETE FROM #ReferenceSearchParam WHERE SearchParamId = 15;
                 IF @scenario = 'no-target' DELETE FROM #Resource WHERE ResourceTypeId = 2;
@@ -348,7 +348,7 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     DELETE FROM #ReferenceSearchParam WHERE ResourceTypeId = 1 AND ReferenceResourceId = 'target-b';
                     INSERT INTO #Resource (ResourceTypeId, ResourceSurrogateId, ResourceId, IsHistory, IsDeleted)
                         VALUES (1, 101, 'other-source', 0, 0);
-                    INSERT INTO #ReferenceSearchParam VALUES (1, 101, 10, 3, 'start', 0), (1, 101, 13, 2, 'target-b', 0);
+                    INSERT INTO #ReferenceSearchParam VALUES (1, 101, 10, 3, 'start', NULL), (1, 101, 13, 2, 'target-b', NULL);
                     INSERT INTO #TokenSearchParam VALUES (1, 101, 11, 'final', 0, NULL), (1, 101, 12, 'visit', 0, 21);
                 END
                 """;
