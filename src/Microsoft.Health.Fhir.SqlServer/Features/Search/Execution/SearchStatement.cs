@@ -4,8 +4,16 @@
 // -------------------------------------------------------------------------------------------------
 
 using System.Collections.Immutable;
+using System.Data;
 using Microsoft.Data.SqlClient;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 
-internal sealed record SearchStatement(string Text, ImmutableArray<SqlParameter> Parameters, string ShapeHash, ResultShape Result);
+/// <summary>A command ready to run. <paramref name="ShapeHash"/> is null for a stored procedure, which has no compiled shape to override.</summary>
+internal sealed record SearchStatement(
+    string Text,
+    ImmutableArray<SqlParameter> Parameters,
+    string ShapeHash,
+    ResultShape Result,
+    CommandType CommandType = CommandType.Text,
+    ImmutableArray<short> SearchParamIds = default);

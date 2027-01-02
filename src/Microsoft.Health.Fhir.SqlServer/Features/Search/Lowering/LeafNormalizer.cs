@@ -3,7 +3,6 @@
 // Licensed under the MIT License (MIT). See LICENSE in the repo root for license information.
 // -------------------------------------------------------------------------------------------------
 
-using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
@@ -16,18 +15,17 @@ internal static class LeafNormalizer
     private static readonly InstantDateTimeRewriter Instant = new();
     private static readonly InExpander Lists = new();
 
-    internal static EquatableArray<ScalarPredicate> Arms(SearchParameterExpression predicate, bool instant, bool partitioned)
+    internal static EquatableArray<ScalarPredicate> Arms(SearchParameterExpression predicate, bool instant)
     {
         if (instant)
         {
             predicate = (SearchParameterExpression)predicate.AcceptVisitor(Instant, null);
         }
 
-        var dates = DateTimeBoundedRangeRewriter.Instance.ExpandArms(predicate);
-        IEnumerable<SearchParameterExpression> strings = partitioned
-            ? dates.Select(arm => (SearchParameterExpression)arm.AcceptVisitor(StringOverflowRewriter.Instance, null))
-            : dates.SelectMany(LegacyStringOverflowRewriter.Instance.ExpandArms);
-        return [.. strings.SelectMany(NumericRangeRewriter.Instance.ExpandArms).Select(arm => new ScalarPredicate(arm))];
+        var arms = DateTimeBoundedRangeRewriter.Instance.ExpandArms(predicate)
+            .Select(arm => (SearchParameterExpression)arm.AcceptVisitor(StringOverflowRewriter.Instance, null))
+            .SelectMany(NumericRangeRewriter.Instance.ExpandArms);
+        return [.. arms.Select(arm => new ScalarPredicate(arm))];
     }
 
     internal static Expression ExpandIn(Expression value) => value switch

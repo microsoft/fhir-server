@@ -10,17 +10,16 @@ end
 
 subgraph Fhir.SqlServer
 
-    SqlServerSearchService -- Expression --> Rewriters
-    
-    Rewriters -- SqlRootExpression --> SqlQueryGenerator
+    SqlServerSearchService -- Expression --> SearchPlanner
 
-    SqlQueryGenerator
+    SearchPlanner -- SqlSearchPlan --> SearchSqlEmitter
 
-    subgraph Rewriters
+    SearchSqlEmitter
 
-        CompartmentSearchRewriter -- UnionAllExpression --> SqlRootExpressionRewriter
-        SqlRootExpressionRewriter -- SqlRootExpression --> PartitionEliminationRewriter
-        PartitionEliminationRewriter -- SqlRootExpression --> TopRewriter
+    subgraph SearchPlanner
+
+        CompartmentSearchRewriter -- UnionExpression --> MatchFilterLowering
+        MatchFilterLowering -- MatchFilter --> ScopeExtraction
     end
 end
 ```

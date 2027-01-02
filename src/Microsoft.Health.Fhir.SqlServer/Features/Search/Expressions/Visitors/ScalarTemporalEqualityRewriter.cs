@@ -21,7 +21,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
     /// Other query precisions, range/<c>ap</c> operators, and composite or unproven parameters
     /// pass through unchanged. Runs before date equality semantics and Core-to-SQL conversion.
     /// </summary>
-    internal class ScalarTemporalEqualityRewriter : SqlExpressionRewriterWithInitialContext<bool>
+    internal class ScalarTemporalEqualityRewriter : ExpressionRewriterWithInitialContext<bool>
     {
         internal static readonly ScalarTemporalEqualityRewriter Instance = new ScalarTemporalEqualityRewriter();
 

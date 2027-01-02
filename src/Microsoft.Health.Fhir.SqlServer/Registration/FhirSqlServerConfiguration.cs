@@ -15,14 +15,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Registration
     {
         public bool ReuseQueryPlans { get; set; } = false;
 
-        /// <summary>
-        /// Gets or sets whether independent SQL search chains, and root-level filters after a chain, intersect distinct predecessor source keys.
-        /// Disabled by default; opt in via <c>FhirSqlServer:EnableChainSourceDeduplication=true</c>
-        /// (or environment variable <c>FhirSqlServer__EnableChainSourceDeduplication=true</c>).
-        /// This feature is likely to be removed before the end of 2026 due to unforeseen SQL optimization side effects.
-        /// </summary>
-        public bool EnableChainSourceDeduplication { get; set; } = false;
-
         public bool EnableQueryPlanReuseChecker { get; set; } = false;
 
         public double QueryPlanReuseCheckerSkewThreshold { get; set; } = 30.0;

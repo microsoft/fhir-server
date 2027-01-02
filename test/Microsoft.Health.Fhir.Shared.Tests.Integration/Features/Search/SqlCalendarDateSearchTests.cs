@@ -20,6 +20,8 @@ using Microsoft.Health.Fhir.SqlServer.Features.Search;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.QueryGenerators;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Fhir.Tests.Integration.Features.Search;
@@ -427,7 +429,6 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
             var typeParameter = new SearchParameterInfo(SearchParameterNames.ResourceType, SearchParameterNames.ResourceType);
             var definitions = Substitute.For<ISearchParameterDefinitionManager>();
             definitions.GetSearchParameter(KnownResourceTypes.Resource, SearchParameterNames.ResourceType).Returns(typeParameter);
-            var schema = new SchemaInformation(SchemaVersionConstants.Min, SchemaVersionConstants.Max) { Current = SchemaVersionConstants.Max };
             model.TryGetResourceTypeId("Patient", out Arg.Any<short>()).Returns(call =>
             {
                 call[1] = (short)1;
@@ -542,68 +543,32 @@ namespace Microsoft.Health.Fhir.Shared.Tests.Integration.Features.Search
                     Expression.StringEquals(FieldName.TokenCode, null, resourceType, false)),
                 expression);
 
-            if (afterSid.HasValue)
+            OrderSpec order = sorted ? new OrderSpec.SearchValue(dateParameter, SortOrder.Ascending) : new OrderSpec.Surrogate(SortOrder.Ascending);
+            PageCursor cursor = afterSid.HasValue ? new PageCursor(afterSid.Value, null, null) : null;
+            var planner = SqlSearchCompiler.CreatePlanner(model, definitions);
+
+            // A sorted search starts with the first phase that can have rows, as the search service does.
+            SqlSearchPlan plan = null;
+            foreach (SortPhase phase in SortPhasePlanner.Remaining(order, null))
             {
-                expression = Expression.And(
-                    Expression.SearchParameter(
-                        SqlSearchParameters.PrimaryKeyParameter,
-                        Expression.GreaterThan(SqlFieldName.PrimaryKey, null, new PrimaryKeyValue(model.GetResourceTypeId(resourceType), afterSid.Value))),
-                    expression);
+                var input = new SearchCompilationInput(
+                    ResourceVersionType.Latest,
+                    new OrderAndPage(order, phase, cursor, pageSize, true),
+                    countOnly ? Projection.Count : Projection.KeysAndResource,
+                    countOnly ? IncludeMode.None : IncludeMode.Inline,
+                    100,
+                    null,
+                    EnableFhirDateContainment: containment,
+                    EnableScalarTemporalEquality: scalar,
+                    EnableInstantDateTime: false);
+                plan = planner.Plan(input, expression);
+                if (plan.Filter is not MatchFilter.Empty)
+                {
+                    break;
+                }
             }
 
-            var factory = new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap());
-            var options = new SqlSearchOptions(new SearchOptions
-            {
-                SearchParameters = [],
-                UnsupportedSearchParams = [],
-                Sort = sorted
-                    ? [(dateParameter, SortOrder.Ascending)]
-                    : [(new SearchParameterInfo(SearchParameterNames.LastUpdated, SearchParameterNames.LastUpdated), SortOrder.Ascending)],
-                MaxItemCount = pageSize,
-                IncludeCount = 100,
-                ResourceVersionTypes = ResourceVersionType.Latest,
-                CountOnly = countOnly,
-            });
-            if (countOnly)
-            {
-                expression = expression.AcceptVisitor(FlatteningRewriter.Instance).AcceptVisitor(RemoveIncludesRewriter.Instance);
-            }
-
-            var root = (SqlRootExpression)SqlServerSearchService.ApplyDateEqualitySemantics(expression, containment, scalar)
-                .AcceptVisitor(FlatteningRewriter.Instance)
-                .AcceptVisitor(UntypedReferenceRewriter.Instance)
-                .AcceptVisitor(new SqlRootExpressionRewriter(factory))
-                .AcceptVisitor(DateTimeTableExpressionCombiner.Instance)
-                .AcceptVisitor(new PartitionEliminationRewriter(model, schema, () => definitions))
-                .AcceptVisitor(new SortRewriter(factory), options)
-                .AcceptVisitor(SearchParamTableExpressionReorderer.Instance)
-                .AcceptVisitor(MissingSearchParamVisitor.Instance)
-                .AcceptVisitor(NotExpressionRewriter.Instance)
-                .AcceptVisitor(new ChainFlatteningRewriter(factory))
-                .AcceptVisitor(ResourceColumnPredicatePushdownRewriter.Instance)
-                .AcceptVisitor(DateTimeBoundedRangeRewriter.Instance)
-                .AcceptVisitor(IncludeMatchSeedRewriter.Instance)
-                .AcceptVisitor(TopRewriter.Instance, options)
-                .AcceptVisitor(IncludeRewriter.Instance);
-
-            var command = connection.CreateCommand();
-            var builder = new IndentedStringBuilder(new StringBuilder());
-            var generator = new SqlQueryGenerator(
-                builder,
-                new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters)),
-                model,
-                schema,
-                factory,
-                false,
-                false);
-            generator.VisitSqlRoot(root, options);
-            SqlCommandSimplifier.RemoveRedundantParameters(builder, command.Parameters, NullLogger.Instance);
-            command.CommandText = builder.ToString()
-                .Replace("dbo.ReferenceSearchParam", "#ReferenceSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.DateTimeSearchParam", "#DateTimeSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.TokenSearchParam", "#TokenSearchParam", StringComparison.Ordinal)
-                .Replace("dbo.Resource", "#Resource", StringComparison.Ordinal);
-            return command;
+            return SqlSearchCompiler.CreateCommand(connection, SqlSearchCompiler.Emit(model, plan));
         }
 
         private static async Task<List<(string Id, bool IsMatch, long Sid)>> ReadRowsAsync(SqlCommand command)

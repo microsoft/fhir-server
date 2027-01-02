@@ -14,10 +14,13 @@ internal static class StatementTag
     internal const string ParametersHashStart = "/* HASH ";
     internal const string ParametersHashEnd = " */";
 
-    internal static string Create(string hash, StatementId statement, HashingSqlQueryParameterManager parameters, bool reusePlans)
+    internal static string Create(string hash, StatementId statement, HashingSqlQueryParameterManager parameters, bool reusePlans, string queryShape)
     {
         var tag = new IndentedStringBuilder(new StringBuilder());
-        tag.Append($"/* fhir={hash} stmt={statement.ToString().ToLowerInvariant()} */");
+
+        // The FHIR query shape keeps its documented key. The plan hash is the one a custom query is named after.
+        var query = string.IsNullOrEmpty(queryShape) ? string.Empty : $"fhir={queryShape} ";
+        tag.Append($"/* {query}plan={hash} stmt={statement.ToString().ToLowerInvariant()} */");
         if (!reusePlans && parameters.HasParametersToHash)
         {
             tag.Append(ParametersHashStart);

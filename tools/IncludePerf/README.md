@@ -98,7 +98,7 @@ tests:
 Three families, so the report can separate signal from noise:
 
 - **`admin-*`** — no SMART scopes. PR #5683 leaves this SQL untouched
-  (`SqlRootExpression.SmartCompartmentMembership` is null), so these calibrate environmental noise.
+  (no compartment membership applies), so these calibrate environmental noise.
 - **`smart-*`** — SMART v1 patient scope. The primary subject of the comparison.
 - **`smartv2-*`** — granular scopes with search parameters, taking the second, more expensive code path
   where the scope-restricted set is regenerated in a new `WITH` clause.

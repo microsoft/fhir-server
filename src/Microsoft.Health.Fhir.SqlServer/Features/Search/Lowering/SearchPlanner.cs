@@ -7,12 +7,10 @@ using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
-using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors;
 using Microsoft.Health.Fhir.SqlServer.Features.Search.Planning;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
-using Microsoft.Health.SqlServer.Features.Schema;
 using static Microsoft.Health.Fhir.SqlServer.Features.Search.Planning.MatchFilterFactory;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Lowering;
@@ -21,27 +19,17 @@ internal sealed class SearchPlanner(
     ISqlServerFhirModel model,
     SearchParamTableExpressionQueryGeneratorFactory generators,
     SqlCompartmentSearchRewriter compartments,
-    SmartCompartmentSearchRewriter smartCompartments,
-    SchemaInformation schema)
+    SmartCompartmentSearchRewriter smartCompartments)
 {
     internal SqlSearchPlan Plan(SearchCompilationInput input, Expression expression)
     {
         var membership = SmartCompartmentMembershipContextFactory.Create(expression, compartments, smartCompartments);
-        var lowering = new MatchFilterLowering(model, generators, input, membership, schema.Current >= SchemaVersionConstants.PartitionedTables);
+        var lowering = new MatchFilterLowering(model, generators, input, membership);
         var normalized = expression?.AcceptVisitor(LastUpdatedToResourceSurrogateIdRewriter.Instance, null)
             .AcceptVisitor(compartments, null)
             .AcceptVisitor(smartCompartments, null);
-        if (input.EnableScalarTemporalEquality)
-        {
-            normalized = normalized?.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance, !input.EnableFhirDateContainment);
-        }
-
-        if (!input.EnableFhirDateContainment)
-        {
-            normalized = normalized?.AcceptVisitor(DateTimeEqualityRewriter.Instance, null);
-        }
-
-        normalized = normalized?.AcceptVisitor(FlatteningRewriter.Instance, null);
+        normalized = ApplyDateEqualitySemantics(normalized, input.EnableFhirDateContainment, input.EnableScalarTemporalEquality)
+            ?.AcceptVisitor(FlatteningRewriter.Instance, null);
         var terms = TopLevel(normalized).ToList();
         SameRowDateCombiner.Combine(terms);
         List<MatchFilter> filters = [];
@@ -65,6 +53,24 @@ internal sealed class SearchPlanner(
         var (scope, match) = ExtractScope(input, And(filters));
         var includes = new IncludeLowering(model).Lower(input, terms.OfType<IncludeExpression>(), membership, And(grants));
         return new(scope, match, input.Page, includes, input.Projection);
+    }
+
+    /// <summary>
+    /// Applies the optional calendar-date optimization without changing the selected date equality semantics.
+    /// No path introduces a temporal <see cref="UnionExpression"/>.
+    /// </summary>
+    /// <param name="expression">The expression tree to transform. May be null.</param>
+    /// <param name="enableFhirDateContainment">Whether spec-compliant date containment is enabled.</param>
+    /// <param name="enableScalarTemporalRewriter">Whether the scalar-temporal rewriter is enabled.</param>
+    /// <returns>The expression with the selected date-equality semantics applied.</returns>
+    internal static Expression ApplyDateEqualitySemantics(Expression expression, bool enableFhirDateContainment, bool enableScalarTemporalRewriter)
+    {
+        if (expression != null && enableScalarTemporalRewriter)
+        {
+            expression = expression.AcceptVisitor(ScalarTemporalEqualityRewriter.Instance, !enableFhirDateContainment);
+        }
+
+        return enableFhirDateContainment ? expression : expression?.AcceptVisitor(DateTimeEqualityRewriter.Instance, null);
     }
 
     private static IEnumerable<Expression> TopLevel(Expression expression) => expression switch

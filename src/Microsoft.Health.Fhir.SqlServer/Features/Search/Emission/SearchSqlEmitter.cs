@@ -23,7 +23,8 @@ internal sealed class SearchSqlEmitter(ISqlServerFhirModel model, SchemaInformat
         PhysicalShape physicalShape = PhysicalShape.SemiJoin,
         bool reusePlans = false,
         bool recompile = false,
-        bool isAsyncOperation = false)
+        bool isAsyncOperation = false,
+        string queryShape = null)
     {
         using var command = new SqlCommand();
         var parameters = new HashingSqlQueryParameterManager(new SqlQueryParameterManager(command.Parameters));
@@ -70,12 +71,12 @@ internal sealed class SearchSqlEmitter(ISqlServerFhirModel model, SchemaInformat
         string hint = recompile ? " OPTION (RECOMPILE)" : reusePlans ? " OPTION (OPTIMIZE FOR UNKNOWN)" : string.Empty;
         string version = $"v1:{physicalShape}:{hasMinMax}:{recompile}:{reusePlans}";
         var hash = PlanShapeWriter.Fingerprint(plan, version, signature);
-        var tag = StatementTag.Create(hash, statement, parameters, reusePlans);
+        var tag = StatementTag.Create(hash, statement, parameters, reusePlans, queryShape);
         var prefix = matchRelations == null
             ? string.Empty
-            : PersistPage(plan.Page, matchRelations, StatementTag.Create(hash, StatementId.Match, parameters, reusePlans), hint);
+            : PersistPage(plan.Page, matchRelations, StatementTag.Create(hash, StatementId.Match, parameters, reusePlans, queryShape), hint);
         var sql = $"{prefix}WITH {string.Join(",\n", relations)}\nSELECT {tag} {select}{hint};";
-        return new(sql, [.. command.Parameters.Cast<SqlParameter>()], hash, result);
+        return new(sql, [.. command.Parameters.Cast<SqlParameter>()], hash, result, SearchParamIds: [.. parameters.SearchParamIds.Order()]);
     }
 
     private static string PersistPage(OrderAndPage page, string relations, string tag, string hint)

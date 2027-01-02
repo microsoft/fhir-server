@@ -3172,10 +3172,9 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         public async Task GivenFhirUserClaimPatient_WhenSearchingDevicesWithPatientMissingModifier_ThenOnlyUnassignedDevicesReturned()
         {
             // Regression guard for the :missing modifier coexisting with the Device restriction. A real
-            // patient:missing=true expression is rewritten by MissingSearchParamVisitor into a NotExists table
-            // expression, while the SMART compartment union in the same query contains the look-alike
-            // NotReferencingExpression (leg B). The visitor's Scout must NOT mistake leg B for a :missing
-            // expression and corrupt the compartment union - if it did, results would be wrong or the query
+            // patient:missing=true expression becomes an anti-join, while the SMART compartment union in the
+            // same query contains the look-alike NotReferencingExpression (leg B). The two must stay
+            // separate - if leg B were treated as a :missing expression, results would be wrong or the query
             // would fail to generate.
             Assert.SkipWhen(
                 ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
@@ -3251,9 +3250,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Smart
         {
             // Generic double-check: a :missing modifier on one optional property (address, which
             // smart-patient-A lacks) combined with a SMART v2 granular scope on a DIFFERENT property
-            // (name). This exercises MissingSearchParamVisitor (address:missing -> NotExists) coexisting
-            // with the smart v2 scope union (AppendSmartNewSetOfUnionAllTableExpressions) and the
-            // compartment union - all ANDed together - independent of the Device restriction.
+            // (name). This exercises address:missing (an anti-join) coexisting with the smart v2 scope
+            // union and the compartment union - all ANDed together - independent of the Device restriction.
             Assert.SkipWhen(
                 ModelInfoProvider.Instance.Version != FhirSpecification.R4 &&
                 ModelInfoProvider.Instance.Version != FhirSpecification.R4B,

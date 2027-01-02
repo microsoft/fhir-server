@@ -13,7 +13,7 @@ namespace Microsoft.Health.Internal.Fhir.IncludePerf.Benchmark
     /// <list type="bullet">
     /// <item><description>
     /// <b>admin-*</b> cases run without SMART scopes. PR 5683 leaves this SQL untouched
-    /// (SqlRootExpression.SmartCompartmentMembership is null), so any movement here is environmental noise
+    /// (no compartment membership applies), so any movement here is environmental noise
     /// or an unintended regression in ordinary _include/_revinclude traffic.
     /// </description></item>
     /// <item><description>

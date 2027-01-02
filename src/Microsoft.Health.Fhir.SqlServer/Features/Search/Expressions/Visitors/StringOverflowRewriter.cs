@@ -14,24 +14,11 @@ using Microsoft.Health.Fhir.ValueSets;
 namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
-    /// To be used with schema versions greater than or equal to <see cref="SchemaVersionConstants.PartitionedTables"/>.
     /// Rewrites expressions over string search parameters to account for long entries that require use of the TextOverflow column.
     /// </summary>
-    internal class StringOverflowRewriter : SqlExpressionRewriterWithInitialContext<object>
+    internal class StringOverflowRewriter : ExpressionRewriterWithInitialContext<object>
     {
         public static readonly StringOverflowRewriter Instance = new();
-
-        public override Expression VisitSqlRoot(SqlRootExpression expression, object context)
-        {
-            IReadOnlyList<SearchParamTableExpression> visitedTableExpressions = VisitArray(expression.SearchParamTableExpressions, context);
-
-            if (ReferenceEquals(visitedTableExpressions, expression.SearchParamTableExpressions))
-            {
-                return expression;
-            }
-
-            return new SqlRootExpression(visitedTableExpressions, expression.ResourceTableExpressions);
-        }
 
         public override Expression VisitSearchParameter(SearchParameterExpression expression, object context)
         {

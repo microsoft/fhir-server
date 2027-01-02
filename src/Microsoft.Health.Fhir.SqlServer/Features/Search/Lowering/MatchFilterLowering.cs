@@ -21,8 +21,7 @@ internal sealed class MatchFilterLowering(
     ISqlServerFhirModel model,
     SearchParamTableExpressionQueryGeneratorFactory generators,
     SearchCompilationInput input,
-    SmartCompartmentMembershipContext membership,
-    bool partitioned)
+    SmartCompartmentMembershipContext membership)
 {
     internal MatchFilter Lower(Expression expression, bool negated = false, int depth = 0)
     {
@@ -112,6 +111,6 @@ internal sealed class MatchFilterLowering(
         var expanded = new SearchParameterExpression(search.Parameter, LeafNormalizer.ExpandIn(search.Expression));
         var scalar = (SearchParameterExpression)expanded.AcceptVisitor(UntypedReferenceRewriter.Instance, null);
         var generator = generators.VisitSearchParameter(scalar, null);
-        return Probe(new(generator, id, LeafNormalizer.Arms(scalar, input.EnableInstantDateTime, partitioned)), negated);
+        return Probe(new(generator, id, LeafNormalizer.Arms(scalar, input.EnableInstantDateTime)), negated);
     }
 }

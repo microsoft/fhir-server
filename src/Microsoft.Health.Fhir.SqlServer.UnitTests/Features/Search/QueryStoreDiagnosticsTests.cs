@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Health.Fhir.SqlServer.Features.Search;
+using Microsoft.Health.Fhir.SqlServer.Features.Search.Execution;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.Test.Utilities;
@@ -20,22 +21,14 @@ using Xunit;
 namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 {
     /// <summary>
-    /// Unit tests for SqlServerSearchService query text normalization and batch splitting methods
+    /// Unit tests for the query text normalization and batch splitting methods
     /// used by the Query Store long-running query logging feature.
     /// </summary>
     [Trait(Traits.OwningTeam, OwningTeam.Fhir)]
     [Trait(Traits.Category, Categories.Search)]
-    public class SqlServerSearchServiceQueryStoreTests
+    public class QueryStoreDiagnosticsTests
     {
-        private static readonly MethodInfo StripQueryPreambleLines =
-            typeof(SqlServerSearchService).GetMethod(
-                "StripQueryPreambleLines",
-                BindingFlags.NonPublic | BindingFlags.Static);
-
-        private static string InvokeStripQueryPreambleLines(string queryText)
-        {
-            return (string)StripQueryPreambleLines.Invoke(null, new object[] { queryText });
-        }
+        private static string InvokeStripQueryPreambleLines(string queryText) => QueryStoreDiagnostics.StripQueryPreambleLines(queryText);
 
         [Theory]
         [InlineData("Patient?name")]
@@ -47,11 +40,11 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string queryText = "SET STATISTICS IO ON;\r\nSET STATISTICS TIME ON;\r\nDECLARE @p0 smallint = 79;\r\n" + queryBody;
 
             // Act
-            string fragment = Assert.Single(SqlServerSearchService.SplitIntoSearchFragments(InvokeStripQueryPreambleLines(queryText)));
-            string normalizedText = SqlServerSearchService.StripAllWhitespace(fragment);
+            string fragment = Assert.Single(QueryStoreDiagnostics.SplitIntoSearchFragments(InvokeStripQueryPreambleLines(queryText)));
+            string normalizedText = QueryStoreDiagnostics.StripAllWhitespace(fragment);
 
             // Assert
-            Assert.Null(SqlServerSearchService.ExtractParameterHash(fragment));
+            Assert.Null(QueryStoreDiagnostics.ExtractParameterHash(fragment));
             Assert.Equal(queryBody, fragment);
             Assert.Equal($"SELECT/*fhir={normalizedQueryShape}*/ResourceIdFROMdbo.ResourceWHEREResourceTypeId=@p0", normalizedText);
         }
@@ -243,60 +236,28 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void BatchSplit_NoSecondBatch_ReturnsSingleFragment(string queryText)
         {
             // Act
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(queryText);
+            List<string> fragments = QueryStoreDiagnostics.SplitIntoSearchFragments(queryText);
 
             // Assert
             Assert.Single(fragments);
         }
 
         [Theory]
-        [InlineData(
-            "WITH cte0 AS (SELECT 1)\r\nINSERT INTO @FilteredData SELECT T1 FROM cte0\r\nWITH cte1 AS (SELECT * FROM @FilteredData)\r\nSELECT * FROM cte1",
-            "FROM cte0",
-            "WITH cte1 AS")]
-        [InlineData(
-            "WITH cte0 AS (SELECT 1)\nINSERT INTO @FilteredData SELECT T1 FROM cte0\nWITH cte1 AS (SELECT * FROM @FilteredData)\nSELECT * FROM cte1",
-            "FROM cte0",
-            "WITH cte1 AS")]
-        [InlineData(
-            "WITH cte0 AS (SELECT 1)\r\ninsert into @FilteredData SELECT T1 FROM cte0\r\nWITH cte1 AS (SELECT * FROM @FilteredData)\r\nSELECT * FROM cte1",
-            "FROM cte0",
-            "WITH cte1 AS")]
-        [InlineData(
-            "INSERT INTO @FilteredData SELECT T1 FROM cte0\r\nWITH cte1 AS (SELECT 1) SELECT * FROM cte1",
-            "FROM cte0",
-            "WITH cte1 AS")]
-        public void BatchSplit_WithInsert_ReturnsTwoFragmentsWithCorrectBoundaries(string queryText, string fragment1EndsWith, string fragment2StartsWith)
+        [InlineData("WITH Matched AS (SELECT 1)\r\nINSERT INTO @FilteredData (T1, Sid1, [Row])\r\nSELECT T1, Sid1, [Row] FROM Fetched;WITH Fetched AS (SELECT T1 FROM @FilteredData)\r\nSELECT * FROM Fetched;")]
+        [InlineData("WITH Matched AS (SELECT 1)\nINSERT INTO @FilteredData (T1, Sid1, [Row])\nSELECT T1, Sid1, [Row] FROM Fetched;\nWITH Fetched AS (SELECT T1 FROM @FilteredData)\nSELECT * FROM Fetched;")]
+        [InlineData("WITH Matched AS (SELECT 1)\r\ninsert into @FilteredData (T1, Sid1, [Row])\r\nSELECT T1, Sid1, [Row] FROM Fetched OPTION (RECOMPILE);WITH Fetched AS (SELECT T1 FROM @FilteredData)\r\nSELECT * FROM Fetched OPTION (RECOMPILE);")]
+        public void BatchSplit_WithPersistedPage_ReturnsBothStatementsWithoutTerminators(string queryText)
         {
             // Act
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(queryText);
+            List<string> fragments = QueryStoreDiagnostics.SplitIntoSearchFragments(queryText);
 
             // Assert
             Assert.Equal(2, fragments.Count);
-            Assert.EndsWith(fragment1EndsWith, fragments[0]);
-            Assert.StartsWith(fragment2StartsWith, fragments[1]);
-            Assert.DoesNotContain("INSERT INTO @FilteredData", fragments[1]);
-        }
-
-        [Fact]
-        public void BatchSplit_Fragment1_ContainsFullInsertLineAndDoesNotLeakIntoSecondBatch()
-        {
-            // Arrange
-            string queryText = @"
-                WITH cte0 AS (SELECT 1)
-                INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row FROM cte1
-                WITH cte1 AS (SELECT * FROM @FilteredData)
-                SELECT * FROM cte1";
-
-            // Act
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(queryText);
-
-            // Assert
-            Assert.Equal(2, fragments.Count);
-            Assert.Contains("INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row FROM cte1", fragments[0]);
-            Assert.DoesNotContain("WITH cte1 AS (SELECT * FROM @FilteredData)", fragments[0]);
-            Assert.StartsWith("WITH cte1 AS (SELECT * FROM @FilteredData)", fragments[1]);
-            Assert.Contains("SELECT * FROM cte1", fragments[1]);
+            Assert.StartsWith("WITH Matched AS", fragments[0]);
+            Assert.Contains("@FilteredData (T1, Sid1, [Row])", fragments[0]);
+            Assert.DoesNotContain("WITH Fetched AS", fragments[0]);
+            Assert.StartsWith("WITH Fetched AS (SELECT T1 FROM @FilteredData)", fragments[1]);
+            Assert.All(fragments, fragment => Assert.DoesNotContain(";", fragment));
         }
 
         [Fact]
@@ -307,7 +268,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string queryText = longCte + "\r\nSELECT * FROM cte0";
 
             // Act
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(queryText);
+            List<string> fragments = QueryStoreDiagnostics.SplitIntoSearchFragments(queryText);
 
             // Simulate the truncation applied in LogQueryStoreByTextAsync
             for (int i = 0; i < fragments.Count; i++)
@@ -326,68 +287,43 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         [Fact]
         public void EndToEnd_FullIncludeQuery_NormalizesAndSplitsCorrectly()
         {
-            // Arrange — full realistic include query as it comes from SqlQueryGenerator
+            // Arrange: a search with includes as the emitter writes it and a debug build logs it.
             string input = @"
                 SET STATISTICS IO ON;
                 SET STATISTICS TIME ON;
-
-                DECLARE @p0 int = 11
-                DECLARE @p1 int = 1000
-                DECLARE @p2 int = 11
-                DECLARE @p3 int = 1001
-                DECLARE @p4 int = 1000
-                ;WITH
-                cte0 AS
-                (
-                    SELECT ResourceTypeId AS T1, ResourceSurrogateId AS Sid1
-                    FROM dbo.Resource
-                    WHERE IsHistory = 0
-                        AND IsDeleted = 0
-                        AND ResourceTypeId = 79
-                )
-                ,cte1 AS
-                (
-                    SELECT row_number() OVER (ORDER BY T1 ASC, Sid1 ASC) AS Row, *
-                    FROM
-                    (
-                        SELECT DISTINCT TOP (@p0) T1, Sid1, 1 AS IsMatch, 0 AS IsPartial
-                        FROM cte0
-                        ORDER BY T1 ASC, Sid1 ASC
-                    ) t
-                )
-
-                INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row FROM cte1
-                WITH cte1 AS (SELECT * FROM @FilteredData)
-                ,cte2 AS
-                (
-                    SELECT DISTINCT TOP (@p1) refTarget.ResourceTypeId AS T1
-                    FROM dbo.ReferenceSearchParam refSource
-                )
-                SELECT * FROM cte2
+                DECLARE @p0 bigint = 11
+                DECLARE @p1 int = 10
+                DECLARE @FilteredData TABLE (T1 smallint, Sid1 bigint, [Row] bigint);
+                WITH /* fhir=Patient?_include plan=AB12 stmt=match */ /* HASH Zm9v params=@p0 */ Matched AS (SELECT r.ResourceTypeId AS T1, r.ResourceSurrogateId AS Sid1 FROM dbo.Resource r
+                WHERE r.ResourceTypeId = 79),
+                Fetched AS (SELECT TOP (@p0) T1, Sid1, ROW_NUMBER() OVER (ORDER BY T1 ASC, Sid1 ASC) AS [Row]
+                FROM Matched ORDER BY T1 ASC, Sid1 ASC)
+                INSERT INTO @FilteredData (T1, Sid1, [Row])
+                SELECT T1, Sid1, [Row] FROM Fetched;WITH Fetched AS (SELECT T1, Sid1, [Row] FROM @FilteredData),
+                PageMatches AS (SELECT T1, Sid1 FROM Fetched WHERE [Row] <= @p1)
+                SELECT /* fhir=Patient?_include plan=AB12 stmt=includes */ /* HASH Zm9v params=@p0 */ r.ResourceTypeId FROM PageMatches k JOIN dbo.Resource r ON r.ResourceTypeId = k.T1;
                 OPTION (RECOMPILE)
                 -- execution timeout = 30 sec.";
 
             // Act
             string normalized = InvokeStripQueryPreambleLines(input);
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(normalized);
+            List<string> fragments = QueryStoreDiagnostics.SplitIntoSearchFragments(normalized);
 
-            // Assert — normalization
+            // Assert: the preamble is gone.
             Assert.DoesNotContain("SET STATISTICS", normalized);
             Assert.DoesNotContain("DECLARE", normalized);
             Assert.DoesNotContain("OPTION (RECOMPILE)", normalized);
             Assert.DoesNotContain("-- execution timeout", normalized);
-            Assert.DoesNotContain(";WITH", normalized);
             Assert.StartsWith("WITH", normalized);
 
-            // Assert — two fragments with correct boundaries
+            // Assert: each statement is its own fragment and can be found by its hash.
             Assert.Equal(2, fragments.Count);
-            Assert.StartsWith("WITH", fragments[0]);
-            Assert.Contains("cte0 AS", fragments[0]);
-            Assert.Contains("INSERT INTO @FilteredData SELECT T1, Sid1, IsMatch, IsPartial, Row FROM cte1", fragments[0]);
-            Assert.DoesNotContain("WITH cte1 AS (SELECT * FROM @FilteredData)", fragments[0]);
-            Assert.StartsWith("WITH cte1 AS (SELECT * FROM @FilteredData)", fragments[1]);
-            Assert.Contains("SELECT * FROM cte2", fragments[1]);
+            Assert.StartsWith("WITH /* fhir=Patient?_include plan=AB12 stmt=match */", fragments[0]);
+            Assert.EndsWith("SELECT T1, Sid1, [Row] FROM Fetched", fragments[0]);
+            Assert.StartsWith("WITH Fetched AS (SELECT T1, Sid1, [Row] FROM @FilteredData)", fragments[1]);
+            Assert.Contains("stmt=includes", fragments[1]);
             Assert.DoesNotContain("INSERT INTO @FilteredData", fragments[1]);
+            Assert.All(fragments, fragment => Assert.Equal("Zm9v", QueryStoreDiagnostics.ExtractParameterHash(fragment)));
         }
 
         [Fact]
@@ -397,51 +333,23 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = @"
                 SET STATISTICS IO ON;
                 SET STATISTICS TIME ON;
-
-                DECLARE @p0 int = 11
-                ;WITH
-                cte0 AS
-                (
-                    SELECT ResourceTypeId AS T1
-                    FROM dbo.Resource
-                    WHERE ResourceTypeId = 79
-                )
-                SELECT * FROM cte0
+                DECLARE @p0 bigint = 11
+                WITH Matched AS (SELECT r.ResourceTypeId AS T1 FROM dbo.Resource r
+                WHERE r.ResourceTypeId = 79)
+                SELECT /* fhir=Patient plan=AB12 stmt=page */ * FROM Matched;
                 OPTION (RECOMPILE)
                 -- execution timeout = 30 sec.";
 
             // Act
             string normalized = InvokeStripQueryPreambleLines(input);
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(normalized);
+            List<string> fragments = QueryStoreDiagnostics.SplitIntoSearchFragments(normalized);
 
             // Assert
             Assert.Single(fragments);
             Assert.StartsWith("WITH", fragments[0]);
-            Assert.Contains("SELECT * FROM cte0", fragments[0]);
+            Assert.EndsWith("* FROM Matched", fragments[0]);
             Assert.DoesNotContain("DECLARE", fragments[0]);
             Assert.DoesNotContain("OPTION (RECOMPILE)", fragments[0]);
-        }
-
-        [Fact]
-        public void EndToEnd_LinuxNewlines_NormalizesAndSplitsCorrectly()
-        {
-            // Arrange
-            string input = @"
-                DECLARE @p0 int = 11
-                WITH
-                cte0 AS (SELECT 1)
-                INSERT INTO @FilteredData SELECT T1 FROM cte0
-                WITH cte1 AS (SELECT * FROM @FilteredData)
-                SELECT * FROM cte1";
-
-            // Act
-            string normalized = InvokeStripQueryPreambleLines(input);
-            List<string> fragments = SqlServerSearchService.SplitIntoSearchFragments(normalized);
-
-            // Assert
-            Assert.Equal(2, fragments.Count);
-            Assert.Contains("INSERT INTO @FilteredData SELECT T1 FROM cte0", fragments[0]);
-            Assert.StartsWith("WITH cte1 AS", fragments[1]);
         }
 
         // -----------------------------------------------------------------------
@@ -452,18 +360,19 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void LongRunningThresholdDefault_Is5000Milliseconds()
         {
             // Assert
-            Assert.Equal(5000, SqlServerSearchService.LongRunningThresholdMillisecondsDefault);
+            Assert.Equal(5000, QueryStoreDiagnostics.LongRunningThresholdMillisecondsDefault);
         }
 
         [Theory]
-        [InlineData("Search.LongRunningQueryDetails.Threshold", nameof(SqlServerSearchService.LongRunningQueryDetailsThresholdId))]
-        [InlineData("Search.LongRunningQueryDetails.IsEnabled", nameof(SqlServerSearchService.LongRunningQueryDetailsParameterId))]
+        [InlineData("Search.LongRunningQueryDetails.Threshold", nameof(QueryStoreDiagnostics.LongRunningQueryDetailsThresholdId))]
+        [InlineData("Search.LongRunningQueryDetails.IsEnabled", nameof(QueryStoreDiagnostics.LongRunningQueryDetailsParameterId))]
         [InlineData("Search.ReuseQueryPlans.IsEnabled", nameof(SqlServerSearchService.ReuseQueryPlansParameterId))]
         public void ParameterIds_MatchExpectedDatabaseKeys(string expectedKey, string fieldName)
         {
             // Arrange
-            var actual = typeof(SqlServerSearchService)
-                .GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            var actual = new[] { typeof(QueryStoreDiagnostics), typeof(SqlServerSearchService) }
+                .Select(type => type.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                .FirstOrDefault(field => field != null)
                 ?.GetValue(null) as string;
 
             // Assert
@@ -478,15 +387,15 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sqlRetryService = CreateThrowingSqlRetryService();
 
             var cachedParam = new CachedParameter<SqlServerSearchService>(
-                SqlServerSearchService.LongRunningQueryDetailsThresholdId,
-                SqlServerSearchService.LongRunningThresholdMillisecondsDefault,
+                QueryStoreDiagnostics.LongRunningQueryDetailsThresholdId,
+                QueryStoreDiagnostics.LongRunningThresholdMillisecondsDefault,
                 logger);
 
             // Act
             double value = cachedParam.GetValue(sqlRetryService);
 
             // Assert
-            Assert.Equal(SqlServerSearchService.LongRunningThresholdMillisecondsDefault, value);
+            Assert.Equal(QueryStoreDiagnostics.LongRunningThresholdMillisecondsDefault, value);
         }
 
         [Fact]
@@ -497,8 +406,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sqlRetryService = CreateThrowingSqlRetryService();
 
             var cachedParam = new CachedParameter<SqlServerSearchService>(
-                SqlServerSearchService.LongRunningQueryDetailsThresholdId,
-                SqlServerSearchService.LongRunningThresholdMillisecondsDefault,
+                QueryStoreDiagnostics.LongRunningQueryDetailsThresholdId,
+                QueryStoreDiagnostics.LongRunningThresholdMillisecondsDefault,
                 logger);
 
             // Act
@@ -507,7 +416,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
 
             // Assert
             Assert.Equal(firstValue, secondValue);
-            Assert.Equal(SqlServerSearchService.LongRunningThresholdMillisecondsDefault, secondValue);
+            Assert.Equal(QueryStoreDiagnostics.LongRunningThresholdMillisecondsDefault, secondValue);
         }
 
         [Fact]
@@ -565,7 +474,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             var sqlRetryService = CreateThrowingSqlRetryService();
 
             var flag = new CachedParameter<SqlServerSearchService>(
-                SqlServerSearchService.LongRunningQueryDetailsParameterId,
+                QueryStoreDiagnostics.LongRunningQueryDetailsParameterId,
                 1,
                 logger);
 
@@ -865,7 +774,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void StripAllWhitespace_NullEmptyOrWhitespaceInput_ReturnsEmpty(string input)
         {
             // Arrange & Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal(string.Empty, result);
@@ -878,7 +787,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "SELECT  *   FROM    dbo.Resource";
 
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal("SELECT*FROMdbo.Resource", result);
@@ -891,7 +800,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "SELECT\t*\r\nFROM\n\tdbo.Resource";
 
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal("SELECT*FROMdbo.Resource", result);
@@ -904,7 +813,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "  SELECT \t\r\n  *  \n\n  FROM  \r\n  dbo.Resource  ";
 
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal("SELECT*FROMdbo.Resource", result);
@@ -917,7 +826,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "SELECT * FROM dbo.Resource";
 
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal("SELECT*FROMdbo.Resource", result);
@@ -932,9 +841,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string engineC = "SELECT * FROM dbo.Resource WHERE Id = @p0";
 
             // Act
-            string resultA = SqlServerSearchService.StripAllWhitespace(engineA);
-            string resultB = SqlServerSearchService.StripAllWhitespace(engineB);
-            string resultC = SqlServerSearchService.StripAllWhitespace(engineC);
+            string resultA = QueryStoreDiagnostics.StripAllWhitespace(engineA);
+            string resultB = QueryStoreDiagnostics.StripAllWhitespace(engineB);
+            string resultC = QueryStoreDiagnostics.StripAllWhitespace(engineC);
 
             // Assert - all should normalize to the same string
             Assert.Equal(resultA, resultB);
@@ -952,7 +861,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void StripAllWhitespace_StripsEachIndividualWhitespaceCharacter(string input, string expected)
         {
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal(expected, result);
@@ -965,7 +874,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "SELECT\t \r\n\r\f\vFROM";
 
             // Act
-            string result = SqlServerSearchService.StripAllWhitespace(input);
+            string result = QueryStoreDiagnostics.StripAllWhitespace(input);
 
             // Assert
             Assert.Equal("SELECTFROM", result);
@@ -990,9 +899,9 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string fragmentAfterHint = "WHERE ResourceTypeId = 128 AND IsHistory = 0 AND IsDeleted = 0 ) AS t ORDER BY t.ResourceTypeId DESC, t.ResourceSurrogateId DESC";
 
             // Act
-            string normalizedDatabase = SqlServerSearchService.StripAllWhitespace(databaseFormat);
-            string normalizedBefore = SqlServerSearchService.StripAllWhitespace(fragmentBeforeHint);
-            string normalizedAfter = SqlServerSearchService.StripAllWhitespace(fragmentAfterHint);
+            string normalizedDatabase = QueryStoreDiagnostics.StripAllWhitespace(databaseFormat);
+            string normalizedBefore = QueryStoreDiagnostics.StripAllWhitespace(fragmentBeforeHint);
+            string normalizedAfter = QueryStoreDiagnostics.StripAllWhitespace(fragmentAfterHint);
 
             // Assert - both fragments must be findable inside the normalized database text
             Assert.Contains(normalizedBefore, normalizedDatabase, StringComparison.Ordinal);
@@ -1006,8 +915,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = "SELECT\t *\r\n  FROM  \n\t dbo.Resource  \r\n WHERE Id = @p0";
 
             // Act
-            string firstPass = SqlServerSearchService.StripAllWhitespace(input);
-            string secondPass = SqlServerSearchService.StripAllWhitespace(firstPass);
+            string firstPass = QueryStoreDiagnostics.StripAllWhitespace(input);
+            string secondPass = QueryStoreDiagnostics.StripAllWhitespace(firstPass);
 
             // Assert
             Assert.Equal(firstPass, secondPass);
@@ -1024,12 +933,12 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             string input = string.Concat(Enumerable.Repeat(paddedWord, 10)); // 5060 raw chars, 60 meaningful
 
             // Act - normalize first (production order), then cap
-            string strippedFirst = SqlServerSearchService.StripAllWhitespace(input);
+            string strippedFirst = QueryStoreDiagnostics.StripAllWhitespace(input);
             string truncatedAfter = strippedFirst.Length > 4000 ? strippedFirst[..4000] : strippedFirst;
 
             // Act - truncate first (old order), then strip
             string truncatedFirst = input.Length > 4000 ? input[..4000] : input;
-            string normalizedAfter = SqlServerSearchService.StripAllWhitespace(truncatedFirst);
+            string normalizedAfter = QueryStoreDiagnostics.StripAllWhitespace(truncatedFirst);
 
             // Assert - normalizing first yields more useful content (all 10 SELECT tokens vs fewer)
             Assert.True(
@@ -1049,7 +958,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void StripDboSchemaPrefix_RemovesDboPrefix_CaseInsensitive(string input, string expected)
         {
             // Act
-            string result = SqlServerSearchService.StripDboSchemaPrefix(input);
+            string result = QueryStoreDiagnostics.StripDboSchemaPrefix(input);
 
             // Assert
             Assert.Equal(expected, result);
@@ -1061,7 +970,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void StripDboSchemaPrefix_NoDboPrefix_ReturnsUnchanged(string input)
         {
             // Act
-            string result = SqlServerSearchService.StripDboSchemaPrefix(input);
+            string result = QueryStoreDiagnostics.StripDboSchemaPrefix(input);
 
             // Assert
             Assert.Equal(input, result);
@@ -1071,7 +980,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void StripDboSchemaPrefix_NullInput_ReturnsNull()
         {
             // Act
-            string result = SqlServerSearchService.StripDboSchemaPrefix(null);
+            string result = QueryStoreDiagnostics.StripDboSchemaPrefix(null);
 
             // Assert
             Assert.Null(result);
@@ -1140,7 +1049,7 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
         public void ExtractParameterHash_ReturnsExpectedHashOrNull(string input, string expectedHash)
         {
             // Act
-            string result = SqlServerSearchService.ExtractParameterHash(input);
+            string result = QueryStoreDiagnostics.ExtractParameterHash(input);
 
             // Assert
             Assert.Equal(expectedHash, result);
@@ -1158,8 +1067,8 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             // must be at least 1s and comfortably above the CTS deadline. The 10s upper bound is a
             // sanity guard, not a hard requirement: if a future change intentionally raises the
             // constant past 10s, update both this bound and the rationale comment on
-            // SqlServerSearchService.QueryStoreLookupTimeoutSeconds.
-            Assert.InRange(SqlServerSearchService.QueryStoreLookupTimeoutSeconds, 1, 10);
+            // QueryStoreDiagnostics.QueryStoreLookupTimeoutSeconds.
+            Assert.InRange(QueryStoreDiagnostics.QueryStoreLookupTimeoutSeconds, 1, 10);
         }
     }
 }

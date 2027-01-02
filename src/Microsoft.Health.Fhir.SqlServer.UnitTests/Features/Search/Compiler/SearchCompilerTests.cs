@@ -112,7 +112,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         });
         var compartments = new SqlCompartmentSearchRewriter(compartmentDefinitions, definitions);
         var smart = new SmartCompartmentSearchRewriter(compartments, definitions, Options.Create(new CoreFeatureConfiguration()));
-        _planner = new SearchPlanner(_model, new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap()), compartments, smart, schema);
+        _planner = new SearchPlanner(_model, new SearchParamTableExpressionQueryGeneratorFactory(new SearchParameterToSearchValueTypeMap()), compartments, smart);
         _emitter = new SearchSqlEmitter(_model, schema);
     }
 
@@ -264,7 +264,7 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.Single(Regex.Matches(sql, @"OPTION \("));
         Assert.Contains("OPTION (RECOMPILE)", sql);
         Assert.DoesNotContain("OPTIMIZE FOR UNKNOWN", sql);
-        Assert.Matches(@"/\* fhir=[0-9A-F]{64} stmt=page \*/", sql);
+        Assert.Matches(@"/\* plan=[0-9A-F]{64} stmt=page \*/", sql);
     }
 
     /// <summary>Only visible matches seed includes. Iteration reads the explicit predecessor.</summary>
@@ -504,6 +504,115 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
         Assert.IsType<MatchFilter.Empty>(_planner.Plan(Default with { Page = page }, exists).Filter);
     }
 
+    /// <summary>A sort parameter that only some alternatives filter on leaves resources without a value.</summary>
+    [Fact]
+    public void GivenSortParameterOnlyInAlternatives_WhenPlanningMissingPhase_ThenRowsRemainPossible()
+    {
+        var dated = Expression.SearchParameter(Date, Expression.GreaterThan(FieldName.DateTimeStart, null, DateTimeOffset.UnixEpoch));
+        var page = new OrderAndPage(new OrderSpec.SearchValue(Date, SortOrder.Ascending), SortPhase.Missing, null, 5, true);
+        var plan = _planner.Plan(Default with { Page = page }, Expression.Or(dated, EqualsValue(Code, "a")));
+
+        Assert.IsNotType<MatchFilter.Empty>(plan.Filter);
+        Assert.Contains("NOT EXISTS", Parse(_emitter.Emit(plan)).Text);
+    }
+
+    /// <summary>The FHIR query shape labels every statement and leaves the plan hash alone.</summary>
+    [Fact]
+    public void GivenQueryShape_WhenEmitted_ThenEveryStatementIsLabelledAndTheHashIsUnchanged()
+    {
+        var plan = _planner.Plan(Default with { IncludeMode = IncludeMode.Inline }, Expression.And(EqualsValue(Code, "raw-value"), Forward()));
+        var plain = Parse(_emitter.Emit(plan));
+        var labelled = Parse(_emitter.Emit(plan, queryShape: "Observation?_include&code"));
+
+        Assert.Equal(plain.ShapeHash, labelled.ShapeHash);
+        Assert.DoesNotContain("fhir=", plain.Text);
+        Assert.DoesNotContain("raw-value", labelled.Text);
+        Assert.Equal(2, Regex.Matches(labelled.Text, @"/\* fhir=Observation\?_include&code plan=[0-9A-F]{64} stmt=(match|includes) \*/").Count);
+        Assert.Equal(plain.Text, labelled.Text.Replace("fhir=Observation?_include&code ", string.Empty, StringComparison.Ordinal));
+    }
+
+    /// <summary>An include reads only includes that come before it, however the request lists them.</summary>
+    [Fact]
+    public void GivenIncludesInAnyOrder_WhenLowered_ThenEveryEdgeReadsOnlyEarlierEdges()
+    {
+        Expression[][] orders =
+        [
+            [Forward(), Iterate(), EqualsValue(Code, "a")],
+            [Iterate(), Forward(), EqualsValue(Code, "a")],
+            [EqualsValue(Code, "a"), Iterate(), Forward()],
+        ];
+        foreach (var order in orders)
+        {
+            var edges = _planner.Plan(Default with { IncludeMode = IncludeMode.Inline }, Expression.And(order)).Includes.Edges;
+
+            Assert.Equal(2, edges.Count);
+            Assert.Equal([new ProducerRef.Matches()], edges[0].Producers);
+            Assert.Equal([3], edges[1].ProducedTypes);
+            Assert.Contains(new ProducerRef.Edge(edges[0].Id), edges[1].Producers);
+            Assert.All(edges, edge => Assert.All(edge.Producers.OfType<ProducerRef.Edge>(), producer => Assert.True(producer.Id < edge.Id)));
+        }
+    }
+
+    /// <summary>A lower bound on the end and an upper bound on the start describe one period, so they bind to one row.</summary>
+    [Theory]
+    [InlineData(BinaryOperator.GreaterThanOrEqual, BinaryOperator.LessThanOrEqual)]
+    [InlineData(BinaryOperator.GreaterThan, BinaryOperator.LessThan)]
+    [InlineData(BinaryOperator.GreaterThanOrEqual, BinaryOperator.LessThan)]
+    [InlineData(BinaryOperator.GreaterThan, BinaryOperator.LessThanOrEqual)]
+    public void GivenOverlapBounds_WhenCombined_ThenTheyShareOneRow(BinaryOperator lower, BinaryOperator upper)
+    {
+        var start = Bound(Date, upper, FieldName.DateTimeStart);
+        var end = Bound(Date, lower, FieldName.DateTimeEnd);
+        var other = EqualsValue(Code, "a");
+        List<Expression> terms = [start, other, end];
+
+        SameRowDateCombiner.Combine(terms);
+
+        Assert.Equal(2, terms.Count);
+        Assert.Same(other, terms[0]);
+        var combined = Assert.IsType<MultiaryExpression>(Assert.IsType<SearchParameterExpression>(terms[1]).Expression);
+        Assert.Equal(MultiaryOperator.And, combined.MultiaryOperation);
+        Assert.Equal([end.Expression, start.Expression], combined.Expressions);
+    }
+
+    /// <summary>Bounds that do not describe one overlapping period stay independent.</summary>
+    [Fact]
+    public void GivenBoundsThatCannotShareARow_WhenCombined_ThenTheyStaySeparate()
+    {
+        var start = Bound(Date, BinaryOperator.LessThan, FieldName.DateTimeStart);
+        var end = Bound(Date, BinaryOperator.GreaterThan, FieldName.DateTimeEnd);
+        var other = new SearchParameterInfo("issued", "issued", SearchParamType.Date, new Uri("http://hl7.org/fhir/SearchParameter/issued"));
+        Expression[][] separate =
+        [
+            [start, end, start],
+            [end, end],
+            [start, start],
+            [Bound(Date, BinaryOperator.GreaterThan, FieldName.DateTimeStart), Bound(Date, BinaryOperator.LessThan, FieldName.DateTimeEnd)],
+            [start, Bound(Date, BinaryOperator.GreaterThan, FieldName.DateTimeEnd, 1)],
+            [start, Bound(other, BinaryOperator.GreaterThan, FieldName.DateTimeEnd)],
+            [Bound(Code, BinaryOperator.LessThan, FieldName.DateTimeStart), Bound(Code, BinaryOperator.GreaterThan, FieldName.DateTimeEnd)],
+            [start],
+        ];
+        foreach (var expressions in separate)
+        {
+            List<Expression> terms = [.. expressions];
+            SameRowDateCombiner.Combine(terms);
+            Assert.Equal(expressions, terms);
+        }
+    }
+
+    /// <summary>A resource predicate and an index predicate on a chain target both constrain that target, and the match type narrows the index probe.</summary>
+    [Fact]
+    public void GivenChainTargetWithResourceAndIndexPredicates_WhenCompiled_ThenBothConstrainTheTarget()
+    {
+        var target = Expression.And(EqualsValue(Type, "Patient"), EqualsValue(Code, "a"));
+        var sql = Compile(Expression.And(EqualsValue(Type, "Observation"), EqualsValue(Other, "final"), Chain(target))).Text;
+
+        Assert.Contains("p.ResourceTypeId = 2 AND", sql);
+        Assert.Matches(@"scalarRow\.ResourceTypeId = refTarget\d+\.ResourceTypeId AND scalarRow\.ResourceSurrogateId = refTarget\d+\.ResourceSurrogateId", sql);
+        Assert.Matches(@"p\.ResourceTypeId = refTarget\d+\.ResourceTypeId AND p\.ResourceSurrogateId = refTarget\d+\.ResourceSurrogateId", sql);
+    }
+
     /// <summary>Both anti-reference directions and plain counts stay key-only.</summary>
     [Fact]
     public void GivenAntiReferences_WhenCounting_ThenNoResourceBodyIsProjected()
@@ -594,6 +703,9 @@ public class SearchCompilerTests : IClassFixture<ModelInfoProviderFixture>
     private static Expression LastUpdated(BinaryOperator op, int days) => Expression.SearchParameter(
         new SearchParameterInfo("_lastUpdated", "_lastUpdated", SearchParamType.Date, SearchParameterNames.LastUpdatedUri),
         new BinaryExpression(op, FieldName.DateTimeStart, null, DateTimeOffset.UnixEpoch.AddDays(days)));
+
+    private static SearchParameterExpression Bound(SearchParameterInfo parameter, BinaryOperator op, FieldName field, int? component = null) =>
+        Expression.SearchParameter(parameter, new BinaryExpression(op, field, component, DateTimeOffset.UnixEpoch));
 
     private static ChainedExpression Chain(Expression target) => new(["Observation"], Subject, ["Patient"], false, target);
 

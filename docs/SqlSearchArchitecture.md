@@ -1,51 +1,65 @@
 # SQL Server search architecture
 
-The SQL Server backend translates shared search expressions into SQL predicates, statements, and common table expressions (CTEs).
+The SQL Server backend compiles shared search expressions into a search plan, and the plan into SQL statements.
 The [search architecture](SearchArchitecture.md) describes extraction and shared expression parsing.
 The [SQL Server search flow](flow%20diagrams/search-sql-server.md) shows query execution and result construction.
 
 ## SQL generation
 
-`SqlServerSearchService` passes a rewritten `SqlRootExpression` to `SqlQueryGenerator`, which emits the SQL
-statements and CTEs for the search. The generator uses `EXISTS` for source-existence checks when practical.
-For complex searches or optimizer retries, it can use joins instead. The final query applies resource-version
-and deletion filters, sorting, and pagination, then returns distinct resources. Include searches save the
-matched resources before generating queries for included resources.
+`SqlServerSearchService` compiles each search in phases:
 
-Independent chained parameters can match different referenced resources. When the generator uses joins,
-it intersects independent chains, and root-level filters that follow a chain, on distinct source-resource keys
-so multiple matches in one chain do not multiply rows in later tables.
+1. `SearchPlanner` lowers the search expression to a `SqlSearchPlan`. The plan holds the scope (resource types,
+   versions, and surrogate id range), a `MatchFilter`, the order and page, and the includes.
+2. `SearchSqlEmitter` emits one batch for the plan.
+3. `ISearchStatementExecutor` runs the batch, and `SearchRowReader` reads its rows.
+
+The emitter selects the keys of the matching resources first. A predicate on a search parameter table is an
+`EXISTS` check on the resource key, so a resource that matches through several index rows is selected once.
+A chained parameter is a nested `EXISTS` through `dbo.ReferenceSearchParam`. Independent chained parameters can
+match different referenced resources. If SQL Server cannot produce a query plan (error 8623), the executor
+compiles the statement again with key joins.
+
+The statement applies the resource-version and deletion filters before it limits the page. It fetches one row
+more than the page to detect a next page, then joins the page keys to `dbo.Resource`. A search with includes
+stores the page of matches in a table variable, and a second statement reads the included resources.
+
+A plan whose filter cannot match, such as a search for two different resource types at once, returns an empty
+result without a statement.
+
+Three searches bypass the emitter. A read by ids of one resource type goes to the data store. A first page
+filtered by one token parameter over one resource type runs `dbo.GetResourcesByTokens`. A background job that
+passes a surrogate id range runs `dbo.GetResourcesByTypeAndSurrogateIdRange`.
 
 ### Query shape comments
 
-Generated SQL includes a value-free FHIR query shape. When the generator emits its existing parameter hash
-comment with SQL query-plan reuse disabled, the shape is added without changing that comment's location:
+Each statement carries a comment with the value-free FHIR query shape, the plan hash, and the statement name:
 
 ```sql
-/* HASH <parameter-hash> params=@p0,@p1 fhir=Patient?birthdate&name */
+SELECT /* fhir=Patient?birthdate&name plan=<plan-hash> stmt=page */ ...
 ```
 
-When no parameter hash comment is emitted, including when query-plan reuse is enabled or there are no
-parameters to hash, the generator inserts only a shape comment at the equivalent in-statement location:
+`stmt` is `page`, `count`, `match`, or `includes`. A search with includes has a `match` statement that stores
+the page of matches and an `includes` statement that reads the result, and both carry the comment. The comment
+follows `SELECT`, or `WITH` in the `match` statement. No comment is prepended to the batch or appended after a
+statement, so Query Store keeps the comment and the slow-query text lookup can match the statement.
+
+When SQL query-plan reuse is disabled and the statement has parameters to hash, the parameter hash comment
+follows:
 
 ```sql
-WITH cte0 AS (...)
-/* fhir=Patient?birthdate&name */
-SELECT ... FROM cte0
+/* HASH <parameter-hash> params=@p0,@p1 */
 ```
 
-For shape-only queries without a CTE, the comment follows `SELECT`, including count queries. Include queries
-annotate both the filtering `INSERT ... SELECT` statement and the subsequent resource-selection statement.
-No standalone shape comment is prepended to the batch or appended after a statement. Query Store retains
-the in-statement shape-only comments, so the existing slow-query text lookup can match those statements.
+The plan hash identifies the shape of the plan and the types of its parameters. Parameter values and the FHIR
+query shape do not change it. To replace the statements of a plan, create a stored procedure named
+`dbo.CustomQuery_v2<plan-hash>` that takes the parameters of the statement. The search then runs the procedure
+instead. The search logs the hash of each statement as `SQL Search Service query hash`. A procedure named
+`CustomQuery_<hash>` without the `v2` prefix was created for the previous SQL generator. Such a procedure is
+never used, and the search logs a warning that names it.
 
-The generator records insertion positions without changing the SQL. After SQL simplification, the internal
-custom-query hash is calculated from exactly the unannotated SQL, then the shape annotations are inserted.
-Parameter-value hashing and custom-query lookup are unchanged.
-
-With query-plan reuse enabled, identical SQL and normalized shapes remain identical across parameter-value
-and input-name-order changes. Different shapes produce different SQL text and may use separate plan-cache
-entries even with reuse enabled. The shape-only comment does not add a parameter-value hash.
+With query-plan reuse enabled, identical plans and FHIR query shapes produce identical SQL across
+parameter-value and input-name-order changes. Different FHIR query shapes produce different SQL text and may
+use separate plan-cache entries even with reuse enabled.
 
 `SearchOptionsFactory` creates the shape from the search scope and the parsed query parameter names
 already supplied to the search pipeline. Ordinary searches use `Patient?...`, history searches use
@@ -112,7 +126,7 @@ Even homogeneous instant unions are excluded: shared type knowledge is broader t
 An unclassified definition remains `Unknown` and is not rewritten. If the classifier's supported expression
 grammar expands in the future, SQL eligibility must be reviewed separately rather than inferred from the leaf type alone.
 
-`InstantDateTimeRewriter` runs after `DateTimeTableExpressionCombiner` and before bounded-range expansion.
+`InstantDateTimeRewriter` runs after the bounds of one parameter are combined and before bounded-range expansion.
 For example, `Slot?start=ge2026-10-01&start=lt2026-10-02&schedule.actor=Location/example` keeps its combined date range but uses `StartDateTime` for both bounds.
 That range no longer needs the date-bounded-range union. The actor chain and its joins do not change.
 

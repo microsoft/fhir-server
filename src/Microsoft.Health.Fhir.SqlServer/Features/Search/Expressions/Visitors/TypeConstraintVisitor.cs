@@ -14,9 +14,8 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
 {
     /// <summary>
     /// Looks for _type parameters (single values, OR-ed values, or IN lists) to determine the set of ResourceTypeIds allowed in an expression.
-    /// Assumes that <see cref="ResourceColumnPredicatePushdownRewriter"/> has not run yet on the expression.
     /// </summary>
-    internal class TypeConstraintVisitor : DefaultSqlExpressionVisitor<(BitArray allowedTypes, ISqlServerFhirModel model), short?>
+    internal class TypeConstraintVisitor : DefaultExpressionVisitor<(BitArray allowedTypes, ISqlServerFhirModel model), short?>
     {
         private const short NoTypes = -1;
 
@@ -49,14 +48,6 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
             }
 
             return null;
-        }
-
-        public override short? VisitSqlRoot(SqlRootExpression expression, (BitArray allowedTypes, ISqlServerFhirModel model) context)
-        {
-            EnsureArg.IsNotNull(context.allowedTypes, nameof(context.allowedTypes));
-            EnsureArg.IsNotNull(context.model, nameof(context.model));
-
-            return HandleAndedExpressions(expression.ResourceTableExpressions, context);
         }
 
         public override short? VisitMultiary(MultiaryExpression expression, (BitArray allowedTypes, ISqlServerFhirModel model) context)

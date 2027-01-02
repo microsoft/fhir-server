@@ -153,7 +153,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Persistence
 
         public RequestContextAccessor<IFhirRequestContext> FhirRequestContextAccessor => _fixture.GetRequiredService<RequestContextAccessor<IFhirRequestContext>>();
 
-        public TestSqlHashCalculator SqlQueryHashCalculator => _fixture.GetRequiredService<TestSqlHashCalculator>();
+        internal RecordingSearchStatementExecutor SearchStatementExecutor => _fixture.GetRequiredService<RecordingSearchStatementExecutor>();
 
         public GetResourceHandler GetResourceHandler { get; set; }
 
