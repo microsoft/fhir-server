@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using EnsureThat;
@@ -88,14 +89,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete
                 searchParameters.AddRange(baseDefinition.SearchParameters);
             }
 
-            var countSearchParameters = new List<Tuple<string, string>>(searchParameters);
-            countSearchParameters.Add(new Tuple<string, string>(KnownQueryParameterNames.Summary, "count"));
+            // Only need to know whether at least one resource matches; asking for a single result lets SQL stop at the first match
+            // instead of counting every matching row (count_big over large data sets can exceed the SQL command timeout).
+            var existenceSearchParameters = new List<Tuple<string, string>>(searchParameters);
+            existenceSearchParameters.Add(new Tuple<string, string>(KnownQueryParameterNames.Count, "1"));
 
             while (resourceTypes.Count > 0)
             {
-                int numResources = (await searchService.SearchAsync(resourceTypes[0], countSearchParameters, cancellationToken, resourceVersionTypes: baseDefinition.VersionType)).TotalCount.GetValueOrDefault();
+                SearchResult searchResult = await searchService.SearchAsync(resourceTypes[0], existenceSearchParameters, cancellationToken, resourceVersionTypes: baseDefinition.VersionType);
 
-                if (numResources == 0)
+                if (!searchResult.Results.Any())
                 {
                     resourceTypes.RemoveAt(0);
                     continue;

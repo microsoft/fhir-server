@@ -10,8 +10,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete;
+using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Messages.Delete;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Core.UnitTests.Extensions;
 using Microsoft.Health.Fhir.Tests.Common;
 using Microsoft.Health.JobManagement;
@@ -46,7 +48,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             _searchService.GetUsedResourceTypes(Arg.Any<CancellationToken>())
                 .Returns(_ => stage == "discovery" ? Task.FromException<IReadOnlyList<string>>(failure) : Task.FromResult<IReadOnlyList<string>>(new[] { "Patient" }));
             _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>())
-                .Returns(_ => stage == "search" ? Task.FromException<SearchResult>(failure) : Task.FromResult(new SearchResult(2, new List<Tuple<string, string>>())));
+                .Returns(_ => stage == "search" ? Task.FromException<SearchResult>(failure) : Task.FromResult(CreateSearchResult(1)));
             _queueClient.EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
                 .Returns<Task<IReadOnlyList<JobInfo>>>(_ => throw failure);
             var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, null, null, null, "test", "test", "test");
@@ -82,8 +84,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             });
             _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>()).Returns((x) =>
             {
-                var result = new SearchResult(2, new List<Tuple<string, string>>());
-                return Task.FromResult(result);
+                return Task.FromResult(CreateSearchResult(1));
             });
 
             var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, null, null, null, "test", "test", "test");
@@ -120,8 +121,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
 
             _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>()).Returns((x) =>
             {
-                var result = new SearchResult(2, new List<Tuple<string, string>>());
-                return Task.FromResult(result);
+                return Task.FromResult(CreateSearchResult(1));
             });
 
             var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, "Patient", null, null, "test", "test", "test");
@@ -153,8 +153,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             });
             _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>()).Returns((x) =>
             {
-                var result = new SearchResult(0, new List<Tuple<string, string>>());
-                return Task.FromResult(result);
+                return Task.FromResult(CreateSearchResult(0));
             });
 
             var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, null, null, null, "test", "test", "test");
@@ -167,6 +166,94 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
             await _orchestratorJob.ExecuteAsync(jobInfo, CancellationToken.None);
             await _queueClient.DidNotReceiveWithAnyArgs().EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>());
             await _searchService.ReceivedWithAnyArgs(1).GetUsedResourceTypes(Arg.Any<CancellationToken>());
+        }
+
+        [Fact]
+        public async Task GivenBulkDeleteJob_WhenCheckingForMatches_ThenSearchRequestsSingleResultInsteadOfCount()
+        {
+            // Arrange
+            var capturedParameters = new List<IReadOnlyList<Tuple<string, string>>>();
+            _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>()).Returns(x =>
+            {
+                capturedParameters.Add(x.ArgAt<IReadOnlyList<Tuple<string, string>>>(1).ToList());
+                return Task.FromResult(CreateSearchResult(1));
+            });
+
+            var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, "Patient", null, null, "test", "test", "test");
+            var jobInfo = new JobInfo()
+            {
+                GroupId = 1,
+                Definition = JsonConvert.SerializeObject(definition),
+            };
+
+            // Act
+            await _orchestratorJob.ExecuteAsync(jobInfo, CancellationToken.None);
+
+            // Assert
+            var searchParameters = Assert.Single(capturedParameters);
+            Assert.Contains(searchParameters, p => p.Item1 == "_count" && p.Item2 == "1");
+            Assert.DoesNotContain(searchParameters, p => p.Item1 == "_summary");
+            Assert.Contains(searchParameters, p => p.Item1 == "_lastUpdated" && p.Item2.StartsWith("lt", StringComparison.Ordinal));
+
+            var enqueued = (string[])_queueClient.ReceivedCalls().First(c => c.GetMethodInfo().Name == nameof(IQueueClient.EnqueueAsync)).GetArguments()[1];
+            var actualDefinition = JsonConvert.DeserializeObject<BulkDeleteDefinition>(Assert.Single(enqueued));
+            Assert.DoesNotContain(actualDefinition.SearchParameters, p => p.Item1 == "_count");
+        }
+
+        [Fact]
+        public async Task GivenBulkDeleteJob_WhenFirstTypeHasNoMatchesAndSecondTypeHasMatches_ThenProcessingJobListsOnlyRemainingTypes()
+        {
+            // Arrange
+            _searchService.GetUsedResourceTypes(Arg.Any<CancellationToken>()).Returns(new List<string>()
+            {
+                "Patient",
+                "Observation",
+            });
+            _searchService.SearchAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<Tuple<string, string>>>(), Arg.Any<CancellationToken>()).Returns(x =>
+                Task.FromResult(CreateSearchResult(x.ArgAt<string>(0) == "Patient" ? 0 : 1)));
+
+            var definition = new BulkDeleteDefinition(JobType.BulkDeleteOrchestrator, DeleteOperation.HardDelete, null, null, null, "test", "test", "test");
+            var jobInfo = new JobInfo()
+            {
+                GroupId = 1,
+                Definition = JsonConvert.SerializeObject(definition),
+            };
+
+            // Act
+            await _orchestratorJob.ExecuteAsync(jobInfo, CancellationToken.None);
+
+            // Assert
+            await _queueClient.ReceivedWithAnyArgs(1).EnqueueAsync(Arg.Any<byte>(), Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>());
+            var enqueued = (string[])_queueClient.ReceivedCalls().First(c => c.GetMethodInfo().Name == nameof(IQueueClient.EnqueueAsync)).GetArguments()[1];
+            var actualDefinition = JsonConvert.DeserializeObject<BulkDeleteDefinition>(Assert.Single(enqueued));
+            Assert.Equal("Observation", actualDefinition.Type);
+        }
+
+        private static SearchResult CreateSearchResult(int resultCount)
+        {
+            var entry = new SearchResultEntry(
+                new ResourceWrapper(
+                    "1234",
+                    "1",
+                    "Patient",
+                    new RawResource(
+                        "data",
+                        FhirResourceFormat.Unknown,
+                        isMetaSet: false),
+                    new ResourceRequest("POST"),
+                    DateTimeOffset.UtcNow,
+                    false,
+                    null,
+                    null,
+                    null));
+
+            return new SearchResult(
+                Enumerable.Repeat(entry, resultCount),
+                null,
+                null,
+                Array.Empty<Tuple<string, string>>(),
+                null,
+                null);
         }
     }
 }
