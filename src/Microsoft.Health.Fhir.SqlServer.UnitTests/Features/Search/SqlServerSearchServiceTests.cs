@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -18,6 +19,7 @@ using Microsoft.Health.Abstractions.Exceptions;
 using Microsoft.Health.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Exceptions;
+using Microsoft.Health.Fhir.Core.Features;
 using Microsoft.Health.Fhir.Core.Features.Context;
 using Microsoft.Health.Fhir.Core.Features.Definition;
 using Microsoft.Health.Fhir.Core.Features.Operations;
@@ -398,6 +400,31 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search
             // Assert
             Assert.Same(operationCanceledException, exception);
             Assert.Equal(cts.Token, exception.CancellationToken);
+        }
+
+        [Fact]
+        public async Task GivenQueryCacheSettingBoth_WhenSearched_ThenSearchRunsOnceAndIsNotCanceledByTheService()
+        {
+            var fhirRequestContext = Substitute.For<IFhirRequestContext>();
+            fhirRequestContext.Properties.Returns(new Dictionary<string, object> { [KnownQueryParameterNames.QueryCaching] = QueryCacheSetting.Both });
+            _requestContextAccessor.RequestContext.Returns(fhirRequestContext);
+
+            var searchTokens = new ConcurrentQueue<CancellationToken>();
+            _sqlRetryService.ExecuteSql(
+                Arg.Any<Func<SqlConnection, CancellationToken, SqlException, Task>>(),
+                Arg.Any<ILogger>(),
+                Arg.Do<CancellationToken>(searchTokens.Enqueue),
+                Arg.Any<bool>(),
+                Arg.Any<Func<SqlException, bool>>())
+                .Returns(Task.CompletedTask);
+
+            var searchService = CreateSearchService(CreateConcreteModel(_sqlRetryService));
+            var options = CreateIncludesCountOptions(CreateIncludesExpression(CreateInclude("Patient", "Observation", reversed: false, iterate: false)));
+
+            await searchService.SearchAsync(options, CancellationToken.None);
+
+            CancellationToken searchToken = Assert.Single(searchTokens);
+            Assert.False(searchToken.IsCancellationRequested);
         }
 
         // The guard must fail closed only when a compartment-bound caller reaches other resources (include or chain)

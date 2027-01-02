@@ -4,7 +4,11 @@
 // -------------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data;
+using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -30,9 +34,14 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search;
 [Trait(Traits.Category, Categories.Search)]
 public class QueryPlanReuseCheckerTests
 {
+    private const string PatientNameUri = "http://hl7.org/fhir/SearchParameter/Patient-name";
+    private const string PatientAddressUri = "http://hl7.org/fhir/SearchParameter/Patient-address";
+    private const string PatientGenderUri = "http://hl7.org/fhir/SearchParameter/Patient-gender";
+
     private readonly ISqlRetryService _sqlRetryService;
     private readonly FhirSqlServerConfiguration _fhirSqlServerConfiguration = new FhirSqlServerConfiguration { EnableQueryPlanReuseChecker = true };
     private readonly ILogger<QueryPlanReuseChecker> _logger;
+    private int _statisticsReads;
 
     public QueryPlanReuseCheckerTests()
     {
@@ -228,94 +237,196 @@ public class QueryPlanReuseCheckerTests
     [Fact]
     public async Task GivenSkewedParametersInDatabase_WhenInitialized_ThenSkewedParametersAreSetCorrectly()
     {
-        // Arrange
-        string skewedUri1 = "http://hl7.org/fhir/SearchParameter/Patient-name";
-        string resourceTypeId1 = "1";
-        string searchParamId1 = "5";
-
-        string skewedUri2 = "http://hl7.org/fhir/SearchParameter/Patient-address";
-        string resourceTypeId2 = "2";
-        string searchParamId2 = "6";
-
-        // Act
-
-        bool firstCallMade = false;
-        bool secondCallMade = false;
-
-        _sqlRetryService.ExecuteReaderAsync(Arg.Any<SqlCommand>(), Arg.Any<Func<SqlDataReader, (string, string)>>(), Arg.Any<ILogger>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(x =>
-            {
-                if (!firstCallMade)
-                {
-                    // Return the expected results directly - simulating what the database would return
-                    // The first call returns (ResourceTypeId, SearchParamId) tuples parsed from skewed stats
-                    var results = new List<(string ResourceTypeId, string SearchParamId)>
-                    {
-                        (resourceTypeId1, searchParamId1),
-                        (resourceTypeId2, searchParamId2),
-                    };
-
-                    firstCallMade = true;
-
-                    return Task.FromResult<IReadOnlyList<(string ResourceTypeId, string SearchParamId)>>(results);
-                }
-                else
-                {
-                    var command = x.ArgAt<SqlCommand>(0);
-                    Assert.Contains(searchParamId1, command.CommandText);
-                    Assert.Contains(searchParamId2, command.CommandText);
-
-                    // Return the expected results directly - simulating the URI lookup
-                    // The second call returns (SearchParamId, Uri) tuples
-                    var results = new List<(string SearchParamId, string Uri)>
-                    {
-                        (searchParamId1, skewedUri1),
-                        (searchParamId2, skewedUri2),
-                    };
-
-                    secondCallMade = true;
-
-                    return Task.FromResult<IReadOnlyList<(string SearchParamId, string Uri)>>(results);
-                }
-            });
-
+        var lookups = ArrangeDatabase(
+            new[] { ("1", "5"), ("2", "6") },
+            new Dictionary<short, string> { [5] = PatientNameUri, [6] = PatientAddressUri });
         var checker = new QueryPlanReuseChecker(_sqlRetryService, _fhirSqlServerConfiguration, _logger);
-        var notification = new SearchParametersInitializedNotification();
 
-        await checker.HandleAsync(notification, CancellationToken.None);
+        await StartAsync(checker);
 
         try
         {
-            var task = checker.StartAsync(CancellationToken.None);
+            await WaitUntilAsync(() => IsSkewed(checker, PatientNameUri) && IsSkewed(checker, PatientAddressUri));
 
-            var wait = 0;
-            while (!firstCallMade || !secondCallMade)
-            {
-                await Task.Delay(1000); // Wait for the refresh timer to execute
-                wait += 1000;
-                if (wait > 10000) // Timeout after 10 seconds
-                {
-                    break;
-                }
-            }
-
-            // Assert - Verify the private field through reflection
-
-            Assert.True(firstCallMade, "Expected first call to ExecuteReaderAsync was not made.");
-            Assert.True(secondCallMade, "Expected second call to ExecuteReaderAsync was not made.");
-
-            var skewedParametersField = typeof(QueryPlanReuseChecker)
-                .GetField("_skewedParameters", BindingFlags.NonPublic | BindingFlags.Instance);
-            var actualSkewedParameters = (HashSet<string>)skewedParametersField.GetValue(checker);
-            Assert.Equal(2, actualSkewedParameters.Count);
-
-            Assert.Contains(skewedUri1, actualSkewedParameters);
-            Assert.Contains(skewedUri2, actualSkewedParameters);
+            var lookup = Assert.Single(lookups);
+            Assert.Equal(new object[] { (short)5, (short)6 }, lookup.Parameters.Select(p => p.Value));
+            Assert.All(lookup.Parameters, p => Assert.Equal(SqlDbType.SmallInt, p.SqlDbType));
+            Assert.All(lookup.Parameters, p => Assert.Contains(p.ParameterName, lookup.CommandText));
+            Assert.False(IsSkewed(checker, PatientGenderUri));
         }
         finally
         {
             await checker.StopAsync(CancellationToken.None);
         }
+    }
+
+    [Fact]
+    public async Task GivenStatisticsWithInvalidSearchParamIds_WhenInitialized_ThenOnlyNumericIdsAreLookedUp()
+    {
+        var lookups = ArrangeDatabase(
+            new[] { ("1", "5"), ("1", "5) OR 1 = 1 --"), ("1", "99999"), ("1", null), (string.Empty, string.Empty) },
+            new Dictionary<short, string> { [5] = PatientNameUri });
+        var checker = new QueryPlanReuseChecker(_sqlRetryService, _fhirSqlServerConfiguration, _logger);
+
+        await StartAsync(checker);
+
+        try
+        {
+            await WaitUntilAsync(() => IsSkewed(checker, PatientNameUri));
+
+            var lookup = Assert.Single(lookups);
+            Assert.Equal((short)5, Assert.Single(lookup.Parameters).Value);
+            Assert.DoesNotContain("OR 1 = 1", lookup.CommandText);
+            Assert.DoesNotContain("99999", lookup.CommandText);
+        }
+        finally
+        {
+            await checker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task GivenStatisticsWithoutNumericSearchParamIds_WhenInitialized_ThenNoLookupIsIssued()
+    {
+        var lookups = ArrangeDatabase(
+            new[] { ("1", "abc"), (string.Empty, string.Empty) },
+            new Dictionary<short, string>());
+        var checker = new QueryPlanReuseChecker(_sqlRetryService, _fhirSqlServerConfiguration, _logger);
+
+        await StartAsync(checker);
+        await WaitUntilAsync(() => Volatile.Read(ref _statisticsReads) > 0);
+        await checker.StopAsync(CancellationToken.None);
+
+        Assert.Empty(lookups);
+    }
+
+    [Fact]
+    public async Task GivenMoreSkewedParametersThanSqlServerAllowsParameters_WhenInitialized_ThenLookupsAreBatched()
+    {
+        const int sqlServerMaxParameters = 2100;
+        const short skewedCount = 2500;
+        var statistics = Enumerable.Range(1, skewedCount).Select(id => ("1", id.ToString(CultureInfo.InvariantCulture))).ToArray();
+        var lookups = ArrangeDatabase(
+            statistics,
+            new Dictionary<short, string> { [1] = PatientNameUri, [skewedCount] = PatientAddressUri });
+        var checker = new QueryPlanReuseChecker(_sqlRetryService, _fhirSqlServerConfiguration, _logger);
+
+        await StartAsync(checker);
+
+        try
+        {
+            await WaitUntilAsync(() => IsSkewed(checker, PatientNameUri) && IsSkewed(checker, PatientAddressUri));
+
+            Assert.All(lookups, lookup => Assert.InRange(lookup.Parameters.Length, 1, sqlServerMaxParameters - 1));
+            Assert.Equal(
+                Enumerable.Range(1, skewedCount).Select(id => (short)id),
+                lookups.SelectMany(lookup => lookup.Parameters).Select(p => (short)p.Value).Order());
+        }
+        finally
+        {
+            await checker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task GivenInitialRefreshFails_WhenNextRefreshSucceeds_ThenSkewedParametersAreSet()
+    {
+        ArrangeDatabase(
+            new[] { ("1", "5") },
+            new Dictionary<short, string> { [5] = PatientNameUri },
+            failedStatisticsReads: 1);
+        var configuration = new FhirSqlServerConfiguration { EnableQueryPlanReuseChecker = true, QueryPlanReuseCheckerRefreshPeriod = 0.05 };
+        var checker = new QueryPlanReuseChecker(_sqlRetryService, configuration, _logger);
+
+        await StartAsync(checker);
+
+        try
+        {
+            await WaitUntilAsync(() => IsSkewed(checker, PatientNameUri));
+        }
+        finally
+        {
+            await checker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public void GivenSearchParamRowWithSmallintId_WhenRead_ThenIdAndUriAreReturned()
+    {
+        using var table = new DataTable();
+        table.Columns.Add("SearchParamId", typeof(short));
+        table.Columns.Add("Uri", typeof(string));
+        table.Rows.Add((short)5, PatientNameUri);
+        using DataTableReader reader = table.CreateDataReader();
+        Assert.True(reader.Read());
+
+        (string searchParamId, string uri) = QueryPlanReuseChecker.ReadSearchParamUri(reader);
+
+        Assert.Equal("5", searchParamId);
+        Assert.Equal(PatientNameUri, uri);
+    }
+
+    /// <summary>
+    /// Arranges the SQL retry service to answer the statistics procedure with <paramref name="skewedStatistics"/>
+    /// and each SearchParam lookup with the rows of <paramref name="searchParamUris"/> its parameters select.
+    /// </summary>
+    /// <returns>The SearchParam lookup commands the checker issued.</returns>
+    private ConcurrentQueue<(string CommandText, SqlParameter[] Parameters)> ArrangeDatabase(
+        IReadOnlyList<(string ResourceTypeId, string SearchParamId)> skewedStatistics,
+        IReadOnlyDictionary<short, string> searchParamUris,
+        int failedStatisticsReads = 0)
+    {
+        var lookups = new ConcurrentQueue<(string CommandText, SqlParameter[] Parameters)>();
+
+        _sqlRetryService.ExecuteReaderAsync(Arg.Any<SqlCommand>(), Arg.Any<Func<SqlDataReader, (string, string)>>(), Arg.Any<ILogger>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                var command = call.ArgAt<SqlCommand>(0);
+                if (command.CommandType == CommandType.StoredProcedure)
+                {
+                    if (Interlocked.Increment(ref _statisticsReads) <= failedStatisticsReads)
+                    {
+                        throw new InvalidOperationException("Statistics are unavailable.");
+                    }
+
+                    return Task.FromResult(skewedStatistics);
+                }
+
+                SqlParameter[] parameters = command.Parameters.Cast<SqlParameter>().ToArray();
+                lookups.Enqueue((command.CommandText, parameters));
+
+                IReadOnlyList<(string SearchParamId, string Uri)> rows = parameters
+                    .Select(p => (short)p.Value)
+                    .Where(searchParamUris.ContainsKey)
+                    .Select(id => (id.ToString(CultureInfo.InvariantCulture), searchParamUris[id]))
+                    .ToList();
+
+                return Task.FromResult(rows);
+            });
+
+        return lookups;
+    }
+
+    private static async Task StartAsync(QueryPlanReuseChecker checker)
+    {
+        await checker.HandleAsync(new SearchParametersInitializedNotification(), CancellationToken.None);
+        await checker.StartAsync(CancellationToken.None);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (!condition())
+        {
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), "The checker did not reach the expected state within 10 seconds.");
+            await Task.Delay(10);
+        }
+    }
+
+    private bool IsSkewed(QueryPlanReuseChecker checker, string uri)
+    {
+        var searchParameter = new SearchParameterInfo("code", "code", SearchParamType.String, new Uri(uri));
+        return !checker.CanReuseQueryPlan(CreateSearchOptions(new List<SearchParameterInfo> { searchParameter }));
     }
 
     /// <summary>

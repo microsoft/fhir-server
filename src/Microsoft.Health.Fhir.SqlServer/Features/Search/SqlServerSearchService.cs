@@ -535,25 +535,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 {
                     return await SearchImpl(sqlSearchOptions, false, cancellationToken);
                 }
-                else if (string.Equals(useQueryCache, QueryCacheSetting.Both, StringComparison.OrdinalIgnoreCase))
+                else // equals default, the deprecated both, or an invalid value
                 {
-                    _logger.LogInformation("Running search with and without query cache.");
-                    var stopwatch = Stopwatch.StartNew();
+                    if (string.Equals(useQueryCache, QueryCacheSetting.Both, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogWarning("The {Header} value '{QueryCacheSetting}' is deprecated. The search runs once with the configured ReuseQueryPlans setting.", KnownHeaders.QueryCacheSetting, QueryCacheSetting.Both);
+                    }
 
-                    using var tokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    var token = tokenSource.Token;
-
-                    var tryWithQueryCache = SearchImpl(sqlSearchOptions, true, token);
-                    var tryWithoutQueryCache = SearchImpl(sqlSearchOptions, false, token);
-
-                    var result = await Task.WhenAny(tryWithQueryCache, tryWithoutQueryCache);
-                    await tokenSource.CancelAsync();
-
-                    _logger.LogInformation("First search completed in {ElapsedMilliseconds}ms, query cache enabled: {QueryCacheEnabled}.", stopwatch.ElapsedMilliseconds, result == tryWithQueryCache);
-                    return await result;
-                }
-                else // equals default or an invalid value
-                {
                     return await SearchImpl(sqlSearchOptions, _fhirSqlServerConfiguration.ReuseQueryPlans, cancellationToken);
                 }
             }
