@@ -484,18 +484,18 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             var matches = rows.Matches.ConvertAll(row => ToEntry(row, SearchEntryMode.Match, options.OnlyIds));
             var includes = rows.Includes.ConvertAll(row => ToEntry(row, SearchEntryMode.Include, options.OnlyIds));
             bool partial = rows.IsPartial;
-            if (!options.IncludesOperationSupported && includes.Count > includeLimit)
+            bool canReplayIncludes = options.IncludesOperationSupported && !options.ContainsIterativeInclude;
+            if (!canReplayIncludes && includes.Count > includeLimit)
             {
                 includes.RemoveRange(includeLimit, includes.Count - includeLimit);
                 partial = true;
             }
 
             string includesContinuation = null;
-            if (options.IncludesOperationSupported &&
+            if (canReplayIncludes &&
                 plan.Includes.Mode == IncludeMode.Inline &&
                 rows.Matches.Count > 0 &&
-                (partial || includes.Count > includeLimit) &&
-                !options.ContainsIterativeInclude)
+                (partial || includes.Count > includeLimit))
             {
                 // The page holds more included resources than it may return. Read the first page of them the way $includes will read the rest.
                 var first = await SearchIncludesPageAsync(

@@ -30,7 +30,6 @@ namespace Microsoft.Health.Fhir.SqlServer.UnitTests.Features.Search.Expressions.
 
         [Theory]
         [InlineData(StringOperator.Equals, 4)]
-        [InlineData(StringOperator.Equals, MaxTextLength)]
         [InlineData(StringOperator.StartsWith, 4)]
         [InlineData(StringOperator.StartsWith, MaxTextLength)]
         public void GivenValueThatFitsTheTextColumn_WhenRewritten_ThenThePredicateIsUnchanged(StringOperator stringOperator, int length)

@@ -17,6 +17,9 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors.Q
 
         public override Table Table => VLatest.StringSearchParam;
 
+        public override SearchParameterQueryGeneratorContext VisitMissingField(MissingFieldExpression expression, SearchParameterQueryGeneratorContext context) =>
+            VisitMissingFieldImpl(expression, context, SqlFieldName.TextOverflow, VLatest.StringSearchParam.TextOverflow);
+
         public override SearchParameterQueryGeneratorContext VisitString(StringExpression expression, SearchParameterQueryGeneratorContext context)
         {
             StringColumn column;

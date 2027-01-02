@@ -39,10 +39,11 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search.Expressions.Visitors
                 return expression;
             }
 
-            // TODO: We decided to do token differently and then go back and do string same way as token. No need for TokenOverflowRewritter.cs.
-
             switch (expression.StringOperator)
             {
+                case StringOperator.Equals when expression.Value.Length == VLatest.StringSearchParam.Text.Metadata.MaxLength:
+                    // A longer stored value can have exactly this indexed prefix.
+                    return Expression.And(expression, Expression.Missing(SqlFieldName.TextOverflow, expression.ComponentIndex));
                 case StringOperator.Equals:
                 case StringOperator.StartsWith:
                     if (expression.Value.Length <= VLatest.StringSearchParam.Text.Metadata.MaxLength)

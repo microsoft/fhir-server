@@ -27,6 +27,8 @@
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlChainedSearchGenerationTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlCalendarDateSearchTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlSearchCompiler.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlSearchIndexing.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlSearchDifferentialOracleTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlCalendarDateStorageTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlCalendarDateSqlGenerationTests.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Features\Search\SqlInstantDateTimeSearchTests.cs" />
